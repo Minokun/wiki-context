@@ -41,7 +41,8 @@ class IndexUnavailableError(RuntimeError):
 
 # On-disk index format produced by ``indexer.rebuild_index`` / ``build_fts_sqlite``.
 # ``indexer.SCHEMA_VERSION`` is bound to this constant so readers and writers stay in lockstep.
-INDEX_SCHEMA_VERSION = 1
+INDEX_SCHEMA_VERSION = 2
+SUPPORTED_INDEX_SCHEMA_VERSIONS: frozenset[int] = frozenset({1, 2})
 
 # Columns every reader query depends on. A generation written by a different indexer
 # (e.g. the legacy vault-local ``scripts/wiki_index.py``, schema 3) lacks some of these
@@ -63,6 +64,10 @@ _REQUIRED_SQLITE_COLUMNS: dict[str, frozenset[str]] = {
     "fts_wiki": frozenset({"tokens"}),
 }
 
+_V2_REQUIRED_SQLITE_COLUMNS: dict[str, frozenset[str]] = {
+    "doc_meta": frozenset({"source", "meta_line_start", "meta_line_end", "title", "fields_text"}),
+}
+
 
 def _rebuild_hint(gen_dir: Path) -> str:
     # gen_dir = <vault>/<mirrors>/.index[/gen-*]
@@ -72,22 +77,26 @@ def _rebuild_hint(gen_dir: Path) -> str:
 
 
 def check_index_compatibility(gen_dir: Path, con: sqlite3.Connection) -> None:
-    """Raise ``IndexUnavailableError`` if ``gen_dir`` was not written in the current format."""
+    """Raise ``IndexUnavailableError`` if ``gen_dir`` was not written in a supported format."""
     sum_p = gen_dir / "summary.json"
+    ver: int | None = None
     if sum_p.is_file():
         try:
             summary = json.loads(sum_p.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             summary = {}
         ver = summary.get("schema_version") if isinstance(summary, dict) else None
-        if ver is not None and ver != INDEX_SCHEMA_VERSION:
+        if ver is not None and ver not in SUPPORTED_INDEX_SCHEMA_VERSIONS:
             raise IndexUnavailableError(
                 f"Index generation '{gen_dir.name}' has schema_version={ver}, expected "
-                f"{INDEX_SCHEMA_VERSION}; it was written by an incompatible indexer "
+                f"one of {sorted(SUPPORTED_INDEX_SCHEMA_VERSIONS)}; it was written by an incompatible indexer "
                 f"(e.g. legacy scripts/wiki_index.py or oxr_sync.py) — {_rebuild_hint(gen_dir)}"
             )
+    required_map = dict(_REQUIRED_SQLITE_COLUMNS)
+    if ver == 2:
+        required_map.update(_V2_REQUIRED_SQLITE_COLUMNS)
     problems: list[str] = []
-    for table, required in _REQUIRED_SQLITE_COLUMNS.items():
+    for table, required in required_map.items():
         try:
             cols = {str(r[1]) for r in con.execute(f"PRAGMA table_info('{table}')").fetchall()}
         except sqlite3.Error as exc:
@@ -157,6 +166,71 @@ _WIKI_FOOTER_HEADINGS = frozenset({
     "来源", "参考来源", "引用来源", "资料来源", "数据来源", "关联页面", "相关页面", "延伸阅读", "参见",
     "sources", "references", "related pages", "see also", "citations", "further reading",
 })
+
+_NUMERIC_SLOT_RE = re.compile(
+    r"(?:^|(?<![A-Za-z0-9_]))"
+    r"([$¥€£])?"
+    r"(-?\d+(?:,\d{3})*(?:\.\d+)?)"
+    r"\s*(%|‰|mm|cm|km|m|ms|us|ns|s|min|hr|h|hz|khz|mhz|ghz|gb|mb|kb|tb|"
+    r"kv|mv|vdc|vac|v|ka|ma|ua|a|kw|mw|w|kn|mn|n|mpa|kpa|pa|bar|kg|mg|g|mk|db|fps|rps|qps|"
+    r"c|f|k|usd|eur|cny|rmb|million|billion|thousand|trillion|"
+    r"亿元|万元|美元|元|千|万|亿|年|月|日|天|号|条|款|项|页|倍|次|个|台|套|岁|人)?"
+    r"(?![A-Za-z0-9_])",
+    re.I,
+)
+
+
+def extract_numeric_tokens(text: str) -> set[str]:
+    """Extract normalized numeric/unit slots (``'val|unit'``) for conflict-safe near-dup folding."""
+    if not text:
+        return set()
+    out: set[str] = set()
+    for cur_sym, raw_num, unit in _NUMERIC_SLOT_RE.findall(text):
+        num = raw_num.replace(",", "")
+        if "." in num:
+            num = num.rstrip("0").rstrip(".") or "0"
+        u = (cur_sym or unit or "").strip().lower()
+        out.add(f"{num}|{u}" if u else num)
+    return out
+
+
+def _split_num_slot(slot: str) -> tuple[str, str]:
+    if "|" in slot:
+        n, u = slot.split("|", 1)
+        return n, u
+    return slot, ""
+
+
+def classify_numeric_relation(
+    nums_a: set[str],
+    nums_b: set[str],
+) -> str:
+    """Compare numeric slot sets from two near-duplicate texts.
+
+    Returns one of: ``'equal'``, ``'conflict'``, ``'a_superset'``, ``'b_superset'``.
+    """
+    if nums_a == nums_b:
+        return "equal"
+    only_a = nums_a - nums_b
+    only_b = nums_b - nums_a
+    if only_a and only_b:
+        return "conflict"
+
+    # Strict subset/superset: check if extra explicit-unit numbers share a unit with an existing differing number
+    smaller, larger, label = (
+        (nums_b, nums_a, "a_superset") if only_a else (nums_a, nums_b, "b_superset")
+    )
+    extra = larger - smaller
+    smaller_by_unit: dict[str, set[str]] = defaultdict(set)
+    for tok in smaller:
+        n_val, u_val = _split_num_slot(tok)
+        if u_val:
+            smaller_by_unit[u_val].add(n_val)
+    for tok in extra:
+        n_val, u_val = _split_num_slot(tok)
+        if u_val and u_val in smaller_by_unit and n_val not in smaller_by_unit[u_val]:
+            return "conflict"
+    return label
 
 
 def _is_wiki_footer_heading(heading: str) -> bool:
@@ -667,7 +741,13 @@ def refresh_wiki_fts_sqlite(prev_db_path: Path, db_path: Path, wiki_rows: list[d
     replace_with_retry(tmp_db, db_path)
 
 
-def build_fts_sqlite(db_path: Path, layer2_rows: list[dict], wiki_rows: list[dict]) -> None:
+def build_fts_sqlite(
+    db_path: Path,
+    layer2_rows: list[dict],
+    wiki_rows: list[dict],
+    *,
+    doc_meta_rows: list[dict] | None = None,
+) -> None:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_db = db_path.with_name(f".{db_path.name}.tmp-{os.getpid()}")
     tmp_db.unlink(missing_ok=True)
@@ -680,6 +760,13 @@ def build_fts_sqlite(db_path: Path, layer2_rows: list[dict], wiki_rows: list[dic
             PRAGMA synchronous = OFF;
             CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE vocab (tok TEXT PRIMARY KEY, df_sources INTEGER NOT NULL);
+            CREATE TABLE doc_meta (
+                source TEXT PRIMARY KEY,
+                meta_line_start INTEGER NOT NULL,
+                meta_line_end INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                fields_text TEXT NOT NULL
+            );
             CREATE TABLE units (
                 id INTEGER PRIMARY KEY,
                 kind TEXT NOT NULL,
@@ -768,6 +855,21 @@ def build_fts_sqlite(db_path: Path, layer2_rows: list[dict], wiki_rows: list[dic
             "INSERT INTO vocab VALUES (?, ?)",
             [(tok, len(srcs)) for tok, srcs in l2_source_sets.items()],
         )
+        if doc_meta_rows:
+            con.executemany(
+                "INSERT OR REPLACE INTO doc_meta VALUES (?, ?, ?, ?, ?)",
+                [
+                    (
+                        str(r.get("source") or ""),
+                        int(r.get("meta_line_start") or 0),
+                        int(r.get("meta_line_end") or 0),
+                        str(r.get("title") or ""),
+                        str(r.get("fields_text") or ""),
+                    )
+                    for r in doc_meta_rows
+                    if r.get("source")
+                ],
+            )
 
         # Populate Layer-3 Wiki units
         _populate_wiki_tables(con, wiki_rows)
@@ -817,6 +919,7 @@ class BM25Index:
 
         self._sqlite_path: Path | None = None
         self._has_acl_pfx = False
+        self._has_doc_meta = False
         self._con_pool: queue.LifoQueue[sqlite3.Connection] = queue.LifoQueue(maxsize=self.MAX_READ_POOL_SIZE)
         self._all_cons: set[sqlite3.Connection] = set()
         self._con_lock = threading.Lock()
@@ -828,6 +931,7 @@ class BM25Index:
         self._unit_cache_bytes = 0
         self._unit_cache_max_bytes = 48 * 1024 * 1024
         self._vocab_df_cache: dict[str, int] = {}
+        self._doc_meta_cache: dict[str, dict | None] = {}
         self._n_sources_cached = 0
 
         # Memory backend fields
@@ -957,9 +1061,55 @@ class BM25Index:
             with self._unit_cache_lock:
                 for t in missing:
                     val = fetched.get(t, 0)
-                    if len(self._vocab_df_cache) < 50000:
+                    if len(self._vocab_df_cache) < 128000:
                         self._vocab_df_cache[t] = val
                     out[t] = val
+        return out
+
+    def get_doc_metas(self, sources: Iterable[str]) -> dict[str, dict]:
+        """Batch lookup of document header metadata from v2 ``doc_meta`` table (returns {} on v1/memory)."""
+        uniq = list(dict.fromkeys(s for s in sources if s))
+        if not uniq or self.backend_name != "sqlite" or not self._has_doc_meta or self._closed:
+            return {}
+        out: dict[str, dict] = {}
+        missing: list[str] = []
+        with self._unit_cache_lock:
+            for src in uniq:
+                if src in self._doc_meta_cache:
+                    cached = self._doc_meta_cache[src]
+                    if cached is not None:
+                        out[src] = cached
+                else:
+                    missing.append(src)
+        if missing and self._sqlite_path is not None and not self._closed:
+            fetched: dict[str, dict] = {}
+            with self._borrow_con() as con:
+                for i in range(0, len(missing), 200):
+                    chunk = missing[i : i + 200]
+                    ph = ",".join("?" for _ in chunk)
+                    try:
+                        rows = con.execute(
+                            f"SELECT source, meta_line_start, meta_line_end, title, fields_text "
+                            f"FROM doc_meta WHERE source IN ({ph})",
+                            chunk,
+                        ).fetchall()
+                    except sqlite3.Error:
+                        rows = []
+                    for src, ms, me, title, ftext in rows:
+                        fetched[str(src)] = {
+                            "source": str(src),
+                            "meta_line_start": int(ms or 0),
+                            "meta_line_end": int(me or 0),
+                            "title": str(title or ""),
+                            "fields_text": str(ftext or ""),
+                        }
+            with self._unit_cache_lock:
+                for src in missing:
+                    val = fetched.get(src)
+                    if len(self._doc_meta_cache) < 16384:
+                        self._doc_meta_cache[src] = val
+                    if val is not None:
+                        out[src] = val
         return out
 
     def token_df(self, token: str) -> int:
@@ -998,6 +1148,8 @@ class BM25Index:
                     check_index_compatibility(gen_dir, con)
                     fts_cols = {str(r[1]) for r in con.execute("PRAGMA table_info('fts_units')").fetchall()}
                     self._has_acl_pfx = "acl_pfx" in fts_cols
+                    dm_cols = {str(r[1]) for r in con.execute("PRAGMA table_info('doc_meta')").fetchall()}
+                    self._has_doc_meta = {"source", "meta_line_start", "meta_line_end", "title", "fields_text"}.issubset(dm_cols)
                     meta_map = dict(con.execute("SELECT key, value FROM meta").fetchall())
                     n_u = int(meta_map.get("n_units", "0"))
                     self._n_sources_cached = int(meta_map.get("n_sources", "0")) or n_u

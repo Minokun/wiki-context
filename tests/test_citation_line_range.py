@@ -9,10 +9,13 @@ keeps inside ``line_end``. The pack then showed one line more than its label cla
 from __future__ import annotations
 
 import shutil
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from wiki_context import indexer
 from wiki_context.context import ContextPackEngine, build_query_plan

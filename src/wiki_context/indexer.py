@@ -23,6 +23,8 @@ from .policy import POLICY_VERSION, mirror_skip_reason
 from .search import (
     INDEX_SCHEMA_VERSION,
     build_fts_sqlite,
+    classify_numeric_relation,
+    extract_numeric_tokens,
     is_excluded_source,
     load_exclude_patterns,
     refresh_wiki_fts_sqlite,
@@ -38,6 +40,189 @@ MAX_SIDECAR_BYTES = 16 * 1024 * 1024
 _HEADING_RE = re.compile(r"^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$")
 _COPY_SUFFIX_RE = re.compile(r"(?:\s*[-_]?\s*(?:\(\d+\)|copy|副本))+$", re.I)
 _HTML_COMMENT_RE = re.compile(r"<!--[\s\S]*?-->")
+
+_DOC_META_KEY_RE = re.compile(
+    r"^\s*(?:[-*•]\s*)?(?:\*\*)?"
+    r"([A-Za-z][A-Za-z0-9 _-]{1,24}|[\u4e00-\u9fff]{2,8})"
+    r"(?:\*\*)?\s*[:：]\s*(?:\*\*)?(.+?)\s*$"
+)
+_DOC_META_H1_RE = re.compile(r"^\s{0,3}#\s+(.+?)\s*#*\s*$")
+_DOC_META_EMPTY_VALS = frozenset({"-", "--", "---", "n/a", "na", "none", "null", "无", "暂无", "/"})
+_DOC_META_WHITELIST: dict[str, str] = {
+    "source": "Source",
+    "publisher": "Source",
+    "publication": "Source",
+    "outlet": "Source",
+    "来源": "Source",
+    "出处": "Source",
+    "发布单位": "Source",
+    "起草单位": "Source",
+    "published": "Published",
+    "published_at": "Published",
+    "published_date": "Published",
+    "date": "Published",
+    "pub_date": "Published",
+    "发布日期": "Published",
+    "发布时间": "Published",
+    "日期": "Published",
+    "时间": "Published",
+    "签订时间": "Published",
+    "出厂日期": "Published",
+    "effective": "Effective",
+    "effective_date": "Effective",
+    "实施日期": "Effective",
+    "生效日期": "Effective",
+    "author": "Author",
+    "authors": "Author",
+    "by": "Author",
+    "byline": "Author",
+    "作者": "Author",
+    "编制": "Author",
+    "主编": "Author",
+    "version": "Version",
+    "ver": "Version",
+    "revision": "Version",
+    "版本": "Version",
+    "版本号": "Version",
+    "standard": "Standard",
+    "standard_no": "Standard",
+    "doc_no": "Standard",
+    "document_id": "Standard",
+    "标准号": "Standard",
+    "标准编号": "Standard",
+    "文件编号": "Standard",
+    "报告编号": "Standard",
+    "合同编号": "Standard",
+    "编号": "Standard",
+}
+_DOC_META_ORDER = ("Source", "Published", "Effective", "Author", "Version", "Standard")
+
+
+def _sanitize_meta_fragment(val: str, *, limit: int) -> str:
+    txt = str(val or "").replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    txt = txt.strip().strip('"').strip("'").strip("*").strip("`").strip()
+    txt = txt.replace("</wiki_context>", "").replace("[S", "").replace(">", "")
+    txt = re.sub(r"\s+", " ", txt).strip()
+    if not txt or txt.lower() in _DOC_META_EMPTY_VALS:
+        return ""
+    if len(txt) > limit:
+        txt = txt[: max(1, limit - 1)].rstrip() + "…"
+    return txt
+
+
+def extract_doc_meta(raw_text: str) -> dict | None:
+    """Extract closed-whitelist document header metadata & 1-based line span after converter frontmatter."""
+    if not raw_text:
+        return None
+    all_lines = raw_text.splitlines()
+    fm_lines = 0
+    is_converter_fm = False
+    if raw_text.startswith("---\n") or raw_text.startswith("---\r\n"):
+        for idx in range(1, min(len(all_lines), 32)):
+            if all_lines[idx].strip() == "---":
+                fm_lines = idx + 1
+                fm_blob = "\n".join(all_lines[1:idx]).lower()
+                if "source_hash:" in fm_blob and "converter:" in fm_blob:
+                    is_converter_fm = True
+                break
+
+    title = ""
+    fields: dict[str, str] = {}
+    hit_lines: list[int] = []
+
+    def _consume_kv_line(raw_ln: str, lineno_1b: int, *, allow_title_kv: bool = False) -> None:
+        nonlocal title
+        km = _DOC_META_KEY_RE.match(raw_ln)
+        if not km:
+            return
+        raw_key = re.sub(r"\s+", "_", km.group(1).strip().lower())
+        raw_key_spaced = re.sub(r"\s+", " ", km.group(1).strip().lower())
+        if allow_title_kv and raw_key in {"title", "标题"} and not title:
+            clean_t = _sanitize_meta_fragment(km.group(2), limit=60)
+            if clean_t:
+                title = clean_t
+                hit_lines.append(lineno_1b)
+            return
+        canon = _DOC_META_WHITELIST.get(raw_key) or _DOC_META_WHITELIST.get(raw_key_spaced)
+        if not canon or canon in fields:
+            return
+        clean_v = _sanitize_meta_fragment(km.group(2), limit=45)
+        if clean_v:
+            fields[canon] = clean_v
+            hit_lines.append(lineno_1b)
+
+    # If top YAML is author-provided (not converter wrapper), inspect it first
+    if fm_lines > 0 and not is_converter_fm:
+        for idx in range(1, fm_lines - 1):
+            _consume_kv_line(all_lines[idx], idx + 1, allow_title_kv=True)
+
+    # Skip blank lines after outer converter frontmatter
+    cur = fm_lines
+    while cur < len(all_lines) and not all_lines[cur].strip():
+        cur += 1
+
+    # Handle optional inner author YAML frontmatter right after converter wrapper
+    scan_budget = 15
+    scanned = 0
+    if cur < len(all_lines) and all_lines[cur].strip() == "---":
+        inner_end = None
+        for j in range(cur + 1, min(len(all_lines), cur + 16)):
+            if all_lines[j].strip() == "---":
+                inner_end = j
+                break
+        if inner_end is not None:
+            for j in range(cur + 1, inner_end):
+                _consume_kv_line(all_lines[j], j + 1, allow_title_kv=True)
+            scanned += (inner_end - cur + 1)
+            cur = inner_end + 1
+
+    while cur < len(all_lines) and scanned < scan_budget:
+        ln = all_lines[cur]
+        lineno = cur + 1
+        scanned += 1
+        cur += 1
+        st = ln.strip()
+        if not st:
+            continue
+        if not title:
+            tm = _DOC_META_H1_RE.match(ln)
+            if tm:
+                clean_t = _sanitize_meta_fragment(tm.group(1), limit=60)
+                if clean_t:
+                    title = clean_t
+                    hit_lines.append(lineno)
+                continue
+        _consume_kv_line(ln, lineno)
+
+    if not title and not fields:
+        return None
+
+    parts: list[str] = []
+    for k in _DOC_META_ORDER:
+        val = fields.get(k)
+        if val:
+            parts.append(f"{k}={val}")
+    fields_text = " | ".join(parts)
+    if len(fields_text) > 120:
+        # Keep whole key=val items within budget when possible
+        packed: list[str] = []
+        used = 0
+        for item in parts:
+            sep = 3 if packed else 0
+            if used + sep + len(item) <= 120:
+                packed.append(item)
+                used += sep + len(item)
+            elif not packed:
+                packed.append(item[:119] + "…")
+                break
+        fields_text = " | ".join(packed)
+
+    return {
+        "meta_line_start": min(hit_lines) if hit_lines else (fm_lines + 1),
+        "meta_line_end": max(hit_lines) if hit_lines else (fm_lines + 1),
+        "title": title,
+        "fields_text": fields_text,
+    }
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -212,8 +397,12 @@ def _canonical_doc_priority(doc: dict) -> tuple[int, int, str]:
     return (is_copy_named, len(src), src)
 
 
-def assign_duplicates(docs: list[dict]) -> tuple[int, int]:
-    """Fold exact (`source_hash`) and near-duplicate (`copy / (1)` stem + <=1% char delta) docs."""
+def assign_duplicates(
+    docs: list[dict],
+    *,
+    num_tokens_by_src: dict[str, set[str]] | None = None,
+) -> tuple[int, int]:
+    """Fold exact (`source_hash`) and near-duplicate (`copy / (1)` stem + <=1% char delta, conflict-safe) docs."""
     by_hash: dict[str, list[dict]] = {}
     for d in docs:
         sh = d.get("source_hash")
@@ -252,10 +441,15 @@ def assign_duplicates(docs: list[dict]) -> tuple[int, int]:
         p_chars = int(primary.get("chars") or 0)
         if p_chars <= 0:
             continue
+        p_nums = num_tokens_by_src.get(primary["source"]) if num_tokens_by_src is not None else None
         matched_replicas = []
         for cand in ordered[1:]:
             c_chars = int(cand.get("chars") or 0)
             if abs(c_chars - p_chars) / max(p_chars, 1) <= 0.01:
+                if num_tokens_by_src is not None and p_nums is not None:
+                    c_nums = num_tokens_by_src.get(cand["source"])
+                    if c_nums is not None and classify_numeric_relation(p_nums, c_nums) == "conflict":
+                        continue
                 cand["duplicate_of"] = primary["source"]
                 matched_replicas.append(cand["source"])
         if matched_replicas:
@@ -593,6 +787,8 @@ def rebuild_index(vault: Path | str, *, force: bool = False) -> dict:
         docs: list[dict] = []
         pages_by_src: dict[str, list[dict]] = {}
         secs_by_src: dict[str, list[dict]] = {}
+        doc_meta_by_src: dict[str, dict] = {}
+        num_tokens_by_src: dict[str, set[str]] = {}
         policy_skipped: list[str] = []
         oversized_skipped = 0
         orphan_docs = 0
@@ -622,6 +818,7 @@ def rebuild_index(vault: Path | str, *, force: bool = False) -> dict:
                     fm_meta[k.strip()] = v.strip().strip('"').strip("'")
 
             source_str = cfg.normalize_source_ref(fm_meta.get("source") or src_ref)
+            num_tokens_by_src[source_str] = extract_numeric_tokens(body[:12000])
             source_hash = (
                 (m_entry.get("hash") if isinstance(m_entry, dict) else None)
                 or fm_meta.get("source_hash")
@@ -676,6 +873,10 @@ def rebuild_index(vault: Path | str, *, force: bool = False) -> dict:
                 for c in sec_chunks
             ]
 
+            d_meta = extract_doc_meta(raw)
+            if d_meta is not None:
+                doc_meta_by_src[source_str] = {"source": source_str, **d_meta}
+
             if is_orphan:
                 orphan_docs += 1
 
@@ -709,7 +910,7 @@ def rebuild_index(vault: Path | str, *, force: bool = False) -> dict:
                     continue
                 ingest_one_mirror(rel, None, is_orphan=True)
 
-        dup_docs, dup_groups = assign_duplicates(docs)
+        dup_docs, dup_groups = assign_duplicates(docs, num_tokens_by_src=num_tokens_by_src)
         duplicate_sources = {d["source"] for d in docs if d.get("duplicate_of")}
 
         all_pages = [p for src, plist in pages_by_src.items() if src not in duplicate_sources for p in plist]
@@ -814,7 +1015,12 @@ def rebuild_index(vault: Path | str, *, force: bool = False) -> dict:
             "wiki_sections.jsonl": _stream_write_jsonl(gen_dir / "wiki_sections.jsonl", wiki_sections),
         }
         _atomic_write_text(gen_dir / "summary.json", json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
-        build_fts_sqlite(gen_dir / "bm25.sqlite", l2_fts_rows, wiki_fts_rows)
+        doc_meta_rows = [
+            row
+            for src, row in doc_meta_by_src.items()
+            if src not in duplicate_sources and not is_excluded_source(src, exclude_pats)
+        ]
+        build_fts_sqlite(gen_dir / "bm25.sqlite", l2_fts_rows, wiki_fts_rows, doc_meta_rows=doc_meta_rows)
 
         # Dual-publish root JSONL for tooling compatibility, then atomically swap current.json
         for fname in ("docs.jsonl", "pages.jsonl", "sections.jsonl", "wiki_sections.jsonl", "summary.json"):

@@ -365,6 +365,7 @@ class KBSnapshot:
     exclude_patterns: tuple[str, ...] = ()
     _lazy_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _docs_cache: list[dict] | None = field(default=None, repr=False)
+    _docs_by_source_cache: dict[str, dict] | None = field(default=None, repr=False)
     _mirror_by_source_cache: dict[str, Path] | None = field(default=None, repr=False)
     _duplicates_by_source_cache: dict[str, list[str]] | None = field(default=None, repr=False)
     _pages_by_source_cache: dict[str, list[dict]] | None = field(default=None, repr=False)
@@ -377,6 +378,7 @@ class KBSnapshot:
             if self._docs_cache is not None:
                 return
             docs: list[dict] = []
+            docs_by_source: dict[str, dict] = {}
             mirror_by_source: dict[str, Path] = {}
             duplicates_by_source: dict[str, list[str]] = {}
             docs_p = self.gen_dir / "docs.jsonl"
@@ -390,6 +392,8 @@ class KBSnapshot:
                         if is_excluded_source(src, self.exclude_patterns):
                             continue
                         docs.append(row)
+                        if src and (row.get("manifest") is not False or src not in docs_by_source):
+                            docs_by_source[src] = row
                         m_rel = self.cfg.strip_mirror_prefix(row.get("mirror") or "")
                         if m_rel:
                             cand = (self.cfg.mirrors_root / m_rel).resolve()
@@ -397,6 +401,7 @@ class KBSnapshot:
                                 mirror_by_source[src] = cand
                         if row.get("duplicates"):
                             duplicates_by_source[src] = list(row["duplicates"])
+            self._docs_by_source_cache = docs_by_source
             self._mirror_by_source_cache = mirror_by_source
             self._duplicates_by_source_cache = duplicates_by_source
             self._docs_cache = docs
@@ -497,6 +502,11 @@ class KBSnapshot:
     def docs(self) -> list[dict]:
         self._ensure_docs_loaded()
         return self._docs_cache or []
+
+    @property
+    def docs_by_source(self) -> dict[str, dict]:
+        self._ensure_docs_loaded()
+        return self._docs_by_source_cache or {}
 
     @property
     def mirror_by_source(self) -> dict[str, Path]:
@@ -999,6 +1009,14 @@ class KBService:
         snap = self._get_snapshot()
         user = principal or Principal(uid=self.identity)
         s = snap.summary
+        acl_allow_all = compile_acl_filter(self.policy, user).allow_all
+        raw_failed = s.get("failed_sources") or []
+        visible_failed = (
+            list(raw_failed)
+            if acl_allow_all
+            else [src for src in raw_failed if self.policy.can_access_source(user, str(src))]
+        )
+        eff_failed_count = s.get("failed_count", 0) if acl_allow_all else len(visible_failed)
         return {
             "identity": user.uid,
             "vault": self.cfg.name,
@@ -1015,8 +1033,8 @@ class KBService:
             "orphan_docs": s.get("orphan_docs", 0),
             "docs_with_visual": s.get("docs_with_visual", 0),
             "active_memory_notes": len(self.context_engine.memory_store.list_notes(status="active")),
-            "failed_count": s.get("failed_count", 0),
-            "failed_sources": (s.get("failed_sources") or [])[:20],
+            "failed_count": eff_failed_count,
+            "failed_sources": visible_failed[:20],
             "generated_at": s.get("generated_at"),
             **({"index_warning": self._snapshot_error} if self._snapshot_error else {}),
         }

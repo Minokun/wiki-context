@@ -16,15 +16,18 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
+from statistics import median
 from typing import Any, Callable
 
 from .config import VaultConfig, format_domain_profile
 from .memory import MemoryNote, MemoryStore
 from .synonym_miner import _valid_term as _valid_synonym_term
+from .telemetry import apply_secret_scrub
 from .search import (
     ACLFilter,
     BM25Index,
@@ -35,12 +38,22 @@ from .search import (
     NUM_MEASURE_RE,
     _MODAL_PARTICLE_SUFFIX_RE,
     _STOP_QUERY_PHRASE_RE,
+    classify_numeric_relation,
     encode_acl_prefix_token,
+    extract_numeric_tokens,
     is_excluded_source,
     route,
     tokenize,
     tokenize_query,
 )
+
+
+def _default_scrub(text: str) -> str:
+    if not text:
+        return ""
+    if os.environ.get("WCTX_SCRUB_SECRETS", "1").strip() in {"0", "false", "no"}:
+        return text
+    return apply_secret_scrub(text)
 
 
 # -- Access Control Policy -------------------------------------------------- #
@@ -980,7 +993,7 @@ class ContextPackEngine:
         )
         self.policy = policy or policy_for_vault(self.cfg)
         self.catalog = CatalogCache(self.cfg)
-        self._scrub = scrub_fn or (lambda s: s)
+        self._scrub = scrub_fn if scrub_fn is not None else _default_scrub
         self.memory_store = MemoryStore(self.vault, scrub_fn=self._scrub)
         self._inline_src_re = re.compile(
             rf"(?:{re.escape(self.cfg.sources_dir)}|sources|史料)/[^\s`\"'<>)\]）】；，,]+"
@@ -1145,7 +1158,7 @@ class ContextPackEngine:
         active_facets: list[tuple[str, set[str]]] = list(plan.facets)
         concept_df_map: dict[str, int] = {}
         has_cjk_q = any("\u4e00" <= ch <= "\u9fff" for ch in q)
-        if not has_cjk_q and len(plan.core_concepts) >= 2:
+        if acl_filter.allow_all and not has_cjk_q and len(plan.core_concepts) >= 2:
             all_c_toks = [t for _, tset in plan.core_concepts for t in tset]
             concept_df_map = index.tokens_df(all_c_toks)
             n_src_est = (getattr(index, "_n_sources_cached", 0) or getattr(index, "n_sources", 0) or 1)
@@ -1271,32 +1284,76 @@ class ContextPackEngine:
 
         l2_candidates.sort(key=lambda item: float(item.get("score") or 0.0), reverse=True)
 
-        # Step 4: Bounded merge -> elastic selection -> table-header-pinned windowing
+        # Step 4: Bounded merge -> budget-aware Wiki & elastic L2 selection -> table-header-pinned windowing
+        docs_by_src = getattr(snap, "docs_by_source", None)
+        if docs_by_src is None:
+            docs_by_src = {
+                r.get("source"): r
+                for r in (getattr(snap, "docs", ()) or ())
+                if isinstance(r, dict) and r.get("source")
+            }
+        dup_map = getattr(snap, "duplicates_by_source", {}) or {}
+        assets_map = getattr(snap, "assets_by_source", {}) or {}
+
         merged_pool = self._merge_adjacent_candidates(l2_candidates, resolve_mirror_fn=resolve_mirror_fn)
-        selected_l2 = self._select_l2_with_elastic_cap(
+
+        # Format Wiki blocks first so exact Wiki cost informs provisional L2 budget & short-doc cap
+        prov_wiki_usable = max(
+            720,
+            plan.char_budget - 220 - len(selected_wiki) * 110 - target_l2_k * 90,
+        )
+        wiki_char_budget = int(prov_wiki_usable * 0.24) if selected_wiki else 0
+        formatted_wiki = self._format_wiki_blocks(selected_wiki, plan, wiki_char_budget)
+        actual_wiki_chars = sum(len(w["content"]) + 90 for w in formatted_wiki)
+
+        avail_after_wiki = max(480, plan.char_budget - 220 - actual_wiki_chars)
+        provisional_l2_budget = max(480, avail_after_wiki - target_l2_k * 90)
+        selected_l2, eff_l2_cap = self._select_l2_with_elastic_cap(
             merged_pool,
             active_facets,
             max_k=target_l2_k,
             route_mode=plan.route_mode,
             q_idf=q_idf_sample,
+            avail_after_wiki=avail_after_wiki,
+            docs_by_src=docs_by_src,
+            assets_map=assets_map,
         )
 
-        # P-07: Account for global header/footer + per-block framing overhead in total budget
-        est_blocks = len(selected_wiki) + max(len(selected_l2), 1)
-        overhead_reserve = 220 + est_blocks * 140
-        usable_chars = max(720, plan.char_budget - overhead_reserve)
-        wiki_char_budget = int(usable_chars * 0.24) if selected_wiki else 0
-        l2_char_budget = max(480, usable_chars - wiki_char_budget)
+        # Split dynamic overhead accounting (base framing + active blockquote metadata lines)
+        l2_sources = [h.get("source") or "" for h in selected_l2]
+        doc_meta_map = (
+            index.get_doc_metas(l2_sources)
+            if (plan.token_budget > 1500 and hasattr(index, "get_doc_metas"))
+            else {}
+        )
 
-        formatted_wiki = self._format_wiki_blocks(selected_wiki, plan, wiki_char_budget)
-        actual_wiki_chars = sum(len(w["content"]) + 90 for w in formatted_wiki)
-        l2_char_budget = max(min(l2_char_budget, max(420, usable_chars - actual_wiki_chars)), l2_char_budget if not formatted_wiki else 420)
+        def _compute_l2_char_budget(l2_sel: list[dict], dm_map: dict[str, dict]) -> int:
+            dyn_overhead = self._estimate_overhead_reserve(
+                selected_wiki=formatted_wiki,
+                selected_l2=l2_sel,
+                dup_map=dup_map,
+                assets_map=assets_map,
+                doc_meta_map=dm_map,
+                token_budget=plan.token_budget,
+                allowed_l2=allowed_l2,
+            )
+            usable = max(560, plan.char_budget - dyn_overhead)
+            floor_b = 420 if formatted_wiki else 480
+            return max(floor_b, usable - actual_wiki_chars)
 
+        l2_char_budget = _compute_l2_char_budget(selected_l2, doc_meta_map)
         formatted_l2 = self._format_l2_blocks(
-            selected_l2, plan, l2_char_budget, snap=snap, resolve_mirror_fn=resolve_mirror_fn
+            selected_l2,
+            plan,
+            l2_char_budget,
+            snap=snap,
+            resolve_mirror_fn=resolve_mirror_fn,
+            allowed_l2=allowed_l2,
+            doc_meta_map=doc_meta_map,
+            docs_by_src=docs_by_src,
         )
 
-        # P-02: Index-backed exact-match rescue BEFORE claiming any concept is missing from vault
+        # P-02 & P0-3: Index-backed exact-match rescue + ACL-safe Tier B confirmation BEFORE claiming any gap
         def _compose_combined_text(w_blocks: list[dict], s_blocks: list[dict], pinned: list[str], mems: list[dict]) -> tuple[str, float]:
             top_l2_v = max((float(s.get("score") or 0.0) for s in s_blocks), default=0.0)
             top_w_v = max((float(w.get("score") or 0.0) for w in w_blocks), default=0.0)
@@ -1322,11 +1379,12 @@ class ContextPackEngine:
 
         pre_combined, _ = _compose_combined_text(formatted_wiki, formatted_l2, [], [])
         pre_missing = self._detect_missing_concepts(plan, pre_combined)
+        confirmed_in_vault_concepts: set[str] = set()
         if pre_missing:
             concept_map = {lbl: tset for lbl, tset in plan.core_concepts}
             seen_sel_keys = {(h.get("source"), h.get("line_start"), h.get("page_num")) for h in selected_l2}
             rescued_any = False
-            for mc in pre_missing[:2]:
+            for mc_idx, mc in enumerate(pre_missing[:4]):
                 mc_toks = concept_map.get(mc) or set(tokenize(mc))
                 if not mc_toks:
                     continue
@@ -1344,8 +1402,7 @@ class ContextPackEngine:
                 )
                 for ph in probe_hits:
                     psrc = ph.get("source") or ""
-                    pkey = (psrc, ph.get("line_start"), ph.get("page_num"))
-                    if pkey in seen_sel_keys or not allowed_l2(psrc, hit=ph):
+                    if not allowed_l2(psrc, hit=ph):
                         continue
                     pblob = f"{psrc} {ph.get('heading', '')} {ph.get('text', '')}".lower()
                     pcompact = re.sub(r"[.\-/+_\s]+", "", pblob)
@@ -1353,10 +1410,18 @@ class ContextPackEngine:
                         mc, mc_toks, pblob, pcompact, synonym_book=self.synonym_book
                     ):
                         continue
+                    # Confirmed present in an accessible vault doc (even if its chunk is already selected & windowed)
+                    confirmed_in_vault_concepts.add(mc)
+                    # Cap active slot mutations to first 2 concepts so Tier B confirmation probes (2..3) never evict high-scoring hits
+                    if mc_idx >= 2:
+                        break
+                    pkey = (psrc, ph.get("line_start"), ph.get("page_num"))
+                    if pkey in seen_sel_keys:
+                        break
                     ph = dict(ph)
                     ph["facet_rescued"] = mc
                     ph["score"] = max(float(ph.get("score") or 0.0), 18.0)
-                    if len(selected_l2) >= target_l2_k and len(selected_l2) >= 2:
+                    if len(selected_l2) >= eff_l2_cap and len(selected_l2) >= 2:
                         rep_idx = next(
                             (i for i in range(len(selected_l2) - 1, 0, -1) if not selected_l2[i].get("facet_rescued")),
                             len(selected_l2) - 1,
@@ -1368,8 +1433,18 @@ class ContextPackEngine:
                     rescued_any = True
                     break
             if rescued_any:
+                if plan.token_budget > 1500 and hasattr(index, "get_doc_metas"):
+                    doc_meta_map = index.get_doc_metas([h.get("source") or "" for h in selected_l2])
+                l2_char_budget = _compute_l2_char_budget(selected_l2, doc_meta_map)
                 formatted_l2 = self._format_l2_blocks(
-                    selected_l2, plan, l2_char_budget, snap=snap, resolve_mirror_fn=resolve_mirror_fn
+                    selected_l2,
+                    plan,
+                    l2_char_budget,
+                    snap=snap,
+                    resolve_mirror_fn=resolve_mirror_fn,
+                    allowed_l2=allowed_l2,
+                    doc_meta_map=doc_meta_map,
+                    docs_by_src=docs_by_src,
                 )
 
         # Layer-4 Operational Memory & 1-hop Source-Anchored Errata Pins
@@ -1418,7 +1493,7 @@ class ContextPackEngine:
             for n in standalone_notes
         ]
 
-        # Step 5: Anti-hallucination missing-concept & unmirrored boundary check
+        # Step 5: Anti-hallucination missing-concept & unmirrored boundary check (zero global vocab oracle when restricted)
         combined_text, top_l2_sc = _compose_combined_text(
             formatted_wiki, formatted_l2, pinned_errata_texts, memory_blocks
         )
@@ -1428,20 +1503,29 @@ class ContextPackEngine:
                 f"{s.get('source', '')} {s.get('heading', '')} {s.get('content', '')}"
                 for s in formatted_l2
             ).lower()
-            if not concept_df_map and active_facets:
-                concept_df_map = index.tokens_df(t for _, tset in active_facets for t in tset)
-            for flbl, ftoks in active_facets:
-                if any(concept_df_map.get(t, 0) > 0 for t in ftoks) and not self._facet_covered_in_blob(
-                    flbl, ftoks, l2_cov_blob, q_idf=q_idf_sample
-                ):
-                    uncovered_facets.append(flbl)
+            if acl_filter.allow_all:
+                if not concept_df_map and active_facets:
+                    concept_df_map = index.tokens_df(t for _, tset in active_facets for t in tset)
+                for flbl, ftoks in active_facets:
+                    if any(concept_df_map.get(t, 0) > 0 for t in ftoks) and not self._facet_covered_in_blob(
+                        flbl, ftoks, l2_cov_blob, q_idf=q_idf_sample
+                    ):
+                        uncovered_facets.append(flbl)
+            elif confirmed_in_vault_concepts:
+                for flbl, ftoks in active_facets:
+                    if flbl in confirmed_in_vault_concepts and not self._facet_covered_in_blob(
+                        flbl, ftoks, l2_cov_blob, q_idf=q_idf_sample
+                    ):
+                        uncovered_facets.append(flbl)
 
-        missing_concepts = self._detect_missing_concepts(
+        missing_concepts, tier_b_concepts = self._classify_missing_concepts(
             plan,
             combined_text,
             index=index,
             vault_gap_only_en=True,
             top_l2_score=top_l2_sc,
+            allow_vocab_lookup=acl_filter.allow_all,
+            confirmed_in_vault=confirmed_in_vault_concepts,
         )
         boundary_notes = self._collect_boundary_notes(
             snap,
@@ -1451,6 +1535,8 @@ class ContextPackEngine:
             top_l2_score=top_l2_sc,
             allowed_l2=allowed_l2,
             uncovered_facets=uncovered_facets,
+            in_vault_unpacked=tier_b_concepts,
+            docs_by_src=docs_by_src,
         )
 
         context_md = self._render_markdown(
@@ -1754,14 +1840,54 @@ class ContextPackEngine:
         return picked
 
     @staticmethod
+    def _estimate_overhead_reserve(
+        *,
+        selected_wiki: list[dict],
+        selected_l2: list[dict],
+        dup_map: dict[str, list[str]],
+        assets_map: dict[str, list[dict]],
+        doc_meta_map: dict[str, dict],
+        token_budget: int,
+        allowed_l2: Callable[[str], bool] | None = None,
+    ) -> int:
+        """Estimate total framing & blockquote metadata overhead without starving short-doc packs."""
+        reserve = 220 + len(selected_wiki) * 110
+        for h in selected_l2:
+            src = h.get("source") or ""
+            txt_len = len(h.get("text") or "")
+            blk_over = 75  # ### [S#] heading + locator line
+            dups = [
+                d for d in (*(dup_map.get(src) or ()), *(h.get("_folded_sources") or ()))
+                if d and d != src and (allowed_l2 is None or allowed_l2(d))
+            ]
+            if dups:
+                blk_over += 65
+            if assets_map.get(src):
+                blk_over += 75
+            if txt_len > 480:
+                blk_over += 60  # likely read_more
+                if token_budget > 1500:
+                    blk_over += 70  # likely other_matches
+            dm = doc_meta_map.get(src) if token_budget > 1500 else None
+            if dm and (txt_len > 480 or (isinstance(h.get("line_start"), int) and h["line_start"] > int(dm.get("meta_line_end") or 0))):
+                blk_over += 115
+            reserve += blk_over
+        return reserve
+
+    @staticmethod
     def _fold_into_picked(
         cand: dict,
         picked: list[dict],
         picked_sets: list[set[str]],
         *,
         cand_toks: set[str] | None = None,
+        cand_nums: set[str] | None = None,
+        picked_nums: list[set[str]] | None = None,
+        per_src: dict[str, int] | None = None,
+        docs_by_src: dict[str, dict] | None = None,
+        assets_map: dict[str, list[dict]] | None = None,
     ) -> bool:
-        """Return True if ``cand`` is a cross-source near-duplicate of an already-picked chunk (recording provenance)."""
+        """Fold exact-hash or lossless near-duplicate hits; protect conflicting numbers & promote strict supersets."""
         cand_text = cand.get("text") or ""
         cand_src = cand.get("source") or ""
         if not cand_text or not picked:
@@ -1769,16 +1895,73 @@ class ContextPackEngine:
         ctoks = cand_toks if cand_toks is not None else set(tokenize(cand_text[:1200]))
         if len(ctoks) < 10:
             return False
-        for p, pset in zip(picked, picked_sets):
+        cnums = cand_nums if cand_nums is not None else extract_numeric_tokens(cand_text[:2000])
+        c_hash = str(((docs_by_src or {}).get(cand_src) or {}).get("source_hash") or "")
+
+        for idx, (p, pset) in enumerate(zip(picked, picked_sets)):
             p_src = p.get("source") or ""
             if p_src == cand_src or not pset:
                 continue
-            overlap = len(ctoks & pset) / min(len(ctoks), len(pset))
-            if overlap >= 0.75:
+
+            # Exact binary twin by verified source_hash folds unconditionally
+            p_hash = str(((docs_by_src or {}).get(p_src) or {}).get("source_hash") or "")
+            if len(c_hash) >= 16 and c_hash == p_hash:
                 folded = p.setdefault("_folded_sources", [])
                 if cand_src and cand_src not in folded:
                     folded.append(cand_src)
                 return True
+
+            overlap = len(ctoks & pset) / min(len(ctoks), len(pset))
+            if overlap < 0.88:
+                continue
+
+            p_text = p.get("text") or ""
+            pnums = (
+                picked_nums[idx]
+                if (picked_nums is not None and idx < len(picked_nums))
+                else extract_numeric_tokens(p_text[:2000])
+            )
+            rel = classify_numeric_relation(pnums, cnums)
+            if rel == "conflict":
+                continue
+
+            c_has_assets = bool((assets_map or {}).get(cand_src))
+            p_has_assets = bool((assets_map or {}).get(p_src))
+            c_doc_chars = int(((docs_by_src or {}).get(cand_src) or {}).get("chars") or 0)
+            p_doc_chars = int(((docs_by_src or {}).get(p_src) or {}).get("chars") or 0)
+            promote_cand = (
+                rel == "b_superset"
+                or (
+                    rel == "equal"
+                    and (
+                        (c_has_assets and not p_has_assets)
+                        or len(cand_text) > int(len(p_text) * 1.05)
+                        or (c_doc_chars > 0 and c_doc_chars > int(p_doc_chars * 1.05))
+                    )
+                )
+            )
+            if promote_cand:
+                promoted = dict(cand)
+                promoted["score"] = max(float(cand.get("score") or 0.0), float(p.get("score") or 0.0))
+                if p.get("via_wiki"):
+                    promoted["via_wiki"] = True
+                prev_folded = [fs for fs in (p.get("_folded_sources") or ()) if fs and fs != cand_src]
+                if p_src and p_src not in prev_folded:
+                    prev_folded.append(p_src)
+                promoted["_folded_sources"] = prev_folded
+                picked[idx] = promoted
+                picked_sets[idx] = ctoks
+                if picked_nums is not None and idx < len(picked_nums):
+                    picked_nums[idx] = cnums
+                if per_src is not None:
+                    per_src[p_src] = max(0, per_src.get(p_src, 0) - 1)
+                    per_src[cand_src] = per_src.get(cand_src, 0) + 1
+                return True
+
+            folded = p.setdefault("_folded_sources", [])
+            if cand_src and cand_src not in folded:
+                folded.append(cand_src)
+            return True
         return False
 
     def _select_l2_with_elastic_cap(
@@ -1789,18 +1972,39 @@ class ContextPackEngine:
         max_k: int,
         route_mode: str = "fact",
         q_idf: dict[str, float] | None = None,
-    ) -> list[dict]:
+        avail_after_wiki: int = 0,
+        docs_by_src: dict[str, dict] | None = None,
+        assets_map: dict[str, list[dict]] | None = None,
+    ) -> tuple[list[dict], int]:
         if not candidates or max_k <= 0:
-            return []
+            return [], max_k
+
+        # Short-doc detection on unique candidate sources
+        seen_uniq_srcs: set[str] = set()
+        uniq_lens: list[int] = []
+        for cand in candidates:
+            s = cand.get("source") or ""
+            if s and s not in seen_uniq_srcs:
+                seen_uniq_srcs.add(s)
+                uniq_lens.append(len((cand.get("text") or "").strip()))
+                if len(uniq_lens) >= 12:
+                    break
+        short_doc_mode = len(uniq_lens) >= 4 and median(uniq_lens) <= 900
+
+        eff_max_k = max_k
+        if short_doc_mode and avail_after_wiki > 0:
+            eff_max_k = min(12, max(max_k, avail_after_wiki // 250))
+            while eff_max_k > max_k and (avail_after_wiki - eff_max_k * 90) < eff_max_k * 160:
+                eff_max_k -= 1
+
         top_cand = candidates[0]
         top_src = top_cand.get("source") or ""
         top_sc = float(top_cand.get("score") or 0.0)
         min_ratio = 0.15 if route_mode == "complex" else 0.25
 
-        # Single-subject fact guard: when one clear subject facet exists and top_cand matches its
-        # distinctive tokens, prevent sibling documents that miss the subject from diluting budget.
+        # Single-subject fact guard: bypassed in short-doc mode so independent sibling evidence survives
         dist_subj_toks: set[str] = set()
-        if route_mode == "fact" and len(facets) == 1 and top_sc >= 20.0:
+        if not short_doc_mode and route_mode == "fact" and len(facets) == 1 and top_sc >= 20.0:
             f_toks = facets[0][1]
             idf_map = q_idf or {}
             f_idfs = [idf_map[t] for t in f_toks if t in idf_map]
@@ -1834,6 +2038,7 @@ class ContextPackEngine:
             default=0.0,
         )
         cand_tok_cache: dict[int, set[str]] = {}
+        cand_num_cache: dict[int, set[str]] = {}
 
         def _cand_toks(c: dict) -> set[str]:
             cid = id(c)
@@ -1843,12 +2048,34 @@ class ContextPackEngine:
                 cand_tok_cache[cid] = toks
             return toks
 
+        def _cand_nums(c: dict) -> set[str]:
+            cid = id(c)
+            nums = cand_num_cache.get(cid)
+            if nums is None:
+                nums = extract_numeric_tokens((c.get("text") or "")[:2000])
+                cand_num_cache[cid] = nums
+            return nums
+
         picked: list[dict] = []
         picked_sets: list[set[str]] = []
+        picked_nums: list[set[str]] = []
         per_src: dict[str, int] = {}
-        is_multi_facet_complex = route_mode == "complex" and len(facets) >= 2 and max_k >= 4
-        reserve = min(len(facets) - 1, 2) if is_multi_facet_complex else (1 if len(facets) >= 2 and max_k >= 3 else 0)
-        main_cap = max(1, max_k - reserve)
+        is_multi_facet_complex = route_mode == "complex" and len(facets) >= 2 and eff_max_k >= 4
+        reserve = min(len(facets) - 1, 2) if is_multi_facet_complex else (1 if len(facets) >= 2 and eff_max_k >= 3 else 0)
+        main_cap = max(1, eff_max_k - reserve)
+
+        def _try_fold(c: dict, ctoks: set[str]) -> bool:
+            return self._fold_into_picked(
+                c,
+                picked,
+                picked_sets,
+                cand_toks=ctoks,
+                cand_nums=_cand_nums(c),
+                picked_nums=picked_nums,
+                per_src=per_src,
+                docs_by_src=docs_by_src,
+                assets_map=assets_map,
+            )
 
         for c in filtered:
             src = c.get("source") or ""
@@ -1860,21 +2087,22 @@ class ContextPackEngine:
             else:
                 limit = 1 if dist_subj_toks else 3
             ctoks = _cand_toks(c)
-            if cnt >= limit or self._fold_into_picked(c, picked, picked_sets, cand_toks=ctoks):
+            if cnt >= limit or _try_fold(c, ctoks):
                 continue
             picked.append(c)
             picked_sets.append(ctoks)
+            picked_nums.append(_cand_nums(c))
             per_src[src] = cnt + 1
             if len(picked) >= main_cap:
                 break
 
-        if len(facets) >= 2 and len(picked) < max_k:
+        if len(facets) >= 2 and len(picked) < eff_max_k:
             cov_blob = " ".join(
                 f"{p.get('source', '')} {p.get('heading', '')} {p.get('text', '')[:800]}"
                 for p in picked
             ).lower()
             for lbl, f_toks in facets:
-                if len(picked) >= max_k:
+                if len(picked) >= eff_max_k:
                     break
                 if self._facet_covered_in_blob(lbl, f_toks, cov_blob, q_idf=q_idf):
                     continue
@@ -1890,7 +2118,7 @@ class ContextPackEngine:
                         if not require_unseen and per_src.get(src, 0) >= 2:
                             continue
                         ctoks = _cand_toks(c)
-                        if self._fold_into_picked(c, picked, picked_sets, cand_toks=ctoks):
+                        if _try_fold(c, ctoks):
                             continue
                         c_blob = f"{c.get('source', '')} {c.get('heading', '')} {c.get('text', '')[:800]}".lower()
                         if self._facet_covered_in_blob(lbl, f_toks, c_blob, q_idf=q_idf):
@@ -1902,24 +2130,26 @@ class ContextPackEngine:
                 if chosen is not None:
                     picked.append(chosen)
                     picked_sets.append(_cand_toks(chosen))
+                    picked_nums.append(_cand_nums(chosen))
                     src = chosen.get("source") or ""
                     per_src[src] = per_src.get(src, 0) + 1
                     cov_blob += " " + chosen_blob
 
         for c in filtered:
-            if len(picked) >= max_k:
+            if len(picked) >= eff_max_k:
                 break
             if c in picked:
                 continue
             src = c.get("source") or ""
             sec_limit = 1 if (dist_subj_toks and src != top_src) else (2 if is_multi_facet_complex else 3)
             ctoks = _cand_toks(c)
-            if per_src.get(src, 0) >= sec_limit or self._fold_into_picked(c, picked, picked_sets, cand_toks=ctoks):
+            if per_src.get(src, 0) >= sec_limit or _try_fold(c, ctoks):
                 continue
             picked.append(c)
             picked_sets.append(ctoks)
+            picked_nums.append(_cand_nums(c))
             per_src[src] = per_src.get(src, 0) + 1
-        return picked
+        return picked, eff_max_k
 
     @staticmethod
     def _prepare_virtual_lines(raw_lines: list[str]) -> tuple[list[str], list[int], str]:
@@ -2345,6 +2575,61 @@ class ContextPackEngine:
             return text, sec_e
         return f"{text}\n" + "\n".join(extra), max(sec_e, new_e)
 
+    @staticmethod
+    def _build_sticky_doc_meta(
+        meta: dict | None,
+        *,
+        heading: str,
+        content: str,
+        shown_start: int | None,
+        token_budget: int,
+        scrub_fn: Callable[[str], str],
+    ) -> dict | None:
+        """Build deduplicated, scrubbed document header line when the displayed window skips the doc head."""
+        if not meta or token_budget <= 1500 or not isinstance(shown_start, int):
+            return None
+        meta_end = int(meta.get("meta_line_end") or 0)
+        if shown_start <= meta_end:
+            return None
+        body_low = f"{heading} {content}".lower()
+
+        parts: list[str] = []
+        raw_title = str(meta.get("title") or "").strip()
+        if raw_title:
+            t_toks = [t for t in tokenize(raw_title) if len(t) >= 2 and t not in EN_STOPWORDS]
+            t_low = raw_title.lower()
+            title_covered = (t_low in body_low) or (
+                bool(t_toks) and all(t in body_low for t in t_toks[:6])
+            )
+            if not title_covered:
+                parts.append(f'Title="{raw_title[:60]}"')
+
+        raw_fields = str(meta.get("fields_text") or "").strip()
+        if raw_fields:
+            for item in raw_fields.split(" | "):
+                if "=" not in item:
+                    continue
+                k, v = item.split("=", 1)
+                v_clean = v.strip()
+                if not v_clean or v_clean.lower() in body_low:
+                    continue
+                parts.append(f"{k.strip()}={v_clean}")
+
+        if not parts:
+            return None
+        combined = " | ".join(parts)
+        combined = combined.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+        combined = combined.replace("</wiki_context>", "").replace("[S", "").replace(">", "")
+        combined = re.sub(r"\s+", " ", combined).strip()
+        combined = scrub_fn(combined)
+        if not combined:
+            return None
+        if len(combined) > 120:
+            combined = combined[:119].rstrip() + "…"
+        ms = int(meta.get("meta_line_start") or 1)
+        me = max(ms, meta_end)
+        return {"line_start": ms, "line_end": me, "text": combined}
+
     def _format_l2_blocks(
         self,
         l2_hits: list[dict],
@@ -2353,6 +2638,9 @@ class ContextPackEngine:
         *,
         snap,
         resolve_mirror_fn: Callable[[str, str], Path | None] | None = None,
+        allowed_l2: Callable[[str], bool] | None = None,
+        doc_meta_map: dict[str, dict] | None = None,
+        docs_by_src: dict[str, dict] | None = None,
     ) -> list[dict]:
         if not l2_hits or total_budget <= 0:
             return []
@@ -2363,9 +2651,11 @@ class ContextPackEngine:
         weights = [lead_w if i == 0 else (1.05 if i == 1 else 0.85) for i in range(n)]
         w_sum = sum(weights) or 1.0
 
-        # P-07: Proportional per-block floor so tight `max_tokens` budgets stay respected
-        per_floor = min(420, max(160, total_budget // max(n, 1)))
-        keep_floor = min(240, max(120, per_floor))
+        # P-07 & Stage 0: Proportional per-block floor with strict total_budget conservation
+        per_floor = min(420, max(min(160, total_budget // max(n, 1)), min(120, total_budget // max(n, 1))))
+        if total_budget // max(n, 1) >= 160:
+            per_floor = min(420, max(160, total_budget // max(n, 1)))
+        keep_floor = min(240, max(100, per_floor))
         allocs = [max(per_floor, int(total_budget * (wt / w_sum))) for wt in weights]
         text_lens = [len(h.get("text") or "") + len(h.get("table_header") or "") + 16 for h in l2_hits]
         surplus = 0
@@ -2383,9 +2673,28 @@ class ContextPackEngine:
             for i in needy_indices:
                 allocs[i] += int(surplus * (weights[i] / needy_w_sum))
 
+        # Proportional clamp so sum(allocs) never exceeds total_budget
+        alloc_sum = sum(allocs)
+        if alloc_sum > total_budget and alloc_sum > 0:
+            scale = total_budget / alloc_sum
+            hard_min = min(per_floor, max(80, total_budget // max(n, 1)))
+            allocs = [max(hard_min, int(a * scale)) for a in allocs]
+            excess = sum(allocs) - total_budget
+            if excess > 0:
+                for i in sorted(range(n), key=lambda k: allocs[k], reverse=True):
+                    if excess <= 0:
+                        break
+                    trim = min(excess, max(0, allocs[i] - hard_min))
+                    allocs[i] -= trim
+                    excess -= trim
+
         dup_map = getattr(snap, "duplicates_by_source", {}) or {}
         assets_map = getattr(snap, "assets_by_source", {}) or {}
-        docs_by_src = {r.get("source"): r for r in (getattr(snap, "docs", ()) or ()) if isinstance(r, dict)}
+        if docs_by_src is None:
+            docs_by_src = getattr(snap, "docs_by_source", None)
+        if docs_by_src is None:
+            docs_by_src = {r.get("source"): r for r in (getattr(snap, "docs", ()) or ()) if isinstance(r, dict)}
+        dm_lookup = doc_meta_map or {}
         mirror_lines_cache: dict[str, list[str] | None] = {}
 
         def _get_mirror_lines(src_name: str) -> list[str] | None:
@@ -2445,12 +2754,13 @@ class ContextPackEngine:
                 if isinstance(sec_e, int) and sec_e > tot_l:
                     sec_e = tot_l
 
+            eff_shown_s = shown_s if shown_s is not None else eff_sec_s
             entry: dict = {
                 "id": f"S{idx}",
                 "source": src,
                 "kind": h.get("kind") or "section",
                 "heading": h.get("heading") or "",
-                "line_start": shown_s if shown_s is not None else eff_sec_s,
+                "line_start": eff_shown_s,
                 "line_end": shown_e if shown_e is not None else sec_e,
                 "section_line_start": eff_sec_s,
                 "section_line_end": sec_e,
@@ -2489,9 +2799,23 @@ class ContextPackEngine:
             elif h.get("kind") == "page" and h.get("page_num") is not None and windowed:
                 entry["read_more"] = {"source": src, "page_num": h.get("page_num")}
 
-            dups = list(dup_map.get(src) or ())
+            sticky_meta = self._build_sticky_doc_meta(
+                dm_lookup.get(src),
+                heading=entry["heading"],
+                content=content,
+                shown_start=eff_shown_s,
+                token_budget=plan.token_budget,
+                scrub_fn=self._scrub,
+            )
+            if sticky_meta is not None:
+                entry["doc_meta"] = sticky_meta
+
+            dups: list[str] = []
+            for d_src in dup_map.get(src) or ():
+                if d_src and d_src != src and d_src not in dups and (allowed_l2 is None or allowed_l2(d_src)):
+                    dups.append(d_src)
             for fs in (h.get("_folded_sources") or ()):
-                if fs not in dups and fs != src:
+                if fs and fs != src and fs not in dups and (allowed_l2 is None or allowed_l2(fs)):
                     dups.append(fs)
             if dups:
                 entry["also_at"] = dups[:4]
@@ -2595,7 +2919,7 @@ class ContextPackEngine:
                 return True
         return False
 
-    def _detect_missing_concepts(
+    def _classify_missing_concepts(
         self,
         plan: QueryPlan,
         combined_text_lower: str,
@@ -2603,17 +2927,22 @@ class ContextPackEngine:
         index: BM25Index | None = None,
         vault_gap_only_en: bool = False,
         top_l2_score: float = 0.0,
-    ) -> list[str]:
+        allow_vocab_lookup: bool = True,
+        confirmed_in_vault: set[str] | None = None,
+    ) -> tuple[list[str], list[str]]:
+        """Classify missing concepts into Tier A (hard vault gap) and Tier B (in-vault unpacked)."""
         if not plan.core_concepts:
-            return []
+            return [], []
         compact_combined = re.sub(r"[.\-/+_\s]+", "", combined_text_lower)
         syn_book = getattr(self, "synonym_book", None)
         df_map: dict[str, int] = {}
         is_en_q = not CJK_RUN_RE.search(plan.question)
-        if vault_gap_only_en and index is not None and is_en_q:
+        if allow_vocab_lookup and vault_gap_only_en and index is not None and is_en_q:
             df_map = index.tokens_df(t for _, tset in plan.core_concepts for t in tset)
+        confirmed = confirmed_in_vault or set()
 
-        missing: list[str] = []
+        tier_a: list[str] = []
+        tier_b: list[str] = []
         for lbl, tset in plan.core_concepts:
             low_lbl = lbl.lower()
             if low_lbl in _GENERIC_CORE_WORDS or low_lbl in EN_STOPWORDS:
@@ -2622,8 +2951,12 @@ class ContextPackEngine:
                 lbl, tset, combined_text_lower, compact_combined, synonym_book=syn_book
             ):
                 continue
+            if lbl in confirmed:
+                tier_b.append(lbl)
+                continue
             if (
-                vault_gap_only_en
+                allow_vocab_lookup
+                and vault_gap_only_en
                 and index is not None
                 and is_en_q
                 and not CJK_RUN_RE.search(lbl)
@@ -2640,9 +2973,31 @@ class ContextPackEngine:
                         continue
                 else:
                     if not any(df_map.get(t, 0) == 0 for t in sig_toks):
+                        tier_b.append(lbl)
                         continue
-            missing.append(lbl)
-        return missing
+            tier_a.append(lbl)
+        return tier_a, tier_b
+
+    def _detect_missing_concepts(
+        self,
+        plan: QueryPlan,
+        combined_text_lower: str,
+        *,
+        index: BM25Index | None = None,
+        vault_gap_only_en: bool = False,
+        top_l2_score: float = 0.0,
+        allow_vocab_lookup: bool = True,
+    ) -> list[str]:
+        tier_a, _ = ContextPackEngine._classify_missing_concepts(
+            self,
+            plan,
+            combined_text_lower,
+            index=index,
+            vault_gap_only_en=vault_gap_only_en,
+            top_l2_score=top_l2_score,
+            allow_vocab_lookup=allow_vocab_lookup,
+        )
+        return tier_a
 
     def _collect_boundary_notes(
         self,
@@ -2654,6 +3009,8 @@ class ContextPackEngine:
         top_l2_score: float = 0.0,
         allowed_l2: Callable[[str], bool] | None = None,
         uncovered_facets: list[str] | None = None,
+        in_vault_unpacked: list[str] | None = None,
+        docs_by_src: dict[str, dict] | None = None,
     ) -> list[str]:
         notes: list[str] = []
         summary = getattr(snap, "summary", {}) or {}
@@ -2673,7 +3030,10 @@ class ContextPackEngine:
 
         reported_img_dirs: set[str] = set()
         for d in sorted(hit_dirs):
-            cnt = sum(1 for s in skipped_srcs if str(PurePosixPath(s).parent) == d) + int(skipped_img_dirs.get(d) or 0)
+            cnt = sum(
+                1 for s in skipped_srcs
+                if str(PurePosixPath(s).parent) == d and (allowed_l2 is None or allowed_l2(s))
+            ) + int(skipped_img_dirs.get(d) or 0)
             if cnt > 0:
                 if d in skipped_img_dirs:
                     reported_img_dirs.add(d)
@@ -2706,7 +3066,10 @@ class ContextPackEngine:
                     else f"Source directory '{img_d}' has {img_cnt} unindexed image(s) (view via wiki_inspect_visual or enable in vault.json ocr_image_dirs)"
                 )
 
-        docs_by_src = {r.get("source"): r for r in (getattr(snap, "docs", ()) or ())}
+        if docs_by_src is None:
+            docs_by_src = getattr(snap, "docs_by_source", None)
+        if docs_by_src is None:
+            docs_by_src = {r.get("source"): r for r in (getattr(snap, "docs", ()) or ())}
         for src in sorted(hit_sources):
             doc_row = docs_by_src.get(src) or {}
             vpages = doc_row.get("visual_pages") or []
@@ -2717,7 +3080,22 @@ class ContextPackEngine:
                     else f"'{src}' contains {len(vpages)} visual/diagram page(s); plain-text mirror may omit figure details"
                 )
 
-        if uncovered_facets and len(notes) < 4:
+        if in_vault_unpacked and len(notes) < 6:
+            if getattr(self.cfg, "sensitive", False):
+                notes.append(
+                    "受单轮预算或窗口裁剪限制，部分提问概念未在本轮原文片段中完整展示，可按需调用 wiki_search / wiki_read 进一步核实"
+                    if is_zh
+                    else "Due to single-turn budget or window limits, some query concepts were not fully included in this pack; call wiki_search / wiki_read to verify"
+                )
+            else:
+                shown_b = ", ".join(in_vault_unpacked[:3])
+                notes.append(
+                    f"概念「{shown_b}」在可见知识库中存在相关记录，但受单轮预算或窗口裁剪限制未完整进槽；如需核实可调用 wiki_search / wiki_read 进一步查证，勿仅因本轮未展示而直接断定库内无资料"
+                    if is_zh
+                    else f"Concept(s) [{shown_b}] exist in accessible vault documents but were not fully packed due to budget/window limits; call wiki_search / wiki_read to verify rather than assuming absence"
+                )
+
+        if uncovered_facets and len(notes) < 6:
             shown_f = ", ".join(uncovered_facets[:3])
             notes.append(
                 f"多面问题中关于「{shown_f}」的证据未完整进槽，建议对其单独调用 wiki_search / wiki_read"
@@ -2725,13 +3103,14 @@ class ContextPackEngine:
                 else f"In-vault facet(s) [{shown_f}] were not fully covered in this top-K pack; run wiki_search / wiki_read for those terms"
             )
 
-        if failed_srcs and len(notes) < 4:
+        vis_failed = [s for s in failed_srcs if allowed_l2 is None or allowed_l2(s)]
+        if vis_failed and len(notes) < 6:
             notes.append(
-                f"全库另有 {len(failed_srcs)} 份史料转换失败未入索引"
+                f"全库另有 {len(vis_failed)} 份史料转换失败未入索引"
                 if is_zh
-                else f"Vault has {len(failed_srcs)} failed source extraction(s) excluded from index"
+                else f"Vault has {len(vis_failed)} failed source extraction(s) excluded from index"
             )
-        return notes[:4]
+        return notes[:6]
 
     def _render_markdown(
         self,
@@ -2803,27 +3182,34 @@ class ContextPackEngine:
                         more_s = f' | {lbl}: wiki_read(source="{rm["source"]}", page_num={rm["page_num"]})'
 
                 lines.append(f"### [{s['id']}] {' | '.join(meta_parts)}{tag_s}{more_s}")
+                dm = s.get("doc_meta")
+                if dm and dm.get("text"):
+                    if is_zh:
+                        dm_line = f"> 📄 文档头信息 (摘自本文 L{dm['line_start']}-L{dm['line_end']}，可据以比对来源/日期；数值与条款以正文为准): {dm['text']}"
+                    else:
+                        dm_line = f"> 📄 Doc Header (from L{dm['line_start']}-L{dm['line_end']}; use for source/date comparison; verify figures against body): {dm['text']}"
+                    lines.append(self._scrub(dm_line))
                 if s.get("also_at"):
-                    dup_lbl = "同内容副本亦见" if is_zh else "Identical/near-duplicate copies"
-                    lines.append(f"> {dup_lbl}: {', '.join(s['also_at'])}")
+                    dup_lbl = "近似/衍生副本亦见" if is_zh else "Near-duplicate / derived copies"
+                    lines.append(self._scrub(f"> {dup_lbl}: {', '.join(s['also_at'])}"))
                 if s.get("visual_assets"):
                     va_list = ", ".join(s["visual_assets"])
                     if is_zh:
-                        lines.append(f'> 🖼️ 关联高清附图: {va_list}（可按需调用 wiki_inspect_visual(source="{s["source"]}") 查看原图）')
+                        lines.append(self._scrub(f'> 🖼️ 关联高清附图: {va_list}（可按需调用 wiki_inspect_visual(source="{s["source"]}") 查看原图）'))
                     else:
-                        lines.append(f'> 🖼️ Visual figures available: {va_list} (call wiki_inspect_visual(source="{s["source"]}") to view image)')
+                        lines.append(self._scrub(f'> 🖼️ Visual figures available: {va_list} (call wiki_inspect_visual(source="{s["source"]}") to view image)'))
                 if s.get("other_matches") and plan.token_budget > 1500:
                     om_parts = [
                         f"L{m['start']}-L{m['end']} ({', '.join(m['matched'])})"
                         for m in s["other_matches"][:3]
                     ]
                     om_lbl = "本文其他命中位置" if is_zh else "Other matching spans"
-                    lines.append(f"> 📍 {om_lbl}: {'; '.join(om_parts)}")
+                    lines.append(self._scrub(f"> 📍 {om_lbl}: {'; '.join(om_parts)}"))
                 for ep in (s.get("errata_pins") or ()):
                     if is_zh:
-                        lines.append(f"> 📌 [原件勘误/变更通知 {ep['id']} by {ep['author']}]: {ep['text']}")
+                        lines.append(self._scrub(f"> 📌 [原件勘误/变更通知 {ep['id']} by {ep['author']}]: {ep['text']}"))
                     else:
-                        lines.append(f"> 📌 [Errata / Field Override {ep['id']} by {ep['author']}]: {ep['text']}")
+                        lines.append(self._scrub(f"> 📌 [Errata / Field Override {ep['id']} by {ep['author']}]: {ep['text']}"))
                 lines.append(s["content"].strip())
                 lines.append("")
 

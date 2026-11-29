@@ -364,12 +364,17 @@ def main() -> int:
                 if any(isinstance(b, dict) and b.get("type") == "image" and len(base64.b64decode(b.get("data", ""))) > 1000 for b in blocks):
                     bonus_checks["visual_mcp"] = True
 
-            # Test P2 near-duplicate folding across .docx and exported .md
+            # Test P2 near-duplicate folding across .docx and exported .md (positive also_at assertion)
             ctx_dup = svc.tool_context({"question": "受电弓羊角异常检测算法总体说明"})
-            ev_srcs = [e.get("source") for e in (ctx_dup.get("primary_hits") or ())]
-            if not ("sources/specs/pantograph-4c-spec.docx" in ev_srcs and "sources/specs/pantograph-4c-spec-exported-copy.md" in ev_srcs):
-                if ev_srcs:
-                    bonus_checks["near_dedup"] = True
+            primary_hits = ctx_dup.get("primary_hits") or ()
+            ev_srcs = [e.get("source") for e in primary_hits]
+            docx_hits = [e for e in primary_hits if e.get("source") == "sources/specs/pantograph-4c-spec.docx"]
+            if (
+                docx_hits
+                and "sources/specs/pantograph-4c-spec-exported-copy.md" not in ev_srcs
+                and "sources/specs/pantograph-4c-spec-exported-copy.md" in (docx_hits[0].get("also_at") or ())
+            ):
+                bonus_checks["near_dedup"] = True
         finally:
             svc.close()
 
