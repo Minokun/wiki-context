@@ -252,7 +252,7 @@ class GatewayRoutesMixin:
                     self.send_header(hk, hv)  # type: ignore[attr-defined]
             self.end_headers()  # type: ignore[attr-defined]
             self.wfile.write(raw)  # type: ignore[attr-defined]
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             self.close_connection = True
 
     def _send_empty(self, status: int, extra_headers: dict[str, str] | None = None) -> None:
@@ -263,7 +263,7 @@ class GatewayRoutesMixin:
                 for hk, hv in extra_headers.items():
                     self.send_header(hk, hv)  # type: ignore[attr-defined]
             self.end_headers()  # type: ignore[attr-defined]
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             self.close_connection = True
 
     def _require_auth(self) -> Principal | None:

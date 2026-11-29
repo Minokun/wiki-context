@@ -3480,7 +3480,7 @@ def create_console_server(
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
                 self.wfile.write(raw)
-            except (BrokenPipeError, ConnectionResetError):
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 self.close_connection = True
 
         def _send_bytes(self, status: int, data: bytes, content_type: str, cache_control: str = "public, max-age=3600") -> None:
@@ -3494,7 +3494,7 @@ def create_console_server(
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
-            except (BrokenPipeError, ConnectionResetError):
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 self.close_connection = True
 
         def _require_admin_csrf(self) -> bool:
@@ -3800,7 +3800,7 @@ def create_console_server(
                         q_f = (qs.get("q") or [""])[0]
                         self._send_json(200, state.list_memories(vid, status=st_f, kind=kd_f, query=q_f))
                         return
-                except (BrokenPipeError, ConnectionResetError):
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                     self.close_connection = True
                     return
                 except Exception as exc:
@@ -4231,7 +4231,7 @@ def create_console_server(
                     return
 
                 self._send_json(404, {"error": f"Unknown API endpoint: {path}"})
-            except (BrokenPipeError, ConnectionResetError):
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 self.close_connection = True
                 return
             except Exception as exc:
