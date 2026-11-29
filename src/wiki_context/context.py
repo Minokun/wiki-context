@@ -882,7 +882,7 @@ def build_query_plan(
         groups=groups,
         core_weighted_tokens=core_weights,
         core_concepts=core_concepts,
-        facets=facets[:4],
+        facets=facets[:5],
         auto_synonyms=auto_syns,
         focus_terms=sanitized_focus,
         expanded_terms=ext_terms,
@@ -1044,8 +1044,10 @@ class ContextPackEngine:
         resolve_mirror_fn: Callable[[str, str], Path | None] | None = None,
         exclude_patterns: tuple[str, ...] = (),
         include_debug: bool = False,
+        expand_hops: int = 0,
     ) -> dict:
         t0 = time.perf_counter()
+        eff_expand_hops = 1 if int(expand_hops or 0) >= 1 else 0
         q = (question or "").strip()
         if not q:
             return {"error": "question must not be empty"}
@@ -1185,10 +1187,13 @@ class ContextPackEngine:
                 for _, _, _, lbl, tset in scored_f:
                     if not any(tset & prev_set for _, prev_set in idf_facets):
                         idf_facets.append((lbl, tset))
-                        if len(idf_facets) >= 4:
+                        if len(idf_facets) >= 5:
                             break
                 if idf_facets:
                     active_facets = idf_facets
+
+        if plan.route_mode == "complex" and plan.token_budget >= 3200 and len(active_facets) >= 2:
+            target_l2_k = 8
 
         if len(active_facets) >= 2:
             wiki_candidates, l2_candidates = self._ensure_facet_candidates(
@@ -1307,7 +1312,7 @@ class ContextPackEngine:
         actual_wiki_chars = sum(len(w["content"]) + 90 for w in formatted_wiki)
 
         avail_after_wiki = max(480, plan.char_budget - 220 - actual_wiki_chars)
-        provisional_l2_budget = max(480, avail_after_wiki - target_l2_k * 90)
+        n_vault_sources = getattr(index, "_n_sources_cached", 0) or getattr(index, "n_sources", 0) or len(docs_by_src)
         selected_l2, eff_l2_cap = self._select_l2_with_elastic_cap(
             merged_pool,
             active_facets,
@@ -1317,7 +1322,50 @@ class ContextPackEngine:
             avail_after_wiki=avail_after_wiki,
             docs_by_src=docs_by_src,
             assets_map=assets_map,
+            n_vault_sources=n_vault_sources,
+            core_toks=dist_core_toks,
         )
+
+        # Optional 1-hop bridge entity expansion (when explicitly enabled for complex multi-hop queries)
+        if eff_expand_hops >= 1 and plan.route_mode == "complex" and selected_l2:
+            hop_entities = self._extract_bridge_entities(selected_l2, plan, max_entities=3)
+            if hop_entities:
+                hop_weights: dict[str, float] = {}
+                hop_groups: list[set[str]] = []
+                for ent in hop_entities:
+                    etoks = tokenize(ent)
+                    if etoks:
+                        for et in etoks:
+                            hop_weights[et] = max(hop_weights.get(et, 0.0), 1.4)
+                        hop_groups.append(set(etoks))
+                if hop_weights:
+                    hop_hits = index.search_weighted(
+                        hop_weights,
+                        hop_groups,
+                        k=6,
+                        max_per_source=1,
+                        acl_filter=acl_filter,
+                        query_text=" ".join(hop_entities),
+                    )
+                    seen_hop_srcs = {
+                        h.get("source") or "" for h in selected_l2
+                    } | {
+                        fs for h in selected_l2 for fs in (h.get("_folded_sources") or ())
+                    }
+                    hop_cap = min(eff_l2_cap + 2, 10) if avail_after_wiki >= (len(selected_l2) + 2) * 250 else eff_l2_cap
+                    added_hops = 0
+                    for hh in hop_hits:
+                        if added_hops >= 2 or len(selected_l2) >= hop_cap:
+                            break
+                        hsrc = hh.get("source") or ""
+                        if not hsrc or hsrc in seen_hop_srcs or not allowed_l2(hsrc, hit=hh):
+                            continue
+                        hh_copy = dict(hh)
+                        hh_copy["via_expand_hop"] = True
+                        selected_l2.append(hh_copy)
+                        seen_hop_srcs.add(hsrc)
+                        added_hops += 1
+                    eff_l2_cap = max(eff_l2_cap, len(selected_l2))
 
         # Split dynamic overhead accounting (base framing + active blockquote metadata lines)
         l2_sources = [h.get("source") or "" for h in selected_l2]
@@ -1326,6 +1374,7 @@ class ContextPackEngine:
             if (plan.token_budget > 1500 and hasattr(index, "get_doc_metas"))
             else {}
         )
+        will_render_bridge = bool(plan.route_mode == "complex" and plan.token_budget > 1800 and selected_l2)
 
         def _compute_l2_char_budget(l2_sel: list[dict], dm_map: dict[str, dict]) -> int:
             dyn_overhead = self._estimate_overhead_reserve(
@@ -1336,6 +1385,7 @@ class ContextPackEngine:
                 doc_meta_map=dm_map,
                 token_budget=plan.token_budget,
                 allowed_l2=allowed_l2,
+                has_bridge_hints=will_render_bridge,
             )
             usable = max(560, plan.char_budget - dyn_overhead)
             floor_b = 420 if formatted_wiki else 480
@@ -1383,6 +1433,12 @@ class ContextPackEngine:
         if pre_missing:
             concept_map = {lbl: tset for lbl, tset in plan.core_concepts}
             seen_sel_keys = {(h.get("source"), h.get("line_start"), h.get("page_num")) for h in selected_l2}
+            selected_l2_srcs = {h.get("source") or "" for h in selected_l2}
+            anchor_concepts = [
+                (al, ats)
+                for al, ats in plan.core_concepts
+                if al.lower() not in _GENERIC_CORE_WORDS and al.lower() not in EN_STOPWORDS
+            ]
             rescued_any = False
             for mc_idx, mc in enumerate(pre_missing[:4]):
                 mc_toks = concept_map.get(mc) or set(tokenize(mc))
@@ -1400,6 +1456,7 @@ class ContextPackEngine:
                     acl_filter=acl_filter,
                     query_text=mc,
                 )
+                other_anchors = [(al, ats) for al, ats in anchor_concepts if al != mc]
                 for ph in probe_hits:
                     psrc = ph.get("source") or ""
                     if not allowed_l2(psrc, hit=ph):
@@ -1410,7 +1467,19 @@ class ContextPackEngine:
                         mc, mc_toks, pblob, pcompact, synonym_book=self.synonym_book
                     ):
                         continue
-                    # Confirmed present in an accessible vault doc (even if its chunk is already selected & windowed)
+                    co_occurs = (
+                        (psrc in selected_l2_srcs)
+                        or (len(other_anchors) == 0)
+                        or any(
+                            self._concept_present_in_text(
+                                al, ats, pblob, pcompact, synonym_book=self.synonym_book
+                            )
+                            for al, ats in other_anchors
+                        )
+                    )
+                    if not co_occurs:
+                        continue
+                    # Confirmed present with query context in an accessible vault doc (even if windowed)
                     confirmed_in_vault_concepts.add(mc)
                     # Cap active slot mutations to first 2 concepts so Tier B confirmation probes (2..3) never evict high-scoring hits
                     if mc_idx >= 2:
@@ -1430,6 +1499,7 @@ class ContextPackEngine:
                     else:
                         selected_l2.append(ph)
                     seen_sel_keys.add(pkey)
+                    selected_l2_srcs.add(psrc)
                     rescued_any = True
                     break
             if rescued_any:
@@ -1539,6 +1609,22 @@ class ContextPackEngine:
             docs_by_src=docs_by_src,
         )
 
+        bridge_hints: list[str] = []
+        if plan.route_mode == "complex" and plan.token_budget > 1800 and formatted_l2:
+            raw_bridges = self._extract_bridge_entities(formatted_l2, plan, max_entities=3)
+            cur_total = 0
+            for bh in raw_bridges:
+                clean_bh = bh.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+                clean_bh = clean_bh.replace("</wiki_context>", "").replace("[S", "").replace(">", "")
+                clean_bh = self._scrub(re.sub(r"\s+", " ", clean_bh).strip())
+                if not clean_bh:
+                    continue
+                add_cost = len(clean_bh) + (3 if bridge_hints else 0)
+                if cur_total + add_cost > 100:
+                    break
+                bridge_hints.append(clean_bh)
+                cur_total += add_cost
+
         context_md = self._render_markdown(
             generation_id=snap.generation_id or "unknown",
             plan=plan,
@@ -1547,6 +1633,7 @@ class ContextPackEngine:
             memory_blocks=memory_blocks,
             missing_concepts=missing_concepts,
             boundary_notes=boundary_notes,
+            bridge_hints=bridge_hints,
         )
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
@@ -1560,6 +1647,7 @@ class ContextPackEngine:
             "focus_terms": plan.focus_terms,
             "expanded_terms": plan.expanded_terms,
             "auto_synonyms": plan.auto_synonyms,
+            "bridge_hints": bridge_hints,
             "missing_concepts": missing_concepts,
             "boundary_notes": boundary_notes,
             "wiki_count": len(formatted_wiki),
@@ -1638,8 +1726,8 @@ class ContextPackEngine:
     ) -> tuple[list[dict], list[dict]]:
         use_facets = facets if facets is not None else plan.facets
         top_l2_text = " ".join(
-            f"{h.get('source', '')} {h.get('heading', '')} {h.get('text', '')[:500]}"
-            for h in l2_candidates[:6]
+            f"{h.get('source', '')} {h.get('heading', '')} {h.get('text', '')[:800]}"
+            for h in l2_candidates[:8]
         ).lower()
         top_wiki_text = " ".join(
             f"{w.get('source', '')} {w.get('title', '')} {w.get('heading', '')} {w.get('text', '')[:400]}"
@@ -1656,15 +1744,15 @@ class ContextPackEngine:
             sub_weights = {t: 1.5 for t in f_toks}
             for k_tok, v_w in plan.core_weighted_tokens.items():
                 if k_tok not in sub_weights:
-                    sub_weights[k_tok] = v_w * 0.25
+                    sub_weights[k_tok] = v_w * 0.15
             sub_groups = [set(f_toks)]
 
             if not self._facet_covered_in_blob(lbl, f_toks, top_l2_text, q_idf=q_idf_sample):
                 for sh in index.search_weighted(
                     sub_weights,
                     sub_groups,
-                    k=3,
-                    max_per_source=2,
+                    k=4,
+                    max_per_source=1,
                     acl_filter=acl_filter,
                     query_text=lbl,
                 ):
@@ -1849,9 +1937,10 @@ class ContextPackEngine:
         doc_meta_map: dict[str, dict],
         token_budget: int,
         allowed_l2: Callable[[str], bool] | None = None,
+        has_bridge_hints: bool = False,
     ) -> int:
         """Estimate total framing & blockquote metadata overhead without starving short-doc packs."""
-        reserve = 220 + len(selected_wiki) * 110
+        reserve = 220 + len(selected_wiki) * 110 + (110 if has_bridge_hints else 0)
         for h in selected_l2:
             src = h.get("source") or ""
             txt_len = len(h.get("text") or "")
@@ -1975,6 +2064,8 @@ class ContextPackEngine:
         avail_after_wiki: int = 0,
         docs_by_src: dict[str, dict] | None = None,
         assets_map: dict[str, list[dict]] | None = None,
+        n_vault_sources: int = 0,
+        core_toks: set[str] | None = None,
     ) -> tuple[list[dict], int]:
         if not candidates or max_k <= 0:
             return [], max_k
@@ -1989,12 +2080,20 @@ class ContextPackEngine:
                 uniq_lens.append(len((cand.get("text") or "").strip()))
                 if len(uniq_lens) >= 12:
                     break
-        short_doc_mode = len(uniq_lens) >= 4 and median(uniq_lens) <= 900
+        short_doc_mode = len(uniq_lens) >= 2 and median(uniq_lens) <= 900
+        small_corpus_fits = bool(
+            short_doc_mode
+            and 0 < n_vault_sources <= 20
+            and sum(uniq_lens) <= max(avail_after_wiki, 1200)
+        )
 
         eff_max_k = max_k
         if short_doc_mode and avail_after_wiki > 0:
             eff_max_k = min(12, max(max_k, avail_after_wiki // 250))
             while eff_max_k > max_k and (avail_after_wiki - eff_max_k * 90) < eff_max_k * 160:
+                eff_max_k -= 1
+        elif eff_max_k > 6 and avail_after_wiki > 0:
+            while eff_max_k > 6 and (avail_after_wiki - eff_max_k * 90) < eff_max_k * 250:
                 eff_max_k -= 1
 
         top_cand = candidates[0]
@@ -2021,7 +2120,12 @@ class ContextPackEngine:
             if c is top_cand:
                 return True
             sc = float(c.get("score") or 0.0)
-            if top_sc > 0 and sc < top_sc * min_ratio and not c.get("facet_rescued"):
+            eff_min_ratio = min_ratio
+            if small_corpus_fits:
+                eff_min_ratio = 0.02
+            elif short_doc_mode and core_toks and (set(c.get("matched") or ()) & core_toks):
+                eff_min_ratio = 0.10
+            if top_sc > 0 and sc < top_sc * eff_min_ratio and not c.get("facet_rescued"):
                 return False
             c_src = c.get("source") or ""
             if dist_subj_toks and c_src != top_src:
@@ -2061,7 +2165,12 @@ class ContextPackEngine:
         picked_nums: list[set[str]] = []
         per_src: dict[str, int] = {}
         is_multi_facet_complex = route_mode == "complex" and len(facets) >= 2 and eff_max_k >= 4
-        reserve = min(len(facets) - 1, 2) if is_multi_facet_complex else (1 if len(facets) >= 2 and eff_max_k >= 3 else 0)
+        if is_multi_facet_complex and eff_max_k >= 7:
+            reserve = min(len(facets) - 1, 3)
+        elif is_multi_facet_complex:
+            reserve = min(len(facets) - 1, 2)
+        else:
+            reserve = 1 if len(facets) >= 2 and eff_max_k >= 3 else 0
         main_cap = max(1, eff_max_k - reserve)
 
         def _try_fold(c: dict, ctoks: set[str]) -> bool:
@@ -2098,7 +2207,7 @@ class ContextPackEngine:
 
         if len(facets) >= 2 and len(picked) < eff_max_k:
             cov_blob = " ".join(
-                f"{p.get('source', '')} {p.get('heading', '')} {p.get('text', '')[:800]}"
+                f"{p.get('source', '')} {p.get('heading', '')} {p.get('text', '')[:1200]}"
                 for p in picked
             ).lower()
             for lbl, f_toks in facets:
@@ -2149,7 +2258,74 @@ class ContextPackEngine:
             picked_sets.append(ctoks)
             picked_nums.append(_cand_nums(c))
             per_src[src] = per_src.get(src, 0) + 1
+
         return picked, eff_max_k
+
+    @staticmethod
+    def _extract_bridge_entities(
+        blocks: list[dict],
+        plan: QueryPlan,
+        *,
+        max_entities: int = 3,
+    ) -> list[str]:
+        """Extract up to `max_entities` distinctive bridge entities/links not already in the query."""
+        if not blocks or max_entities <= 0:
+            return []
+        q_low = plan.question.lower()
+        q_toks = set(plan.weighted_tokens)
+        bad_words = {
+            "document", "section", "published", "source", "page", "chapter", "table",
+            "figure", "appendix", "copyright", "terms", "privacy", "read more", "doc header",
+        }
+        seen_low: set[str] = set()
+        out: list[str] = []
+
+        def _consider(raw_ent: str) -> None:
+            if len(out) >= max_entities:
+                return
+            ent = re.sub(r"\s+", " ", raw_ent).strip(" \t\r\n.,;:!?\"'()[]")
+            if len(ent) < 3 or len(ent) > 32:
+                return
+            if any(ch in ent for ch in ("\r", "\n", ">")) or "[S" in ent or "</wiki_context>" in ent:
+                return
+            low = ent.lower()
+            if low in seen_low or low in q_low or low in bad_words:
+                return
+            if any(bw in low for bw in ("terms of use", "privacy policy", "copyright", "read more")):
+                return
+            etoks = [t for t in tokenize(ent) if t not in EN_STOPWORDS and t not in _GENERIC_CORE_WORDS]
+            if not etoks or all(t in q_toks for t in etoks):
+                return
+            seen_low.add(low)
+            out.append(ent)
+
+        texts = [
+            f"{blk.get('heading', '')}\n{(blk.get('content') or blk.get('text') or '')[:1200]}"
+            for blk in blocks[:8]
+        ]
+        # Pass 1: explicit [[WikiLinks]] across scanned blocks
+        for txt in texts:
+            for m in re.finditer(r"\[\[([^\]|\n]+)(?:\|[^\]]*)?\]\]", txt):
+                _consider(m.group(1))
+        # Pass 2: structured standards & alphanumeric tech codes
+        for txt in texts:
+            for m in _STRUCTURED_STD_RE.finditer(txt):
+                _consider(m.group(0))
+            for m in re.finditer(r"\b[A-Z]{2,6}[-_][A-Z0-9]{2,8}\b", txt):
+                _consider(m.group(0))
+        # Pass 3: proper-noun phrases & bracketed CJK terms from top blocks
+        for txt in texts[:3]:
+            for m in _EN_PROPER_PHRASE_RE.finditer(txt):
+                phrase = m.group(0).strip()
+                first_w = phrase.split()[0].lower()
+                if first_w in _EN_PHRASE_LEAD_STOP:
+                    continue
+                _consider(phrase)
+            for m in re.finditer(r"[「『《【]([^」』》】\n]{2,24})[」』》】]", txt):
+                _consider(m.group(1))
+            if len(out) >= max_entities:
+                break
+        return out[:max_entities]
 
     @staticmethod
     def _prepare_virtual_lines(raw_lines: list[str]) -> tuple[list[str], list[int], str]:
@@ -2973,7 +3149,6 @@ class ContextPackEngine:
                         continue
                 else:
                     if not any(df_map.get(t, 0) == 0 for t in sig_toks):
-                        tier_b.append(lbl)
                         continue
             tier_a.append(lbl)
         return tier_a, tier_b
@@ -3092,7 +3267,7 @@ class ContextPackEngine:
                 notes.append(
                     f"概念「{shown_b}」在可见知识库中存在相关记录，但受单轮预算或窗口裁剪限制未完整进槽；如需核实可调用 wiki_search / wiki_read 进一步查证，勿仅因本轮未展示而直接断定库内无资料"
                     if is_zh
-                    else f"Concept(s) [{shown_b}] exist in accessible vault documents but were not fully packed due to budget/window limits; call wiki_search / wiki_read to verify rather than assuming absence"
+                    else f"Concept(s) [{shown_b}] appear in accessible vault documents outside this excerpt window; call wiki_search / wiki_read to verify whether they support the specific claim"
                 )
 
         if uncovered_facets and len(notes) < 6:
@@ -3122,6 +3297,7 @@ class ContextPackEngine:
         memory_blocks: list[dict] | None = None,
         missing_concepts: list[str],
         boundary_notes: list[str],
+        bridge_hints: list[str] | None = None,
     ) -> str:
         is_zh = self.cfg.layout == "zh"
         lines: list[str] = [
@@ -3210,6 +3386,12 @@ class ContextPackEngine:
                         lines.append(self._scrub(f"> 📌 [原件勘误/变更通知 {ep['id']} by {ep['author']}]: {ep['text']}"))
                     else:
                         lines.append(self._scrub(f"> 📌 [Errata / Field Override {ep['id']} by {ep['author']}]: {ep['text']}"))
+                if s is l2_blocks[0] and bridge_hints:
+                    bh_joined = " / ".join(bridge_hints)
+                    if is_zh:
+                        lines.append(self._scrub(f"> 🔗 关联桥接线索: {bh_joined}（如需二跳证据可据此检索）"))
+                    else:
+                        lines.append(self._scrub(f"> 🔗 Bridge clues: {bh_joined} (search these entities if a second hop is needed)"))
                 lines.append(s["content"].strip())
                 lines.append("")
 

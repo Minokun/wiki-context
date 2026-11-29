@@ -145,6 +145,10 @@ TOOLS_SPEC: list[dict] = [
                     "type": "integer",
                     "description": "Optional token budget (auto-allocated 2600 for fact / 4800 for complex, range 1000-8000).",
                 },
+                "expand_hops": {
+                    "type": "integer",
+                    "description": "Optional 1-hop bridge entity expansion for complex multi-hop questions (0=off [default], 1=enable).",
+                },
             },
             "required": ["question"],
         },
@@ -769,7 +773,9 @@ class KBService:
         exp = args.get("expanded_terms")
         exp_list = [str(x) for x in exp if isinstance(x, (str, int, float))] if isinstance(exp, list) else None
         max_toks = args.get("max_tokens")
-        max_toks_int = int(max_toks) if isinstance(max_toks, int) else None
+        max_toks_int = int(max_toks) if isinstance(max_toks, int) and not isinstance(max_toks, bool) else None
+        exp_hops = args.get("expand_hops")
+        exp_hops_int = int(exp_hops) if isinstance(exp_hops, int) and not isinstance(exp_hops, bool) else 0
 
         return self.context_engine.build(
             snap,
@@ -780,6 +786,8 @@ class KBService:
             principal=user,
             resolve_mirror_fn=lambda s, r: self._resolve_mirror_jailed(snap, s, r),
             exclude_patterns=self.exclude_patterns,
+            include_debug=bool(args.get("debug")),
+            expand_hops=exp_hops_int,
         )
 
     def tool_search(self, args: dict, *, principal: Principal | None = None) -> dict:
