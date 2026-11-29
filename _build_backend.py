@@ -57,7 +57,7 @@ def _metadata_bytes() -> bytes:
         "Name: wiki-context\n"
         f"Version: {VERSION}\n"
         "Summary: Deterministic Context Engine for AI Agents — Compiled Wiki + Table-Aware SQLite FTS5 + MCP Gateway\n"
-        "License: MIT\n"
+        "License: Elastic-2.0\n"
         f"Requires-Python: {REQUIRES_PYTHON}\n"
         "Project-URL: Homepage, https://github.com/Minokun/wiki-context\n"
         "Project-URL: Repository, https://github.com/Minokun/wiki-context.git\n"
@@ -119,6 +119,8 @@ def _write_wheel(wheel_dir: str, *, editable: bool) -> str:
 
         if (ROOT / "LICENSE").is_file():
             put(f"{DIST_INFO}/LICENSE", (ROOT / "LICENSE").read_bytes())
+        if (ROOT / "COMMERCIAL_LICENSE.md").is_file():
+            put(f"{DIST_INFO}/COMMERCIAL_LICENSE.md", (ROOT / "COMMERCIAL_LICENSE.md").read_bytes())
         put(f"{DIST_INFO}/METADATA", _metadata_bytes())
         put(f"{DIST_INFO}/WHEEL", _wheel_bytes())
         put(f"{DIST_INFO}/entry_points.txt", _entry_points_bytes())
@@ -153,6 +155,8 @@ def prepare_metadata_for_build_wheel(metadata_directory: str, config_settings=No
     (dest / "entry_points.txt").write_bytes(_entry_points_bytes())
     if (ROOT / "LICENSE").is_file():
         (dest / "LICENSE").write_bytes((ROOT / "LICENSE").read_bytes())
+    if (ROOT / "COMMERCIAL_LICENSE.md").is_file():
+        (dest / "COMMERCIAL_LICENSE.md").write_bytes((ROOT / "COMMERCIAL_LICENSE.md").read_bytes())
     return DIST_INFO
 
 

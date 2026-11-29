@@ -4,6 +4,7 @@ version = "0.5.12"
 description = "wiki-context Cross-Platform Control Center & Knowledge Gateway"
 authors = ["wiki-context contributors"]
 edition = "2021"
+license = "Elastic-2.0"
 
 [lib]
 name = "wiki_context_desktop_lib"

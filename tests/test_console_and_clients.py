@@ -379,7 +379,9 @@ class TestConsoleAndClients(unittest.TestCase):
 
             self.assertEqual(_build_backend.VERSION, __version__)
             self.assertEqual(_build_backend.REQUIRES_PYTHON, ">=3.11")
-            self.assertIn("Requires-Python: >=3.11\n", _build_backend._metadata_bytes().decode("utf-8"))
+            meta_text = _build_backend._metadata_bytes().decode("utf-8")
+            self.assertIn("Requires-Python: >=3.11\n", meta_text)
+            self.assertIn("License: Elastic-2.0\n", meta_text)
         finally:
             if str(repo_root) in sys.path:
                 sys.path.remove(str(repo_root))

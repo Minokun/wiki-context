@@ -4,7 +4,8 @@
 
 [English](README.md) | 简体中文
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: Elastic-2.0](https://img.shields.io/badge/License-Elastic--2.0-orange.svg)](LICENSE)
+[![商业授权](https://img.shields.io/badge/%E5%95%86%E4%B8%9A%E6%8E%88%E6%9D%83-Enterprise%20License-1f6feb.svg)](COMMERCIAL_LICENSE.md)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
 [![Dependencies: Zero](https://img.shields.io/badge/第三方依赖-零-brightgreen.svg)](pyproject.toml)
 [![Protocol: MCP](https://img.shields.io/badge/MCP-2025--03--26-purple.svg)](docs/gateway-and-acl.md)
@@ -794,6 +795,10 @@ pip install certifi
 - [知识库目录规范、单向同义词与 SHA-256 新鲜度机制](docs/vault-spec.md)
 - [多库 HTTP 网关、Token 鉴权与目录前缀权限（ACL）指南](docs/gateway-and-acl.md)
 
-## 开源协议
+## 开源与商业授权协议
 
-[MIT License](LICENSE)
+自 `v0.5.12`（commit `ede6f4d`）之后的提交与版本起，`wiki-context` 采用 **[Elastic License 2.0 (ELv2)](LICENSE)** 与 **[商业许可（Commercial License）](COMMERCIAL_LICENSE.md)** 双授权模式发布：
+
+- **ELv2 免费范围**：支持个人使用、学术研究、内部技术评估（PoC）以及不向第三方提供托管/代管服务的内部自部署。
+- **须购买商业授权的场景**：将本软件（或其衍生版）作为托管服务、多租户 SaaS 或商业 API/MCP 服务向第三方提供；移除/篡改版权或品牌标识进行白标转售；绕过授权校验；OEM 嵌入式商业分发；以及使用企业旗舰治理功能与商业维保（SLA）。详见 [COMMERCIAL_LICENSE.md](COMMERCIAL_LICENSE.md)。
+- **数据零锁定与历史版本**：知识库（Vault）目录与纯文本文件格式永久开放无锁定；`v0.5.12`（含 commit `ede6f4d`）及之前的历史版本仍保留其原有的 MIT 协议于 Git 提交历史中。

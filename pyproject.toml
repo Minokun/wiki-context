@@ -8,7 +8,7 @@ name = "wiki-context"
 version = "0.5.12"
 description = "Deterministic Context Engine for AI Agents — Compiled Wiki + Table-Aware SQLite FTS5 + Zero-Hallucination MCP Gateway"
 readme = "README.md"
-license = "MIT"
+license = "Elastic-2.0"
 requires-python = ">=3.11"
 authors = [
   { name = "wiki-context contributors" }

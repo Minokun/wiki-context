@@ -4,7 +4,8 @@
 
 English | [简体中文](README.zh-CN.md)
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: Elastic-2.0](https://img.shields.io/badge/License-Elastic--2.0-orange.svg)](LICENSE)
+[![Commercial License](https://img.shields.io/badge/Commercial-Enterprise%20License-1f6feb.svg)](COMMERCIAL_LICENSE.md)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
 [![Dependencies: Zero](https://img.shields.io/badge/Dependencies-Zero-brightgreen.svg)](pyproject.toml)
 [![Protocol: MCP](https://img.shields.io/badge/MCP-2025--03--26-purple.svg)](docs/gateway-and-acl.md)
@@ -788,4 +789,8 @@ Resolution order: `WCTX_CA_BUNDLE` → `SSL_CERT_FILE` → bundled `certifi` →
 
 ## License
 
-[MIT](LICENSE)
+Starting after `v0.5.12` (commit `ede6f4d`), `wiki-context` is dual-licensed under the **[Elastic License 2.0 (ELv2)](LICENSE)** and a separate **[Commercial License](COMMERCIAL_LICENSE.md)**:
+
+- **Free under ELv2**: Personal use, academic/research use, internal evaluation/PoC, and internal non-resale self-hosting subject to ELv2 terms.
+- **Commercial License Required**: Providing `wiki-context` (or derivatives) as a hosted/managed service or multi-tenant SaaS, removing/obscuring copyright or branding notices (white-labeling), circumventing license controls, OEM/embedded commercial distribution, or using Enterprise features & SLA. See [COMMERCIAL_LICENSE.md](COMMERCIAL_LICENSE.md).
+- **Open Vault Data & Prior Versions**: The Vault directory and Markdown/JSON layout remain an open, lock-in-free plain-file specification. Historical commits and releases up to and including `v0.5.12` (`ede6f4d`) remain available under their original MIT License in Git history.
