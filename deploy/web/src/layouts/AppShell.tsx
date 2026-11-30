@@ -16,7 +16,7 @@ import { BrandGlyph, WctxMark } from "../components/BrandIcons";
 import { useTheme, type ThemeMode } from "../theme";
 import type { AsyncJobRecord, LogStatsResponse, OverviewResponse, RuntimeMode } from "../types";
 
-export type WorkspaceTab = "workbench" | "vaults" | "access" | "network";
+export type WorkspaceTab = "workbench" | "vaults" | "memory" | "access" | "network";
 
 interface AppShellProps {
   activeTab: WorkspaceTab;
@@ -42,9 +42,10 @@ interface AppShellProps {
 
 const SEGMENTS: { id: WorkspaceTab; label: string; shortLabel: string; keyHint: string }[] = [
   { id: "vaults", label: "知识库", shortLabel: "知识库", keyHint: "1" },
-  { id: "network", label: "设备与客户端", shortLabel: "客户端", keyHint: "2" },
-  { id: "access", label: "共享权限", shortLabel: "权限", keyHint: "3" },
-  { id: "workbench", label: "检索测试", shortLabel: "检索", keyHint: "4" },
+  { id: "memory", label: "Agent 记忆", shortLabel: "记忆", keyHint: "2" },
+  { id: "network", label: "设备与客户端", shortLabel: "客户端", keyHint: "3" },
+  { id: "access", label: "共享权限", shortLabel: "权限", keyHint: "4" },
+  { id: "workbench", label: "检索测试", shortLabel: "检索", keyHint: "5" },
 ];
 
 const THEME_OPTIONS: { id: ThemeMode; title: string; icon: React.FC<{ className?: string }> }[] = [
@@ -102,11 +103,14 @@ export const AppShell: React.FC<AppShellProps> = ({
         onTabChange("vaults");
       } else if (ev.key === "2") {
         ev.preventDefault();
-        onTabChange("network");
+        onTabChange("memory");
       } else if (ev.key === "3") {
         ev.preventDefault();
-        onTabChange("access");
+        onTabChange("network");
       } else if (ev.key === "4") {
+        ev.preventDefault();
+        onTabChange("access");
+      } else if (ev.key === "5") {
         ev.preventDefault();
         onTabChange("workbench");
       }
@@ -133,11 +137,11 @@ export const AppShell: React.FC<AppShellProps> = ({
               title={checkingUpdate ? "正在检查更新..." : "点击检查在线更新"}
               className="hidden rounded px-1 py-0.5 font-mono text-xs text-[var(--ink-muted)] hover:bg-[var(--bg-muted)] hover:text-[var(--ink-primary)] disabled:opacity-60 xl:inline"
             >
-              {checkingUpdate ? "检查中..." : `v${overview?.version || "0.5.13"}`}
+              {checkingUpdate ? "检查中..." : `v${overview?.version || "0.5.14"}`}
             </button>
           ) : (
             <span className="hidden font-mono text-xs text-[var(--ink-muted)] xl:inline">
-              v{overview?.version || "0.5.13"}
+              v{overview?.version || "0.5.14"}
             </span>
           )}
           {mode === "desktop" && availableUpdateVersion && onOpenUpdateModal && (

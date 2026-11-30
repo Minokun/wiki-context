@@ -39,6 +39,7 @@ interface NetworkPageProps {
   clients: ClientInfo[];
   acl: Record<string, AclRule>;
   stats: LogStatsResponse | null;
+  memoryMcpEnabled?: boolean;
   focusPairSignal?: number;
   onRefresh: () => void;
   onToast: (kind: "success" | "error" | "info", msg: string) => void;
@@ -50,6 +51,7 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
   clients,
   acl,
   stats,
+  memoryMcpEnabled = false,
   focusPairSignal = 0,
   onRefresh,
   onToast,
@@ -95,6 +97,7 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
   // AI Clients Auto-Discovery & Sync state
   const [selectedClients, setSelectedClients] = useState<string[]>([]);
   const [selectedSyncVaults, setSelectedSyncVaults] = useState<string[]>([]);
+  const [includeMemory, setIncludeMemory] = useState<boolean>(memoryMcpEnabled);
   const [syncMode, setSyncMode] = useState<"auto" | "stdio" | "http" | "bridge">("auto");
   const [showUnconnectedInstalled, setShowUnconnectedInstalled] = useState(true);
   const [showNotInstalled, setShowNotInstalled] = useState(false);
@@ -136,6 +139,10 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
       ),
     [clients],
   );
+
+  useEffect(() => {
+    setIncludeMemory(memoryMcpEnabled);
+  }, [memoryMcpEnabled]);
 
   useEffect(() => {
     if (localVaults.length > 0 && pairVaults.length === 0) {
@@ -391,6 +398,7 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
         client_id: c.id,
         mode: syncMode,
         vault_ids: selectedSyncVaults,
+        include_memory: includeMemory,
       });
       setCopiedSnippet(false);
       setPreviewSnippet({
@@ -439,6 +447,7 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
         mode: syncMode,
         vault_ids: selectedSyncVaults,
         remove_unlisted_wctx: true,
+        include_memory: includeMemory,
       });
       onToast("success", `已成功连接 ${res.results.length} 个 AI 工具，重启对应工具即可生效`);
       onRefresh();
@@ -640,7 +649,18 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
             {/* Vault Selection Pills & Quick Select */}
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
               <div className="flex flex-wrap items-center gap-1.5">
-                <span className="font-medium text-[var(--ink-secondary)]">选择要接入的知识库：</span>
+                <span className="font-medium text-[var(--ink-secondary)]">选择要接入的服务：</span>
+                <button
+                  type="button"
+                  onClick={() => setIncludeMemory((v) => !v)}
+                  className={`rounded-md border px-2.5 py-0.5 font-semibold ${
+                    includeMemory
+                      ? "border-emerald-400 bg-emerald-50 text-emerald-800 dark:border-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-200"
+                      : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--ink-secondary)]"
+                  }`}
+                >
+                  {includeMemory ? "✓ " : ""}个人记忆 (wiki-memory)
+                </button>
                 {vaults.map((v) => {
                   const on = selectedSyncVaults.includes(v.id);
                   return (
@@ -745,6 +765,7 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
                               {c.sync_status === "synced"
                                 ? `已连接 ${c.matched_count}/${c.total_vaults}`
                                 : `待更新 ${c.matched_count}/${c.total_vaults}`}
+                              {c.memory_configured ? " + 记忆" : ""}
                             </span>
                           </div>
 

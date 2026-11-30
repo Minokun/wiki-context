@@ -540,6 +540,10 @@ def _prune_stage1_probe_tokens(
 _LAYER_ROOT_NAMES = frozenset({"sources", "史料", "mirrors", "史料_md", "wiki", "知识库", "notes", "记忆"})
 
 
+_FILE_EXT_RE = re.compile(r"\.(?:pdf|docx?|xlsx?|pptx?|md|txt|csv|html?)(?![a-z0-9])", re.I)
+_COMPACT_KEY_STRIP_RE = re.compile(r"[^a-z0-9\u4e00-\u9fff]+")
+
+
 def _source_filename_tokens(source: str) -> list[str]:
     if not source:
         return []
@@ -551,6 +555,40 @@ def _source_filename_tokens(source: str) -> list[str]:
         return []
     parts[-1] = PurePosixPath(parts[-1]).stem
     return tokenize(" ".join(parts))
+
+
+def _compact_filename_key(text: str) -> str:
+    if not text:
+        return ""
+    cleaned = _FILE_EXT_RE.sub("", text.lower())
+    return _COMPACT_KEY_STRIP_RE.sub("", cleaned)
+
+
+def _source_stem_info(source: str) -> tuple[str, set[str]]:
+    if not source:
+        return "", set()
+    stem = PurePosixPath(source.replace("\\", "/")).stem
+    return _compact_filename_key(stem), set(tokenize(stem))
+
+
+def _filename_match_multiplier(
+    source: str,
+    q_tok_set: set[str],
+    q_compact: str,
+) -> float:
+    if not q_compact or not source:
+        return 1.0
+    stem_compact, stem_toks = _source_stem_info(source)
+    if len(stem_compact) < 6:
+        return 1.0
+    if stem_compact in q_compact or (len(q_compact) >= 8 and q_compact == stem_compact):
+        return 2.8 if len(stem_compact) >= 8 else 2.2
+    if len(stem_toks) >= 4 and q_tok_set:
+        shared = len(stem_toks & q_tok_set)
+        overlap = shared / len(stem_toks)
+        if overlap >= 0.75 and shared >= 4:
+            return 1.8 + 0.6 * min(1.0, (overlap - 0.75) / 0.25)
+    return 1.0
 
 
 def load_exclude_patterns(vault: Path | str) -> tuple[str, ...]:
@@ -932,6 +970,7 @@ class BM25Index:
         self._unit_cache_max_bytes = 48 * 1024 * 1024
         self._vocab_df_cache: dict[str, int] = {}
         self._doc_meta_cache: dict[str, dict | None] = {}
+        self._source_stems: list[tuple[str, str]] | None = None
         self._n_sources_cached = 0
 
         # Memory backend fields
@@ -1005,6 +1044,8 @@ class BM25Index:
             self._unit_cache.clear()
             self._unit_cache_bytes = 0
             self._vocab_df_cache.clear()
+            self._doc_meta_cache.clear()
+            self._source_stems = None
         while True:
             try:
                 self._con_pool.get_nowait()
@@ -1419,6 +1460,8 @@ class BM25Index:
                 if is_dist and tok in self.body_tok_sets[idx]:
                     covered[idx].add(tok)
 
+        q_tok_set = set(q_counts)
+        q_compact = _compact_filename_key(query_text)
         for idx in list(scores):
             cov = covered.get(idx, ())
             if dist_groups and cov:
@@ -1430,6 +1473,10 @@ class BM25Index:
                 c_hits = sum(1 for a, b in chain_pairs if a in bset and b in bset)
                 if c_hits:
                     scores[idx] *= 1.0 + min(self.MAX_CHAIN_COHESION_BONUS, self.CHAIN_COHESION_BONUS * c_hits)
+            if q_compact and scores[idx] > 0.0:
+                fname_mult = _filename_match_multiplier(self.units[idx].get("source") or "", q_tok_set, q_compact)
+                if fname_mult > 1.0:
+                    scores[idx] *= fname_mult
 
         hybrid_marked: set[int] = set()
         if ext_boosts:
@@ -1484,6 +1531,41 @@ class BM25Index:
                 u["via_hybrid_rrf"] = True
             out.append(u)
         return out
+
+    def _find_exact_stem_sources(
+        self,
+        con: sqlite3.Connection,
+        q_compact: str,
+        *,
+        acl_filter: ACLFilter | None,
+        limit: int = 3,
+    ) -> list[str]:
+        if len(q_compact) < 6 or self._closed:
+            return []
+        with self._unit_cache_lock:
+            stems = self._source_stems
+        if stems is None:
+            loaded: list[tuple[str, str]] = []
+            for (src,) in con.execute("SELECT DISTINCT source FROM units"):
+                if not src:
+                    continue
+                stem_c, _ = _source_stem_info(src)
+                if len(stem_c) >= 6:
+                    loaded.append((src, stem_c))
+            with self._unit_cache_lock:
+                if self._source_stems is None:
+                    self._source_stems = loaded
+                stems = self._source_stems
+        matched: list[tuple[int, str]] = []
+        for src, stem_c in stems:
+            if stem_c in q_compact or (len(q_compact) >= 10 and q_compact == stem_c):
+                if self._excluded(src):
+                    continue
+                if acl_filter is not None and not acl_filter.allow_all and not acl_filter.allows_source(src):
+                    continue
+                matched.append((len(stem_c), src))
+        matched.sort(key=lambda item: (-item[0], item[1]))
+        return [src for _, src in matched[:limit]]
 
     def _search_l2_sqlite(
         self,
@@ -1589,13 +1671,18 @@ class BM25Index:
                         cand_set.update(_run_fts(" AND ".join(and_clauses), 400))
 
                 # 2. Disjunctive rescue: if large vault already has rich multi-concept hits, probe top-3 rarest anchors;
-                #    otherwise run full pruned OR probe.
+                #    otherwise run full pruned OR probe (capped at 10 highest-IDF tokens on large vaults to avoid massive union scans).
                 if n_units >= 5_000 and len(cand_set) >= max(k * 4, 120):
                     rare_anchors = sorted(probe_toks, key=lambda t: (q_df.get(t, n), -q_idf.get(t, 0.0)))[:3]
                     if rare_anchors:
                         cand_set.update(_run_fts(" OR ".join(encode_fts_token(t) for t in rare_anchors), 300))
                 else:
-                    or_expr = " OR ".join(encode_fts_token(t) for t in probe_toks)
+                    or_toks = (
+                        sorted(probe_toks, key=lambda t: (-q_idf.get(t, 0.0), q_df.get(t, n)))[:10]
+                        if n_units >= 5_000 and len(probe_toks) > 10
+                        else probe_toks
+                    )
+                    or_expr = " OR ".join(encode_fts_token(t) for t in or_toks)
                     cand_set.update(_run_fts(or_expr, stage1_or_limit))
 
                 # 3. Large-corpus exact-phrase rescue when Stage-1 OR hit its cap
@@ -1613,6 +1700,16 @@ class BM25Index:
                 if (len(cand_set) < max(k * 2, 16) or need_legacy_acl_oversample) and len(q_idf) > len(probe_toks):
                     all_or = " OR ".join(encode_fts_token(t) for t in q_idf)
                     cand_set.update(_run_fts(all_or, stage1_or_limit))
+
+            q_compact = _compact_filename_key(query_text)
+            q_tok_set = set(q_counts)
+            if q_compact:
+                for stem_src in self._find_exact_stem_sources(con, q_compact, acl_filter=acl_filter, limit=3):
+                    for (r_uid,) in con.execute(
+                        "SELECT id FROM units WHERE source = ? ORDER BY id LIMIT 24",
+                        (stem_src,),
+                    ):
+                        cand_set.add(r_uid)
 
             rrf_by_uid: dict[int, tuple[float, float]] = {}
             if ext_boosts:
@@ -1734,6 +1831,10 @@ class BM25Index:
                         c_hits = sum(1 for a, b in chain_pairs if a in body_set and b in body_set)
                         if c_hits:
                             sc *= 1.0 + min(self.MAX_CHAIN_COHESION_BONUS, self.CHAIN_COHESION_BONUS * c_hits)
+                    if q_compact:
+                        fname_mult = _filename_match_multiplier(source, q_tok_set, q_compact)
+                        if fname_mult > 1.0:
+                            sc *= fname_mult
                 rrf_entry = rrf_by_uid.get(uid)
                 if rrf_entry is not None:
                     rrf_val, sem_floor = rrf_entry
@@ -2123,6 +2224,47 @@ class BM25Index:
                 scored.append((sc, copy_u))
         scored.sort(key=lambda x: x[0], reverse=True)
         return [x[1] for x in scored[:top_n]]
+
+    def get_source_outline(self, source: str, *, limit: int = 200) -> tuple[list[dict], int]:
+        """Return indexed structural sections (headings + line/page ranges) for a document."""
+        if not source or limit <= 0 or self._excluded(source):
+            return [], 0
+        if self.backend_name == "sqlite":
+            with self._borrow_con() as con:
+                row_cnt = con.execute("SELECT COUNT(*) FROM units WHERE source = ?", (source,)).fetchone()
+                total = int(row_cnt[0] if row_cnt else 0)
+                if total <= 0:
+                    return [], 0
+                rows = con.execute(
+                    "SELECT kind, heading, line_start, line_end, page_num "
+                    "FROM units WHERE source = ? "
+                    "ORDER BY COALESCE(line_start, 0), COALESCE(page_num, 0), id LIMIT ?",
+                    (source, int(limit)),
+                ).fetchall()
+            return [
+                {
+                    "kind": str(ukind or "section"),
+                    "heading": str(heading or ""),
+                    "line_start": ls,
+                    "line_end": le,
+                    "page_num": pnum,
+                }
+                for ukind, heading, ls, le, pnum in rows
+            ], total
+
+        matching = [u for u in self.units if u.get("source") == source]
+        matching.sort(key=lambda u: (u.get("line_start") or 0, u.get("page_num") or 0))
+        total = len(matching)
+        return [
+            {
+                "kind": str(u.get("kind") or "section"),
+                "heading": str(u.get("heading") or ""),
+                "line_start": u.get("line_start"),
+                "line_end": u.get("line_end"),
+                "page_num": u.get("page_num"),
+            }
+            for u in matching[: int(limit)]
+        ], total
 
 
 # -- Bilingual Query Complexity Router -------------------------------------- #

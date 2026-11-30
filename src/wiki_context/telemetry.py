@@ -362,16 +362,22 @@ class TelemetryStore:
         try:
             con = _open_wal_connection(self.db_path)
             while True:
-                timeout = max(0.01, BATCH_FLUSH_INTERVAL_SEC - (time.monotonic() - last_flush))
                 stop_now = False
                 flush_events: list[threading.Event] = []
                 try:
-                    item = self._queue.get(timeout=timeout)
+                    if batch:
+                        timeout = max(0.005, BATCH_FLUSH_INTERVAL_SEC - (time.monotonic() - last_flush))
+                        item = self._queue.get(timeout=timeout)
+                    else:
+                        # Idle wait: block with zero wakeups until a record, flush(), or close() arrives
+                        item = self._queue.get()
                     if item is None:
                         stop_now = True
                     elif isinstance(item, threading.Event):
                         flush_events.append(item)
                     else:
+                        if not batch:
+                            last_flush = time.monotonic()
                         batch.append(item)
                         while len(batch) < BATCH_FLUSH_SIZE:
                             try:

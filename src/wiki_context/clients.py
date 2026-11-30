@@ -563,6 +563,22 @@ def _extract_vault_from_args(args: list[str]) -> str:
     return ""
 
 
+def _is_memory_serve_args(args: list[str]) -> bool:
+    for i in range(len(args) - 1):
+        if args[i] == "memory" and args[i + 1] == "serve":
+            return True
+    return False
+
+
+def _extract_config_dir_from_args(args: list[str]) -> str:
+    for i, a in enumerate(args):
+        if a == "--config-dir" and i + 1 < len(args):
+            return str(args[i + 1])
+        if a.startswith("--config-dir="):
+            return a.split("=", 1)[1]
+    return ""
+
+
 def _extract_url_from_args(args: list[str]) -> str:
     for i, a in enumerate(args):
         if a == "--url" and i + 1 < len(args):
@@ -613,7 +629,14 @@ def _parse_json_mcp_entry(cfg: dict[str, Any], *, fmt: str = "standard-json") ->
     explicit_url = str(cfg.get("url") or cfg.get("httpUrl") or cfg.get("serverUrl") or "")
     url = explicit_url or _extract_url_from_args(args)
     hdrs = cfg.get("headers") if isinstance(cfg.get("headers"), dict) else None
-    mode = "http" if explicit_url else ("bridge" if "bridge" in args else "stdio")
+    if explicit_url:
+        mode = "http"
+    elif "bridge" in args:
+        mode = "bridge"
+    elif _is_memory_serve_args(args):
+        mode = "memory"
+    else:
+        mode = "stdio"
     return cmd, args, url, hdrs, mode
 
 
@@ -721,6 +744,19 @@ def _build_json_server_entry(
         if eff_fmt == "opencode-json":
             return {"type": "local", "command": [cmd, *b_args], "environment": env_map, "enabled": True}
         entry = {"command": cmd, "args": b_args, "env": env_map}
+        if eff_fmt in {"claude-json", "workbuddy-json", "vscode-json"}:
+            entry = {"type": "stdio", **entry}
+        return entry
+
+    if mode == "memory":
+        m_args = [*base_args, "memory", "serve"]
+        cfg_dir = str(server_spec.get("config_dir") or "").strip()
+        if cfg_dir:
+            m_args.extend(["--config-dir", cfg_dir])
+        env_map = {"WCTX_USER": kb_user, "WCTX_CLIENT": client_id, "PYTHONUTF8": "1"}
+        if eff_fmt == "opencode-json":
+            return {"type": "local", "command": [cmd, *m_args], "environment": env_map, "enabled": True}
+        entry = {"command": cmd, "args": m_args, "env": env_map}
         if eff_fmt in {"claude-json", "workbuddy-json", "vscode-json"}:
             entry = {"type": "stdio", **entry}
         return entry
@@ -846,9 +882,17 @@ def _inspect_codex_toml(path: Path) -> tuple[dict[str, dict[str, Any]], int]:
                 url = vals[0] if vals else ""
         eff_url = url or _extract_url_from_args(args)
         if _is_wctx_entry(cmd, args, eff_url):
+            if url:
+                c_mode = "http"
+            elif "bridge" in args:
+                c_mode = "bridge"
+            elif _is_memory_serve_args(args):
+                c_mode = "memory"
+            else:
+                c_mode = "stdio"
             out[srv_part] = {
                 "server_name": srv_part,
-                "mode": "http" if url else ("bridge" if "bridge" in args else "stdio"),
+                "mode": c_mode,
                 "command": cmd,
                 "args": args,
                 "url": eff_url,
@@ -885,6 +929,19 @@ def _format_codex_section(
         if token:
             env_items.append(f"WCTX_TOKEN = {json.dumps(token, ensure_ascii=False)}")
         return f"{hdr}\ncommand = {json.dumps(cmd, ensure_ascii=False)}\nargs = [{args_json}]\nenv = {{ {', '.join(env_items)} }}\n"
+
+    if mode == "memory":
+        m_args = [*base_args, "memory", "serve"]
+        cfg_dir = str(server_spec.get("config_dir") or "").strip()
+        if cfg_dir:
+            m_args.extend(["--config-dir", cfg_dir])
+        args_json = ", ".join(json.dumps(x, ensure_ascii=False) for x in m_args)
+        return (
+            f"{hdr}\n"
+            f"command = {json.dumps(cmd, ensure_ascii=False)}\n"
+            f"args = [{args_json}]\n"
+            f"env = {{ WCTX_USER = {json.dumps(kb_user, ensure_ascii=False)}, WCTX_CLIENT = \"codex\", PYTHONUTF8 = \"1\" }}\n"
+        )
 
     vault_path = str(Path(server_spec["vault_path"]).expanduser().resolve())
     s_args = [*base_args, "serve", "--vault", vault_path]
@@ -1040,10 +1097,18 @@ def _inspect_dsh_yaml(path: Path) -> tuple[dict[str, dict[str, Any]], int]:
 
             eff_url = url or _extract_url_from_args(args)
             if srv_name and _is_wctx_entry(cmd, args, eff_url):
+                if url:
+                    d_mode = "http"
+                elif "bridge" in args:
+                    d_mode = "bridge"
+                elif _is_memory_serve_args(args):
+                    d_mode = "memory"
+                else:
+                    d_mode = "stdio"
                 out[srv_name] = {
                     "plugin_id": plugin_id,
                     "server_name": srv_name,
-                    "mode": "http" if url else ("bridge" if "bridge" in args else "stdio"),
+                    "mode": d_mode,
                     "command": cmd,
                     "args": args,
                     "url": eff_url,
@@ -1084,6 +1149,11 @@ def _render_dsh_managed_block(
             url = str(s["url"])
             token = str(s.get("token") or "")
             s_args = [*base_args, "bridge", "--url", url]
+        elif mode == "memory":
+            s_args = [*base_args, "memory", "serve"]
+            cfg_dir = str(s.get("config_dir") or "").strip()
+            if cfg_dir:
+                s_args.extend(["--config-dir", cfg_dir])
         else:
             vault_path = str(Path(s["vault_path"]).expanduser().resolve())
             s_args = [*base_args, "serve", "--vault", vault_path]
@@ -1128,8 +1198,15 @@ def _patch_dsh_yaml(
     removed: list[str] = []
     if not remove_unlisted_wctx:
         for old_name, old_info in existing.items():
-            if old_name not in desired_names and old_info.get("vault_path"):
-                merged_list.append({"server_name": old_name, "mode": "stdio", "vault_path": old_info["vault_path"]})
+            if old_name not in desired_names:
+                if old_info.get("mode") == "memory":
+                    cfg_dir = _extract_config_dir_from_args(list(old_info.get("args") or ()))
+                    spec_m: dict[str, Any] = {"server_name": old_name, "mode": "memory"}
+                    if cfg_dir:
+                        spec_m["config_dir"] = cfg_dir
+                    merged_list.append(spec_m)
+                elif old_info.get("vault_path"):
+                    merged_list.append({"server_name": old_name, "mode": "stdio", "vault_path": old_info["vault_path"]})
     else:
         removed = [k for k in existing if k not in desired_names]
 

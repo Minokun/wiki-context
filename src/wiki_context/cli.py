@@ -26,7 +26,8 @@ from .gateway import MultiVaultGateway, TokenRegistry, create_http_server, parse
 from .indexer import check_index, rebuild_index
 from .lint import lint_vault
 from .mcp_server import KBService, run_stdio_server, scrub_secrets, selftest_mcp
-from .memory import MemoryStore
+from .memory import MemoryEngine, MemoryStore, VALID_MEMORY_KINDS, resolve_project_key
+from .memory_mcp import resolve_config_dir, run_memory_stdio_server, selftest_memory_mcp
 from .ops import install_service, render_service_definition, run_doctor, service_status, uninstall_service
 from .remote_stdio import run_bridge
 from .scaffold import init_vault, mount_source_folder, relink_source_path, unmount_source_folder
@@ -166,18 +167,101 @@ def _build_parser() -> argparse.ArgumentParser:
     p_rem = sub.add_parser("remember", help="Record an operational insight or source-anchored errata note into Layer-4")
     p_rem.add_argument("--vault", default=".", help="Vault root path")
     p_rem.add_argument("-t", "--text", required=True, help="Fact, troubleshooting note, or errata text")
-    p_rem.add_argument("--kind", choices=["insight", "errata", "decision", "glossary"], default="insight")
+    p_rem.add_argument("--kind", choices=sorted(VALID_MEMORY_KINDS), default="insight")
     p_rem.add_argument("--source", action="append", default=[], help="Related primary source path (repeatable)")
     p_rem.add_argument("--tag", action="append", default=[], help="Topic tag (repeatable)")
+    p_rem.add_argument("--trigger", action="append", default=[], help="Alternative retrieval trigger/alias (repeatable)")
+    p_rem.add_argument("--why", default="", help="Reason or provenance note")
     p_rem.add_argument("--author", default="cli", help="Author identifier")
 
     # notes (inspect / archive / import Layer-4 memory notes)
     p_notes = sub.add_parser("notes", help="List, archive (forget), or import Layer-4 operational memory notes")
     p_notes.add_argument("action", choices=["list", "forget", "import"], nargs="?", default="list")
     p_notes.add_argument("--vault", default=".", help="Vault root path")
-    p_notes.add_argument("--status", choices=["active", "consolidated", "archived", "all"], default="active")
+    p_notes.add_argument("--status", choices=["active", "superseded", "consolidated", "archived", "all"], default="active")
     p_notes.add_argument("--id", help="Note ID for `forget`")
     p_notes.add_argument("--file", help="JSON file path for `import` (e.g. exported magpie-memory items)")
+
+    # memory (unified global/project/vault agent memory v2)
+    p_mem = sub.add_parser("memory", help="Manage & serve unified Agent Memory v2 (global/project/vault)")
+    mem_sub = p_mem.add_subparsers(dest="mem_action", required=True)
+
+    p_m_serve = mem_sub.add_parser("serve", help="Run stdio MCP server (`wiki-memory`)")
+    p_m_serve.add_argument("--config-dir", help="Config & global memory directory (default: ~/.wiki-context)")
+    p_m_serve.add_argument("--test", action="store_true", help="Run self-test and exit")
+
+    p_m_save = mem_sub.add_parser("save", help="Save, update, or supersede a memory")
+    p_m_save.add_argument("-t", "--text", required=True, help="Self-contained memory text")
+    p_m_save.add_argument("--kind", choices=sorted(VALID_MEMORY_KINDS), help="Memory kind")
+    p_m_save.add_argument("--scope", choices=["global", "project", "agent", "vault"], help="Memory scope")
+    p_m_save.add_argument("--project", help="Project path or canonical key")
+    p_m_save.add_argument("--trigger", action="append", default=[], help="Colloquial trigger/alias (repeatable)")
+    p_m_save.add_argument("--entity", action="append", default=[], help="Entity name (repeatable)")
+    p_m_save.add_argument("--tag", action="append", default=[], help="Tag (repeatable)")
+    p_m_save.add_argument("--source", action="append", default=[], help="Related vault source/wiki path (repeatable)")
+    p_m_save.add_argument("--why", default="", help="Reason or correction context")
+    p_m_save.add_argument("--pinned", action="store_true", default=None, help="Pin into Core Memory")
+    p_m_save.add_argument("--expires-at", default="", help="ISO-8601 UTC expiration timestamp")
+    p_m_save.add_argument("--id", default="", help="Existing ID to update in-place")
+    p_m_save.add_argument("--supersedes", default="", help="Existing ID replaced by this memory")
+    p_m_save.add_argument("--author", default="cli", help="Author identifier")
+    p_m_save.add_argument("--vault", help="Target a specific vault instead of global memory")
+    p_m_save.add_argument("--config-dir", help="Config directory when using global memory")
+
+    p_m_rec = mem_sub.add_parser("recall", help="Recall or list memories via FTS5 + Core priority")
+    p_m_rec.add_argument("query", nargs="?", default="", help="Search query (omit to list Core + project memories)")
+    p_m_rec.add_argument("--scope", choices=["auto", "global", "project", "agent", "vault", "all"], default="auto")
+    p_m_rec.add_argument("--project", help="Project path or canonical key")
+    p_m_rec.add_argument("--kind", choices=sorted(VALID_MEMORY_KINDS))
+    p_m_rec.add_argument("--tag", action="append", default=[])
+    p_m_rec.add_argument("--limit", type=int, default=12)
+    p_m_rec.add_argument("--include-history", action="store_true")
+    p_m_rec.add_argument("--vault", help="Query a specific vault instead of global memory")
+    p_m_rec.add_argument("--config-dir", help="Config directory when using global memory")
+
+    p_m_fgt = mem_sub.add_parser("forget", help="Archive an outdated or mistaken memory")
+    p_m_fgt.add_argument("--id", required=True, help="Memory ID")
+    p_m_fgt.add_argument("--reason", default="", help="Optional archival reason")
+    p_m_fgt.add_argument("--vault", help="Target a specific vault instead of global memory")
+    p_m_fgt.add_argument("--config-dir", help="Config directory when using global memory")
+
+    p_m_lst = mem_sub.add_parser("list", help="List memories by status/scope/kind")
+    p_m_lst.add_argument("--status", choices=["active", "superseded", "consolidated", "archived", "all"], default="active")
+    p_m_lst.add_argument("--scope", choices=["global", "project", "agent", "vault", "all"], default="all")
+    p_m_lst.add_argument("--project", help="Filter by project key")
+    p_m_lst.add_argument("--kind", choices=sorted(VALID_MEMORY_KINDS))
+    p_m_lst.add_argument("--vault", help="Target a specific vault instead of global memory")
+    p_m_lst.add_argument("--config-dir", help="Config directory when using global memory")
+
+    p_m_lint = mem_sub.add_parser("lint", help="Mechanical audit, TTL expiration, SQLite rebuild & CORE.md refresh")
+    p_m_lint.add_argument("--no-expire", action="store_true", help="Do not auto-archive expired TTL memories")
+    p_m_lint.add_argument("--vault", help="Target a specific vault instead of global memory")
+    p_m_lint.add_argument("--config-dir", help="Config directory when using global memory")
+
+    p_m_imp = mem_sub.add_parser("import", help="Import JSON memories (e.g. magpie-memory export)")
+    p_m_imp.add_argument("--file", required=True, help="JSON file path")
+    p_m_imp.add_argument("--vault", help="Target a specific vault instead of global memory")
+    p_m_imp.add_argument("--config-dir", help="Config directory when using global memory")
+
+    p_m_core = mem_sub.add_parser("core", help="Print rendered CORE.md summary")
+    p_m_core.add_argument("--config-dir", help="Config directory (default: ~/.wiki-context)")
+
+    p_m_sync = mem_sub.add_parser("sync-clients", help="Enable and sync `wiki-memory` MCP into local AI clients")
+    p_m_sync.add_argument("--client", action="append", default=[], help="Specific client ID(s) to sync (default: all detected)")
+    p_m_sync.add_argument("--disable", action="store_true", help="Disable global `wiki-memory` auto-sync")
+    p_m_sync.add_argument("--config-dir", help="Config directory (default: ~/.wiki-context)")
+
+    p_m_dream = mem_sub.add_parser("dream", help="Sleep-time LLM memory consolidation (enrich triggers, merge duplicates, detect conflicts)")
+    p_m_dream.add_argument("--dry-run", action="store_true", help="Preview consolidation plan without modifying files")
+    p_m_dream.add_argument("--scope", choices=["global", "project", "agent", "vault", "all"], default="all")
+    p_m_dream.add_argument("--project", help="Filter to a specific project path or key")
+    p_m_dream.add_argument("--max-notes", type=int, default=80, help="Max active notes per dream pass")
+    p_m_dream.add_argument("--model", help="Override LLM model")
+    p_m_dream.add_argument("--base-url", help="Override LLM base URL")
+    p_m_dream.add_argument("--api-key", help="Override LLM API key")
+    p_m_dream.add_argument("--protocol", choices=["openai", "anthropic"], help="LLM API protocol")
+    p_m_dream.add_argument("--vault", help="Target a specific vault instead of global memory")
+    p_m_dream.add_argument("--config-dir", help="Config directory (default: ~/.wiki-context)")
 
     # synonyms (auto-mine domain glossaries & acronyms)
     p_syn = sub.add_parser("synonyms", help="Mine bilingual glossary tables & inline acronyms into synonyms.json")
@@ -486,6 +570,8 @@ def main(argv: list[str] | None = None) -> int:
                 kind=args.kind,
                 related_sources=args.source,
                 tags=args.tag,
+                triggers=args.trigger,
+                why=args.why,
                 author=args.author,
             )
             print(json.dumps({
@@ -493,9 +579,144 @@ def main(argv: list[str] | None = None) -> int:
                 "kind": note.kind,
                 "status": note.status,
                 "related_sources": list(note.related_sources),
+                "triggers": list(note.triggers),
                 "file": str(note.file_path),
             }, ensure_ascii=False, indent=2))
             return 0
+
+        if args.cmd == "memory":
+            if args.mem_action == "serve":
+                if args.test:
+                    return selftest_memory_mcp()
+                return run_memory_stdio_server(config_dir=args.config_dir)
+
+            if args.mem_action == "core":
+                cfg_dir = resolve_config_dir(args.config_dir)
+                eng = MemoryEngine(cfg_dir / "memory", flat_layout=False, scrub_fn=scrub_secrets)
+                print(eng.read_core_markdown(), end="")
+                return 0
+
+            if args.mem_action == "sync-clients":
+                from .clients import CLIENT_BY_ID, inspect_all_clients, sync_client_mcp_config
+
+                st = ConsoleState(config_dir=args.config_dir, enable_watcher=False, defer_vault_hydration=True)
+                try:
+                    enabled = not bool(args.disable)
+                    st.set_memory_mcp_enabled(enabled)
+                    desired = st.build_desired_client_servers(include_memory=enabled)
+                    if args.client:
+                        target_cids = [c for c in args.client if c in CLIENT_BY_ID]
+                        bad = [c for c in args.client if c not in CLIENT_BY_ID]
+                        if bad:
+                            raise ValueError(f"Unsupported client(s): {', '.join(bad)}")
+                    else:
+                        target_cids = [c["id"] for c in inspect_all_clients(home=st.client_home) if c["installed"]]
+                    results = [
+                        sync_client_mcp_config(cid, desired, remove_unlisted_wctx=True, home=st.client_home)
+                        for cid in target_cids
+                    ]
+                    print(json.dumps({"memory_mcp_enabled": enabled, "results": results}, ensure_ascii=False, indent=2))
+                    return 0
+                finally:
+                    st.close()
+
+            if getattr(args, "vault", None):
+                vstore = MemoryStore(args.vault, scrub_fn=scrub_secrets)
+                eng = vstore.engine
+            else:
+                cfg_dir = resolve_config_dir(getattr(args, "config_dir", None))
+                eng = MemoryEngine(cfg_dir / "memory", flat_layout=False, scrub_fn=scrub_secrets)
+
+            if args.mem_action == "save":
+                proj_key = ""
+                if not eng.flat_layout:
+                    proj_key, _, _ = resolve_project_key(args.project)
+                note, meta = eng.save(
+                    args.text,
+                    kind=args.kind,
+                    scope=args.scope,
+                    project=proj_key,
+                    related_sources=args.source,
+                    tags=args.tag,
+                    triggers=args.trigger,
+                    entities=args.entity,
+                    why=args.why,
+                    author=args.author,
+                    pinned=args.pinned,
+                    expires_at=args.expires_at,
+                    note_id=args.id,
+                    supersedes=args.supersedes,
+                )
+                print(json.dumps({"saved": True, **meta, "memory": note.to_dict()}, ensure_ascii=False, indent=2))
+                return 0
+
+            if args.mem_action == "recall":
+                proj_key = ""
+                if not eng.flat_layout:
+                    proj_key, _, _ = resolve_project_key(args.project)
+                hits = eng.recall(
+                    args.query,
+                    scope=("vault" if eng.flat_layout else args.scope),
+                    project=proj_key,
+                    kind=args.kind,
+                    tags=args.tag,
+                    include_history=args.include_history,
+                    limit=args.limit,
+                )
+                print(json.dumps({
+                    "count": len(hits),
+                    "memories": [n.to_dict(score=sc) for n, sc in hits],
+                }, ensure_ascii=False, indent=2))
+                return 0
+
+            if args.mem_action == "forget":
+                ok = eng.update_status(args.id, "archived", reason=args.reason)
+                print(json.dumps({"archived": ok, "id": args.id}, ensure_ascii=False, indent=2))
+                return 0 if ok else 1
+
+            if args.mem_action == "list":
+                proj_key = None
+                if args.project:
+                    pk, _, _ = resolve_project_key(args.project)
+                    proj_key = pk or args.project
+                st_arg = None if args.status == "all" else args.status
+                sc_arg = None if args.scope == "all" else args.scope
+                rows = [
+                    n.to_dict()
+                    for n in eng.list_notes(status=st_arg, scope=sc_arg, project=proj_key, kind=args.kind)
+                ]
+                print(json.dumps({"count": len(rows), "memories": rows}, ensure_ascii=False, indent=2))
+                return 0
+
+            if args.mem_action == "lint":
+                rep = eng.lint_memory(apply_expire=not args.no_expire)
+                print(json.dumps(rep, ensure_ascii=False, indent=2))
+                return 0
+
+            if args.mem_action == "import":
+                raw_items = json.loads(Path(args.file).read_text(encoding="utf-8"))
+                items = raw_items.get("memories", raw_items) if isinstance(raw_items, dict) else raw_items
+                created = eng.import_json_items(items if isinstance(items, list) else [])
+                print(json.dumps({"imported_count": len(created), "ids": created}, ensure_ascii=False, indent=2))
+                return 0
+
+            if args.mem_action == "dream":
+                from .memory_dream import dream_memory
+
+                rep = dream_memory(
+                    eng,
+                    model=args.model,
+                    base_url=args.base_url,
+                    api_key=args.api_key,
+                    protocol=args.protocol or "openai",
+                    config_dir=args.config_dir,
+                    scope=args.scope,
+                    project=args.project,
+                    dry_run=args.dry_run,
+                    max_notes=args.max_notes,
+                )
+                print(json.dumps(rep, ensure_ascii=False, indent=2))
+                return 0
 
         if args.cmd == "notes":
             store = MemoryStore(args.vault, scrub_fn=scrub_secrets)

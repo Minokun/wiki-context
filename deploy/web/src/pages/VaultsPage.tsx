@@ -40,7 +40,9 @@ import type {
   AsyncJobRecord,
   LlmCompilerStatus,
   LogStatsResponse,
+  MemoryDreamReport,
   MemoryItem,
+  MemoryLintReport,
   VaultInfo,
 } from "../types";
 
@@ -58,6 +60,7 @@ interface VaultsPageProps {
   onRefresh: () => void;
   onToast: (kind: "success" | "error" | "info", msg: string) => void;
   onOpenPlayground: (vaultId: string, query?: string) => void;
+  onOpenMemoryPage?: () => void;
 }
 
 type VaultSubTab = "structure" | "memory" | "synonyms";
@@ -86,6 +89,20 @@ const MEMORY_KIND_LABELS: Record<string, string> = {
   decision: "决策",
   insight: "经验",
   glossary: "术语",
+  profile: "个人画像",
+  preference: "偏好习惯",
+  rule: "硬性规则",
+  reference: "参考入口",
+  fact: "项目事实",
+  procedure: "实操流程",
+  episode: "阶段记录",
+};
+
+const MEMORY_STATUS_LABELS: Record<string, string> = {
+  active: "生效中",
+  superseded: "已被替代",
+  consolidated: "已沉淀",
+  archived: "已归档",
 };
 
 export const VaultsPage: React.FC<VaultsPageProps> = ({
@@ -102,6 +119,7 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
   onRefresh,
   onToast,
   onOpenPlayground,
+  onOpenMemoryPage,
 }) => {
   const activeVault = vaults.find((v) => v.id === activeVaultId) || vaults[0] || null;
   const [subTab, setSubTab] = useState<VaultSubTab>("structure");
@@ -289,15 +307,20 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
     }
   };
 
-  // Layer-4 Memory state
+  // Layer-4 Memory state (current vault)
   const [memItems, setMemItems] = useState<MemoryItem[]>([]);
   const [memStatusFilter, setMemStatusFilter] = useState("active");
   const [memKindFilter, setMemKindFilter] = useState("all");
   const [memQ, setMemQ] = useState("");
-  const [newKind, setNewKind] = useState<"errata" | "insight" | "decision" | "glossary">("errata");
+  const [newKind, setNewKind] = useState<string>("errata");
   const [newText, setNewText] = useState("");
+  const [newTriggers, setNewTriggers] = useState("");
+  const [newWhy, setNewWhy] = useState("");
   const [newSources, setNewSources] = useState("");
   const [newTags, setNewTags] = useState("");
+  const [memLintReport, setMemLintReport] = useState<MemoryLintReport | null>(null);
+  const [memDreamReport, setMemDreamReport] = useState<MemoryDreamReport | null>(null);
+  const [memBusy, setMemBusy] = useState<"" | "lint" | "dream">("");
 
   const activePendingCount = activeVault
     ? (activeVault.uncompiled_count || 0) + (activeVault.stale_count || 0)
@@ -718,28 +741,82 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
 
   const handleCreateMemory = async () => {
     if (!activeVault || !newText.trim() || !activeVault.capabilities.can_edit_memory) return;
+    const splitCsv = (raw: string) =>
+      raw
+        .split(/[,，]/)
+        .map((s) => s.trim())
+        .filter(Boolean);
     try {
-      await api.createMemory({
+      const created = await api.createMemory({
         vault_id: activeVault.id,
         kind: newKind,
         text: newText.trim(),
-        related_sources: newSources
-          .split(/[,，]/)
-          .map((s) => s.trim())
-          .filter(Boolean),
-        tags: newTags
-          .split(/[,，]/)
-          .map((s) => s.trim())
-          .filter(Boolean),
+        triggers: splitCsv(newTriggers),
+        why: newWhy.trim() || undefined,
+        related_sources: splitCsv(newSources),
+        tags: splitCsv(newTags),
       });
       setNewText("");
+      setNewTriggers("");
+      setNewWhy("");
       setNewSources("");
       setNewTags("");
-      onToast("success", "已保存补充说明");
+      onToast(
+        "success",
+        created.action === "merged" ? "已自动合并到相似记忆" : "已保存补充说明",
+      );
       await loadMemory();
       onRefresh();
     } catch (e) {
       onToast("error", e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const handleMemoryLint = async () => {
+    if (!activeVault) return;
+    setMemBusy("lint");
+    try {
+      const rep = await api.lintMemory(activeVault.id, true);
+      setMemLintReport(rep);
+      setMemDreamReport(null);
+      onToast(
+        "success",
+        `体检完成：活跃 ${rep.active_count} 条，过期归档 ${rep.expired_archived.length} 条，缺触发词 ${rep.thin_triggers_count} 条`,
+      );
+      await loadMemory();
+    } catch (e) {
+      onToast("error", e instanceof Error ? e.message : String(e));
+    } finally {
+      setMemBusy("");
+    }
+  };
+
+  const handleMemoryDream = async (dryRun: boolean) => {
+    if (!activeVault) return;
+    if (!llmCompiler?.ready) {
+      onOpenAgentConfig();
+      onToast("info", "请先配置整理大模型 API Key");
+      return;
+    }
+    setMemBusy("dream");
+    try {
+      const rep = await api.dreamMemory(activeVault.id, dryRun);
+      setMemDreamReport(rep);
+      setMemLintReport(null);
+      onToast(
+        "success",
+        dryRun
+          ? `AI 整理预览：拟补充触发词 ${rep.enriched.length} 条，合并 ${rep.merged.length} 组`
+          : `AI 整理完成：补充触发词 ${rep.enriched.length} 条，合并 ${rep.merged.length} 组`,
+      );
+      if (!dryRun) {
+        await loadMemory();
+        onRefresh();
+      }
+    } catch (e) {
+      onToast("error", e instanceof Error ? e.message : String(e));
+    } finally {
+      setMemBusy("");
     }
   };
 
@@ -1626,9 +1703,84 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
             </div>
           )}
 
-          {/* SUB-TAB 2: ERRATA & NOTES */}
+          {/* SUB-TAB 2: ERRATA & VAULT MEMORY */}
           {subTab === "memory" && (
             <div className="space-y-4">
+              {/* Vault Memory Toolbar + Deep Link to Standalone Agent Memory */}
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--bg-subtle)] px-3.5 py-2.5 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-semibold text-[var(--ink-primary)]">
+                    当前知识库第 4 层记忆与纠错（{activeVault?.name}）
+                  </span>
+                  {onOpenMemoryPage && (
+                    <button
+                      type="button"
+                      onClick={onOpenMemoryPage}
+                      className="font-medium text-[var(--accent)] hover:underline"
+                    >
+                      前往「Agent 记忆」管理跨项目个人记忆 →
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={memBusy !== "" || !activeVault?.capabilities.can_edit_memory}
+                    onClick={() => void handleMemoryLint()}
+                    className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[var(--ink-secondary)] hover:bg-[var(--bg-muted)] disabled:opacity-40"
+                  >
+                    <RefreshCw className={`mr-1 inline h-3.5 w-3.5 ${memBusy === "lint" ? "animate-spin" : ""}`} />
+                    体检 (Lint)
+                  </button>
+                  <button
+                    type="button"
+                    disabled={memBusy !== "" || !activeVault?.capabilities.can_edit_memory}
+                    onClick={() => void handleMemoryDream(true)}
+                    className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[var(--ink-secondary)] hover:bg-[var(--bg-muted)] disabled:opacity-40"
+                  >
+                    <Sparkles className="mr-1 inline h-3.5 w-3.5" />
+                    AI 整理预览
+                  </button>
+                  <button
+                    type="button"
+                    disabled={memBusy !== "" || !activeVault?.capabilities.can_edit_memory}
+                    onClick={() => void handleMemoryDream(false)}
+                    className="rounded-lg bg-[var(--accent)] px-2.5 py-1.5 font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-40"
+                  >
+                    {memBusy === "dream" ? "整理中..." : "执行 AI 整理"}
+                  </button>
+                </div>
+              </div>
+
+              {memLintReport && (
+                <div className="rounded-xl border border-sky-300 bg-sky-50/50 p-3 text-xs text-sky-900 dark:border-sky-800 dark:bg-sky-950/30 dark:text-sky-200">
+                  <div className="flex items-center justify-between font-semibold">
+                    <span>体检结果：活跃 {memLintReport.active_count} 条 · 缺触发词 {memLintReport.thin_triggers_count} 条 · 疑似重复簇 {memLintReport.duplicate_clusters.length} 组 · 过期归档 {memLintReport.expired_archived.length} 条</span>
+                    <button type="button" onClick={() => setMemLintReport(null)} className="opacity-70 hover:opacity-100"><X className="h-3.5 w-3.5" /></button>
+                  </div>
+                </div>
+              )}
+
+              {memDreamReport && (
+                <div className="rounded-xl border border-violet-300 bg-violet-50/50 p-3 text-xs text-violet-900 dark:border-violet-800 dark:bg-violet-950/30 dark:text-violet-200">
+                  <div className="flex items-center justify-between font-semibold">
+                    <span>
+                      {memDreamReport.dry_run ? "AI 整理预览" : "AI 整理已完成"}：
+                      补充触发词 {memDreamReport.enriched.length} 条 · 合并 {memDreamReport.merged.length} 组 · 发现冲突 {memDreamReport.conflicts.length} 处
+                    </span>
+                    <button type="button" onClick={() => setMemDreamReport(null)} className="opacity-70 hover:opacity-100"><X className="h-3.5 w-3.5" /></button>
+                  </div>
+                  {memDreamReport.conflicts.length > 0 && (
+                    <ul className="mt-1.5 list-disc pl-4 text-[11px]">
+                      {memDreamReport.conflicts.map((c, idx) => (
+                        <li key={idx}>{c.summary} ({c.ids.join(", ")})</li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+
               {!activeVault?.capabilities.can_edit_memory ? (
                 <div className="flex items-center gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--bg-subtle)] p-5 text-xs text-[var(--ink-secondary)]">
                   <Lock className="h-4 w-4 text-[var(--ink-muted)]" />
@@ -1641,17 +1793,14 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                     <div className="font-bold text-[var(--ink-primary)]">新增补充说明 / 纠错</div>
                     <select
                       value={newKind}
-                      onChange={(e) =>
-                        setNewKind(
-                          e.target.value as "errata" | "insight" | "decision" | "glossary",
-                        )
-                      }
+                      onChange={(e) => setNewKind(e.target.value)}
                       className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs text-[var(--ink-primary)]"
                     >
-                      <option value="errata">纠错提醒（搜索时优先展示）</option>
+                      <option value="errata">纠错提醒（搜索时优先挂在原件上）</option>
                       <option value="decision">重要结论 / 决策</option>
                       <option value="insight">经验与备忘</option>
                       <option value="glossary">专有名词解释</option>
+                      <option value="procedure">实操流程 / 避坑指南</option>
                     </select>
                     <textarea
                       rows={4}
@@ -1661,9 +1810,21 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                       className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2.5 text-xs text-[var(--ink-primary)] focus:border-[var(--accent)] focus:outline-none"
                     />
                     <input
+                      value={newTriggers}
+                      onChange={(e) => setNewTriggers(e.target.value)}
+                      placeholder="举一反三触发词（推荐 3-6 个口语别名/场景，逗号隔开）"
+                      className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs text-[var(--ink-primary)]"
+                    />
+                    <input
+                      value={newWhy}
+                      onChange={(e) => setNewWhy(e.target.value)}
+                      placeholder="背景原因 / 纠偏来源（可选）"
+                      className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs text-[var(--ink-primary)]"
+                    />
+                    <input
                       value={newSources}
                       onChange={(e) => setNewSources(e.target.value)}
-                      placeholder="关联文档路径（可选，多个用逗号隔开）"
+                      placeholder="关联文档/Wiki路径（可选，多个用逗号隔开）"
                       className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 font-mono text-xs text-[var(--ink-primary)]"
                     />
                     <input
@@ -1691,8 +1852,9 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                         className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--ink-primary)]"
                       >
                         <option value="active">生效中</option>
+                        <option value="superseded">已被替代</option>
+                        <option value="consolidated">已沉淀</option>
                         <option value="archived">已归档</option>
-                        <option value="consolidated">已合并到整理</option>
                         <option value="all">全部状态</option>
                       </select>
                       <select
@@ -1705,12 +1867,13 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                         <option value="decision">结论决策</option>
                         <option value="insight">经验备忘</option>
                         <option value="glossary">名词解释</option>
+                        <option value="procedure">实操流程</option>
                       </select>
                       <input
                         value={memQ}
                         onChange={(e) => setMemQ(e.target.value)}
                         onKeyDown={(e) => e.key === "Enter" && void loadMemory()}
-                        placeholder="按关键词筛选..."
+                        placeholder="按正文/触发词筛选..."
                         className="min-w-[140px] flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--ink-primary)]"
                       />
                     </div>
@@ -1731,8 +1894,8 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                                 : "border-[var(--border-default)] bg-[var(--bg-surface)]"
                             }`}
                           >
-                            <div className="flex items-center justify-between gap-2">
-                              <div className="flex items-center gap-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex flex-wrap items-center gap-1.5">
                                 <span
                                   className={`rounded px-2 py-0.5 text-xs font-semibold ${
                                     m.kind === "errata"
@@ -1742,8 +1905,13 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                                 >
                                   {MEMORY_KIND_LABELS[m.kind] || m.kind}
                                 </span>
+                                {m.status !== "active" && (
+                                  <span className="rounded bg-slate-200 px-1.5 py-0.5 text-[11px] text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                                    {MEMORY_STATUS_LABELS[m.status] || m.status}
+                                  </span>
+                                )}
                                 <span className="text-xs text-[var(--ink-muted)]">
-                                  {m.created_at}
+                                  {m.updated_at || m.created_at}
                                 </span>
                               </div>
                               <div className="flex items-center gap-1">
@@ -1780,6 +1948,23 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                             <p className="mt-2 text-[13px] leading-relaxed text-[var(--ink-primary)]">
                               {m.text}
                             </p>
+                            {m.why && (
+                              <div className="mt-1 text-[11px] text-[var(--ink-muted)]">
+                                原因：{m.why}
+                              </div>
+                            )}
+                            {(m.triggers || []).length > 0 && (
+                              <div className="mt-2 flex flex-wrap gap-1">
+                                {(m.triggers || []).map((t) => (
+                                  <span
+                                    key={t}
+                                    className="rounded-full bg-[var(--bg-muted)] px-2 py-0.5 text-[11px] text-[var(--ink-secondary)]"
+                                  >
+                                    #{t}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
                             {(m.related_sources || []).length > 0 && (
                               <div className="mt-2 flex flex-wrap gap-1.5">
                                 {(m.related_sources || []).map((s) => (

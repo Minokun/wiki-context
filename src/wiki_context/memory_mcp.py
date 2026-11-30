@@ -1,0 +1,663 @@
+"""Dedicated Personal & Cross-Project Agent Memory MCP Server (`wctx memory serve`).
+
+Registers as `wiki-memory` across AI clients (Antigravity, Claude Code, Cursor, Codex, etc.),
+managing `~/.wiki-context/memory/` (`global`, `project`, `agent` scopes) and optionally
+federating read-only recall across locally registered `wiki-context` vaults.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+from . import __version__
+from .memory import (
+    CORE_MEMORY_KINDS,
+    MemoryEngine,
+    MemoryStore,
+    resolve_project_key,
+)
+from .telemetry import apply_secret_scrub
+
+MAX_STDIN_BYTES = 4 * 1024 * 1024
+SUPPORTED_PROTOCOL_VERSIONS = ("2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+
+
+def _scrub_secrets(text: str) -> str:
+    if not text:
+        return ""
+    if os.environ.get("WCTX_SCRUB_SECRETS", "1").strip() in {"0", "false", "no"}:
+        return text
+    return apply_secret_scrub(text)
+
+
+def resolve_config_dir(config_dir: Path | str | None = None) -> Path:
+    base = config_dir or os.environ.get("WCTX_HOME") or (Path.home() / ".wiki-context")
+    return Path(base).expanduser().resolve()
+
+
+def _load_registered_local_vaults(config_dir: Path) -> list[dict[str, str]]:
+    console_p = config_dir / "console.json"
+    if not console_p.is_file():
+        return []
+    try:
+        data = json.loads(console_p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    raw_vaults = data.get("vaults") if isinstance(data, dict) else None
+    if not isinstance(raw_vaults, list):
+        return []
+    out: list[dict[str, str]] = []
+    for v in raw_vaults:
+        if not isinstance(v, dict):
+            continue
+        if v.get("kind", "local") != "local":
+            continue
+        vid = str(v.get("id") or "").strip()
+        vpath_s = str(v.get("path") or "").strip()
+        if not vid or not vpath_s:
+            continue
+        vp = Path(vpath_s).expanduser()
+        if vp.is_dir():
+            out.append({"id": vid, "name": str(v.get("name") or vid), "path": str(vp.resolve())})
+    return out
+
+
+MEMORY_TOOLS_SPEC: list[dict[str, Any]] = [
+    {
+        "name": "memory_context",
+        "description": (
+            "Inspect who the memory server takes you for: current agent/client, resolved project key "
+            "(and how it was detected), memory storage root, active Core Memory count, and locally registered "
+            "wiki-context vaults. Check before saving/filtering project-specific memories if unsure."
+        ),
+        "annotations": {
+            "title": "Inspect Memory Context",
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {
+                    "type": "string",
+                    "description": "Optional workspace path or canonical project key (e.g. github.com/owner/repo) to check instead of cwd.",
+                },
+            },
+        },
+    },
+    {
+        "name": "memory_recall",
+        "description": (
+            "Search or list remembered facts, preferences, rules, procedures, and episodes from earlier sessions "
+            "across all AI clients. Call BEFORE asking the user something they may have told you before, and at "
+            "session start. Omit `query` to load Core Memory (profile/preferences/rules) plus current project memories."
+        ),
+        "annotations": {
+            "title": "Recall Agent Memories",
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Keywords, natural question, or colloquial phrase. Omit or leave empty to list Core + current project memories.",
+                },
+                "scope": {
+                    "type": "string",
+                    "enum": ["auto", "project", "global", "agent", "all"],
+                    "description": "auto (default): global + current project + current agent; all: across all projects.",
+                },
+                "project": {
+                    "type": "string",
+                    "description": "Optional project path or key to query instead of current workspace.",
+                },
+                "kind": {
+                    "type": "string",
+                    "enum": ["profile", "preference", "rule", "reference", "fact", "procedure", "episode"],
+                    "description": "Optional filter by memory kind.",
+                },
+                "tags": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional tag filter (matches memories containing every tag).",
+                },
+                "include_vaults": {
+                    "type": "boolean",
+                    "description": "When `query` is provided, also search local registered wiki-context vaults' Layer-4 memories (default true).",
+                },
+                "include_history": {
+                    "type": "boolean",
+                    "description": "Include superseded/archived historical memories (default false).",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Max items to return (default 12, max 50).",
+                },
+            },
+        },
+    },
+    {
+        "name": "memory_save",
+        "description": (
+            "Save, update, or supersede a self-contained memory across all AI clients: user profile, preferences, "
+            "rules/corrections, project facts, references, procedures, or key episodes. Never save secrets/passwords "
+            "(they are redacted) or transient one-off task progress. IMPORTANT: Populate `triggers` with 3-8 "
+            "colloquial aliases, synonyms, and scenario phrases ('举一反三') so future queries with different wording "
+            "still match cleanly without embeddings. Pass `supersedes=<old_id>` when replacing an outdated fact, or "
+            "`id=<id>` to edit in place."
+        ),
+        "annotations": {
+            "title": "Save or Update Agent Memory",
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": False,
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "text": {
+                    "type": "string",
+                    "description": "One self-contained fact, preference, rule, or procedure written so it reads clearly on its own.",
+                },
+                "kind": {
+                    "type": "string",
+                    "enum": ["profile", "preference", "rule", "reference", "fact", "procedure", "episode"],
+                    "description": "Memory category (default: fact; profile/preference/rule default to global Core Memory).",
+                },
+                "scope": {
+                    "type": "string",
+                    "enum": ["global", "project", "agent"],
+                    "description": "global (default for profile/preference/rule), project (default for fact/reference/procedure/episode when in a project), or agent.",
+                },
+                "project": {
+                    "type": "string",
+                    "description": "Optional workspace path or canonical project key when saving for a specific project.",
+                },
+                "triggers": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Recommended 3-8 alternative search terms, colloquial phrasing, bilingual aliases, or scenarios ('举一反三') that should trigger this memory.",
+                },
+                "entities": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Core entities, tools, files, or people mentioned.",
+                },
+                "tags": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Short topic tags.",
+                },
+                "why": {
+                    "type": "string",
+                    "description": "Why this holds or what user correction/decision produced it.",
+                },
+                "pinned": {
+                    "type": "boolean",
+                    "description": "Pin into Core Memory (always surfaced on bootstrap). Defaults true for profile/preference/rule.",
+                },
+                "expires_at": {
+                    "type": "string",
+                    "description": "Optional ISO-8601 UTC expiration timestamp (e.g. 2026-12-31T00:00:00Z) for temporary context.",
+                },
+                "id": {
+                    "type": "string",
+                    "description": "Existing memory ID to update in-place.",
+                },
+                "supersedes": {
+                    "type": "string",
+                    "description": "Existing memory ID replaced by this new memory (marks the old one `superseded`).",
+                },
+            },
+            "required": ["text"],
+        },
+    },
+    {
+        "name": "memory_forget",
+        "description": "Archive a memory by `id` when the user says it is wrong or no longer holds. Preserved on disk for audit, excluded from active recall.",
+        "annotations": {
+            "title": "Forget Agent Memory",
+            "readOnlyHint": False,
+            "destructiveHint": True,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string", "description": "Memory ID from `memory_recall`."},
+                "reason": {"type": "string", "description": "Optional reason for retiring this memory."},
+            },
+            "required": ["id"],
+        },
+    },
+]
+
+
+class GlobalMemoryService:
+    """Service layer backing `wctx memory serve` (stdio JSON-RPC 2.0 MCP)."""
+
+    def __init__(self, config_dir: Path | str | None = None):
+        self.config_dir = resolve_config_dir(config_dir)
+        self.memory_root = self.config_dir / "memory"
+        self.engine = MemoryEngine(
+            self.memory_root,
+            flat_layout=False,
+            scrub_fn=_scrub_secrets,
+        )
+        self.client_name = (os.environ.get("WCTX_CLIENT") or "").strip() or "unknown"
+        self.user_id = (
+            os.environ.get("WCTX_USER")
+            or os.environ.get("KB_USER")
+            or os.environ.get("USER")
+            or "local"
+        ).strip()
+        self._init_root_hint: str = ""
+
+    def set_client_info(self, params: dict[str, Any]) -> None:
+        cinfo = params.get("clientInfo")
+        if isinstance(cinfo, dict):
+            cname = str(cinfo.get("name") or "").strip()
+            if cname and self.client_name == "unknown":
+                self.client_name = cname
+        roots = params.get("roots")
+        if isinstance(roots, list) and roots:
+            first = roots[0]
+            uri = str(first.get("uri") or "") if isinstance(first, dict) else ""
+            if uri.startswith("file://"):
+                self._init_root_hint = uri[7:]
+
+    def _resolve_project(self, explicit_project: str | None = None) -> tuple[str, str, str]:
+        if explicit_project and explicit_project.strip():
+            return resolve_project_key(explicit_project.strip())
+        if self._init_root_hint:
+            k, d, s = resolve_project_key(self._init_root_hint)
+            if k:
+                return k, d, s
+        return resolve_project_key(None)
+
+    @staticmethod
+    def build_server_instructions() -> str:
+        return (
+            "Personal & cross-project agent memory shared across all AI tools (wiki-context).\n"
+            "- Call `memory_recall` (without `query` for Core + current project bootstrap, or with `query` for topic search) "
+            "before asking the user things they may have stated before, and when starting work in a project.\n"
+            "- Call `memory_save` when the user asks you to remember something, states a preference/rule, corrects you, "
+            "or establishes a durable project fact/procedure. Always fill `triggers` with 3-8 colloquial aliases, "
+            "synonyms, and scenario words ('举一反三') so future searches with different wording still hit.\n"
+            "- If `memory_save` returns `similar_existing` or a new fact replaces an older one, use `supersedes=<old_id>` "
+            "or `memory_forget` to keep memories clean and non-contradictory."
+        )
+
+    def tool_context(self, args: dict[str, Any]) -> dict[str, Any]:
+        proj_arg = str(args.get("project") or "").strip() or None
+        proj_key, proj_name, proj_src = self._resolve_project(proj_arg)
+        active = self.engine.list_notes(status="active")
+        core_cnt = sum(1 for n in active if n.pinned or n.kind in CORE_MEMORY_KINDS)
+        vaults = _load_registered_local_vaults(self.config_dir)
+        return {
+            "user": self.user_id,
+            "agent": self.client_name,
+            "project": proj_key or None,
+            "project_name": proj_name or None,
+            "project_source": proj_src,
+            "memory_root": str(self.memory_root),
+            "core_count": core_cnt,
+            "total_active": len(active),
+            "registered_vaults": [{"id": v["id"], "name": v["name"]} for v in vaults],
+        }
+
+    def tool_recall(self, args: dict[str, Any]) -> dict[str, Any]:
+        query = str(args.get("query") or "").strip()
+        scope = str(args.get("scope") or "auto").strip().lower()
+        proj_arg = str(args.get("project") or "").strip() or None
+        proj_key, _proj_name, proj_src = self._resolve_project(proj_arg)
+        kind = str(args.get("kind") or "").strip().lower() or None
+        tags = [str(x) for x in (args.get("tags") or ()) if str(x).strip()]
+        include_history = bool(args.get("include_history"))
+        include_vaults = True if args.get("include_vaults") is None else bool(args.get("include_vaults"))
+        limit = max(1, min(int(args.get("limit") or 12), 50))
+
+        hits = self.engine.recall(
+            query,
+            scope=scope,
+            project=proj_key,
+            agent=self.client_name,
+            kind=kind,
+            tags=tags,
+            include_history=include_history,
+            limit=limit,
+        )
+        items = [n.to_dict(score=sc) for n, sc in hits]
+
+        vault_hits: list[dict[str, Any]] = []
+        if query and include_vaults and scope in {"auto", "all"}:
+            for v in _load_registered_local_vaults(self.config_dir):
+                try:
+                    v_store = MemoryStore(v["path"], scrub_fn=_scrub_secrets)
+                    vh = v_store.recall(
+                        query,
+                        kind=kind,
+                        tags=tags,
+                        include_history=include_history,
+                        limit=min(4, limit),
+                    )
+                    for vn, vsc in vh:
+                        vault_hits.append(vn.to_dict(score=vsc * 0.9, source_vault=v["id"]))
+                except Exception:
+                    continue
+            vault_hits.sort(key=lambda x: x.get("score", 0.0), reverse=True)
+
+        return {
+            "agent": self.client_name,
+            "project": proj_key or None,
+            "project_source": proj_src,
+            "scope": scope,
+            "query": query or None,
+            "count": len(items),
+            "memories": items,
+            **({"vault_memories": vault_hits[:6]} if vault_hits else {}),
+        }
+
+    def tool_save(self, args: dict[str, Any]) -> dict[str, Any]:
+        text = str(args.get("text") or "").strip()
+        if not text:
+            return {"error": "text must not be empty"}
+
+        kind = str(args.get("kind") or "").strip().lower() or None
+        scope = str(args.get("scope") or "").strip().lower() or None
+        proj_arg = str(args.get("project") or "").strip() or None
+        proj_key, _, _ = self._resolve_project(proj_arg)
+
+        triggers = args.get("triggers")
+        triggers_list = [str(x) for x in triggers] if isinstance(triggers, list) else None
+        entities = args.get("entities")
+        entities_list = [str(x) for x in entities] if isinstance(entities, list) else None
+        tags = args.get("tags")
+        tags_list = [str(x) for x in tags] if isinstance(tags, list) else None
+
+        pinned_arg = args.get("pinned")
+        pinned_val = bool(pinned_arg) if isinstance(pinned_arg, bool) else None
+
+        try:
+            note, meta = self.engine.save(
+                text,
+                kind=kind,
+                scope=scope,
+                project=proj_key,
+                agent=self.client_name,
+                tags=tags_list,
+                triggers=triggers_list,
+                entities=entities_list,
+                why=str(args.get("why") or ""),
+                author=self.client_name,
+                pinned=pinned_val,
+                expires_at=str(args.get("expires_at") or ""),
+                note_id=str(args.get("id") or "").strip(),
+                supersedes=str(args.get("supersedes") or "").strip(),
+            )
+        except ValueError as exc:
+            return {"error": str(exc)}
+
+        out: dict[str, Any] = {
+            "saved": True,
+            "action": meta.get("action", "created"),
+            "id": note.note_id,
+            "kind": note.kind,
+            "scope": note.scope,
+            "project": note.project or None,
+            "pinned": note.pinned,
+            "triggers": list(note.triggers),
+            "file": str(note.file_path),
+        }
+        if note.text != text:
+            out["redacted"] = True
+        if not note.triggers and note.kind != "errata":
+            out["hint"] = "Consider adding 3-8 `triggers` (aliases/scenarios) via `id` update for stronger zero-embedding recall."
+        if meta.get("similar_existing"):
+            out["similar_existing"] = meta["similar_existing"]
+            out["conflict_hint"] = "Similar active memory found. If this replaces an older one, call `memory_save(supersedes=old_id)` or `memory_forget(id=old_id)`."
+        return out
+
+    def tool_forget(self, args: dict[str, Any]) -> dict[str, Any]:
+        nid = str(args.get("id") or args.get("note_id") or "").strip()
+        if not nid:
+            return {"error": "id must not be empty"}
+        reason = str(args.get("reason") or "").strip()
+        ok = self.engine.update_status(nid, "archived", reason=reason)
+        if not ok:
+            return {"error": f"Memory not found: {nid}"}
+        return {"archived": True, "id": nid}
+
+    def dispatch_tool(self, name: str, arguments: dict[str, Any] | None) -> tuple[str, bool]:
+        args = dict(arguments) if isinstance(arguments, dict) else {}
+        if name == "memory_context":
+            out = self.tool_context(args)
+        elif name == "memory_recall":
+            out = self.tool_recall(args)
+        elif name == "memory_save":
+            out = self.tool_save(args)
+        elif name == "memory_forget":
+            out = self.tool_forget(args)
+        else:
+            out = {"error": f"Unknown tool: {name}"}
+        return json.dumps(out, ensure_ascii=False), ("error" in out)
+
+
+def handle_memory_jsonrpc_message(svc: GlobalMemoryService, msg: dict[str, Any]) -> dict[str, Any] | None:
+    if not isinstance(msg, dict):
+        return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
+    method = msg.get("method")
+    if "id" not in msg:
+        return None
+    req_id = msg.get("id")
+
+    if method == "initialize":
+        params = msg.get("params") or {}
+        if isinstance(params, dict):
+            svc.set_client_info(params)
+        client_ver = str(params.get("protocolVersion") or "") if isinstance(params, dict) else ""
+        proto_ver = client_ver if client_ver in SUPPORTED_PROTOCOL_VERSIONS else SUPPORTED_PROTOCOL_VERSIONS[0]
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": proto_ver,
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "wiki-memory (wiki-context)", "version": __version__},
+                "instructions": svc.build_server_instructions(),
+            },
+        }
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": MEMORY_TOOLS_SPEC}}
+    if method == "tools/call":
+        params = msg.get("params") or {}
+        tname = str(params.get("name") or "")
+        targs = params.get("arguments")
+        try:
+            payload, is_err = svc.dispatch_tool(tname, targs)
+        except Exception as exc:  # noqa: BLE001
+            payload = json.dumps({"error": f"Tool '{tname}' failed: {exc.__class__.__name__}: {exc}"}, ensure_ascii=False)
+            is_err = True
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"content": [{"type": "text", "text": payload}], "isError": is_err},
+        }
+    return {
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "error": {"code": -32601, "message": f"Method not found: {method}"},
+    }
+
+
+def _write_stdout_json(obj: dict[str, Any]) -> None:
+    payload = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8", errors="replace")
+    buf = getattr(sys.stdout, "buffer", None)
+    if buf is not None:
+        buf.write(payload)
+        buf.flush()
+    else:
+        sys.stdout.write(payload.decode("utf-8"))
+        sys.stdout.flush()
+
+
+def run_memory_stdio_server(config_dir: Path | str | None = None) -> int:
+    svc = GlobalMemoryService(config_dir=config_dir)
+    while True:
+        raw_line = sys.stdin.buffer.readline(MAX_STDIN_BYTES + 1)
+        if not raw_line:
+            break
+        if len(raw_line) > MAX_STDIN_BYTES:
+            _write_stdout_json({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Request line too large"}})
+            continue
+        line = raw_line.decode("utf-8", errors="replace").strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            _write_stdout_json({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
+            continue
+        try:
+            resp = handle_memory_jsonrpc_message(svc, msg)
+        except Exception as exc:  # noqa: BLE001
+            req_id = msg.get("id") if isinstance(msg, dict) else None
+            if isinstance(msg, dict) and "id" not in msg:
+                resp = None
+            else:
+                resp = {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32603, "message": f"Internal error: {exc.__class__.__name__}: {exc}"},
+                }
+        if resp is not None:
+            _write_stdout_json(resp)
+    return 0
+
+
+def selftest_memory_mcp() -> int:
+    with tempfile.TemporaryDirectory(prefix="wctx-mem-selftest-") as td:
+        svc = GlobalMemoryService(config_dir=td)
+        r_init = handle_memory_jsonrpc_message(
+            svc,
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26", "clientInfo": {"name": "selftest"}}},
+        )
+        assert r_init and "wiki-memory" in r_init["result"]["serverInfo"]["name"]
+        assert handle_memory_jsonrpc_message(svc, {"jsonrpc": "2.0", "method": "notifications/initialized"}) is None
+
+        r_tools = handle_memory_jsonrpc_message(svc, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        tnames = {t["name"] for t in (r_tools or {}).get("result", {}).get("tools", ())}
+        assert tnames == {"memory_context", "memory_recall", "memory_save", "memory_forget"}
+
+        t0 = time.perf_counter()
+        r_save = handle_memory_jsonrpc_message(
+            svc,
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_save",
+                    "arguments": {
+                        "text": "回答技术方案时先给结论与架构，再展开代码细节。",
+                        "kind": "preference",
+                        "scope": "global",
+                        "triggers": ["输出风格", "回答格式", "回复太啰嗦", "简洁汇报"],
+                        "why": "用户偏好先结论后细节",
+                    },
+                },
+            },
+        )
+        out_save = json.loads(r_save["result"]["content"][0]["text"])
+        assert out_save["saved"] is True and out_save["action"] == "created"
+        mid_1 = out_save["id"]
+
+        # Colloquial trigger recall (0 word overlap with body)
+        r_rec = handle_memory_jsonrpc_message(
+            svc,
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "memory_recall", "arguments": {"query": "怎么这么啰嗦 调整下输出风格"}}},
+        )
+        out_rec = json.loads(r_rec["result"]["content"][0]["text"])
+        assert out_rec["count"] >= 1 and out_rec["memories"][0]["id"] == mid_1
+
+        # Dedup merge
+        r_dup = handle_memory_jsonrpc_message(
+            svc,
+            {
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_save",
+                    "arguments": {
+                        "text": "回答技术方案时先给结论与架构，再展开代码细节。",
+                        "kind": "preference",
+                        "scope": "global",
+                        "triggers": ["concise reply"],
+                    },
+                },
+            },
+        )
+        out_dup = json.loads(r_dup["result"]["content"][0]["text"])
+        assert out_dup["action"] == "merged" and out_dup["id"] == mid_1
+
+        # Supersede + rebuild after sqlite deletion
+        r_sup = handle_memory_jsonrpc_message(
+            svc,
+            {
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_save",
+                    "arguments": {
+                        "text": "所有方案均先给 3 行摘要，再给细节。",
+                        "kind": "preference",
+                        "scope": "global",
+                        "supersedes": mid_1,
+                        "triggers": ["输出风格", "摘要"],
+                    },
+                },
+            },
+        )
+        out_sup = json.loads(r_sup["result"]["content"][0]["text"])
+        assert out_sup["action"] == "superseded"
+        mid_2 = out_sup["id"]
+
+        db_p = svc.memory_root / ".index" / "memory.sqlite"
+        assert db_p.is_file()
+        db_p.unlink()
+
+        r_after = handle_memory_jsonrpc_message(
+            svc,
+            {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "memory_recall", "arguments": {"query": "输出风格"}}},
+        )
+        out_after = json.loads(r_after["result"]["content"][0]["text"])
+        ids_active = [m["id"] for m in out_after["memories"]]
+        assert mid_2 in ids_active and mid_1 not in ids_active
+
+        r_fgt = handle_memory_jsonrpc_message(
+            svc,
+            {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "memory_forget", "arguments": {"id": mid_2, "reason": "selftest"}}},
+        )
+        assert json.loads(r_fgt["result"]["content"][0]["text"])["archived"] is True
+
+        elapsed = round((time.perf_counter() - t0) * 1000, 2)
+        print(f"memory mcp selftest: OK (tools={len(tnames)}, elapsed={elapsed}ms)")
+    return 0

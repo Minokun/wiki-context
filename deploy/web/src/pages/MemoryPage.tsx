@@ -1,0 +1,819 @@
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  Archive,
+  Check,
+  Edit3,
+  Eye,
+  Plus,
+  RefreshCw,
+  Sparkles,
+  Trash2,
+  Upload,
+  X,
+} from "lucide-react";
+import { api } from "../api/client";
+import type {
+  ClientInfo,
+  LlmCompilerStatus,
+  MemoryDreamReport,
+  MemoryItem,
+  MemoryLintReport,
+  VaultInfo,
+} from "../types";
+
+interface MemoryPageProps {
+  vaults: VaultInfo[];
+  clients: ClientInfo[];
+  llmCompiler: LlmCompilerStatus | null;
+  memoryMcpEnabled?: boolean;
+  onOpenAgentConfig: () => void;
+  onRefresh: () => void;
+  onToast: (kind: "success" | "error" | "info", msg: string) => void;
+}
+
+const KIND_LABELS: Record<string, string> = {
+  preference: "偏好习惯",
+  rule: "硬性规则",
+  profile: "个人画像",
+  fact: "项目事实",
+  procedure: "实操流程",
+  reference: "参考入口",
+  episode: "阶段记录",
+  errata: "原件纠错",
+  decision: "结论决策",
+  insight: "经验备忘",
+  glossary: "名词解释",
+};
+
+const STATUS_LABELS: Record<string, string> = {
+  active: "生效中",
+  superseded: "已被替代",
+  consolidated: "已沉淀",
+  archived: "已归档",
+};
+
+const splitCsv = (raw: string): string[] =>
+  raw
+    .split(/[,，]/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+export const MemoryPage: React.FC<MemoryPageProps> = ({
+  vaults,
+  clients,
+  llmCompiler,
+  memoryMcpEnabled = false,
+  onOpenAgentConfig,
+  onRefresh,
+  onToast,
+}) => {
+  const localVaults = useMemo(() => vaults.filter((v) => v.kind === "local"), [vaults]);
+  const [targetId, setTargetId] = useState<string>("__global__");
+  const isGlobal = targetId === "__global__";
+
+  const [items, setItems] = useState<MemoryItem[]>([]);
+  const [counts, setCounts] = useState<Record<string, number>>({});
+  const [statusFilter, setStatusFilter] = useState("active");
+  const [scopeFilter, setScopeFilter] = useState("all");
+  const [kindFilter, setKindFilter] = useState("all");
+  const [queryText, setQueryText] = useState("");
+  const [loading, setLoading] = useState(false);
+
+  const [mcpEnabled, setMcpEnabled] = useState(memoryMcpEnabled);
+  const [memoryRoot, setMemoryRoot] = useState("");
+  const [coreMd, setCoreMd] = useState("");
+  const [showCore, setShowCore] = useState(false);
+
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [formKind, setFormKind] = useState("preference");
+  const [formScope, setFormScope] = useState<"global" | "project" | "agent">("global");
+  const [formProject, setFormProject] = useState("");
+  const [formText, setFormText] = useState("");
+  const [formTriggers, setFormTriggers] = useState("");
+  const [formWhy, setFormWhy] = useState("");
+  const [formTags, setFormTags] = useState("");
+  const [formSources, setFormSources] = useState("");
+  const [formPinned, setFormPinned] = useState(false);
+
+  const [lintReport, setLintReport] = useState<MemoryLintReport | null>(null);
+  const [dreamReport, setDreamReport] = useState<MemoryDreamReport | null>(null);
+  const [busy, setBusy] = useState<"" | "save" | "lint" | "dream" | "sync" | "import">("");
+
+  const [showImport, setShowImport] = useState(false);
+  const [importText, setImportText] = useState("");
+
+  useEffect(() => {
+    setMcpEnabled(memoryMcpEnabled);
+  }, [memoryMcpEnabled]);
+
+  const mountedClientCount = useMemo(
+    () => clients.filter((c) => c.memory_configured).length,
+    [clients],
+  );
+
+  const loadMemories = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [res, coreRes] = await Promise.all([
+        api.listMemory(
+          targetId,
+          statusFilter,
+          kindFilter,
+          queryText,
+          isGlobal ? scopeFilter : "all",
+        ),
+        api.getMemoryCore().catch(() => null),
+      ]);
+      setItems(Array.isArray(res.items) ? res.items : Array.isArray(res.notes) ? res.notes : []);
+      setCounts(res.counts || {});
+      if (coreRes) {
+        setCoreMd(coreRes.core_markdown || "");
+        setMemoryRoot(coreRes.memory_root || "");
+        setMcpEnabled(Boolean(coreRes.memory_mcp_enabled));
+      }
+    } catch (e) {
+      onToast("error", e instanceof Error ? e.message : String(e));
+    } finally {
+      setLoading(false);
+    }
+  }, [targetId, statusFilter, kindFilter, queryText, isGlobal, scopeFilter, onToast]);
+
+  useEffect(() => {
+    void loadMemories();
+  }, [targetId, statusFilter, kindFilter, scopeFilter]);
+
+  const resetForm = () => {
+    setEditingId(null);
+    setFormKind(isGlobal ? "preference" : "errata");
+    setFormScope("global");
+    setFormProject("");
+    setFormText("");
+    setFormTriggers("");
+    setFormWhy("");
+    setFormTags("");
+    setFormSources("");
+    setFormPinned(false);
+  };
+
+  const startEdit = (m: MemoryItem) => {
+    setEditingId(m.note_id);
+    setFormKind(m.kind || "fact");
+    if (m.scope === "project" || m.scope === "agent" || m.scope === "global") {
+      setFormScope(m.scope);
+    }
+    setFormProject(m.project || "");
+    setFormText(m.text || "");
+    setFormTriggers((m.triggers || []).join(", "));
+    setFormWhy(m.why || "");
+    setFormTags((m.tags || []).join(", "));
+    setFormSources((m.related_sources || []).join(", "));
+    setFormPinned(Boolean(m.pinned));
+  };
+
+  const handleSubmit = async () => {
+    if (!formText.trim()) return;
+    setBusy("save");
+    try {
+      if (editingId) {
+        await api.updateMemory({
+          vault_id: targetId,
+          note_id: editingId,
+          kind: formKind,
+          ...(isGlobal ? { scope: formScope, project: formProject.trim() } : {}),
+          text: formText.trim(),
+          triggers: splitCsv(formTriggers),
+          why: formWhy.trim(),
+          tags: splitCsv(formTags),
+          ...(isGlobal ? { pinned: formPinned } : { related_sources: splitCsv(formSources) }),
+        });
+        onToast("success", "已更新记忆");
+      } else {
+        const res = await api.createMemory({
+          vault_id: targetId,
+          kind: formKind,
+          ...(isGlobal ? { scope: formScope, project: formProject.trim() || undefined } : {}),
+          text: formText.trim(),
+          triggers: splitCsv(formTriggers),
+          why: formWhy.trim() || undefined,
+          tags: splitCsv(formTags),
+          ...(isGlobal ? { pinned: formPinned } : { related_sources: splitCsv(formSources) }),
+        });
+        onToast("success", res.action === "merged" ? "已自动合并到相似记忆" : "已保存新记忆");
+      }
+      resetForm();
+      await loadMemories();
+      onRefresh();
+    } catch (e) {
+      onToast("error", e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const handleToggleMount = async () => {
+    const next = !mcpEnabled;
+    setBusy("sync");
+    try {
+      await api.saveMemorySettings(next, true);
+      setMcpEnabled(next);
+      onToast(
+        "success",
+        next
+          ? "已启用并挂载 wiki-memory 到本机 AI 工具（重启工具即生效）"
+          : "已关闭并从本机 AI 工具卸载 wiki-memory",
+      );
+      onRefresh();
+    } catch (e) {
+      onToast("error", e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const handleLint = async () => {
+    setBusy("lint");
+    try {
+      const rep = await api.lintMemory(targetId, true);
+      setLintReport(rep);
+      setDreamReport(null);
+      onToast(
+        "success",
+        `体检完成：活跃 ${rep.active_count} 条，过期归档 ${rep.expired_archived.length} 条，缺触发词 ${rep.thin_triggers_count} 条`,
+      );
+      await loadMemories();
+    } catch (e) {
+      onToast("error", e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const handleDream = async (dryRun: boolean) => {
+    if (!llmCompiler?.ready) {
+      onOpenAgentConfig();
+      onToast("info", "请先配置整理大模型 API Key");
+      return;
+    }
+    setBusy("dream");
+    try {
+      const rep = await api.dreamMemory(targetId, dryRun);
+      setDreamReport(rep);
+      setLintReport(null);
+      onToast(
+        "success",
+        dryRun
+          ? `AI 整理预览：拟补充触发词 ${rep.enriched.length} 条，合并 ${rep.merged.length} 组`
+          : `AI 整理完成：补充触发词 ${rep.enriched.length} 条，合并 ${rep.merged.length} 组`,
+      );
+      if (!dryRun) {
+        await loadMemories();
+        onRefresh();
+      }
+    } catch (e) {
+      onToast("error", e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const handleImportJson = async () => {
+    const raw = importText.trim();
+    if (!raw) return;
+    setBusy("import");
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      const list = Array.isArray(parsed)
+        ? parsed
+        : parsed && typeof parsed === "object" && Array.isArray((parsed as { memories?: unknown[] }).memories)
+          ? (parsed as { memories: unknown[] }).memories
+          : [];
+      if (list.length === 0) {
+        throw new Error("未检测到有效的记忆数组（支持 JSON 数组或 { memories: [...] }）");
+      }
+      const res = await api.importMemory(targetId, list);
+      setImportText("");
+      setShowImport(false);
+      onToast("success", `已成功导入 ${res.imported_count} 条记忆`);
+      await loadMemories();
+      onRefresh();
+    } catch (e) {
+      onToast("error", e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy("");
+    }
+  };
+
+  return (
+    <div className="flex min-w-0 flex-1 flex-col overflow-y-auto bg-[var(--bg-surface)]">
+      <div className="mx-auto w-full max-w-6xl space-y-5 px-4 py-6 sm:px-6">
+        {/* Top Header & Global MCP Mount Bar */}
+        <div className="flex flex-wrap items-start justify-between gap-4 rounded-2xl border border-[var(--border-default)] bg-[var(--bg-subtle)] p-4 sm:p-5">
+          <div className="min-w-0 space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <h1 className="text-[17px] font-bold text-[var(--ink-primary)]">
+                Agent 记忆中心
+              </h1>
+              <span className="rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[11px] text-[var(--ink-secondary)]">
+                wiki-memory
+              </span>
+              {mountedClientCount > 0 && (
+                <span className="rounded-md bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
+                  已接入 {mountedClientCount} 款 AI 工具
+                </span>
+              )}
+            </div>
+            <p className="text-xs text-[var(--ink-secondary)]">
+              跨项目、跨 AI 客户端共享的统一个人与项目记忆（零 Embedding · Core 常驻 + 举一反三触发词 + 定期整理）。
+              {memoryRoot ? ` 存储目录：${memoryRoot}` : ""}
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={busy !== ""}
+              onClick={() => void handleToggleMount()}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
+                mcpEnabled
+                  ? "border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100/70 dark:border-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-200"
+                  : "border-[var(--accent)] bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)]"
+              } disabled:opacity-50`}
+            >
+              {mcpEnabled ? <Check className="h-3.5 w-3.5" /> : <Plus className="h-3.5 w-3.5" />}
+              {mcpEnabled ? "✓ 已挂载到本机 AI 工具（点击卸载）" : "一键挂载 wiki-memory 到 AI 工具"}
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowCore((v) => !v)}
+              className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs font-medium text-[var(--ink-secondary)] hover:bg-[var(--bg-muted)]"
+            >
+              <Eye className="h-3.5 w-3.5" />
+              {showCore ? "收起 CORE.md" : "查看 CORE.md"}
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowImport((v) => !v)}
+              className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs font-medium text-[var(--ink-secondary)] hover:bg-[var(--bg-muted)]"
+            >
+              <Upload className="h-3.5 w-3.5" />
+              导入 JSON
+            </button>
+          </div>
+        </div>
+
+        {/* Target Selector & Maintenance Actions */}
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="font-medium text-[var(--ink-secondary)]">记忆库：</span>
+            <select
+              value={targetId}
+              onChange={(e) => {
+                const next = e.target.value;
+                setTargetId(next);
+                setEditingId(null);
+                setFormKind(next === "__global__" ? "preference" : "errata");
+                setLintReport(null);
+                setDreamReport(null);
+              }}
+              className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-semibold text-[var(--ink-primary)]"
+            >
+              <option value="__global__">个人全局与项目记忆（默认）</option>
+              {localVaults.map((v) => (
+                <option key={v.id} value={v.id}>
+                  知识库：{v.name}（活跃 {v.active_memory_notes}）
+                </option>
+              ))}
+            </select>
+            <span className="ml-1 text-[var(--ink-muted)]">
+              生效 {counts.active ?? 0} · 置顶 {counts.pinned ?? 0} · 已替代 {counts.superseded ?? 0}
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              disabled={busy !== ""}
+              onClick={() => void handleLint()}
+              className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[var(--ink-secondary)] hover:bg-[var(--bg-muted)] disabled:opacity-40"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${busy === "lint" ? "animate-spin" : ""}`} />
+              体检 (Lint)
+            </button>
+            <button
+              type="button"
+              disabled={busy !== ""}
+              onClick={() => void handleDream(true)}
+              className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[var(--ink-secondary)] hover:bg-[var(--bg-muted)] disabled:opacity-40"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              AI 整理预览
+            </button>
+            <button
+              type="button"
+              disabled={busy !== ""}
+              onClick={() => void handleDream(false)}
+              className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent)] px-3 py-1.5 font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-40"
+            >
+              {busy === "dream" ? "整理中..." : "执行 AI 整理"}
+            </button>
+          </div>
+        </div>
+
+        {/* Optional Collapsible Drawers: CORE.md / Import / Lint / Dream */}
+        {showCore && (
+          <div className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-4 text-xs">
+            <div className="mb-2 flex items-center justify-between font-semibold text-[var(--ink-primary)]">
+              <span>常驻核心记忆摘要（CORE.md）</span>
+              <button type="button" onClick={() => setShowCore(false)} className="text-[var(--ink-muted)] hover:text-[var(--ink-primary)]">
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <pre className="max-h-64 overflow-auto whitespace-pre-wrap rounded-lg bg-[var(--bg-subtle)] p-3 font-mono text-[11px] text-[var(--ink-secondary)]">
+              {coreMd || "暂无核心记忆"}
+            </pre>
+          </div>
+        )}
+
+        {showImport && (
+          <div className="space-y-2.5 rounded-xl border border-[var(--border-default)] bg-[var(--bg-subtle)] p-4 text-xs">
+            <div className="flex items-center justify-between font-semibold text-[var(--ink-primary)]">
+              <span>导入 JSON 记忆（兼容 magpie-memory 导出格式）</span>
+              <button type="button" onClick={() => setShowImport(false)} className="text-[var(--ink-muted)] hover:text-[var(--ink-primary)]">
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <textarea
+              rows={4}
+              value={importText}
+              onChange={(e) => setImportText(e.target.value)}
+              placeholder='粘贴 JSON，如 [{"text": "...", "kind": "preference", "scope": "global"}] 或 {"memories": [...]}'
+              className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2.5 font-mono text-[11px] text-[var(--ink-primary)]"
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={!importText.trim() || busy === "import"}
+                onClick={() => void handleImportJson()}
+                className="rounded-lg bg-[var(--accent)] px-3 py-1.5 font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-40"
+              >
+                {busy === "import" ? "导入中..." : "确认导入"}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {lintReport && (
+          <div className="rounded-xl border border-sky-300 bg-sky-50/50 p-3 text-xs text-sky-900 dark:border-sky-800 dark:bg-sky-950/30 dark:text-sky-200">
+            <div className="flex items-center justify-between font-semibold">
+              <span>
+                体检结果：活跃 {lintReport.active_count} 条 · 缺触发词 {lintReport.thin_triggers_count} 条 · 疑似重复 {lintReport.duplicate_clusters.length} 组 · 过期归档 {lintReport.expired_archived.length} 条
+              </span>
+              <button type="button" onClick={() => setLintReport(null)} className="opacity-70 hover:opacity-100">
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {dreamReport && (
+          <div className="rounded-xl border border-violet-300 bg-violet-50/50 p-3 text-xs text-violet-900 dark:border-violet-800 dark:bg-violet-950/30 dark:text-violet-200">
+            <div className="flex items-center justify-between font-semibold">
+              <span>
+                {dreamReport.dry_run ? "AI 整理预览" : "AI 整理已完成"}：
+                补充触发词 {dreamReport.enriched.length} 条 · 合并 {dreamReport.merged.length} 组 · 发现冲突 {dreamReport.conflicts.length} 处
+              </span>
+              <button type="button" onClick={() => setDreamReport(null)} className="opacity-70 hover:opacity-100">
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            {dreamReport.conflicts.length > 0 && (
+              <ul className="mt-1.5 list-disc pl-4 text-[11px]">
+                {dreamReport.conflicts.map((c, idx) => (
+                  <li key={idx}>{c.summary} ({c.ids.join(", ")})</li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+
+        {/* Main 2-Column Workspace */}
+        <div className="grid grid-cols-1 gap-5 xl:grid-cols-12">
+          {/* Left: Create / Edit Form */}
+          <div className="space-y-3 rounded-xl border border-[var(--border-default)] bg-[var(--bg-subtle)] p-4 text-xs xl:col-span-5">
+            <div className="flex items-center justify-between">
+              <span className="font-bold text-[var(--ink-primary)]">
+                {editingId ? `编辑记忆 (${editingId})` : isGlobal ? "新增个人 / 项目记忆" : "新增知识库记忆 / 纠错"}
+              </span>
+              {editingId && (
+                <button
+                  type="button"
+                  onClick={resetForm}
+                  className="text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                >
+                  取消编辑
+                </button>
+              )}
+            </div>
+
+            <select
+              value={formKind}
+              onChange={(e) => setFormKind(e.target.value)}
+              className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs text-[var(--ink-primary)]"
+            >
+              {isGlobal ? (
+                <>
+                  <option value="preference">偏好习惯（自动常驻 Core）</option>
+                  <option value="rule">硬性规则（自动常驻 Core）</option>
+                  <option value="profile">个人画像（自动常驻 Core）</option>
+                  <option value="fact">项目 / 领域事实</option>
+                  <option value="procedure">实操流程 / 避坑指南</option>
+                  <option value="reference">资源入口 / 参考索引</option>
+                  <option value="episode">阶段记录 / 决策背景</option>
+                </>
+              ) : (
+                <>
+                  <option value="errata">原件纠错（搜索时优先挂在原件上）</option>
+                  <option value="insight">经验与备忘</option>
+                  <option value="decision">重要结论 / 决策</option>
+                  <option value="glossary">专有名词解释</option>
+                  <option value="procedure">实操流程 / 避坑指南</option>
+                </>
+              )}
+            </select>
+
+            {isGlobal && (
+              <div className="grid grid-cols-2 gap-2">
+                <select
+                  value={formScope}
+                  onChange={(e) => setFormScope(e.target.value as "global" | "project" | "agent")}
+                  className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--ink-primary)]"
+                >
+                  <option value="global">全局通用 (global)</option>
+                  <option value="project">指定项目 (project)</option>
+                  <option value="agent">特定客户端 (agent)</option>
+                </select>
+                <input
+                  value={formProject}
+                  onChange={(e) => setFormProject(e.target.value)}
+                  disabled={formScope !== "project"}
+                  placeholder="项目路径或 github.com/u/repo"
+                  className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--ink-primary)] disabled:opacity-40"
+                />
+              </div>
+            )}
+
+            <textarea
+              rows={4}
+              value={formText}
+              onChange={(e) => setFormText(e.target.value)}
+              placeholder="输入一条清晰、可独立阅读的事实、偏好、规则或避坑经验..."
+              className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2.5 text-xs text-[var(--ink-primary)] focus:border-[var(--accent)] focus:outline-none"
+            />
+            <input
+              value={formTriggers}
+              onChange={(e) => setFormTriggers(e.target.value)}
+              placeholder="举一反三触发词（推荐 3-8 个口语别名/场景，逗号隔开）"
+              className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs text-[var(--ink-primary)]"
+            />
+            <input
+              value={formWhy}
+              onChange={(e) => setFormWhy(e.target.value)}
+              placeholder="原因 / 纠偏背景（可选）"
+              className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs text-[var(--ink-primary)]"
+            />
+            {!isGlobal && (
+              <input
+                value={formSources}
+                onChange={(e) => setFormSources(e.target.value)}
+                placeholder="关联文档/Wiki路径（可选，逗号分隔）"
+                className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 font-mono text-xs text-[var(--ink-primary)]"
+              />
+            )}
+            <div className="flex items-center gap-2">
+              <input
+                value={formTags}
+                onChange={(e) => setFormTags(e.target.value)}
+                placeholder="标签（可选，逗号分隔）"
+                className="flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs text-[var(--ink-primary)]"
+              />
+              {isGlobal && (
+                <label className="flex items-center gap-1.5 whitespace-nowrap text-xs text-[var(--ink-secondary)]">
+                  <input
+                    type="checkbox"
+                    checked={formPinned}
+                    onChange={(e) => setFormPinned(e.target.checked)}
+                  />
+                  置顶 Core
+                </label>
+              )}
+            </div>
+
+            <button
+              type="button"
+              disabled={!formText.trim() || busy === "save"}
+              onClick={() => void handleSubmit()}
+              className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--accent)] py-2 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-40"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              {busy === "save" ? "保存中..." : editingId ? "保存修改" : "保存记忆"}
+            </button>
+          </div>
+
+          {/* Right: Filters & Memory Cards */}
+          <div className="space-y-3 xl:col-span-7">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <select
+                value={statusFilter}
+                onChange={(e) => setStatusFilter(e.target.value)}
+                className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--ink-primary)]"
+              >
+                <option value="active">生效中</option>
+                <option value="superseded">已被替代</option>
+                <option value="consolidated">已沉淀</option>
+                <option value="archived">已归档</option>
+                <option value="all">全部状态</option>
+              </select>
+              {isGlobal && (
+                <select
+                  value={scopeFilter}
+                  onChange={(e) => setScopeFilter(e.target.value)}
+                  className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--ink-primary)]"
+                >
+                  <option value="all">全部作用域</option>
+                  <option value="global">全局 (global)</option>
+                  <option value="project">项目 (project)</option>
+                  <option value="agent">客户端 (agent)</option>
+                </select>
+              )}
+              <select
+                value={kindFilter}
+                onChange={(e) => setKindFilter(e.target.value)}
+                className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--ink-primary)]"
+              >
+                <option value="all">全部类型</option>
+                {Object.entries(KIND_LABELS).map(([k, lbl]) => (
+                  <option key={k} value={k}>
+                    {lbl}
+                  </option>
+                ))}
+              </select>
+              <input
+                value={queryText}
+                onChange={(e) => setQueryText(e.target.value)}
+                onKeyDown={(e) => e.key === "Enter" && void loadMemories()}
+                placeholder="按正文/触发词/项目筛选（回车搜索）..."
+                className="min-w-[140px] flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--ink-primary)]"
+              />
+            </div>
+
+            {loading ? (
+              <div className="rounded-xl border border-[var(--border-default)] p-8 text-center text-xs text-[var(--ink-muted)]">
+                加载中...
+              </div>
+            ) : items.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-[var(--border-strong)] p-8 text-center text-xs text-[var(--ink-muted)]">
+                当前筛选条件下暂无记忆记录
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {items.map((m) => (
+                  <div
+                    key={m.note_id}
+                    title={m.note_id}
+                    className={`rounded-xl border p-3.5 text-xs ${
+                      m.kind === "errata"
+                        ? "border-amber-300 bg-amber-50/50 dark:border-amber-700 dark:bg-amber-950/30"
+                        : "border-[var(--border-default)] bg-[var(--bg-surface)]"
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span
+                          className={`rounded px-2 py-0.5 text-xs font-semibold ${
+                            m.kind === "errata"
+                              ? "bg-amber-100 text-amber-900 dark:bg-amber-900/60 dark:text-amber-200"
+                              : "bg-[var(--accent-soft)] text-[var(--accent)]"
+                          }`}
+                        >
+                          {KIND_LABELS[m.kind] || m.kind}
+                        </span>
+                        {m.scope && m.scope !== "vault" && (
+                          <span className="rounded bg-[var(--bg-muted)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--ink-secondary)]">
+                            {m.scope}
+                            {m.project ? `:${m.project}` : ""}
+                          </span>
+                        )}
+                        {m.status !== "active" && (
+                          <span className="rounded bg-slate-200 px-1.5 py-0.5 text-[11px] text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                            {STATUS_LABELS[m.status] || m.status}
+                            {m.superseded_by ? ` → ${m.superseded_by}` : ""}
+                          </span>
+                        )}
+                        <span className="text-[11px] text-[var(--ink-muted)]">
+                          {m.updated_at || m.created_at}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-1">
+                        {isGlobal && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void api
+                                .updateMemory({
+                                  vault_id: targetId,
+                                  note_id: m.note_id,
+                                  pinned: !m.pinned,
+                                })
+                                .then(() => loadMemories())
+                            }
+                            className={`rounded-md border px-2 py-0.5 text-xs ${
+                              m.pinned
+                                ? "border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200"
+                                : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--ink-secondary)] hover:bg-[var(--bg-muted)]"
+                            }`}
+                          >
+                            {m.pinned ? "★ Core" : "☆ 置顶"}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => startEdit(m)}
+                          title="编辑"
+                          className="rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-0.5 text-xs text-[var(--ink-secondary)] hover:bg-[var(--bg-muted)]"
+                        >
+                          <Edit3 className="inline h-3 w-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void api
+                              .updateMemory({
+                                vault_id: targetId,
+                                note_id: m.note_id,
+                                status: m.status === "archived" ? "active" : "archived",
+                              })
+                              .then(() => loadMemories())
+                          }
+                          className="rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-0.5 text-xs text-[var(--ink-secondary)] hover:bg-[var(--bg-muted)]"
+                        >
+                          <Archive className="mr-1 inline h-3 w-3" />
+                          {m.status === "archived" ? "恢复" : "归档"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void api.deleteMemory(targetId, m.note_id).then(() => {
+                              void loadMemories();
+                              onRefresh();
+                            })
+                          }
+                          className="rounded p-1 text-[var(--ink-muted)] hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/50 dark:hover:text-rose-400"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+
+                    <p className="mt-2 text-[13px] leading-relaxed text-[var(--ink-primary)]">
+                      {m.text}
+                    </p>
+                    {m.why && (
+                      <div className="mt-1 text-[11px] text-[var(--ink-muted)]">
+                        原因：{m.why}
+                      </div>
+                    )}
+                    {(m.triggers || []).length > 0 && (
+                      <div className="mt-2 flex flex-wrap gap-1">
+                        {(m.triggers || []).map((t) => (
+                          <span
+                            key={t}
+                            className="rounded-full bg-[var(--bg-muted)] px-2 py-0.5 text-[11px] text-[var(--ink-secondary)]"
+                          >
+                            #{t}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    {(m.related_sources || []).length > 0 && (
+                      <div className="mt-2 flex flex-wrap gap-1.5">
+                        {(m.related_sources || []).map((s) => (
+                          <span
+                            key={s}
+                            className="rounded border border-[var(--border-default)] bg-[var(--bg-subtle)] px-2 py-0.5 font-mono text-xs text-[var(--ink-secondary)]"
+                          >
+                            {s}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

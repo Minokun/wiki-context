@@ -386,6 +386,9 @@ _META_INQUIRY_RE = re.compile(
     r"结果不一致|不一致|是否有关联|有关联|是否有关系|检测手段|优先排查|重点检查|"
     r"需要预警|需要报警|注意事项|哪些方面|怎么处理|如何处理|如何确认|如何验证|什么时候|"
     r"具体信息|详细信息|基本信息|具体内容|什么来着|来着|"
+    r"原文内容|完整原文|逐字原文|原始文本|原文出处|原文条款|条款原文|条款内容|具体条款|相关条款|对应条款|"
+    r"所在行号|对应行号|具体行号|起止行号|行号范围|第几行|哪几行|哪一行|所在行|第几页|哪几页|哪一页|所在页|出处位置|"
+    r"原文|行号|页码|出处|"
     r"简要说明|简述|项目背景|项目基本情况|基本情况|交付范围|设备构成|"
     r"最近进展|最新进展|最新动态|当前进展|进展情况|主要区别|技术项点要求|各项技术要求|编写要求|"
     r"(?:那你|请你|麻烦你|麻烦|帮我|给我|替我|请)?(?:大致|大概|简单|简要|详细|具体|全面|系统地?)?"
@@ -425,10 +428,12 @@ _GENERIC_CORE_WORDS = frozenset({
     "定位", "概述", "简介", "结论", "结果", "信息", "具体", "详情", "详细", "基本",
     "简要", "简明", "大致", "整体", "总体", "进展", "动态", "方面", "相关", "主要",
     "简称", "全称", "名称", "标准名称", "主题", "编号", "物料", "物料编号", "项目编号", "合同编号",
+    "原文", "行号", "页码", "条款", "关于", "出处", "位置", "章节", "段落", "目录", "标题", "全文", "文档", "文件", "附件", "表格",
     "时间", "日期", "签订时间", "签订日期", "交货期", "完成时限", "同时", "两家", "三家", "参会", "我方", "对方",
     "改动", "变化", "修改", "字母", "开头", "字母开头", "组成", "部分", "分别", "各自",
     "验收要求", "编写要求", "技术要求", "技术项点要求", "各项技术要求", "文档编写规范", "模板章节要求",
     "基本情况", "项目背景", "交付范围", "设备构成", "最近进展", "最新进展", "最新动态", "项目基本情况",
+    "clause", "clauses", "verbatim", "line", "lines", "section", "paragraph", "about", "excerpt", "quote", "citation",
     "system", "service", "config", "configuration", "architecture", "design", "spec",
     "specification", "standard", "requirement", "requirements", "background", "overview",
     "summary", "status", "issue", "problem", "error", "method", "value", "values", "limit",
@@ -595,6 +600,7 @@ def build_query_plan(
         r"哪个|哪几|哪两|哪三|哪家|哪天|哪年|哪月|哪日|哪一|哪类|哪些|哪儿|哪里|谁|多少|几个|几部分|几类|几种|"
         r"请列出|列出|指出|给出|请问|告诉我|分别|各自|同时|两家|三家|"
         r"与|和|及|或|或者|对|在|从|将|把|被|向|由|跟|的|了|着|过|但|而|中|内|上|下|有|是|"
+        r"关于|有关|针对|涉及|围绕|对于|按照|根据|依据|查阅|查询|检索|定位|摘录|截取|引用|原文|行号|页码|出处|"
         r"是否|能否|可不可以|有没有|是不是|为什么|怎么|如何|什么|"
         r"简称|全称|主题|名称|开头|结尾|属于|包含|包括|组成|提出|负责|参与|参会|改动|"
         r"连续|超过|低于|高于|大于|小于|达到|通过|判断|发生|出现|存在|进行|使用|采用|导致|引起|说明|需要|应该|可以)+"
@@ -1440,10 +1446,42 @@ class ContextPackEngine:
                 if al.lower() not in _GENERIC_CORE_WORDS and al.lower() not in EN_STOPWORDS
             ]
             rescued_any = False
+            raw_probe_budget = os.environ.get("WCTX_SECONDARY_PROBE_BUDGET_MS", "").strip()
+            try:
+                probe_budget_ms = float(raw_probe_budget) if raw_probe_budget else 1500.0
+            except ValueError:
+                probe_budget_ms = 1500.0
+
+            pm_tok_sets: dict[str, set[str]] = {}
+            all_pm_toks: set[str] = set()
+            for mc in pre_missing[:4]:
+                mc_toks = set(concept_map.get(mc) or tokenize(mc))
+                syn_toks: set[str] = set()
+                if self.synonym_book is not None:
+                    for syn in self.synonym_book.expand(mc):
+                        syn_toks.update(tokenize(syn))
+                check_toks = mc_toks | syn_toks
+                pm_tok_sets[mc] = check_toks
+                all_pm_toks.update(check_toks)
+            pm_df: dict[str, int] = (
+                index.tokens_df(all_pm_toks)
+                if (
+                    acl_filter.allow_all
+                    and all_pm_toks
+                    and hasattr(index, "tokens_df")
+                    and getattr(index, "candidate_backend", None) is None
+                )
+                else {}
+            )
+
             for mc_idx, mc in enumerate(pre_missing[:4]):
                 mc_toks = concept_map.get(mc) or set(tokenize(mc))
                 if not mc_toks:
                     continue
+                if pm_df and all(pm_df.get(t, 0) == 0 for t in pm_tok_sets.get(mc, mc_toks)):
+                    continue
+                if mc_idx >= 2 and (time.perf_counter() - t0) * 1000.0 >= probe_budget_ms:
+                    break
                 probe_weights = {t: 2.0 for t in mc_toks}
                 for kt, kw in plan.core_weighted_tokens.items():
                     if kt not in probe_weights:
@@ -1451,7 +1489,7 @@ class ContextPackEngine:
                 probe_hits = index.search_weighted(
                     probe_weights,
                     [set(mc_toks)],
-                    k=6,
+                    k=4 if mc_idx >= 2 else 6,
                     max_per_source=2,
                     acl_filter=acl_filter,
                     query_text=mc,
@@ -1532,8 +1570,25 @@ class ContextPackEngine:
             retrieved_sources=retrieved_src_set,
             policy=self.policy,
             principal=user,
+            query=question,
         )
         pinned_errata_texts: list[str] = []
+        for w_blk in formatted_wiki:
+            w_src = w_blk.get("source") or ""
+            w_pins: list[dict] = []
+            seen_w_pin_ids: set[str] = set()
+            for enote in errata_by_src.get(w_src, ()):
+                if enote.note_id not in seen_w_pin_ids:
+                    seen_w_pin_ids.add(enote.note_id)
+                    w_pins.append({
+                        "id": enote.note_id,
+                        "author": enote.author,
+                        "text": enote.text,
+                    })
+                    pinned_errata_texts.append(enote.text)
+            if w_pins:
+                w_blk["errata_pins"] = w_pins
+
         for s_blk in formatted_l2:
             cand_srcs = [s_blk["source"], *(s_blk.get("also_at") or ())]
             pins: list[dict] = []
@@ -1551,17 +1606,25 @@ class ContextPackEngine:
             if pins:
                 s_blk["errata_pins"] = pins
 
-        memory_blocks = [
-            {
+        max_mem_chars = max(600, int(plan.char_budget * 0.12))
+        used_mem_chars = 0
+        memory_blocks: list[dict] = []
+        for n in standalone_notes:
+            item_chars = len(n.text) + len(n.why) + 60
+            if memory_blocks and (used_mem_chars + item_chars) > max_mem_chars:
+                break
+            used_mem_chars += item_chars
+            memory_blocks.append({
                 "id": n.note_id,
                 "kind": n.kind,
                 "author": n.author,
                 "created_at": n.created_at,
+                "updated_at": n.updated_at or n.created_at,
+                "why": n.why,
+                "triggers": list(n.triggers),
                 "related_sources": list(n.related_sources),
                 "text": n.text,
-            }
-            for n in standalone_notes
-        ]
+            })
 
         # Step 5: Anti-hallucination missing-concept & unmirrored boundary check (zero global vocab oracle when restricted)
         combined_text, top_l2_sc = _compose_combined_text(
@@ -3321,6 +3384,11 @@ class ContextPackEngine:
                 else:
                     badge = f"freshness:{f_state}"
                 lines.append(f"### [{w['id']}] {w['source']} § {w['heading']} ({loc}) [{badge}]")
+                for ep in (w.get("errata_pins") or ()):
+                    if is_zh:
+                        lines.append(self._scrub(f"> 📌 [知识页勘误/变更通知 {ep['id']} by {ep['author']}]: {ep['text']}"))
+                    else:
+                        lines.append(self._scrub(f"> 📌 [Wiki Errata / Field Override {ep['id']} by {ep['author']}]: {ep['text']}"))
                 lines.append(w["content"].strip())
                 lines.append("")
 
@@ -3403,7 +3471,8 @@ class ContextPackEngine:
             )
             for m in memory_blocks:
                 refs_s = f" (refs: {', '.join(m['related_sources'])})" if m.get("related_sources") else ""
-                lines.append(f"- **[{m['id']} | {m['kind']} by {m['author']}]**{refs_s}: {m['text']}")
+                why_s = f" *(why: {m['why']})*" if m.get("why") else ""
+                lines.append(f"- **[{m['id']} | {m['kind']} by {m['author']}]**{refs_s}: {m['text']}{why_s}")
             lines.append("")
 
         lines.append(

@@ -74,7 +74,8 @@ from .gateway import (
 from .lint import lint_vault
 from .mcp_server import scrub_secrets
 from .net import describe_trust_store, resolve_llm_api_key
-from .memory import MemoryNote, MemoryStore
+from .memory import MemoryEngine, MemoryNote, MemoryStore, resolve_project_key
+from .memory_dream import dream_memory
 from .ops import run_doctor
 from .scaffold import (
     create_managed_vault,
@@ -2143,6 +2144,20 @@ class ConsoleState:
             "error": "",
         }
 
+    def get_memory_mcp_enabled(self) -> bool:
+        data = self._load_console_data()
+        return bool(data.get("memory_mcp_enabled") is True)
+
+    def set_memory_mcp_enabled(self, enabled: bool) -> dict[str, Any]:
+        with self._lock:
+            data = self._load_console_data()
+            data["memory_mcp_enabled"] = bool(enabled)
+            self._save_console_data(data)
+        return {"memory_mcp_enabled": bool(enabled)}
+
+    def _global_memory_engine(self) -> MemoryEngine:
+        return MemoryEngine(self.config_dir / "memory", flat_layout=False, scrub_fn=scrub_secrets)
+
     def build_desired_client_servers(
         self,
         vault_ids: list[str] | None = None,
@@ -2150,6 +2165,7 @@ class ConsoleState:
         mode: str = "auto",
         gateway_url: str = "",
         token: str = "",
+        include_memory: bool | None = None,
     ) -> list[dict[str, Any]]:
         """Build client MCP server specs supporting local, remote, and hybrid setups cleanly."""
         all_vaults = {v["id"]: v for v in self.list_vaults_detailed()}
@@ -2185,6 +2201,14 @@ class ConsoleState:
                     "mode": "stdio",
                     "vault_path": vinfo["path"],
                 })
+
+        add_mem = self.get_memory_mcp_enabled() if include_memory is None else bool(include_memory)
+        if add_mem and mode not in {"http", "bridge"}:
+            default_cfg = (Path.home() / ".wiki-context").expanduser().resolve()
+            mem_spec: dict[str, Any] = {"server_name": "wiki-memory", "mode": "memory"}
+            if self.config_dir != default_cfg:
+                mem_spec["config_dir"] = str(self.config_dir)
+            desired.append(mem_spec)
         return desired
 
     def query_registered_vault(self, vault_id: str, question: str, *, max_tokens: int | None = None) -> dict[str, Any]:
@@ -3202,21 +3226,43 @@ class ConsoleState:
             "denied_wiki": denied_wiki[:50],
         }
 
-    # -- Layer-4 Memory & Errata -------------------------------------------- #
+    # -- Layer-4 & Global Agent Memory -------------------------------------- #
 
     @staticmethod
     def _serialize_note_item(n: MemoryNote) -> dict[str, Any]:
         return {
             "note_id": n.note_id,
             "kind": n.kind,
+            "scope": n.scope,
+            "project": n.project,
+            "agent": n.agent,
             "status": n.status,
+            "pinned": n.pinned,
+            "importance": n.importance,
             "author": n.author,
             "created_at": n.created_at,
+            "updated_at": n.updated_at or n.created_at,
+            "expires_at": n.expires_at,
+            "supersedes": n.supersedes,
+            "superseded_by": n.superseded_by,
+            "consolidated_into": n.consolidated_into,
+            "why": n.why,
+            "triggers": list(n.triggers),
+            "entities": list(n.entities),
             "related_sources": list(n.related_sources),
             "tags": list(n.tags),
             "text": n.text,
+            "access_count": n.access_count,
             "file": str(n.file_path),
         }
+
+    def _memory_engine_for(self, vault_id: str) -> tuple[MemoryEngine, str, str]:
+        if vault_id in {"__global__", "global", "wiki-memory"}:
+            eng = self._global_memory_engine()
+            return eng, "个人全局与项目记忆", str(eng.root_dir)
+        vpath = self.get_vault_path(vault_id)
+        store = MemoryStore(vpath, scrub_fn=scrub_secrets)
+        return store.engine, store.cfg.name, str(store.cfg.notes_root)
 
     def list_memories(
         self,
@@ -3224,34 +3270,41 @@ class ConsoleState:
         *,
         status: str = "all",
         kind: str = "all",
+        scope: str = "all",
         query: str = "",
     ) -> dict[str, Any]:
-        vpath = self.get_vault_path(vault_id)
-        store = MemoryStore(vpath, scrub_fn=scrub_secrets)
+        eng, vname, notes_dir = self._memory_engine_for(vault_id)
         st_arg = None if status in {"", "all"} else status
-        notes = store.list_notes(status=st_arg)
+        sc_arg = None if scope in {"", "all"} else scope
+        notes = eng.list_notes(status=st_arg, scope=sc_arg, include_expired=True)
         q_low = query.strip().lower()
         filtered: list[dict[str, Any]] = []
         for n in notes:
             if kind not in {"", "all"} and n.kind != kind:
                 continue
             if q_low:
-                hay = f"{n.note_id} {n.text} {' '.join(n.tags)} {' '.join(n.related_sources)}".lower()
+                hay = (
+                    f"{n.note_id} {n.text} {n.why} {n.project} "
+                    f"{' '.join(n.triggers)} {' '.join(n.entities)} "
+                    f"{' '.join(n.tags)} {' '.join(n.related_sources)}"
+                ).lower()
                 if q_low not in hay:
                     continue
             filtered.append(self._serialize_note_item(n))
 
-        counts = {"active": 0, "consolidated": 0, "archived": 0, "errata": 0}
-        for n in store.list_notes(status=None):
+        counts = {"active": 0, "superseded": 0, "consolidated": 0, "archived": 0, "errata": 0, "pinned": 0}
+        for n in eng.list_notes(status=None, include_expired=True):
             if n.status in counts:
                 counts[n.status] += 1
             if n.kind == "errata" and n.status == "active":
                 counts["errata"] += 1
+            if n.pinned and n.status == "active":
+                counts["pinned"] += 1
 
         return {
             "vault_id": vault_id,
-            "vault_name": store.cfg.name,
-            "notes_dir": str(store.cfg.notes_root),
+            "vault_name": vname,
+            "notes_dir": notes_dir,
             "counts": counts,
             "notes": filtered,
             "items": filtered,
@@ -3263,20 +3316,43 @@ class ConsoleState:
         *,
         text: str,
         kind: str = "insight",
+        scope: str | None = None,
+        project: str = "",
         related_sources: list[str] | None = None,
         tags: list[str] | None = None,
+        triggers: list[str] | None = None,
+        entities: list[str] | None = None,
+        why: str = "",
+        pinned: bool | None = None,
+        expires_at: str = "",
+        supersedes: str = "",
         author: str = "console",
     ) -> dict[str, Any]:
-        vpath = self.get_vault_path(vault_id)
-        store = MemoryStore(vpath, scrub_fn=scrub_secrets)
-        note = store.remember(
+        eng, _, _ = self._memory_engine_for(vault_id)
+        proj_key = ""
+        if not eng.flat_layout and project.strip():
+            pk, _, _ = resolve_project_key(project.strip())
+            proj_key = pk or project.strip()
+        note, meta = eng.save(
             text,
             kind=kind,
+            scope=scope,
+            project=proj_key,
             related_sources=related_sources or [],
             tags=tags or [],
+            triggers=triggers or [],
+            entities=entities or [],
+            why=why,
+            pinned=pinned,
+            expires_at=expires_at,
+            supersedes=supersedes,
             author=author or "console",
         )
-        return self._serialize_note_item(note)
+        out = self._serialize_note_item(note)
+        out["action"] = meta.get("action", "created")
+        if meta.get("similar_existing"):
+            out["similar_existing"] = meta["similar_existing"]
+        return out
 
     def update_memory(
         self,
@@ -3286,33 +3362,95 @@ class ConsoleState:
         text: str | None = None,
         kind: str | None = None,
         status: str | None = None,
+        scope: str | None = None,
+        project: str | None = None,
         related_sources: list[str] | None = None,
         tags: list[str] | None = None,
+        triggers: list[str] | None = None,
+        entities: list[str] | None = None,
+        why: str | None = None,
+        pinned: bool | None = None,
+        expires_at: str | None = None,
     ) -> dict[str, Any]:
-        vpath = self.get_vault_path(vault_id)
-        store = MemoryStore(vpath, scrub_fn=scrub_secrets)
-        updated = store.update_note(
+        eng, _, _ = self._memory_engine_for(vault_id)
+        proj_val = project
+        if not eng.flat_layout and project is not None and project.strip():
+            pk, _, _ = resolve_project_key(project.strip())
+            proj_val = pk or project.strip()
+        updated = eng.update_note(
             note_id,
             text=text,
             kind=kind,
             status=status,
+            scope=scope,
+            project=proj_val,
             related_sources=related_sources,
             tags=tags,
+            triggers=triggers,
+            entities=entities,
+            why=why,
+            pinned=pinned,
+            expires_at=expires_at,
         )
         if updated is None:
             raise KeyError(f"Memory note '{note_id}' not found")
         return self._serialize_note_item(updated)
 
     def delete_memory(self, vault_id: str, note_id: str) -> bool:
-        vpath = self.get_vault_path(vault_id)
-        store = MemoryStore(vpath, scrub_fn=scrub_secrets)
-        return store.delete_note(note_id)
+        eng, _, _ = self._memory_engine_for(vault_id)
+        return eng.delete_note(note_id)
 
     def import_memories(self, vault_id: str, items: list[dict[str, Any]]) -> dict[str, Any]:
-        vpath = self.get_vault_path(vault_id)
-        store = MemoryStore(vpath, scrub_fn=scrub_secrets)
-        created = store.import_json_items(items, default_author="console-import")
+        eng, _, _ = self._memory_engine_for(vault_id)
+        created = eng.import_json_items(items, default_author="console-import")
         return {"imported_count": len(created), "note_ids": created}
+
+    def lint_memories(self, vault_id: str, *, apply_expire: bool = True) -> dict[str, Any]:
+        eng, vname, _ = self._memory_engine_for(vault_id)
+        rep = eng.lint_memory(apply_expire=apply_expire)
+        rep["vault_id"] = vault_id
+        rep["vault_name"] = vname
+        return rep
+
+    def get_global_memory_core(self) -> dict[str, Any]:
+        eng = self._global_memory_engine()
+        core_md = eng.read_core_markdown()
+        active = eng.list_notes(status="active")
+        return {
+            "memory_mcp_enabled": self.get_memory_mcp_enabled(),
+            "memory_root": str(eng.root_dir),
+            "active_count": len(active),
+            "core_markdown": core_md,
+        }
+
+    def dream_memories(
+        self,
+        vault_id: str,
+        *,
+        dry_run: bool = False,
+        scope: str | None = None,
+        project: str | None = None,
+    ) -> dict[str, Any]:
+        rt = self._resolve_llm_runtime()
+        if not rt.get("ready"):
+            raise ValueError("尚未配置整理大模型（请先在「整理模型设置」中配置 API Key 与模型）")
+        eng, vname, _ = self._memory_engine_for(vault_id)
+        rep = dream_memory(
+            eng,
+            model=rt["model"],
+            base_url=rt["base_url"],
+            api_key=rt.get("api_key") or "",
+            protocol=rt["protocol"],
+            disable_thinking=bool(rt.get("disable_thinking")),
+            max_tokens=int(rt.get("max_tokens") or 4096),
+            config_dir=self.config_dir,
+            scope=scope,
+            project=project,
+            dry_run=dry_run,
+        )
+        rep["vault_id"] = vault_id
+        rep["vault_name"] = vname
+        return rep
 
     # -- Local Filesystem Browser Helper ------------------------------------ #
 
@@ -3662,6 +3800,7 @@ def create_console_server(
                     c["sync_status"] = "unconfigured"
                 c["matched_count"] = matched
                 c["total_vaults"] = len(vault_list)
+                c["memory_configured"] = any(s.get("mode") == "memory" for s in cfg_srvs.values())
             return clients
 
         def _build_overview(self) -> dict[str, Any]:
@@ -3677,6 +3816,7 @@ def create_console_server(
                 "gateway_base_url": self._gateway_base_url(),
                 "lan_gateway": state.get_lan_gateway_status(),
                 "llm_compiler": state.get_llm_compiler_status(),
+                "memory_mcp_enabled": state.get_memory_mcp_enabled(),
                 "wctx_command": " ".join([cmd, *base_args]),
                 "vaults": vaults,
                 "tokens": state.list_tokens_public(),
@@ -3797,8 +3937,12 @@ def create_console_server(
                         vid = (qs.get("vault_id") or [""])[0]
                         st_f = (qs.get("status") or ["all"])[0]
                         kd_f = (qs.get("kind") or ["all"])[0]
+                        sc_f = (qs.get("scope") or ["all"])[0]
                         q_f = (qs.get("q") or [""])[0]
-                        self._send_json(200, state.list_memories(vid, status=st_f, kind=kd_f, query=q_f))
+                        self._send_json(200, state.list_memories(vid, status=st_f, kind=kd_f, scope=sc_f, query=q_f))
+                        return
+                    if path == "/api/memory/core":
+                        self._send_json(200, state.get_global_memory_core())
                         return
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                     self.close_connection = True
@@ -4152,12 +4296,15 @@ def create_console_server(
                     if mode in {"http", "bridge"} and not gw_base:
                         gw_base = self._gateway_base_url().rstrip("/")
                     raw_tok = str(body.get("token") or "").strip()
+                    inc_mem = body.get("include_memory")
+                    inc_mem_opt = bool(inc_mem) if isinstance(inc_mem, bool) else None
 
                     desired = state.build_desired_client_servers(
                         vault_ids,
                         mode=mode,
                         gateway_url=gw_base,
                         token=raw_tok,
+                        include_memory=inc_mem_opt,
                     )
 
                     if path == "/api/clients/preview":
@@ -4169,6 +4316,8 @@ def create_console_server(
                         self._send_json(200, {"client_id": cid, "config_path": cpath, "snippet": snippet})
                         return
 
+                    if inc_mem_opt is not None:
+                        state.set_memory_mcp_enabled(inc_mem_opt)
                     client_ids = [str(x) for x in (body.get("client_ids") or []) if str(x).strip()]
                     invalid_ids = [cid for cid in client_ids if cid not in CLIENT_BY_ID]
                     if invalid_ids:
@@ -4191,8 +4340,16 @@ def create_console_server(
                         str(body.get("vault_id") or ""),
                         text=str(body.get("text") or ""),
                         kind=str(body.get("kind") or "insight"),
+                        scope=body.get("scope"),
+                        project=str(body.get("project") or ""),
                         related_sources=body.get("related_sources") or [],
                         tags=body.get("tags") or [],
+                        triggers=body.get("triggers") or [],
+                        entities=body.get("entities") or [],
+                        why=str(body.get("why") or ""),
+                        pinned=body.get("pinned") if isinstance(body.get("pinned"), bool) else None,
+                        expires_at=str(body.get("expires_at") or ""),
+                        supersedes=str(body.get("supersedes") or ""),
                         author=str(body.get("author") or "console"),
                     )
                     self._send_json(200, res)
@@ -4205,8 +4362,15 @@ def create_console_server(
                         text=body.get("text"),
                         kind=body.get("kind"),
                         status=body.get("status"),
+                        scope=body.get("scope"),
+                        project=body.get("project"),
                         related_sources=body.get("related_sources"),
                         tags=body.get("tags"),
+                        triggers=body.get("triggers"),
+                        entities=body.get("entities"),
+                        why=body.get("why"),
+                        pinned=body.get("pinned") if isinstance(body.get("pinned"), bool) else None,
+                        expires_at=body.get("expires_at"),
                     )
                     self._send_json(200, res)
                     return
@@ -4226,6 +4390,38 @@ def create_console_server(
                     res = state.import_memories(
                         str(body.get("vault_id") or ""),
                         raw_items if isinstance(raw_items, list) else [],
+                    )
+                    self._send_json(200, res)
+                    return
+
+                if path == "/api/memory/settings":
+                    enabled = bool(body.get("memory_mcp_enabled", True))
+                    res_s = state.set_memory_mcp_enabled(enabled)
+                    sync_results: list[dict[str, Any]] = []
+                    if body.get("sync_clients"):
+                        desired = state.build_desired_client_servers(include_memory=enabled)
+                        cids = [c["id"] for c in inspect_all_clients(home=state.client_home) if c["installed"]]
+                        sync_results = [
+                            sync_client_mcp_config(cid, desired, remove_unlisted_wctx=True, home=state.client_home)
+                            for cid in cids
+                        ]
+                    self._send_json(200, {**res_s, "sync_results": sync_results})
+                    return
+
+                if path == "/api/memory/lint":
+                    res = state.lint_memories(
+                        str(body.get("vault_id") or "__global__"),
+                        apply_expire=bool(body.get("apply_expire", True)),
+                    )
+                    self._send_json(200, res)
+                    return
+
+                if path == "/api/memory/dream":
+                    res = state.dream_memories(
+                        str(body.get("vault_id") or "__global__"),
+                        dry_run=bool(body.get("dry_run", False)),
+                        scope=body.get("scope"),
+                        project=body.get("project"),
                     )
                     self._send_json(200, res)
                     return

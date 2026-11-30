@@ -5,6 +5,7 @@ import { ToastHost, type ToastItem } from "./components/ToastHost";
 import { UpdateModal } from "./components/UpdateModal";
 import { AppShell, type WorkspaceTab } from "./layouts/AppShell";
 import { AccessPage } from "./pages/AccessPage";
+import { MemoryPage } from "./pages/MemoryPage";
 import { NetworkPage } from "./pages/NetworkPage";
 import { VaultsPage } from "./pages/VaultsPage";
 import { WorkbenchPage } from "./pages/WorkbenchPage";
@@ -351,7 +352,7 @@ const AppInner: React.FC = () => {
         });
         setUpdateModalOpen(true);
       } else {
-        pushToast("info", `当前已是最新版本 (v${overview?.version || "0.5.13"})`);
+        pushToast("info", `当前已是最新版本 (v${overview?.version || "0.5.14"})`);
       }
     } catch {
       pushToast("info", "暂未检测到线上新版本（请确认网络或已发布 GitHub Release）");
@@ -457,6 +458,19 @@ const AppInner: React.FC = () => {
             onRefresh={() => void refresh()}
             onToast={pushToast}
             onOpenPlayground={(vid, q) => handleJumpWorkbench(vid, q || "")}
+            onOpenMemoryPage={() => setTab("memory")}
+          />
+        )}
+
+        {tab === "memory" && (
+          <MemoryPage
+            vaults={overview?.vaults || []}
+            clients={overview?.clients || []}
+            llmCompiler={overview?.llm_compiler || null}
+            memoryMcpEnabled={Boolean(overview?.memory_mcp_enabled)}
+            onOpenAgentConfig={() => setAgentModalOpen(true)}
+            onRefresh={() => void refresh()}
+            onToast={pushToast}
           />
         )}
 
@@ -479,6 +493,7 @@ const AppInner: React.FC = () => {
             clients={overview?.clients || []}
             acl={overview?.acl || {}}
             stats={stats}
+            memoryMcpEnabled={Boolean(overview?.memory_mcp_enabled)}
             focusPairSignal={focusPairSignal}
             onRefresh={() => void refresh()}
             onToast={pushToast}

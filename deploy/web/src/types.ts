@@ -188,6 +188,7 @@ export interface ClientInfo {
   sync_status: "idle" | "synced" | "partial" | "unconfigured";
   matched_count: number;
   total_vaults: number;
+  memory_configured?: boolean;
   command_ok?: boolean;
   command_issues?: string[];
 }
@@ -216,6 +217,7 @@ export interface OverviewResponse {
   gateway_base_url: string;
   lan_gateway: LanGatewayStatus;
   llm_compiler?: LlmCompilerStatus;
+  memory_mcp_enabled?: boolean;
   wctx_command: string;
   vaults: VaultInfo[];
   tokens: TokenRecord[];
@@ -289,14 +291,60 @@ export interface LogStatsResponse {
 
 export interface MemoryItem {
   note_id: string;
-  kind: "errata" | "insight" | "decision" | "glossary";
-  status: "active" | "consolidated" | "archived";
+  kind: string;
+  scope?: string;
+  project?: string;
+  agent?: string;
+  status: "active" | "superseded" | "consolidated" | "archived";
+  pinned?: boolean;
+  importance?: number;
   author: string;
   created_at: string;
+  updated_at?: string;
+  expires_at?: string;
+  supersedes?: string;
+  superseded_by?: string;
+  consolidated_into?: string;
+  why?: string;
+  triggers?: string[];
+  entities?: string[];
   related_sources: string[];
   tags: string[];
   text: string;
+  access_count?: number;
   file: string;
+}
+
+export interface MemoryCoreInfo {
+  memory_mcp_enabled: boolean;
+  memory_root: string;
+  active_count: number;
+  core_markdown: string;
+}
+
+export interface MemoryLintReport {
+  vault_id: string;
+  vault_name: string;
+  total_indexed: number;
+  active_count: number;
+  expired_archived: string[];
+  thin_triggers_count: number;
+  duplicate_clusters: { scope: string; project: string; ids: string[]; preview: string[] }[];
+  dangling_sources: { id: string; missing_sources: string[] }[];
+  stale_episodes: { id: string; created_at: string; text: string }[];
+  core_path: string;
+}
+
+export interface MemoryDreamReport {
+  dry_run: boolean;
+  processed_notes: number;
+  buckets: number;
+  enriched: { id: string; bucket: string; added_triggers: string[]; added_entities: string[] }[];
+  merged: { bucket: string; new_id?: string; source_ids: string[]; merged_text: string }[];
+  superseded_ids: string[];
+  conflicts: { bucket: string; ids: string[]; summary: string; suggested_keep_id: string }[];
+  errors: string[];
+  noop?: boolean;
 }
 
 export interface NetworkDiscoveryResponse {

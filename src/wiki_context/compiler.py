@@ -1922,74 +1922,110 @@ def compile_vault(
             for idx in sorted(ref_ordered):
                 refreshed_pages.append(ref_ordered[idx])
 
-    # 2.5) Consolidate Layer-4 Operational Memory (`notes/` / `记忆/`) into Compiled Wiki
+    # 2.5) Consolidate Layer-4 Operational Memory (`notes/` / `记忆/`) into Compiled Wiki (ACL-bucket partitioned)
     consolidated_notes: list[str] = []
     if active_notes and not was_cancelled and not _is_cancelled():
         mem_store = MemoryStore(cfg.root)
-        notes_title = "实战经验与勘误汇总" if is_zh else "Operational-Notes-and-Errata"
-        _emit("consolidating_notes", notes_title)
-        notes_wp = cfg.wiki_root / f"{notes_title}.md"
-        existing_notes_wiki = notes_wp.read_text(encoding="utf-8", errors="replace") if notes_wp.is_file() else ""
-        all_note_srcs: list[str] = []
-        note_blobs: list[str] = []
+        base_notes_title = "实战经验与勘误汇总" if is_zh else "Operational-Notes-and-Errata"
+
+        def _note_acl_bucket(note_obj) -> str:
+            prefixes: set[str] = set()
+            for rs in note_obj.related_sources:
+                expanded = (
+                    list(mem_store._wiki_page_sources(rs))
+                    if cfg.is_wiki_ref(rs)
+                    else [rs]
+                )
+                for src_ref in expanded:
+                    rel = cfg.strip_source_prefix(src_ref).strip("/")
+                    if "/" in rel:
+                        prefixes.add(rel.split("/", 1)[0])
+            if not prefixes:
+                return "general"
+            return "+".join(sorted(prefixes))
+
+        bucket_map: dict[str, list] = {}
         for n in active_notes[:50]:
-            for rs in n.related_sources:
-                if rs not in all_note_srcs:
-                    all_note_srcs.append(rs)
-            note_blobs.append(f"- [{n.note_id} | {n.kind} | author={n.author} | refs={list(n.related_sources)}]: {n.text}")
+            bucket_map.setdefault(_note_acl_bucket(n), []).append(n)
 
-        srcs_yaml = ("\n" + "\n".join(f"  - {s}" for s in all_note_srcs)) if all_note_srcs else " []"
-        note_prompt = (
-            f"Consolidate the following verified operational field notes and errata into a clean Wiki synthesis page "
-            f"titled `{notes_title}`.\n"
-            f"Start with YAML frontmatter:\n---\ntitle: \"{notes_title}\"\ntype: synthesis\nstatus: draft\n"
-            f"updated: {today}\nsources:{srcs_yaml}\n---\n\n"
-            + (f"Include `{overview_link}` under Related Pages.\n\n" if overview_link else "")
-            + (f"=== Previous Page ===\n{existing_notes_wiki[:4000]}\n\n" if existing_notes_wiki else "")
-            + "=== Pending Operational Notes ===\n"
-            + "\n".join(note_blobs)
-        )
-        try:
-            gen_notes_md = _strip_outer_markdown_fence(caller(sys_prompt, note_prompt))
-            if not gen_notes_md.strip():
-                raise RuntimeError(f"LLM returned empty content while consolidating notes into {notes_title}")
-            if not gen_notes_md.startswith("---"):
-                gen_notes_md = (
-                    f'---\ntitle: "{notes_title}"\ntype: synthesis\nstatus: draft\nupdated: {today}\n'
-                    f"sources:{srcs_yaml}\n---\n\n{gen_notes_md}\n"
-                )
-            gen_notes_md = _enforce_draft_status(gen_notes_md)
-            if overview_link and overview_link not in gen_notes_md:
-                gen_notes_md = gen_notes_md.rstrip() + f"\n\n## {'关联页面' if is_zh else 'Related Pages'}\n\n{overview_link}\n"
-            valid_wikilink_targets.add(notes_title.lower())
-            gen_notes_md = _sanitize_dangling_wikilinks(gen_notes_md, valid_wikilink_targets)
-            was_existing = notes_wp.is_file()
-            notes_wp.write_text(gen_notes_md.rstrip() + "\n", encoding="utf-8")
-            if was_existing:
-                if notes_wp.name not in refreshed_pages:
-                    refreshed_pages.append(notes_wp.name)
-                    with state_lock:
-                        live_refreshed_count += 1
+        for bucket_key, bucket_notes in sorted(bucket_map.items()):
+            if _is_cancelled():
+                was_cancelled = True
+                break
+            if bucket_key == "general":
+                notes_title = base_notes_title
             else:
-                compiled_pages.append(notes_wp.name)
-                with state_lock:
-                    live_compiled_count += 1
-                notes_desc = _extract_catalog_summary(
-                    gen_notes_md,
-                    fallback=("实战经验与原件勘误汇总" if is_zh else "Consolidated operational notes & field errata"),
-                )
-                catalog_additions.append((notes_wp.stem, notes_desc))
+                b_slug = re.sub(r"[^A-Za-z0-9\u4e00-\u9fff._-]+", "-", bucket_key).strip("-") or "scoped"
+                notes_title = f"{base_notes_title}-{b_slug}"
 
-            for n in active_notes[:50]:
-                if n.kind != "errata":
-                    # Keep `errata` active so 1-hop Errata Pins remain pinned onto read-only primary chunks!
-                    mem_store.update_status(n.note_id, "consolidated", consolidated_into=f"{cfg.wiki_prefix}{notes_wp.name}")
-                consolidated_notes.append(n.note_id)
-        except Exception as exc:
-            failed_units.append({"title": notes_title, "sources": all_note_srcs, "error": str(exc)})
-        with state_lock:
-            done_steps += 1
-        _emit("consolidating_notes", notes_title)
+            _emit("consolidating_notes", notes_title)
+            notes_wp = cfg.wiki_root / f"{notes_title}.md"
+            existing_notes_wiki = notes_wp.read_text(encoding="utf-8", errors="replace") if notes_wp.is_file() else ""
+            all_note_srcs: list[str] = []
+            note_blobs: list[str] = []
+            for n in bucket_notes:
+                for rs in n.related_sources:
+                    if rs not in all_note_srcs:
+                        all_note_srcs.append(rs)
+                note_blobs.append(f"- [{n.note_id} | {n.kind} | author={n.author} | refs={list(n.related_sources)}]: {n.text}")
+
+            srcs_yaml = ("\n" + "\n".join(f"  - {s}" for s in all_note_srcs)) if all_note_srcs else " []"
+            prev_section = (
+                f"=== Previous Page (Preserve ALL prior verified entries) ===\n{existing_notes_wiki[:24000]}\n\n"
+                if existing_notes_wiki
+                else ""
+            )
+            note_prompt = (
+                f"Consolidate the following verified operational field notes and errata into a clean Wiki synthesis page "
+                f"titled `{notes_title}`.\n"
+                f"Start with YAML frontmatter:\n---\ntitle: \"{notes_title}\"\ntype: synthesis\nstatus: draft\n"
+                f"updated: {today}\nsources:{srcs_yaml}\n---\n\n"
+                + (f"Include `{overview_link}` under Related Pages.\n\n" if overview_link else "")
+                + prev_section
+                + "=== Pending Operational Notes ===\n"
+                + "\n".join(note_blobs)
+            )
+            try:
+                gen_notes_md = _strip_outer_markdown_fence(caller(sys_prompt, note_prompt))
+                if not gen_notes_md.strip():
+                    raise RuntimeError(f"LLM returned empty content while consolidating notes into {notes_title}")
+                if not gen_notes_md.startswith("---"):
+                    gen_notes_md = (
+                        f'---\ntitle: "{notes_title}"\ntype: synthesis\nstatus: draft\nupdated: {today}\n'
+                        f"sources:{srcs_yaml}\n---\n\n{gen_notes_md}\n"
+                    )
+                gen_notes_md = _enforce_draft_status(gen_notes_md)
+                if overview_link and overview_link not in gen_notes_md:
+                    gen_notes_md = gen_notes_md.rstrip() + f"\n\n## {'关联页面' if is_zh else 'Related Pages'}\n\n{overview_link}\n"
+                valid_wikilink_targets.add(notes_title.lower())
+                gen_notes_md = _sanitize_dangling_wikilinks(gen_notes_md, valid_wikilink_targets)
+                was_existing = notes_wp.is_file()
+                notes_wp.write_text(gen_notes_md.rstrip() + "\n", encoding="utf-8")
+                if was_existing:
+                    if notes_wp.name not in refreshed_pages:
+                        refreshed_pages.append(notes_wp.name)
+                        with state_lock:
+                            live_refreshed_count += 1
+                else:
+                    compiled_pages.append(notes_wp.name)
+                    with state_lock:
+                        live_compiled_count += 1
+                    notes_desc = _extract_catalog_summary(
+                        gen_notes_md,
+                        fallback=("实战经验与原件勘误汇总" if is_zh else "Consolidated operational notes & field errata"),
+                    )
+                    catalog_additions.append((notes_wp.stem, notes_desc))
+
+                for n in bucket_notes:
+                    if n.kind != "errata":
+                        # Keep `errata` active so 1-hop Errata Pins remain pinned onto read-only primary chunks!
+                        mem_store.update_status(n.note_id, "consolidated", consolidated_into=f"{cfg.wiki_prefix}{notes_wp.name}")
+                    consolidated_notes.append(n.note_id)
+            except Exception as exc:
+                failed_units.append({"title": notes_title, "sources": all_note_srcs, "error": str(exc)})
+            with state_lock:
+                done_steps += 1
+            _emit("consolidating_notes", notes_title)
     elif active_notes and _is_cancelled():
         was_cancelled = True
 

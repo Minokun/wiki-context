@@ -183,11 +183,12 @@ TOOLS_SPEC: list[dict] = [
     {
         "name": "wiki_read",
         "description": (
-            "Read exact line ranges (`start`..`end`, <=400 lines) or `page_num` (0-based) from derived primary mirrors, "
-            "compiled Wiki pages, or the vault catalog."
+            "Read exact line ranges (`start`..`end`, <=400 lines), `page_num` (0-based), or `mode=\"outline\"` "
+            "(document section headings + line ranges for navigating long contracts/manuals) from derived primary "
+            "mirrors, compiled Wiki pages, or the vault catalog."
         ),
         "annotations": {
-            "title": "Read Exact Source Lines or Page",
+            "title": "Read Exact Source Lines, Page, or Outline",
             "readOnlyHint": True,
             "destructiveHint": False,
             "idempotentHint": True,
@@ -197,6 +198,11 @@ TOOLS_SPEC: list[dict] = [
             "type": "object",
             "properties": {
                 "source": {"type": "string", "description": "Source path (e.g. `sources/...`, `wiki/...`, `index.md`, or `史料/...`, `知识库/...`)."},
+                "mode": {
+                    "type": "string",
+                    "enum": ["lines", "outline"],
+                    "description": "Read mode: 'lines' (default) reads exact line ranges; 'outline' returns document section headings with line ranges (`start`..`end`) for fast navigation of long contracts/manuals.",
+                },
                 "start": {"type": "integer", "description": "1-based start line."},
                 "end": {"type": "integer", "description": "1-based inclusive end line."},
                 "page_num": {"type": "integer", "description": "0-based page/slide/sheet index."},
@@ -270,11 +276,46 @@ TOOLS_SPEC: list[dict] = [
         },
     },
     {
+        "name": "wiki_memory_recall",
+        "description": (
+            "Search or list Layer-4 operational memories & errata notes stored in this vault (`notes/` / `记忆/`), "
+            "automatically honoring `PrefixACLPolicy`. Omit `query` to list active vault memories and retrieve note IDs."
+        ),
+        "annotations": {
+            "title": "Recall Vault Operational Memories",
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Optional search keywords or phrase (omit to list active vault memories)."},
+                "kind": {
+                    "type": "string",
+                    "enum": ["insight", "errata", "decision", "glossary", "fact", "procedure", "episode", "reference", "rule", "preference"],
+                    "description": "Optional kind filter.",
+                },
+                "tags": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional tag filter.",
+                },
+                "include_history": {
+                    "type": "boolean",
+                    "description": "Include superseded/consolidated/archived notes (default false).",
+                },
+                "limit": {"type": "integer", "description": "Max items (default 12, max 50)."},
+            },
+        },
+    },
+    {
         "name": "wiki_remember",
         "description": (
-            "Save a domain operational finding, field troubleshooting insight, or source-anchored errata pin into Layer-4 "
-            "`notes/` (`记忆/`). Never mutates read-only `sources/`; automatically inherits `PrefixACLPolicy` from `related_sources`. "
-            "Do not put credentials (passwords, keys, tokens) in notes; they are redacted."
+            "Save, update, or supersede a domain operational finding, troubleshooting gotcha, or source-anchored errata "
+            "pin in Layer-4 `notes/` (`记忆/`). Never mutates read-only `sources/`; automatically inherits `PrefixACLPolicy` "
+            "from `related_sources`. Populate `triggers` with 3-8 colloquial aliases/scenarios for strong retrieval without embeddings."
         ),
         "annotations": {
             "title": "Save Operational Memory Note",
@@ -289,7 +330,7 @@ TOOLS_SPEC: list[dict] = [
                 "text": {"type": "string", "description": "Self-contained operational fact, decision, or errata note."},
                 "kind": {
                     "type": "string",
-                    "enum": ["insight", "errata", "decision", "glossary"],
+                    "enum": ["insight", "errata", "decision", "glossary", "fact", "procedure", "episode", "reference", "rule", "preference"],
                     "description": "Use `errata` to attach a high-visibility override pin onto `related_sources`.",
                 },
                 "related_sources": {
@@ -301,11 +342,25 @@ TOOLS_SPEC: list[dict] = [
                         "the wiki page (`wiki/...` / `知识库/...`)."
                     ),
                 },
+                "triggers": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Recommended 3-8 alternative search terms, colloquial phrasing, or scenario keywords ('举一反三').",
+                },
+                "entities": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional core entities/components mentioned.",
+                },
                 "tags": {
                     "type": "array",
                     "items": {"type": "string"},
                     "description": "Optional topic tags.",
                 },
+                "why": {"type": "string", "description": "Optional reason or provenance context."},
+                "expires_at": {"type": "string", "description": "Optional ISO-8601 UTC expiration timestamp."},
+                "id": {"type": "string", "description": "Optional existing note_id to update in-place."},
+                "supersedes": {"type": "string", "description": "Optional existing note_id superseded by this note."},
             },
             "required": ["text"],
         },
@@ -324,6 +379,7 @@ TOOLS_SPEC: list[dict] = [
             "type": "object",
             "properties": {
                 "note_id": {"type": "string", "description": "Memory note ID (e.g. `mem-20261122-...`)."},
+                "reason": {"type": "string", "description": "Optional archival reason."},
             },
             "required": ["note_id"],
         },
@@ -349,6 +405,7 @@ _LEGACY_TOOL_ALIASES: dict[str, str] = {
     "kb_route": "wiki_route",
     "kb_list": "wiki_list",
     "kb_inspect_visual": "wiki_inspect_visual",
+    "kb_memory_recall": "wiki_memory_recall",
     "kb_remember": "wiki_remember",
     "kb_forget": "wiki_forget",
     "kb_status": "wiki_status",
@@ -533,6 +590,97 @@ class KBSnapshot:
         return self._assets_by_source_cache or {}
 
 
+_MD_HEADING_LINE_RE = re.compile(r"^#{1,6}\s+(.+?)\s*$")
+_STRUCT_HEADING_LINE_RE = re.compile(
+    r"^(?:"
+    r"第[一二三四五六七八九十百千万\d]{1,6}[篇章节条款部分](?:[\s\u3000:：、.\-—].{0,80}|$)|"
+    r"[一二三四五六七八九十]{1,3}、\S.{0,80}|"
+    r"[（(][一二三四五六七八九十\d]{1,3}[)）]\s*\S.{0,80}|"
+    r"\d{1,2}(?:\.\d{1,3}){1,3}[\s\u3000、.]\S.{0,80}"
+    r")$"
+)
+
+
+def _extract_outline_from_lines(lines: list[str], *, limit: int = 200) -> tuple[list[dict], int]:
+    """Scan lines for Markdown or structured Chinese/numbered contract/manual headings."""
+    raw_hits: list[tuple[int, str]] = []
+    in_fence = False
+    for idx, raw_ln in enumerate(lines, 1):
+        st = raw_ln.strip()
+        if st.startswith("```") or st.startswith("~~~"):
+            in_fence = not in_fence
+            continue
+        if in_fence or not st or st.startswith("|"):
+            continue
+        m_md = _MD_HEADING_LINE_RE.match(st)
+        if m_md:
+            title = re.sub(r"\s+#+\s*$", "", m_md.group(1)).strip()
+            if title:
+                raw_hits.append((idx, title))
+            continue
+        if len(st) <= 90 and _STRUCT_HEADING_LINE_RE.match(st):
+            raw_hits.append((idx, st))
+
+    total_lines = len(lines)
+    entries: list[dict] = []
+    for pos, (ls, title) in enumerate(raw_hits):
+        le = (raw_hits[pos + 1][0] - 1) if (pos + 1 < len(raw_hits)) else total_lines
+        entries.append({
+            "kind": "section",
+            "heading": title,
+            "line_start": ls,
+            "line_end": max(ls, le),
+            "page_num": None,
+        })
+    return entries[: max(1, limit)], len(entries)
+
+
+def _format_outline_text(sections: list[dict], *, total_lines: int, total_sections: int) -> str:
+    lines: list[str] = []
+    for sec in sections:
+        ls = sec.get("line_start")
+        le = sec.get("line_end")
+        pnum = sec.get("page_num")
+        loc = f"L{ls}-L{le}" if (isinstance(ls, int) and isinstance(le, int)) else (f"P{pnum}" if pnum is not None else "-")
+        hd = (sec.get("heading") or "").strip() or "(untitled)"
+        lines.append(f"- {loc} | {hd}")
+    if total_sections > len(sections):
+        lines.append(f"... ({total_sections - len(sections)} more sections; total_lines={total_lines})")
+    elif not lines:
+        lines.append(f"(no headings detected; total_lines={total_lines})")
+    return "\n".join(lines)
+
+
+def _normalize_line_range(args: dict, *, max_read_lines: int = MAX_READ_LINES) -> tuple[int, int, list[str]]:
+    raw_start = args.get("start")
+    raw_end = args.get("end")
+    adjustments: list[str] = []
+
+    if raw_start is None:
+        start = 1
+    else:
+        start = int(raw_start)
+        if start < 1:
+            adjustments.append(f"clamped start={start} to 1")
+            start = 1
+
+    if raw_end is None:
+        end = start + 119
+    else:
+        end = int(raw_end)
+        if end < 1:
+            new_end = start + 119
+            adjustments.append(f"clamped end={end} to {new_end}")
+            end = new_end
+        elif end < start:
+            adjustments.append(f"swapped reversed range {start}..{end} to {end}..{start}")
+            start, end = end, start
+
+    if (end - start + 1) > max_read_lines:
+        end = start + max_read_lines - 1
+    return start, end, adjustments
+
+
 class KBService:
     """Thread-safe knowledge service backing both stdio MCP and multi-user HTTP gateway."""
 
@@ -684,7 +832,7 @@ class KBService:
         return cand
 
     @staticmethod
-    def _read_lines_no_symlink(path: Path, start: int, end: int, max_bytes: int) -> tuple[list[str], int]:
+    def _read_all_lines_no_symlink(path: Path, max_bytes: int) -> list[str]:
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
         fd = os.open(str(path), flags)
         try:
@@ -692,14 +840,16 @@ class KBService:
             if st.st_size > max_bytes:
                 raise ValueError(f"File exceeds max_doc_bytes ({max_bytes}B)")
             with os.fdopen(fd, "r", encoding="utf-8", errors="replace", closefd=False) as fh:
-                all_lines = fh.read().splitlines()
+                return fh.read().splitlines()
         finally:
             os.close(fd)
+
+    @classmethod
+    def _read_lines_no_symlink(cls, path: Path, start: int, end: int, max_bytes: int) -> tuple[list[str], int]:
+        all_lines = cls._read_all_lines_no_symlink(path, max_bytes)
         total = len(all_lines)
-        if total == 0:
-            return [], 0
-        if start > total:
-            raise ValueError(f"start line {start} exceeds file total lines ({total})")
+        if total == 0 or start > total:
+            return [], total
         s_idx = max(0, start - 1)
         e_idx = min(total, end)
         return all_lines[s_idx:e_idx], total
@@ -714,10 +864,11 @@ class KBService:
                 if slim_remote
                 else "仅在用户明确要求列出文件，或 `wiki_context` 未命中需做底层词面排查时，才使用 `wiki_list` / `wiki_search`。"
             )
+            mem_note = "" if slim_remote else "\n- 发现只读原件勘误或本库实战经验时，用 `wiki_remember` 写入第 4 层记忆（并填写 `triggers` 举一反三触发词）；用 `wiki_memory_recall` / `wiki_forget` 查询或归档库内记忆。"
             return (
                 f"知识库「{self.cfg.name}」（wiki-context）。{domain_part}\n"
                 f"- 回答问题时首选且单独调用一次 `wiki_context`（已融合同义词对齐、编译综述、一手原文与缺口诊断），不要在首轮并行陪跑 `wiki_search` 或 `wiki_list`；请在 `question` 保留完整原问，并在 `focus_terms` 传入从原问提纯的 2-6 个行业实体/代号/指标（剔除「简要说明、基本情况、最新进展」等提问壳子，严禁脑补原问未提及的词）。\n"
-                f"- 仅当 `wiki_context` 片段标注「继续深读」需补全上下文时调用 `wiki_read`；需核对扫描件、印章、图表或 PDF 原页版式时调用 `wiki_inspect_visual`（支持 `asset=\"page-001.png\"` 按页渲染 PDF）。{search_note}"
+                f"- 仅当 `wiki_context` 片段标注「继续深读」需补全上下文时调用 `wiki_read`；翻阅长合同/长手册未知结构时，先调 `wiki_read(source=..., mode=\"outline\")` 获取章节目录与起止行号，再精准读取目标行段；需核对扫描件、印章、图表或 PDF 原页版式时调用 `wiki_inspect_visual`（支持 `asset=\"page-001.png\"` 按页渲染 PDF）。{search_note}{mem_note}"
             )
         domain_en = f" Domain: {headline}." if headline else ""
         search_en = (
@@ -725,10 +876,11 @@ class KBService:
             if slim_remote
             else "Use `wiki_list` / `wiki_search` ONLY when explicitly listing files or probing exact keywords after `wiki_context`."
         )
+        mem_en = "" if slim_remote else "\n- When spotting read-only doc errata or vault-specific gotchas, save via `wiki_remember` (with `triggers` and `related_sources`); use `wiki_memory_recall` / `wiki_forget` to inspect or retract vault notes."
         return (
             f"Knowledge vault '{self.cfg.name}' (wiki-context).{domain_en}\n"
             f"- Call `wiki_context` first as a single standalone call to answer domain or factual questions; do NOT run `wiki_search` or `wiki_list` in parallel alongside it. Keep the full natural-language query in `question` and supply 2-6 extracted domain terms in `focus_terms` (no invented terms).\n"
-            f"- Follow `wiki_read` hints only when an excerpt is truncated; use `wiki_inspect_visual` to inspect figures, standalone images, or rendered PDF pages (`asset=\"page-001.png\"`). {search_en}"
+            f"- Follow `wiki_read` hints when an excerpt is truncated, or call `wiki_read(source=..., mode=\"outline\")` first to inspect a long document's headings and line ranges before reading target lines; use `wiki_inspect_visual` to inspect figures, standalone images, or rendered PDF pages (`asset=\"page-001.png\"`). {search_en}{mem_en}"
         )
 
     def build_tools_spec(self, *, slim_remote: bool = False) -> list[dict]:
@@ -873,6 +1025,61 @@ class KBService:
             ),
         }
 
+    @classmethod
+    def _build_outline_payload(
+        cls,
+        *,
+        source: str,
+        sections: list[dict],
+        total_lines: int,
+        total_sections: int,
+    ) -> dict:
+        clean_secs: list[dict] = []
+        for s in sections:
+            item = dict(s)
+            item["heading"] = scrub_secrets(str(item.get("heading") or ""))
+            clean_secs.append(item)
+        outline_txt = _format_outline_text(
+            clean_secs, total_lines=total_lines, total_sections=total_sections
+        )
+        return {
+            "source": source,
+            "mode": "outline",
+            "total_lines": total_lines,
+            "total_sections": total_sections,
+            "truncated": total_sections > len(clean_secs),
+            "sections": clean_secs,
+            "text": scrub_secrets(outline_txt),
+        }
+
+    @classmethod
+    def _read_lines_payload(
+        cls,
+        *,
+        source: str,
+        path: Path,
+        start: int,
+        end: int,
+        max_bytes: int,
+        adjustments: list[str],
+    ) -> dict:
+        lines, total = cls._read_lines_no_symlink(path, start, end, max_bytes)
+        out: dict = {
+            "source": source,
+            "start": start,
+            "end": min(end, total),
+            "total_lines": total,
+            "text": scrub_secrets("\n".join(lines)),
+        }
+        if adjustments:
+            out["range_adjusted"] = "; ".join(adjustments)
+        if total > 0 and start > total:
+            out["note"] = (
+                f"Requested start ({start}) exceeds total_lines ({total}). "
+                f"Try start <= {total} or mode='outline'."
+            )
+        return out
+
     def tool_read(self, args: dict, *, principal: Principal | None = None) -> dict:
         snap = self._get_snapshot()
         user = principal or Principal(uid=self.identity)
@@ -880,15 +1087,16 @@ class KBService:
         if not raw_src or ".." in raw_src.split("/"):
             return {"error": "Invalid or disallowed source path"}
 
-        start = int(args.get("start") or 1)
-        end = int(args.get("end") or (start + 119))
-        if start < 1 or end < start:
-            return {"error": "Invalid line range (`start` >= 1 and `end` >= `start`)"}
-        if (end - start + 1) > MAX_READ_LINES:
-            end = start + MAX_READ_LINES - 1
+        mode = str(args.get("mode") or "lines").strip().lower()
+        if mode not in {"lines", "outline"}:
+            return {"error": f"Invalid mode '{mode}' (expected 'lines' or 'outline')"}
 
         max_b = self.cfg.max_doc_bytes
         try:
+            start, end, adjustments = (
+                (1, 120, []) if mode == "outline" else _normalize_line_range(args)
+            )
+
             # Branch 1: Vault catalog (`index.md` / `目录.md`)
             if raw_src in {self.cfg.catalog_file, "index.md", "目录.md"}:
                 cpath = self.cfg.catalog_path.resolve()
@@ -896,14 +1104,23 @@ class KBService:
                     return {"error": "Catalog path outside vault"}
                 if not cpath.is_file():
                     return {"error": f"Catalog {self.cfg.catalog_file} not found"}
-                lines, total = self._read_lines_no_symlink(cpath, start, end, max_b)
-                return {
-                    "source": self.cfg.catalog_file,
-                    "start": start,
-                    "end": min(end, total),
-                    "total_lines": total,
-                    "text": scrub_secrets("\n".join(lines)),
-                }
+                if mode == "outline":
+                    all_lines = self._read_all_lines_no_symlink(cpath, max_b)
+                    secs, total_sec = _extract_outline_from_lines(all_lines, limit=200)
+                    return self._build_outline_payload(
+                        source=self.cfg.catalog_file,
+                        sections=secs,
+                        total_lines=len(all_lines),
+                        total_sections=total_sec,
+                    )
+                return self._read_lines_payload(
+                    source=self.cfg.catalog_file,
+                    path=cpath,
+                    start=start,
+                    end=end,
+                    max_bytes=max_b,
+                    adjustments=adjustments,
+                )
 
             # Branch 2: Compiled Wiki page (`wiki/*.md` or `知识库/*.md`)
             if raw_src.startswith((self.cfg.wiki_prefix, "wiki/", "知识库/")):
@@ -924,14 +1141,23 @@ class KBService:
                 w_refs = snap.index.get_wiki_sources(w_norm)
                 if not self.policy.can_access_wiki(user, w_norm, w_refs):
                     return {"error": f"Access denied (无权访问): {raw_src}"}
-                lines, total = self._read_lines_no_symlink(wpath, start, end, max_b)
-                return {
-                    "source": w_norm,
-                    "start": start,
-                    "end": min(end, total),
-                    "total_lines": total,
-                    "text": scrub_secrets("\n".join(lines)),
-                }
+                if mode == "outline":
+                    all_lines = self._read_all_lines_no_symlink(wpath, max_b)
+                    secs, total_sec = _extract_outline_from_lines(all_lines, limit=200)
+                    return self._build_outline_payload(
+                        source=w_norm,
+                        sections=secs,
+                        total_lines=len(all_lines),
+                        total_sections=total_sec,
+                    )
+                return self._read_lines_payload(
+                    source=w_norm,
+                    path=wpath,
+                    start=start,
+                    end=end,
+                    max_bytes=max_b,
+                    adjustments=adjustments,
+                )
 
             # Branch 3: Primary source mirror (`sources/...` or `史料/...`)
             if not self.cfg.is_source_ref(raw_src):
@@ -944,6 +1170,39 @@ class KBService:
                 return {"error": f"Access denied (无权访问): {norm_src}"}
 
             rel_s = self.cfg.strip_source_prefix(norm_src)
+            if mode == "outline":
+                secs, total_sec = snap.index.get_source_outline(norm_src, limit=200)
+                mpath = self._resolve_mirror_jailed(snap, norm_src, rel_s)
+                if mpath is None and not secs:
+                    return {"error": f"Mirror not found for {norm_src}"}
+                total_lines = max((int(s.get("line_end") or 0) for s in secs), default=0)
+                if mpath is not None:
+                    try:
+                        all_lines = self._read_all_lines_no_symlink(mpath, max_b)
+                        total_lines = len(all_lines)
+                        needs_scan = (
+                            not secs
+                            or (len(secs) <= 2)
+                            or all(not str(s.get("heading") or "").strip() for s in secs)
+                        )
+                        if needs_scan:
+                            scanned_secs, scanned_total = _extract_outline_from_lines(all_lines, limit=200)
+                            if scanned_secs and (
+                                not secs
+                                or len(scanned_secs) > len(secs)
+                                or all(not str(s.get("heading") or "").strip() for s in secs)
+                            ):
+                                secs, total_sec = scanned_secs, scanned_total
+                    except ValueError:
+                        if not secs:
+                            raise
+                return self._build_outline_payload(
+                    source=norm_src,
+                    sections=secs,
+                    total_lines=total_lines,
+                    total_sections=total_sec,
+                )
+
             page_num = args.get("page_num")
             if page_num is not None:
                 p_int = int(page_num)
@@ -971,14 +1230,14 @@ class KBService:
             mpath = self._resolve_mirror_jailed(snap, norm_src, rel_s)
             if mpath is None:
                 return {"error": f"Mirror not found for {norm_src}"}
-            lines, total = self._read_lines_no_symlink(mpath, start, end, max_b)
-            return {
-                "source": norm_src,
-                "start": start,
-                "end": min(end, total),
-                "total_lines": total,
-                "text": scrub_secrets("\n".join(lines)),
-            }
+            return self._read_lines_payload(
+                source=norm_src,
+                path=mpath,
+                start=start,
+                end=end,
+                max_bytes=max_b,
+                adjustments=adjustments,
+            )
         except OSError as exc:
             if exc.errno == errno.ELOOP:
                 return {"error": "Symlinks are forbidden"}
@@ -1227,6 +1486,29 @@ class KBService:
             {"type": "image", "data": base64.b64encode(img_bytes).decode("ascii"), "mimeType": "image/png"},
         ], False
 
+    def tool_memory_recall(self, args: dict, *, principal: Principal | None = None) -> dict:
+        user = principal or Principal(uid=self.identity)
+        query = str(args.get("query") or "").strip()
+        kind = str(args.get("kind") or "").strip().lower() or None
+        tags = [str(x) for x in (args.get("tags") or ()) if str(x).strip()]
+        include_history = bool(args.get("include_history"))
+        limit = max(1, min(int(args.get("limit") or 12), 50))
+        hits = self.context_engine.memory_store.recall(
+            query,
+            kind=kind,
+            tags=tags,
+            include_history=include_history,
+            limit=limit,
+            policy=self.policy,
+            principal=user,
+        )
+        return {
+            "vault": self.cfg.name,
+            "query": query or None,
+            "count": len(hits),
+            "memories": [n.to_dict(score=sc) for n, sc in hits],
+        }
+
     def tool_remember(self, args: dict, *, principal: Principal | None = None, is_remote: bool = False) -> dict:
         user = principal or Principal(uid=self.identity)
         if is_remote and os.environ.get("WCTX_ALLOW_REMOTE_REMEMBER") != "1":
@@ -1254,23 +1536,35 @@ class KBService:
             if not exists:
                 missing_refs.append(norm_s)
         tags = [str(x) for x in (args.get("tags") or ()) if str(x).strip()]
+        triggers = [str(x) for x in (args.get("triggers") or ()) if str(x).strip()] if isinstance(args.get("triggers"), list) else None
+        entities = [str(x) for x in (args.get("entities") or ()) if str(x).strip()] if isinstance(args.get("entities"), list) else None
         try:
-            note = self.context_engine.memory_store.remember(
+            note, meta = self.context_engine.memory_store.remember_with_meta(
                 text,
                 kind=kind,
                 related_sources=rel_srcs,
                 tags=tags,
+                triggers=triggers,
+                entities=entities,
+                why=str(args.get("why") or ""),
                 author=user.uid,
+                expires_at=str(args.get("expires_at") or ""),
+                note_id=str(args.get("id") or "").strip(),
+                supersedes=str(args.get("supersedes") or "").strip(),
             )
         except ValueError as exc:
             return {"error": str(exc)}
         out = {
             "saved": True,
+            "action": meta.get("action", "created"),
             "note_id": note.note_id,
             "kind": note.kind,
             "related_sources": list(note.related_sources),
+            "triggers": list(note.triggers),
             "file": f"{self.cfg.notes_dir}/{note.file_path.name}",
         }
+        if meta.get("similar_existing"):
+            out["similar_existing"] = meta["similar_existing"]
         if missing_refs:
             out["warning"] = (
                 "related_sources not found in the vault: " + ", ".join(missing_refs)
@@ -1288,7 +1582,8 @@ class KBService:
         nid = str(args.get("note_id") or "").strip()
         if not nid:
             return {"error": "note_id must not be empty"}
-        ok = self.context_engine.memory_store.update_status(nid, "archived")
+        reason = str(args.get("reason") or "").strip()
+        ok = self.context_engine.memory_store.update_status(nid, "archived", reason=reason)
         if not ok:
             return {"error": f"Memory note not found: {nid}"}
         return {"archived": True, "note_id": nid}
@@ -1334,6 +1629,10 @@ class KBService:
             payload_out = json.dumps(out, ensure_ascii=False)
         elif canonical == "wiki_list":
             out = self.tool_list(args, principal=user)
+            payload_out = json.dumps(out, ensure_ascii=False)
+        elif canonical == "wiki_memory_recall":
+            out = self.tool_memory_recall(args, principal=user)
+            is_err = "error" in out
             payload_out = json.dumps(out, ensure_ascii=False)
         elif canonical == "wiki_remember":
             out = self.tool_remember(args, principal=user, is_remote=is_remote)

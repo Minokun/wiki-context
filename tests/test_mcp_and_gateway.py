@@ -216,7 +216,7 @@ class TestMCPAndGateway(unittest.TestCase):
 
             svc = KBService(v)
             try:
-                # 1. Verify tools/list returns MCP annotations for all 9 tools (full + slim_remote)
+                # 1. Verify tools/list returns MCP annotations for all 10 tools (full + slim_remote)
                 list_resp = handle_jsonrpc_message(svc, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
                 assert list_resp is not None
                 tools = {t["name"]: t for t in list_resp["result"]["tools"]}
@@ -227,6 +227,7 @@ class TestMCPAndGateway(unittest.TestCase):
                     "wiki_route",
                     "wiki_list",
                     "wiki_inspect_visual",
+                    "wiki_memory_recall",
                     "wiki_remember",
                     "wiki_forget",
                     "wiki_status",

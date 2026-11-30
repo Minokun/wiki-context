@@ -24,26 +24,55 @@ class VaultWatcherManager:
         self,
         *,
         on_change: Callable[[str], None],
-        poll_interval_sec: float = 2.0,
+        poll_interval_sec: float | None = None,
         debounce_sec: float = 2.0,
     ):
         self.on_change = on_change
-        self.poll_interval_sec = max(1.0, poll_interval_sec)
+        if poll_interval_sec is None:
+            raw_env = os.environ.get("WCTX_WATCHER_POLL_SEC", "").strip()
+            try:
+                eff_poll = float(raw_env) if raw_env else 5.0
+            except ValueError:
+                eff_poll = 5.0
+            self.poll_interval_sec = min(300.0, max(1.0, eff_poll))
+        else:
+            self.poll_interval_sec = max(1.0, float(poll_interval_sec))
         self.debounce_sec = max(0.5, debounce_sec)
         self._lock = threading.Lock()
         self._watched: dict[str, Path] = {}
         self._last_sigs: dict[str, tuple[int, int]] = {}
+        self._roots_cache: dict[Path, tuple[int, tuple[Path, ...]]] = {}
         self._pending_since: dict[str, float] = {}
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
-    @staticmethod
-    def _shallow_sig(vault_path: Path) -> tuple[int, int]:
+    def _resolve_roots(self, vault_path: Path) -> tuple[Path, ...]:
+        cfg_file = vault_path / "vault.json"
+        try:
+            cfg_mtime_ns = cfg_file.stat().st_mtime_ns
+        except OSError:
+            cfg_mtime_ns = -1
+        with self._lock:
+            cached = self._roots_cache.get(vault_path)
+            if cached is not None and cached[0] == cfg_mtime_ns:
+                return cached[1]
         try:
             cfg = VaultConfig.load(vault_path)
             roots = tuple(p for _, p in cfg.iter_source_roots()) + (cfg.wiki_root,)
         except Exception:
             roots = (vault_path,)
+        with self._lock:
+            self._roots_cache[vault_path] = (cfg_mtime_ns, roots)
+        return roots
+
+    @staticmethod
+    def _shallow_sig(vault_path: Path, roots: tuple[Path, ...] | None = None) -> tuple[int, int]:
+        if roots is None:
+            try:
+                cfg = VaultConfig.load(vault_path)
+                roots = tuple(p for _, p in cfg.iter_source_roots()) + (cfg.wiki_root,)
+            except Exception:
+                roots = (vault_path,)
 
         max_ns = 0
         dir_count = 0
@@ -76,15 +105,23 @@ class VaultWatcherManager:
         return (max_ns, dir_count)
 
     def set_vaults(self, vault_paths: dict[str, Path]) -> None:
+        new_watched = {k: Path(v) for k, v in vault_paths.items()}
         with self._lock:
-            self._watched = {k: Path(v) for k, v in vault_paths.items()}
+            self._watched = new_watched
+            active_paths = set(new_watched.values())
+            for cached_p in list(self._roots_cache):
+                if cached_p not in active_paths:
+                    self._roots_cache.pop(cached_p, None)
             for k in list(self._last_sigs):
                 if k not in self._watched:
                     self._last_sigs.pop(k, None)
                     self._pending_since.pop(k, None)
-            for k, p in self._watched.items():
-                if k not in self._last_sigs:
-                    self._last_sigs[k] = self._shallow_sig(p)
+            to_init = [(k, p) for k, p in self._watched.items() if k not in self._last_sigs]
+        for k, p in to_init:
+            sig = self._shallow_sig(p, roots=self._resolve_roots(p))
+            with self._lock:
+                if k in self._watched and k not in self._last_sigs:
+                    self._last_sigs[k] = sig
 
     def start(self) -> None:
         if os.environ.get("WCTX_DESKTOP_WATCHER") == "1":
@@ -110,7 +147,7 @@ class VaultWatcherManager:
             now = time.monotonic()
             triggered: list[str] = []
             for vid, vpath in items:
-                sig = self._shallow_sig(vpath)
+                sig = self._shallow_sig(vpath, roots=self._resolve_roots(vpath))
                 with self._lock:
                     prev = self._last_sigs.get(vid)
                     if prev is None:

@@ -5,7 +5,10 @@ import type {
   LlmCompilerStatus,
   LogInvocation,
   LogStatsResponse,
+  MemoryCoreInfo,
+  MemoryDreamReport,
   MemoryItem,
+  MemoryLintReport,
   NetworkDiscoveryResponse,
   OverviewResponse,
   TokenRecord,
@@ -369,6 +372,7 @@ export const api = {
     vault_ids: string[];
     gateway_url?: string;
     token?: string;
+    include_memory?: boolean;
   }) => requestJson<{ client_id: string; config_path: string; snippet: string }>("/api/clients/preview", payload),
   syncClients: (payload: {
     client_ids: string[];
@@ -377,6 +381,7 @@ export const api = {
     gateway_url?: string;
     token?: string;
     remove_unlisted_wctx?: boolean;
+    include_memory?: boolean;
   }) => requestJson<{ results: { client_id: string; client_name: string; path: string; written: string[] }[] }>(
     "/api/clients/sync",
     payload,
@@ -388,30 +393,62 @@ export const api = {
     ),
 
   // Memory
-  listMemory: (vault_id: string, status = "all", kind = "all", q = "") =>
-    requestJson<{ vault_id?: string; count?: number; items?: MemoryItem[]; notes?: MemoryItem[] }>(
-      `/api/memory/list?vault_id=${encodeURIComponent(vault_id)}&status=${encodeURIComponent(status)}&kind=${encodeURIComponent(kind)}&q=${encodeURIComponent(q)}`,
+  listMemory: (vault_id: string, status = "all", kind = "all", q = "", scope = "all") =>
+    requestJson<{
+      vault_id?: string;
+      vault_name?: string;
+      count?: number;
+      counts?: Record<string, number>;
+      items?: MemoryItem[];
+      notes?: MemoryItem[];
+    }>(
+      `/api/memory/list?vault_id=${encodeURIComponent(vault_id)}&status=${encodeURIComponent(status)}&kind=${encodeURIComponent(kind)}&scope=${encodeURIComponent(scope)}&q=${encodeURIComponent(q)}`,
     ),
   createMemory: (payload: {
     vault_id: string;
     text: string;
     kind: string;
-    related_sources: string[];
-    tags: string[];
-  }) => requestJson<MemoryItem>("/api/memory/create", payload),
+    scope?: string;
+    project?: string;
+    related_sources?: string[];
+    tags?: string[];
+    triggers?: string[];
+    entities?: string[];
+    why?: string;
+    pinned?: boolean;
+    expires_at?: string;
+    supersedes?: string;
+  }) => requestJson<MemoryItem & { action?: string }>("/api/memory/create", payload),
   updateMemory: (payload: {
     vault_id: string;
     note_id: string;
     text?: string;
     kind?: string;
     status?: string;
+    scope?: string;
+    project?: string;
     related_sources?: string[];
     tags?: string[];
+    triggers?: string[];
+    entities?: string[];
+    why?: string;
+    pinned?: boolean;
+    expires_at?: string;
   }) => requestJson<MemoryItem>("/api/memory/update", payload),
   deleteMemory: (vault_id: string, note_id: string) =>
     requestJson<{ deleted: boolean }>("/api/memory/delete", { vault_id, note_id }),
   importMemory: (vault_id: string, items: unknown[]) =>
     requestJson<{ imported_count: number }>("/api/memory/import", { vault_id, items }),
+  getMemoryCore: () => requestJson<MemoryCoreInfo>("/api/memory/core"),
+  saveMemorySettings: (memory_mcp_enabled: boolean, sync_clients = false) =>
+    requestJson<{ memory_mcp_enabled: boolean; sync_results?: unknown[] }>("/api/memory/settings", {
+      memory_mcp_enabled,
+      sync_clients,
+    }),
+  lintMemory: (vault_id: string, apply_expire = true) =>
+    requestJson<MemoryLintReport>("/api/memory/lint", { vault_id, apply_expire }),
+  dreamMemory: (vault_id: string, dry_run = false) =>
+    requestJson<MemoryDreamReport>("/api/memory/dream", { vault_id, dry_run }),
 };
 
 /**
