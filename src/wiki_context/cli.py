@@ -336,6 +336,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_remote.add_argument("--no-sync-clients", action="store_true", help="Register remote vaults without auto-writing local AI client configs")
     p_remote.add_argument("--config-dir", help="Console & token storage directory (default: ~/.wiki-context)")
 
+    # hook (SessionStart dynamic auto-trigger injector for AI clients)
+    p_hook = sub.add_parser("hook", help="Run SessionStart auto-trigger hook for AI clients (agy, claude, print)")
+    p_hook.add_argument("target", choices=["agy", "claude", "print"], help="Hook output format")
+    p_hook.add_argument("--config-dir", help="Console & memory config directory (default: ~/.wiki-context)")
+    p_hook.add_argument("--project", help="Explicit workspace path or project key override")
+
     return p
 
 
@@ -412,6 +418,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.cmd == "sync":
+            wctx_home = Path(os.environ.get("WCTX_HOME") or (Path.home() / ".wiki-context")).expanduser().resolve()
             res = sync_vault(
                 args.vault,
                 source=args.source,
@@ -420,6 +427,7 @@ def main(argv: list[str] | None = None) -> int:
                 include_all_images=args.all_images,
                 ocr_cmd=args.ocr_cmd,
                 asr_cmd=args.asr_cmd,
+                config_dir=wctx_home,
             )
             print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0
@@ -612,7 +620,13 @@ def main(argv: list[str] | None = None) -> int:
                     else:
                         target_cids = [c["id"] for c in inspect_all_clients(home=st.client_home) if c["installed"]]
                     results = [
-                        sync_client_mcp_config(cid, desired, remove_unlisted_wctx=True, home=st.client_home)
+                        sync_client_mcp_config(
+                            cid,
+                            desired,
+                            remove_unlisted_wctx=True,
+                            home=st.client_home,
+                            config_dir=st.config_dir,
+                        )
                         for cid in target_cids
                     ]
                     print(json.dumps({"memory_mcp_enabled": enabled, "results": results}, ensure_ascii=False, indent=2))
@@ -888,6 +902,18 @@ def main(argv: list[str] | None = None) -> int:
                 return 0 if ok else 1
             finally:
                 st.close()
+
+        if args.cmd == "hook":
+            from .agent_triggers import run_session_hook
+
+            out_text, rc = run_session_hook(
+                args.target,
+                config_dir=args.config_dir,
+                project=args.project,
+            )
+            if out_text:
+                print(out_text, end="" if out_text.endswith("\n") else "\n", flush=True)
+            return rc
 
     except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)

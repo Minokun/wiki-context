@@ -729,7 +729,9 @@ def _build_json_server_entry(
             return entry
         # Cursor / Antigravity / Claude Desktop / Zed fallback via wctx bridge stdio
         b_args = [*base_args, "bridge", "--url", url]
-        env_map: dict[str, str] = {"WCTX_CLIENT": client_id, "PYTHONUTF8": "1"}
+        env_map: dict[str, str] = {"PYTHONUTF8": "1"}
+        if client_id:
+            env_map["WCTX_CLIENT"] = client_id
         if token:
             env_map["WCTX_TOKEN"] = token
         return {"command": cmd, "args": b_args, "env": env_map}
@@ -738,7 +740,9 @@ def _build_json_server_entry(
         url = str(server_spec["url"])
         token = str(server_spec.get("token") or "")
         b_args = [*base_args, "bridge", "--url", url]
-        env_map = {"WCTX_CLIENT": client_id, "PYTHONUTF8": "1"}
+        env_map = {"PYTHONUTF8": "1"}
+        if client_id:
+            env_map["WCTX_CLIENT"] = client_id
         if token:
             env_map["WCTX_TOKEN"] = token
         if eff_fmt == "opencode-json":
@@ -753,7 +757,9 @@ def _build_json_server_entry(
         cfg_dir = str(server_spec.get("config_dir") or "").strip()
         if cfg_dir:
             m_args.extend(["--config-dir", cfg_dir])
-        env_map = {"WCTX_USER": kb_user, "WCTX_CLIENT": client_id, "PYTHONUTF8": "1"}
+        env_map = {"WCTX_USER": kb_user, "PYTHONUTF8": "1"}
+        if client_id:
+            env_map["WCTX_CLIENT"] = client_id
         if eff_fmt == "opencode-json":
             return {"type": "local", "command": [cmd, *m_args], "environment": env_map, "enabled": True}
         entry = {"command": cmd, "args": m_args, "env": env_map}
@@ -764,7 +770,9 @@ def _build_json_server_entry(
     # Default: local stdio `wctx serve --vault <path>`
     vault_path = str(Path(server_spec["vault_path"]).expanduser().resolve())
     s_args = [*base_args, "serve", "--vault", vault_path]
-    env_map = {"WCTX_USER": kb_user, "WCTX_CLIENT": client_id, "PYTHONUTF8": "1"}
+    env_map = {"WCTX_USER": kb_user, "PYTHONUTF8": "1"}
+    if client_id:
+        env_map["WCTX_CLIENT"] = client_id
     if eff_fmt == "opencode-json":
         return {"type": "local", "command": [cmd, *s_args], "environment": env_map, "enabled": True}
     entry = {"command": cmd, "args": s_args, "env": env_map}
@@ -1286,6 +1294,8 @@ def _patch_dsh_yaml(
 
 def inspect_all_clients(*, home: Path | None = None) -> list[dict[str, Any]]:
     """Inspect all supported AI clients and return their installation & configured MCP status."""
+    from .agent_triggers import inspect_client_triggers
+
     results: list[dict[str, Any]] = []
     for spec in CLIENT_SPECS:
         cpath = spec.config_path(home)
@@ -1309,6 +1319,8 @@ def inspect_all_clients(*, home: Path | None = None) -> list[dict[str, Any]]:
             elif not (Path(scmd).is_file() or shutil.which(scmd)):
                 command_issues.append(f"{sname}: command not found ({scmd})")
 
+        trig_info = inspect_client_triggers(spec.id, home=home)
+
         results.append({
             "id": spec.id,
             "name": spec.name,
@@ -1325,6 +1337,9 @@ def inspect_all_clients(*, home: Path | None = None) -> list[dict[str, Any]]:
             "other_mcp_count": other_count,
             "command_ok": len(command_issues) == 0,
             "command_issues": command_issues,
+            "triggers_supported": bool(trig_info.get("supported")),
+            "triggers_configured": bool(trig_info.get("configured")),
+            "trigger_items": list(trig_info.get("items") or ()),
         })
     return results
 
@@ -1402,7 +1417,7 @@ def _sync_magpie_library_if_present(
         sname = str(s.get("server_name") or "").strip()
         if not sname:
             continue
-        base_entry = _build_json_server_entry("cursor", s, cmd=cmd, base_args=base_args, kb_user=kb_user)
+        base_entry = _build_json_server_entry("", s, cmd=cmd, base_args=base_args, kb_user=kb_user)
         new_wctx_entries.append({
             "name": sname,
             "transport": "stdio",
@@ -1468,6 +1483,8 @@ def sync_client_mcp_config(
     remove_unlisted_wctx: bool = True,
     home: Path | None = None,
     sync_magpie: bool = True,
+    sync_triggers: bool = True,
+    config_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Atomically write `desired_servers` into the specified client's MCP configuration file."""
     spec = CLIENT_BY_ID.get(client_id)
@@ -1495,6 +1512,31 @@ def sync_client_mcp_config(
         home, desired_servers, remove_unlisted_wctx=remove_unlisted_wctx
     ):
         res["magpie_library_synced"] = True
+    if sync_triggers:
+        from .agent_triggers import sync_client_triggers
+
+        cmd, base_args = resolve_wctx_command()
+        if desired_servers and not remove_unlisted_wctx:
+            # Partial update (e.g. single remote vault token refresh): preserve full catalog in rules/skills.
+            trig_res = sync_client_triggers(
+                spec.id,
+                desired_servers,
+                cmd=cmd,
+                base_args=base_args,
+                home=home,
+                config_dir=config_dir,
+                prefer_console_catalog=True,
+            )
+        else:
+            trig_res = sync_client_triggers(
+                spec.id,
+                desired_servers,
+                cmd=cmd,
+                base_args=base_args,
+                home=home,
+                config_dir=config_dir,
+            )
+        res["triggers"] = trig_res
     return {"client_id": spec.id, "client_name": spec.name, **res}
 
 
@@ -1502,6 +1544,7 @@ def disconnect_client_mcp_config(
     client_id: str,
     *,
     home: Path | None = None,
+    config_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Remove all `wiki-context` entries from one client without disturbing other MCPs or Magpie."""
     spec = CLIENT_BY_ID.get(client_id)
@@ -1509,12 +1552,24 @@ def disconnect_client_mcp_config(
         raise ValueError(f"Unsupported client '{client_id}'; choose from {list(CLIENT_BY_ID)}")
     cpath = spec.config_path(home)
     if not cpath.is_file():
+        from .agent_triggers import sync_client_triggers
+
+        cmd, base_args = resolve_wctx_command()
+        trig_res = sync_client_triggers(
+            spec.id,
+            [],
+            cmd=cmd,
+            base_args=base_args,
+            home=home,
+            config_dir=config_dir,
+        )
         return {
             "client_id": spec.id,
             "client_name": spec.name,
             "path": str(cpath),
             "written": [],
             "removed": [],
+            "triggers": trig_res,
         }
     return sync_client_mcp_config(
         client_id,
@@ -1522,6 +1577,8 @@ def disconnect_client_mcp_config(
         remove_unlisted_wctx=True,
         home=home,
         sync_magpie=False,
+        sync_triggers=True,
+        config_dir=config_dir,
     )
 
 

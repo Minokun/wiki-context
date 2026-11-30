@@ -72,10 +72,11 @@ from .gateway import (
     create_http_server,
 )
 from .lint import lint_vault
+from .indexer import compute_vault_storage_bytes
 from .mcp_server import scrub_secrets
 from .net import describe_trust_store, resolve_llm_api_key
 from .memory import MemoryEngine, MemoryNote, MemoryStore, resolve_project_key
-from .memory_dream import dream_memory
+from .memory_dream import draft_memory_fields, dream_memory, enrich_memory_note
 from .ops import run_doctor
 from .scaffold import (
     create_managed_vault,
@@ -95,7 +96,7 @@ from .state_lock import (
     probe_live_daemon,
     write_daemon_info,
 )
-from .sync import sync_vault
+from .sync import HttpVLMProvider, sync_vault
 from .telemetry import TelemetryStore, is_telemetry_enabled
 from .ui_assets import render_console_html
 from .watcher import VaultWatcherManager
@@ -288,6 +289,8 @@ def probe_remote_gateway(gateway_url: str, token: str, *, timeout: float = 4.0) 
             "name": str(v.get("name") or rvid),
             "layout": str(v.get("layout") or "en"),
             "docs": int(v.get("docs") if v.get("docs") is not None else (hz_info.get("docs") or 0)),
+            "source_bytes": int(v.get("source_bytes") if v.get("source_bytes") is not None else (hz_info.get("source_bytes") or 0)),
+            "workspace_bytes": int(v.get("workspace_bytes") if v.get("workspace_bytes") is not None else (hz_info.get("workspace_bytes") or 0)),
             "sections": int(v.get("sections") if v.get("sections") is not None else (hz_info.get("sections") or 0)),
             "generation_id": str(v.get("generation_id") or hz_info.get("generation_id") or ""),
             "mcp_url": f"{base}/mcp/{rvid}",
@@ -574,6 +577,7 @@ class ConsoleState:
         self._job_cancel_events: dict[str, threading.Event] = {}
         self._compile_finished_ts: dict[str, float] = {}
         self._compile_plan_cache: dict[str, tuple[tuple[str, int, bool, bool], dict[str, int]]] = {}
+        self._storage_bytes_cache: dict[str, tuple[str, float, dict[str, int]]] = {}
         self._profile_gen_inflight: set[str] = set()
         self._job_lock = threading.Lock()
         self._hydrating_vaults: set[str] = set()
@@ -872,24 +876,41 @@ class ConsoleState:
 
     # -- Built-in AI Compiler Agent & LLM Credentials ----------------------- #
 
-    def _load_llm_secret(self) -> str:
+    def _load_llm_secrets(self) -> dict[str, str]:
         if not self.llm_secret_file.is_file():
-            return ""
+            return {"api_key": "", "vlm_api_key": ""}
         try:
             d = json.loads(self.llm_secret_file.read_text(encoding="utf-8"))
             if isinstance(d, dict):
-                return str(d.get("api_key") or "").strip()
+                return {
+                    "api_key": str(d.get("api_key") or "").strip(),
+                    "vlm_api_key": str(d.get("vlm_api_key") or "").strip(),
+                }
         except (OSError, ValueError):
             pass
-        return ""
+        return {"api_key": "", "vlm_api_key": ""}
 
-    def _save_llm_secret(self, api_key: str) -> None:
+    def _load_llm_secret(self) -> str:
+        return self._load_llm_secrets()["api_key"]
+
+    def _save_llm_secrets(self, *, api_key: str | None = None, vlm_api_key: str | None = None) -> None:
         with file_lock(self.state_lock_file, blocking=True):
+            cur = self._load_llm_secrets()
+            next_main = cur["api_key"] if api_key is None else api_key.strip()
+            next_vlm = cur["vlm_api_key"] if vlm_api_key is None else vlm_api_key.strip()
             _atomic_write_json(
                 self.llm_secret_file,
-                {"version": 1, "api_key": api_key.strip(), "updated_at": _now_iso()},
+                {
+                    "version": 1,
+                    "api_key": next_main,
+                    "vlm_api_key": next_vlm,
+                    "updated_at": _now_iso(),
+                },
                 private_mode=True,
             )
+
+    def _save_llm_secret(self, api_key: str) -> None:
+        self._save_llm_secrets(api_key=api_key)
 
     @staticmethod
     def _mask_secret(raw: str) -> str:
@@ -904,7 +925,9 @@ class ConsoleState:
         with self._lock:
             data = self._load_console_data()
             cfg = data.get("llm_compiler") if isinstance(data.get("llm_compiler"), dict) else {}
-            saved_key = self._load_llm_secret()
+            secrets_map = self._load_llm_secrets()
+            saved_key = secrets_map["api_key"]
+            vlm_saved_key = secrets_map["vlm_api_key"]
 
         preset_map = {p["id"]: p for p in LLM_PROVIDER_PRESETS}
         provider = str(cfg.get("provider") or "deepseek").strip().lower()
@@ -935,6 +958,38 @@ class ConsoleState:
         eff_key = saved_key or env_key
         key_optional = (provider == "local") or is_local_llm_url(base_url)
         key_source = "saved" if saved_key else ("env" if env_key else ("local" if key_optional else "none"))
+        main_ready = bool(base_url and model and (eff_key or key_optional))
+
+        supports_vision = bool(cfg.get("supports_vision", False))
+        vlm_protocol = str(cfg.get("vlm_protocol") or "openai").strip().lower()
+        if vlm_protocol not in {"openai", "anthropic"}:
+            vlm_protocol = "openai"
+        vlm_base_url = str(cfg.get("vlm_base_url") or "").strip().rstrip("/")
+        vlm_model = str(cfg.get("vlm_model") or "").strip()
+        ocr_cmd = str(cfg.get("ocr_cmd") or "").strip()
+
+        vlm_eff_base = vlm_base_url or base_url
+        vlm_same_endpoint = (not vlm_base_url) or (vlm_base_url == base_url)
+        vlm_env_key = resolve_llm_api_key(vlm_eff_base, protocol=vlm_protocol, vlm=True) if vlm_eff_base else ""
+        vlm_eff_key = vlm_saved_key or vlm_env_key or (eff_key if vlm_same_endpoint else "")
+        vlm_key_optional = bool(vlm_eff_base and is_local_llm_url(vlm_eff_base))
+
+        if supports_vision:
+            vlm_mode = "reuse_main"
+            vlm_ready = bool(main_ready)
+        elif vlm_model:
+            vlm_mode = "custom"
+            vlm_ready = bool(vlm_eff_base and vlm_model and (vlm_eff_key or vlm_key_optional))
+        elif HttpVLMProvider.from_env() is not None:
+            vlm_mode = "env"
+            vlm_ready = True
+        else:
+            vlm_mode = "none"
+            vlm_ready = False
+
+        ocr_effective_cmd = ocr_cmd or os.environ.get("WCTX_OCR_CMD", "").strip()
+        ocr_ready = bool(ocr_effective_cmd)
+
         return {
             "provider": provider,
             "protocol": protocol,
@@ -945,7 +1000,7 @@ class ConsoleState:
             "key_optional": key_optional,
             "api_key_masked": self._mask_secret(eff_key),
             "key_source": key_source,
-            "ready": bool(base_url and model and (eff_key or key_optional)),
+            "ready": main_ready,
             "auto_compile_on_sync": auto_compile,
             "max_items_per_run": max_items,
             "workers": workers,
@@ -953,11 +1008,24 @@ class ConsoleState:
             "disable_thinking": disable_thinking,
             "skip_csv": skip_csv,
             "project_rollup": project_rollup,
+            "supports_vision": supports_vision,
+            "vlm_mode": vlm_mode,
+            "vlm_ready": vlm_ready,
+            "vlm_protocol": vlm_protocol,
+            "vlm_base_url": vlm_base_url,
+            "vlm_model": vlm_model,
+            "vlm_api_key": vlm_eff_key,
+            "has_vlm_api_key": bool(vlm_saved_key),
+            "vlm_api_key_masked": self._mask_secret(vlm_saved_key),
+            "vlm_key_optional": vlm_key_optional,
+            "ocr_cmd": ocr_cmd,
+            "ocr_ready": ocr_ready,
         }
 
     def get_llm_compiler_status(self) -> dict[str, Any]:
         rt = self._resolve_llm_runtime()
         rt.pop("api_key", None)
+        rt.pop("vlm_api_key", None)
         rt["presets"] = LLM_PROVIDER_PRESETS
         rt["tls"] = describe_trust_store()
         return rt
@@ -1012,6 +1080,33 @@ class ConsoleState:
                 if "project_rollup" in payload
                 else (prev["project_rollup"] if isinstance(prev.get("project_rollup"), bool) else True)
             )
+            supports_vision = bool(
+                payload["supports_vision"]
+                if "supports_vision" in payload
+                else prev.get("supports_vision", False)
+            )
+            vlm_protocol = str(
+                payload.get("vlm_protocol")
+                if "vlm_protocol" in payload
+                else (prev.get("vlm_protocol") or "openai")
+            ).strip().lower()
+            if vlm_protocol not in {"openai", "anthropic"}:
+                vlm_protocol = "openai"
+            vlm_base_url = str(
+                payload.get("vlm_base_url")
+                if "vlm_base_url" in payload
+                else (prev.get("vlm_base_url") or "")
+            ).strip().rstrip("/")
+            vlm_model = str(
+                payload.get("vlm_model")
+                if "vlm_model" in payload
+                else (prev.get("vlm_model") or "")
+            ).strip()
+            ocr_cmd = str(
+                payload.get("ocr_cmd")
+                if "ocr_cmd" in payload
+                else (prev.get("ocr_cmd") or "")
+            ).strip()
 
             data["llm_compiler"] = {
                 "provider": provider,
@@ -1026,15 +1121,30 @@ class ConsoleState:
                 "disable_thinking": disable_thinking,
                 "skip_csv": skip_csv,
                 "project_rollup": project_rollup,
+                "supports_vision": supports_vision,
+                "vlm_protocol": vlm_protocol,
+                "vlm_base_url": vlm_base_url,
+                "vlm_model": vlm_model,
+                "ocr_cmd": ocr_cmd,
                 "updated_at": _now_iso(),
             }
             self._save_console_data(data)
             self._compile_plan_cache.clear()
 
+            main_secret_upd: str | None = None
             if payload.get("clear_api_key"):
-                self._save_llm_secret("")
+                main_secret_upd = ""
             elif "api_key" in payload and str(payload.get("api_key") or "").strip():
-                self._save_llm_secret(str(payload["api_key"]).strip())
+                main_secret_upd = str(payload["api_key"]).strip()
+
+            vlm_secret_upd: str | None = None
+            if payload.get("clear_vlm_api_key"):
+                vlm_secret_upd = ""
+            elif "vlm_api_key" in payload and str(payload.get("vlm_api_key") or "").strip():
+                vlm_secret_upd = str(payload["vlm_api_key"]).strip()
+
+            if main_secret_upd is not None or vlm_secret_upd is not None:
+                self._save_llm_secrets(api_key=main_secret_upd, vlm_api_key=vlm_secret_upd)
 
         rt_after = self._resolve_llm_runtime()
         if rt_after.get("ready"):
@@ -1284,6 +1394,28 @@ class ConsoleState:
 
     # -- Vault Inspection & Lifecycle (Local + Remote) ---------------------- #
 
+    def _get_vault_storage_bytes(
+        self,
+        vid: str,
+        cfg: VaultConfig,
+        generation_id: str,
+        st: dict[str, Any] | None = None,
+    ) -> dict[str, int]:
+        if st is not None:
+            sb = int(st.get("source_bytes") or 0)
+            wb = int(st.get("workspace_bytes") or 0)
+            if sb > 0 or wb > 0:
+                return {"source_bytes": sb, "workspace_bytes": wb}
+        now_m = time.monotonic()
+        with self._lock:
+            cached = self._storage_bytes_cache.get(vid)
+            if cached is not None and cached[0] == generation_id and (now_m - cached[1]) < 30.0:
+                return dict(cached[2])
+        computed = compute_vault_storage_bytes(cfg)
+        with self._lock:
+            self._storage_bytes_cache[vid] = (generation_id, now_m, dict(computed))
+        return computed
+
     def list_vaults_detailed(self, *, refresh_remote: bool = False) -> list[dict[str, Any]]:
         with self._lock:
             cdata = self._load_console_data()
@@ -1372,6 +1504,8 @@ class ConsoleState:
                     "online_error": "" if ready else err_msg,
                     "generation_id": str((matched_remote or {}).get("generation_id") or ""),
                     "docs": int((matched_remote or {}).get("docs") if matched_remote else (item.get("cached_docs") or 0)),
+                    "source_bytes": int((matched_remote or {}).get("source_bytes") or 0),
+                    "workspace_bytes": int((matched_remote or {}).get("workspace_bytes") or 0),
                     "sections": int((matched_remote or {}).get("sections") if matched_remote else (item.get("cached_sections") or 0)),
                     "wiki_docs": 0,
                     "active_memory_notes": 0,
@@ -1575,11 +1709,14 @@ class ConsoleState:
             if svc is not None:
                 st = svc.tool_status()
                 lst = svc.tool_list({"limit": 300})
+                storage = self._get_vault_storage_bytes(vid, cfg, str(st.get("generation_id") or ""), st)
                 entry.update({
                     "ready": True,
                     "generation_id": st.get("generation_id", ""),
                     "generated_at": st.get("generated_at", ""),
                     "docs": st.get("docs", 0),
+                    "source_bytes": storage["source_bytes"],
+                    "workspace_bytes": storage["workspace_bytes"],
                     "pages": st.get("pages", 0),
                     "sections": st.get("sections", 0),
                     "wiki_docs": st.get("wiki_docs", 0),
@@ -1591,10 +1728,13 @@ class ConsoleState:
                 })
             else:
                 mem_cnt = len(MemoryStore(vpath, scrub_fn=scrub_secrets).list_notes(status="active"))
+                storage = self._get_vault_storage_bytes(vid, cfg, "", None)
                 entry.update({
                     "ready": False,
                     "generation_id": "",
                     "docs": 0,
+                    "source_bytes": storage["source_bytes"],
+                    "workspace_bytes": storage["workspace_bytes"],
                     "sections": 0,
                     "wiki_docs": 0,
                     "active_memory_notes": mem_cnt,
@@ -1718,7 +1858,7 @@ class ConsoleState:
         if existing_rec is not None:
             vid = str(existing_rec["id"])
             registered_path = Path(str(existing_rec["path"])).expanduser().resolve()
-            sync_rep = sync_vault(registered_path, rebuild=True)
+            sync_rep = sync_vault(registered_path, config_dir=self.config_dir, rebuild=True)
             cfg_ex = VaultConfig.load(registered_path)
             rep: dict[str, Any] = {
                 "path": str(registered_path),
@@ -1889,7 +2029,7 @@ class ConsoleState:
 
     def sync_registered_vault(self, vault_id: str, *, force: bool = False) -> dict[str, Any]:
         vpath = self.get_vault_path(vault_id)
-        rep = sync_vault(vpath, force=force, rebuild=True)
+        rep = sync_vault(vpath, force=force, config_dir=self.config_dir, rebuild=True)
         self.gateway.upsert_vault(vault_id, vpath)
         self._compile_plan_cache.pop(vault_id, None)
         return {"vault_id": vault_id, **rep}
@@ -1989,7 +2129,13 @@ class ConsoleState:
             if installed_ids:
                 desired = self.build_desired_client_servers(mode="auto")
                 client_sync_results = [
-                    sync_client_mcp_config(cid, desired, remove_unlisted_wctx=True, home=self.client_home)
+                    sync_client_mcp_config(
+                        cid,
+                        desired,
+                        remove_unlisted_wctx=True,
+                        home=self.client_home,
+                        config_dir=self.config_dir,
+                    )
                     for cid in installed_ids
                 ]
 
@@ -2063,7 +2209,13 @@ class ConsoleState:
             if installed_ids:
                 desired = self.build_desired_client_servers(vault_ids=[vault_id], mode="auto")
                 client_sync_results = [
-                    sync_client_mcp_config(cid, desired, remove_unlisted_wctx=False, home=self.client_home)
+                    sync_client_mcp_config(
+                        cid,
+                        desired,
+                        remove_unlisted_wctx=False,
+                        home=self.client_home,
+                        config_dir=self.config_dir,
+                    )
                     for cid in installed_ids
                 ]
 
@@ -2368,7 +2520,13 @@ class ConsoleState:
             if installed_ids:
                 desired = self.build_desired_client_servers(mode="auto")
                 client_sync_results = [
-                    sync_client_mcp_config(cid, desired, remove_unlisted_wctx=True, home=self.client_home)
+                    sync_client_mcp_config(
+                        cid,
+                        desired,
+                        remove_unlisted_wctx=True,
+                        home=self.client_home,
+                        config_dir=self.config_dir,
+                    )
                     for cid in installed_ids
                 ]
         return {"old_id": old_id, "new_id": clean_new, "client_sync": client_sync_results}
@@ -3452,6 +3610,66 @@ class ConsoleState:
         rep["vault_name"] = vname
         return rep
 
+    def autofill_memory(
+        self,
+        vault_id: str,
+        *,
+        text: str,
+        scope: str = "",
+        project: str = "",
+        existing_kind: str = "",
+    ) -> dict[str, Any]:
+        rt = self._resolve_llm_runtime()
+        if not rt.get("ready"):
+            raise ValueError("尚未配置整理大模型（请先在「整理模型设置」中配置 API Key 与模型）")
+        is_global = vault_id in {"__global__", "global", "wiki-memory", ""}
+        return draft_memory_fields(
+            text,
+            is_global=is_global,
+            scope=scope,
+            project=project,
+            existing_kind=existing_kind,
+            model=rt["model"],
+            base_url=rt["base_url"],
+            api_key=rt.get("api_key") or "",
+            protocol=rt["protocol"],
+            disable_thinking=bool(rt.get("disable_thinking")),
+            max_tokens=min(1024, int(rt.get("max_tokens") or 1024)),
+            config_dir=self.config_dir,
+            scrub_fn=scrub_secrets,
+        )
+
+    def enrich_memory(
+        self,
+        vault_id: str,
+        note_id: str,
+        *,
+        auto_kind: bool = True,
+        auto_pinned: bool = True,
+        overwrite_existing: bool = False,
+    ) -> dict[str, Any]:
+        rt = self._resolve_llm_runtime()
+        if not rt.get("ready"):
+            raise ValueError("尚未配置整理大模型（请先在「整理模型设置」中配置 API Key 与模型）")
+        eng, _, _ = self._memory_engine_for(vault_id)
+        res = enrich_memory_note(
+            eng,
+            note_id,
+            auto_kind=auto_kind,
+            auto_pinned=auto_pinned,
+            overwrite_existing=overwrite_existing,
+            model=rt["model"],
+            base_url=rt["base_url"],
+            api_key=rt.get("api_key") or "",
+            protocol=rt["protocol"],
+            disable_thinking=bool(rt.get("disable_thinking")),
+            max_tokens=min(1024, int(rt.get("max_tokens") or 1024)),
+            config_dir=self.config_dir,
+        )
+        out = self._serialize_note_item(res["note"])
+        out["ai_draft"] = res["draft"]
+        return out
+
     # -- Local Filesystem Browser Helper ------------------------------------ #
 
     @staticmethod
@@ -4283,7 +4501,7 @@ def create_console_server(
                     if invalid_ids:
                         raise ValueError(f"Unsupported client(s): {', '.join(invalid_ids)}")
                     disconnected = [
-                        disconnect_client_mcp_config(cid, home=state.client_home)
+                        disconnect_client_mcp_config(cid, home=state.client_home, config_dir=state.config_dir)
                         for cid in client_ids
                     ]
                     self._send_json(200, {"results": disconnected})
@@ -4329,6 +4547,7 @@ def create_console_server(
                             desired,
                             remove_unlisted_wctx=remove_unlisted,
                             home=state.client_home,
+                            config_dir=state.config_dir,
                         )
                         for cid in client_ids
                     ]
@@ -4402,7 +4621,13 @@ def create_console_server(
                         desired = state.build_desired_client_servers(include_memory=enabled)
                         cids = [c["id"] for c in inspect_all_clients(home=state.client_home) if c["installed"]]
                         sync_results = [
-                            sync_client_mcp_config(cid, desired, remove_unlisted_wctx=True, home=state.client_home)
+                            sync_client_mcp_config(
+                                cid,
+                                desired,
+                                remove_unlisted_wctx=True,
+                                home=state.client_home,
+                                config_dir=state.config_dir,
+                            )
                             for cid in cids
                         ]
                     self._send_json(200, {**res_s, "sync_results": sync_results})
@@ -4422,6 +4647,28 @@ def create_console_server(
                         dry_run=bool(body.get("dry_run", False)),
                         scope=body.get("scope"),
                         project=body.get("project"),
+                    )
+                    self._send_json(200, res)
+                    return
+
+                if path == "/api/memory/autofill":
+                    res = state.autofill_memory(
+                        str(body.get("vault_id") or "__global__"),
+                        text=str(body.get("text") or ""),
+                        scope=str(body.get("scope") or ""),
+                        project=str(body.get("project") or ""),
+                        existing_kind=str(body.get("existing_kind") or ""),
+                    )
+                    self._send_json(200, res)
+                    return
+
+                if path == "/api/memory/enrich":
+                    res = state.enrich_memory(
+                        str(body.get("vault_id") or "__global__"),
+                        str(body.get("note_id") or ""),
+                        auto_kind=bool(body.get("auto_kind", True)),
+                        auto_pinned=bool(body.get("auto_pinned", True)),
+                        overwrite_existing=bool(body.get("overwrite_existing", False)),
                     )
                     self._send_json(200, res)
                     return

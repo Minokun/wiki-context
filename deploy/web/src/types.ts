@@ -74,6 +74,17 @@ export interface LlmCompilerStatus {
   disable_thinking?: boolean;
   skip_csv?: boolean;
   project_rollup?: boolean;
+  supports_vision?: boolean;
+  vlm_mode?: "reuse_main" | "custom" | "env" | "none" | string;
+  vlm_ready?: boolean;
+  vlm_protocol?: string;
+  vlm_base_url?: string;
+  vlm_model?: string;
+  has_vlm_api_key?: boolean;
+  vlm_api_key_masked?: string;
+  vlm_key_optional?: boolean;
+  ocr_cmd?: string;
+  ocr_ready?: boolean;
   presets: LlmProviderPreset[];
 }
 
@@ -116,6 +127,8 @@ export interface VaultInfo {
   hydrating?: boolean;
   watching?: boolean;
   docs: number;
+  source_bytes?: number;
+  workspace_bytes?: number;
   pages?: number;
   sections: number;
   wiki_docs: number;
@@ -189,6 +202,9 @@ export interface ClientInfo {
   matched_count: number;
   total_vaults: number;
   memory_configured?: boolean;
+  triggers_supported?: boolean;
+  triggers_configured?: boolean;
+  trigger_items?: string[];
   command_ok?: boolean;
   command_issues?: string[];
 }
@@ -345,6 +361,15 @@ export interface MemoryDreamReport {
   conflicts: { bucket: string; ids: string[]; summary: string; suggested_keep_id: string }[];
   errors: string[];
   noop?: boolean;
+}
+
+export interface MemoryAutofillResult {
+  kind: string;
+  triggers: string[];
+  why: string;
+  tags: string[];
+  entities: string[];
+  pinned: boolean;
 }
 
 export interface NetworkDiscoveryResponse {

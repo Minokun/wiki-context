@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import tempfile
 import threading
@@ -10,7 +11,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from wiki_context.console import ConsoleState  # noqa: E402
 from wiki_context.indexer import check_index, rebuild_index, split_markdown_sections  # noqa: E402
+from wiki_context.mcp_server import KBService  # noqa: E402
 from wiki_context.scaffold import init_vault  # noqa: E402
 from wiki_context.search import BM25Index, route, tokenize_query  # noqa: E402
 from wiki_context.sync import sync_vault  # noqa: E402
@@ -155,6 +158,56 @@ class TestIndexerAndSearch(unittest.TestCase):
             self.assertEqual(r3["wiki_docs"], 3)
             ok3, msgs3 = check_index(v, deep=True)
             self.assertTrue(ok3, msgs3)
+
+    def test_storage_bytes_in_summary_status_and_console_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            v = root / "vault"
+            init_vault(v, name="size-test", layout="zh")
+            src_a = v / "史料" / "guide.md"
+            src_a.write_text("Hello " * 50, encoding="utf-8")
+            (v / "史料" / ".hidden.txt").write_text("ignored hidden file", encoding="utf-8")
+            expected_src_bytes = src_a.stat().st_size
+
+            sync_vault(v)
+            summary = rebuild_index(v)
+            self.assertEqual(summary["source_bytes"], expected_src_bytes)
+            self.assertGreater(summary["workspace_bytes"], 0)
+
+            svc = KBService(v)
+            try:
+                st = svc.tool_status()
+                self.assertEqual(st["source_bytes"], expected_src_bytes)
+                self.assertGreater(st["workspace_bytes"], 0)
+            finally:
+                svc.close()
+
+            # Simulate legacy summary.json without source_bytes/workspace_bytes
+            sum_path = v / "史料_md" / ".index" / "summary.json"
+            gen_sum_path = v / "史料_md" / ".index" / summary["generation_id"] / "summary.json"
+            for sp in (sum_path, gen_sum_path):
+                data = json.loads(sp.read_text(encoding="utf-8"))
+                data.pop("source_bytes", None)
+                data.pop("workspace_bytes", None)
+                sp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+            cfg_dir = root / "cfg"
+            home_dir = root / "home"
+            home_dir.mkdir(parents=True, exist_ok=True)
+            state = ConsoleState(
+                config_dir=cfg_dir,
+                extra_vault_specs={"size-test": v},
+                client_home=home_dir,
+                enable_watcher=False,
+            )
+            try:
+                rows = state.list_vaults_detailed()
+                matched = [r for r in rows if r["id"] == "size-test"]
+                self.assertEqual(len(matched), 1)
+                self.assertEqual(matched[0]["source_bytes"], expected_src_bytes)
+                self.assertGreater(matched[0]["workspace_bytes"], 0)
+            finally:
+                state.close()
 
 
 if __name__ == "__main__":

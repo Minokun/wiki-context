@@ -105,6 +105,19 @@ const MEMORY_STATUS_LABELS: Record<string, string> = {
   archived: "已归档",
 };
 
+function formatBytes(bytes?: number): string {
+  if (!bytes || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let val = bytes;
+  let idx = 0;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx += 1;
+  }
+  const fixed = idx === 0 ? 0 : idx <= 2 ? 1 : 2;
+  return `${val.toFixed(fixed)} ${units[idx]}`;
+}
+
 export const VaultsPage: React.FC<VaultsPageProps> = ({
   vaults,
   vaultsDir,
@@ -312,15 +325,18 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
   const [memStatusFilter, setMemStatusFilter] = useState("active");
   const [memKindFilter, setMemKindFilter] = useState("all");
   const [memQ, setMemQ] = useState("");
-  const [newKind, setNewKind] = useState<string>("errata");
+  const [newKind, setNewKind] = useState<string>("auto");
   const [newText, setNewText] = useState("");
   const [newTriggers, setNewTriggers] = useState("");
   const [newWhy, setNewWhy] = useState("");
   const [newSources, setNewSources] = useState("");
   const [newTags, setNewTags] = useState("");
+  const [showMemAdvanced, setShowMemAdvanced] = useState(false);
+  const [memAiFilledText, setMemAiFilledText] = useState("");
+  const [enrichingMemIds, setEnrichingMemIds] = useState<string[]>([]);
   const [memLintReport, setMemLintReport] = useState<MemoryLintReport | null>(null);
   const [memDreamReport, setMemDreamReport] = useState<MemoryDreamReport | null>(null);
-  const [memBusy, setMemBusy] = useState<"" | "lint" | "dream">("");
+  const [memBusy, setMemBusy] = useState<"" | "lint" | "dream" | "autofill" | "save">("");
 
   const activePendingCount = activeVault
     ? (activeVault.uncompiled_count || 0) + (activeVault.stale_count || 0)
@@ -739,36 +755,122 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
     }
   }, [activeVault?.id, subTab, memStatusFilter, memKindFilter]);
 
+  const handleAutofillMemory = async () => {
+    const raw = newText.trim();
+    if (!activeVault || !raw || !activeVault.capabilities.can_edit_memory) return;
+    if (!llmCompiler?.ready) {
+      onOpenAgentConfig();
+      onToast("info", "请先配置整理大模型 API Key");
+      return;
+    }
+    setMemBusy("autofill");
+    try {
+      const res = await api.autofillMemory({
+        vault_id: activeVault.id,
+        text: raw,
+        existing_kind: newKind !== "auto" ? newKind : undefined,
+      });
+      setNewKind(res.kind);
+      setNewTriggers((res.triggers || []).join(", "));
+      setNewWhy(res.why || "");
+      setNewTags((res.tags || []).join(", "));
+      setMemAiFilledText(raw);
+      setShowMemAdvanced(true);
+      onToast(
+        "success",
+        `AI 已判断为「${MEMORY_KIND_LABELS[res.kind] || res.kind}」，生成 ${(res.triggers || []).length} 个触发词，可直接保存或微调`,
+      );
+    } catch (e) {
+      onToast("error", e instanceof Error ? e.message : String(e));
+    } finally {
+      setMemBusy("");
+    }
+  };
+
   const handleCreateMemory = async () => {
-    if (!activeVault || !newText.trim() || !activeVault.capabilities.can_edit_memory) return;
+    const rawText = newText.trim();
+    if (!activeVault || !rawText || !activeVault.capabilities.can_edit_memory) return;
     const splitCsv = (raw: string) =>
       raw
         .split(/[,，]/)
         .map((s) => s.trim())
         .filter(Boolean);
+    const vaultId = activeVault.id;
+    const wasAutoKind = newKind === "auto";
+    const effectiveKind = wasAutoKind ? "insight" : newKind;
+    const manualTriggers = splitCsv(newTriggers);
+    const manualTags = splitCsv(newTags);
+    const alreadyAiFilled = memAiFilledText === rawText && !wasAutoKind;
+
+    setMemBusy("save");
     try {
       const created = await api.createMemory({
-        vault_id: activeVault.id,
-        kind: newKind,
-        text: newText.trim(),
-        triggers: splitCsv(newTriggers),
+        vault_id: vaultId,
+        kind: effectiveKind,
+        text: rawText,
+        triggers: manualTriggers,
         why: newWhy.trim() || undefined,
         related_sources: splitCsv(newSources),
-        tags: splitCsv(newTags),
+        tags: manualTags,
       });
+      setNewKind("auto");
       setNewText("");
       setNewTriggers("");
       setNewWhy("");
       setNewSources("");
       setNewTags("");
-      onToast(
-        "success",
-        created.action === "merged" ? "已自动合并到相似记忆" : "已保存补充说明",
-      );
+      setShowMemAdvanced(false);
+      setMemAiFilledText("");
       await loadMemory();
       onRefresh();
+
+      const shouldAutoEnrich =
+        !alreadyAiFilled && (wasAutoKind || manualTriggers.length === 0 || manualTags.length === 0);
+
+      if (shouldAutoEnrich && llmCompiler?.ready && created.note_id) {
+        onToast(
+          "success",
+          created.action === "merged"
+            ? "已合并相似记忆，AI 正在自动补全..."
+            : "已保存补充说明，AI 正在自动判断类型并补全触发词...",
+        );
+        const nid = created.note_id;
+        setEnrichingMemIds((prev) => (prev.includes(nid) ? prev : [...prev, nid]));
+        void api
+          .enrichMemory({
+            vault_id: vaultId,
+            note_id: nid,
+            auto_kind: wasAutoKind,
+            auto_pinned: false,
+            overwrite_existing: false,
+          })
+          .then(async (enriched) => {
+            onToast(
+              "success",
+              `AI 补全完成：归类为「${MEMORY_KIND_LABELS[enriched.kind] || enriched.kind}」，触发词 ${(enriched.triggers || []).length} 个`,
+            );
+            await loadMemory();
+            onRefresh();
+          })
+          .catch((err) => {
+            const msg = err instanceof Error ? err.message : String(err);
+            onToast("error", `记忆已保存，但 AI 自动补全失败：${msg}`);
+          })
+          .finally(() => {
+            setEnrichingMemIds((prev) => prev.filter((id) => id !== nid));
+          });
+      } else if (wasAutoKind && !llmCompiler?.ready) {
+        onToast("info", "已保存补充说明（配置整理大模型后可自动判断类型与触发词）");
+      } else {
+        onToast(
+          "success",
+          created.action === "merged" ? "已自动合并到相似记忆" : "已保存补充说明",
+        );
+      }
     } catch (e) {
       onToast("error", e instanceof Error ? e.message : String(e));
+    } finally {
+      setMemBusy("");
     }
   };
 
@@ -942,6 +1044,14 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="h-2 w-2 rounded-full bg-[var(--chart-http)]" />
                   <span className="font-semibold text-[var(--ink-primary)]">资料概览</span>
+                  {(activeVault.source_bytes ?? 0) > 0 && (
+                    <span
+                      title={`原始资料 ${formatBytes(activeVault.source_bytes)}${(activeVault.workspace_bytes ?? 0) > 0 ? ` · 镜像与索引占用 ${formatBytes(activeVault.workspace_bytes)}` : ""}`}
+                      className="rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[11px] text-[var(--ink-secondary)]"
+                    >
+                      资料总大小 {formatBytes(activeVault.source_bytes)}
+                    </span>
+                  )}
                   {activeVault.kind === "local" && activePendingCount > 0 && !activeCompileJob && (
                     <span className="rounded-md bg-amber-100 px-2 py-0.5 font-semibold text-amber-900 dark:bg-amber-950/60 dark:text-amber-300">
                       {activePendingCount} 篇待整理
@@ -1030,8 +1140,12 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                   <div className="mt-1 font-disp text-2xl font-extrabold text-[var(--ink-primary)]">
                     {activeVault.docs}
                   </div>
-                  <div className="mt-0.5 truncate text-xs text-[var(--ink-muted)]">
+                  <div
+                    className="mt-0.5 truncate text-xs text-[var(--ink-muted)]"
+                    title={(activeVault.source_bytes ?? 0) > 0 ? `原始资料 ${formatBytes(activeVault.source_bytes)}${(activeVault.workspace_bytes ?? 0) > 0 ? ` · 镜像与索引占用 ${formatBytes(activeVault.workspace_bytes)}` : ""}` : undefined}
+                  >
                     {activeVault.sources_dir || "原文档"} 文件夹
+                    {(activeVault.source_bytes ?? 0) > 0 ? ` · 共 ${formatBytes(activeVault.source_bytes)}` : ""}
                   </div>
                 </div>
 
@@ -1796,6 +1910,7 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                       onChange={(e) => setNewKind(e.target.value)}
                       className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs text-[var(--ink-primary)]"
                     >
+                      <option value="auto">✨ AI 自动判断类型（推荐）</option>
                       <option value="errata">纠错提醒（搜索时优先挂在原件上）</option>
                       <option value="decision">重要结论 / 决策</option>
                       <option value="insight">经验与备忘</option>
@@ -1806,41 +1921,88 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                       rows={4}
                       value={newText}
                       onChange={(e) => setNewText(e.target.value)}
-                      placeholder="输入对文档的补充说明、最新变化或需要纠正的内容..."
+                      placeholder="直接输入补充说明、最新变化或纠错内容…（类型/触发词/标签可交给 AI 自动填写）"
                       className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2.5 text-xs text-[var(--ink-primary)] focus:border-[var(--accent)] focus:outline-none"
                     />
-                    <input
-                      value={newTriggers}
-                      onChange={(e) => setNewTriggers(e.target.value)}
-                      placeholder="举一反三触发词（推荐 3-6 个口语别名/场景，逗号隔开）"
-                      className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs text-[var(--ink-primary)]"
-                    />
-                    <input
-                      value={newWhy}
-                      onChange={(e) => setNewWhy(e.target.value)}
-                      placeholder="背景原因 / 纠偏来源（可选）"
-                      className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs text-[var(--ink-primary)]"
-                    />
-                    <input
-                      value={newSources}
-                      onChange={(e) => setNewSources(e.target.value)}
-                      placeholder="关联文档/Wiki路径（可选，多个用逗号隔开）"
-                      className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 font-mono text-xs text-[var(--ink-primary)]"
-                    />
-                    <input
-                      value={newTags}
-                      onChange={(e) => setNewTags(e.target.value)}
-                      placeholder="标签（可选，逗号分隔）"
-                      className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs text-[var(--ink-primary)]"
-                    />
-                    <button
-                      type="button"
-                      disabled={!newText.trim()}
-                      onClick={() => void handleCreateMemory()}
-                      className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--accent)] py-2 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-40"
-                    >
-                      <Plus className="h-3.5 w-3.5" /> 保存补充
-                    </button>
+                    {(() => {
+                      const filledCount =
+                        (newTriggers.trim() ? 1 : 0) +
+                        (newWhy.trim() ? 1 : 0) +
+                        (newSources.trim() ? 1 : 0) +
+                        (newTags.trim() ? 1 : 0);
+                      return (
+                        <div className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)]/70">
+                          <button
+                            type="button"
+                            onClick={() => setShowMemAdvanced((v) => !v)}
+                            className="flex w-full items-center justify-between px-2.5 py-1.5 text-[11px] font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+                          >
+                            <span className="inline-flex items-center gap-1">
+                              {showMemAdvanced ? (
+                                <ChevronDown className="h-3.5 w-3.5" />
+                              ) : (
+                                <ChevronRight className="h-3.5 w-3.5" />
+                              )}
+                              高级字段（可选 · 留空时保存后由 AI 自动补全）
+                            </span>
+                            {!showMemAdvanced && filledCount > 0 && (
+                              <span className="rounded-full bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--accent)]">
+                                已填 {filledCount} 项
+                              </span>
+                            )}
+                          </button>
+                          {showMemAdvanced && (
+                            <div className="space-y-2 border-t border-[var(--border-default)] p-2.5">
+                              <input
+                                value={newTriggers}
+                                onChange={(e) => setNewTriggers(e.target.value)}
+                                placeholder="举一反三触发词（推荐 3-6 个口语别名/场景，逗号隔开）"
+                                className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs text-[var(--ink-primary)]"
+                              />
+                              <input
+                                value={newWhy}
+                                onChange={(e) => setNewWhy(e.target.value)}
+                                placeholder="背景原因 / 纠偏来源（可选）"
+                                className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs text-[var(--ink-primary)]"
+                              />
+                              <input
+                                value={newSources}
+                                onChange={(e) => setNewSources(e.target.value)}
+                                placeholder="关联文档/Wiki路径（可选，多个用逗号隔开）"
+                                className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 font-mono text-xs text-[var(--ink-primary)]"
+                              />
+                              <input
+                                value={newTags}
+                                onChange={(e) => setNewTags(e.target.value)}
+                                placeholder="标签（可选，逗号分隔）"
+                                className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs text-[var(--ink-primary)]"
+                              />
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={!newText.trim() || memBusy === "autofill" || memBusy === "save"}
+                        onClick={() => void handleAutofillMemory()}
+                        title="先预览 AI 自动判断的类型、触发词与标签"
+                        className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2 text-xs font-semibold text-[var(--ink-primary)] hover:bg-[var(--bg-muted)] disabled:opacity-40"
+                      >
+                        <Sparkles className={`h-3.5 w-3.5 text-[var(--accent)] ${memBusy === "autofill" ? "animate-pulse" : ""}`} />
+                        {memBusy === "autofill" ? "AI 填写中..." : "AI 帮填"}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!newText.trim() || memBusy === "save" || memBusy === "autofill"}
+                        onClick={() => void handleCreateMemory()}
+                        className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-[var(--accent)] py-2 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-40"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                        {memBusy === "save" ? "保存中..." : "保存补充"}
+                      </button>
+                    </div>
                   </div>
 
                   {/* Memory List */}
@@ -1910,6 +2072,12 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                                     {MEMORY_STATUS_LABELS[m.status] || m.status}
                                   </span>
                                 )}
+                                {enrichingMemIds.includes(m.note_id) && (
+                                  <span className="inline-flex animate-pulse items-center gap-1 rounded bg-violet-100 px-1.5 py-0.5 text-[11px] font-medium text-violet-700 dark:bg-violet-950/60 dark:text-violet-300">
+                                    <Sparkles className="h-3 w-3" />
+                                    AI 补全中…
+                                  </span>
+                                )}
                                 <span className="text-xs text-[var(--ink-muted)]">
                                   {m.updated_at || m.created_at}
                                 </span>
@@ -1953,14 +2121,22 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                                 原因：{m.why}
                               </div>
                             )}
-                            {(m.triggers || []).length > 0 && (
+                            {((m.triggers || []).length > 0 || (m.tags || []).length > 0) && (
                               <div className="mt-2 flex flex-wrap gap-1">
                                 {(m.triggers || []).map((t) => (
                                   <span
-                                    key={t}
+                                    key={`trig-${t}`}
                                     className="rounded-full bg-[var(--bg-muted)] px-2 py-0.5 text-[11px] text-[var(--ink-secondary)]"
                                   >
                                     #{t}
+                                  </span>
+                                ))}
+                                {(m.tags || []).map((tg) => (
+                                  <span
+                                    key={`tag-${tg}`}
+                                    className="rounded-full border border-[var(--border-default)] bg-[var(--bg-subtle)] px-2 py-0.5 text-[11px] text-[var(--ink-muted)]"
+                                  >
+                                    tag:{tg}
                                   </span>
                                 ))}
                               </div>

@@ -1291,6 +1291,8 @@ class KBService:
             "generation_id": snap.generation_id,
             "backend": snap.index.backend_name,
             "docs": s.get("docs", len(snap.docs)),
+            "source_bytes": int(s.get("source_bytes") or 0),
+            "workspace_bytes": int(s.get("workspace_bytes") or 0),
             "pages": s.get("pages", 0),
             "sections": s.get("sections", 0),
             "wiki_docs": s.get("wiki_docs", 0),
@@ -1765,7 +1767,15 @@ def handle_jsonrpc_message(
 
     if method == "initialize":
         params = msg.get("params") or {}
-        client_ver = str(params.get("protocolVersion") or "")
+        if isinstance(params, dict):
+            cinfo = params.get("clientInfo")
+            if isinstance(cinfo, dict) and svc.client_name in {"", "cli", "unknown"}:
+                from .memory_mcp import normalize_client_name
+
+                cname = normalize_client_name(str(cinfo.get("name") or ""))
+                if cname:
+                    svc.client_name = cname
+        client_ver = str(params.get("protocolVersion") or "") if isinstance(params, dict) else ""
         proto_ver = client_ver if client_ver in SUPPORTED_PROTOCOL_VERSIONS else SUPPORTED_PROTOCOL_VERSIONS[0]
         return {
             "jsonrpc": "2.0",

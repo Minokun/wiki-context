@@ -15,6 +15,7 @@ import re
 import secrets
 import shutil
 import sqlite3
+import stat
 from pathlib import Path, PurePosixPath
 
 from .config import VaultConfig
@@ -227,6 +228,106 @@ def extract_doc_meta(raw_text: str) -> dict | None:
 
 def _atomic_write_text(path: Path, text: str) -> None:
     atomic_write_text(path, text)
+
+
+_STORAGE_SKIP_DIR_NAMES = frozenset({
+    "node_modules",
+    "__pycache__",
+    ".git",
+    ".venv",
+    "venv",
+    "dist",
+    "build",
+    "target",
+    ".wiki-context",
+})
+
+
+def _dir_size_bytes(
+    root: Path,
+    *,
+    skip_hidden_dirs: bool,
+    skip_dir_names: frozenset[str],
+    exclude_resolved: set[Path] | None = None,
+) -> int:
+    if not root.is_dir():
+        return 0
+    total = 0
+    excl = exclude_resolved or set()
+    try:
+        for cur_dir, dirnames, filenames in os.walk(root, followlinks=False):
+            kept: list[str] = []
+            for dname in dirnames:
+                if skip_hidden_dirs and dname.startswith("."):
+                    continue
+                if dname in skip_dir_names:
+                    continue
+                dpath = Path(cur_dir) / dname
+                try:
+                    if dpath.is_symlink():
+                        continue
+                    if dpath.resolve() in excl:
+                        continue
+                except OSError:
+                    continue
+                kept.append(dname)
+            dirnames[:] = kept
+            for fname in filenames:
+                if skip_hidden_dirs and fname.startswith("."):
+                    continue
+                fpath = Path(cur_dir) / fname
+                try:
+                    st = os.lstat(fpath)
+                    if stat.S_ISREG(st.st_mode):
+                        total += st.st_size
+                except OSError:
+                    continue
+    except OSError:
+        return total
+    return total
+
+
+def compute_vault_storage_bytes(cfg: VaultConfig) -> dict[str, int]:
+    """Compute total byte sizes of original sources and derived workspace artifacts."""
+    derived_dirs: list[Path] = []
+    seen_derived: set[Path] = set()
+    for p in (cfg.mirrors_root, cfg.wiki_root, cfg.notes_root, cfg.index_root):
+        try:
+            rp = p.resolve()
+        except OSError:
+            continue
+        if rp not in seen_derived:
+            seen_derived.add(rp)
+            derived_dirs.append(rp)
+
+    source_bytes = 0
+    seen_sources: set[Path] = set()
+    for _mname, sroot in cfg.iter_source_roots():
+        try:
+            rs = sroot.resolve()
+        except OSError:
+            continue
+        if rs in seen_sources or not rs.is_dir():
+            continue
+        seen_sources.add(rs)
+        source_bytes += _dir_size_bytes(
+            rs,
+            skip_hidden_dirs=True,
+            skip_dir_names=_STORAGE_SKIP_DIR_NAMES,
+            exclude_resolved=seen_derived,
+        )
+
+    workspace_bytes = 0
+    for rp in derived_dirs:
+        if any(parent in seen_derived for parent in rp.parents):
+            continue
+        workspace_bytes += _dir_size_bytes(
+            rp,
+            skip_hidden_dirs=False,
+            skip_dir_names=frozenset(),
+        )
+
+    return {"source_bytes": source_bytes, "workspace_bytes": workspace_bytes}
 
 
 def _stream_write_jsonl(path: Path, rows: list[dict]) -> dict:
@@ -982,6 +1083,8 @@ def rebuild_index(vault: Path | str, *, force: bool = False) -> dict:
             except (OSError, ValueError):
                 skipped_media = {}
 
+        storage_bytes = compute_vault_storage_bytes(cfg)
+
         summary = {
             "schema_version": SCHEMA_VERSION,
             "generator": "wiki-context",
@@ -990,6 +1093,8 @@ def rebuild_index(vault: Path | str, *, force: bool = False) -> dict:
             "vault": cfg.name,
             "layout": cfg.layout,
             "docs": len(docs),
+            "source_bytes": storage_bytes["source_bytes"],
+            "workspace_bytes": storage_bytes["workspace_bytes"],
             "orphan_docs": orphan_docs,
             "duplicate_docs": dup_docs,
             "duplicate_groups": dup_groups,

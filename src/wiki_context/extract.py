@@ -1519,8 +1519,32 @@ def _extract_pdf(path: Path) -> ExtractedDocument:
         warnings.append(f"pdftotext stderr warning: {proc.stderr.strip()[:240]}")
 
     raw_pages = proc.stdout.split("\f")
-    while raw_pages and not raw_pages[-1].strip():
+    if raw_pages and raw_pages[-1] == "":
         raw_pages.pop()
+    if not raw_pages:
+        n_pages = 0
+        pdfinfo = resolve_external_tool("pdfinfo")
+        if pdfinfo:
+            try:
+                info_proc = subprocess.run(
+                    [pdfinfo, str(path)],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                m_pages = re.search(r"^Pages:\s*(\d+)\b", info_proc.stdout, re.M)
+                if m_pages:
+                    n_pages = max(1, min(12, int(m_pages.group(1))))
+            except (OSError, subprocess.TimeoutExpired, ValueError):
+                n_pages = 0
+        if n_pages == 0:
+            try:
+                if path.stat().st_size > 0:
+                    n_pages = 1
+            except OSError:
+                n_pages = 0
+        raw_pages = [""] * n_pages
 
     raw_pages, stripped_noise = _strip_pdf_repeated_noise(raw_pages)
     if stripped_noise:

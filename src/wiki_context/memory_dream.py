@@ -20,7 +20,9 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .compiler import LLMCallable, LLM_PROVIDER_PRESETS, build_http_llm_caller, is_local_llm_url
+from .mcp_server import scrub_secrets
 from .memory import (
+    CORE_MEMORY_KINDS,
     VALID_MEMORY_KINDS,
     MemoryEngine,
     MemoryNote,
@@ -30,6 +32,23 @@ from .memory import (
 from .net import resolve_llm_api_key
 
 _JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.I)
+
+GLOBAL_AUTOFILL_KINDS: tuple[str, ...] = (
+    "preference",
+    "rule",
+    "profile",
+    "fact",
+    "procedure",
+    "reference",
+    "episode",
+)
+VAULT_AUTOFILL_KINDS: tuple[str, ...] = (
+    "errata",
+    "insight",
+    "decision",
+    "glossary",
+    "procedure",
+)
 
 
 def resolve_console_llm_params(config_dir: Path | str | None = None) -> dict[str, Any]:
@@ -382,3 +401,255 @@ def dream_memory(
         "lint": lint_report,
         "core_path": str(engine._core_path) if not engine.flat_layout else "",
     }
+
+
+def _resolve_autofill_caller(
+    *,
+    llm_fn: LLMCallable | None,
+    model: str | None,
+    base_url: str | None,
+    api_key: str | None,
+    protocol: str,
+    disable_thinking: bool,
+    max_tokens: int,
+    config_dir: Path | str | None,
+) -> LLMCallable:
+    if llm_fn is not None:
+        return llm_fn
+    rt = resolve_console_llm_params(config_dir=config_dir)
+    eff_proto = protocol or rt["protocol"]
+    eff_base = base_url or rt["base_url"]
+    eff_key = api_key if api_key is not None else rt["api_key"]
+    eff_model = model or rt["model"]
+    eff_think = disable_thinking or bool(rt.get("disable_thinking"))
+    return build_http_llm_caller(
+        model=eff_model,
+        base_url=eff_base,
+        api_key=eff_key,
+        protocol=eff_proto,
+        max_tokens=max_tokens or rt["max_tokens"],
+        disable_thinking=eff_think,
+    )
+
+
+def _build_autofill_prompts(
+    text: str,
+    *,
+    is_global: bool,
+    scope: str = "",
+    project: str = "",
+    existing_kind: str = "",
+) -> tuple[str, str]:
+    if is_global:
+        kind_guide = (
+            'Allowed `kind` values (choose EXACTLY ONE):\n'
+            '- "preference": user style, formatting, workflow, or personal habits (auto-pinned to Core)\n'
+            '- "rule": strict constraints, prohibitions, or mandatory conventions ("never do X", "always Y", auto-pinned to Core)\n'
+            '- "profile": user identity, role, background, skill level, or environment setup (auto-pinned to Core)\n'
+            '- "fact": durable project, domain, or environment facts\n'
+            '- "procedure": step-by-step workflows, troubleshooting recipes, or gotchas/workarounds\n'
+            '- "reference": links, entrypoints, file locations, or resource pointers\n'
+            '- "episode": time-bound decision context, incident recap, or milestone log'
+        )
+    else:
+        kind_guide = (
+            'Allowed `kind` values (choose EXACTLY ONE):\n'
+            '- "errata": corrections or updates overriding outdated source documents\n'
+            '- "insight": practical experience, tips, or operational notes\n'
+            '- "decision": architectural conclusions or team decisions\n'
+            '- "glossary": domain terms, abbreviations, or concept definitions\n'
+            '- "procedure": step-by-step workflows, SOPs, or gotchas/workarounds'
+        )
+
+    pinned_rule = (
+        '6. "pinned": boolean (`true` for `preference`/`rule`/`profile` or critical evergreen constraints, else `false`).'
+        if is_global
+        else '6. "pinned": false (always false for knowledge-base notes).'
+    )
+
+    sys_prompt = (
+        "You are a precision Memory Metadata Assistant.\n"
+        "Given a single user memory note, classify it and generate high-recall search metadata.\n"
+        "Return a STRICT JSON object with EXACTLY these 6 keys:\n"
+        f'1. "kind": one string from the allowed list below.\n{kind_guide}\n'
+        '2. "triggers": list of 3-8 short colloquial aliases, synonyms, and trigger scenarios ("举一反三")\n'
+        "   in the same language(s) as the note so keyword/BM25 search recalls it without embeddings.\n"
+        '3. "why": short rationale/context ONLY if explicitly stated or clearly implied in the note text;\n'
+        '   otherwise "" (empty string — NEVER invent or fabricate reasons).\n'
+        '4. "tags": list of 1-4 concise lowercase tags (no leading `#`).\n'
+        '5. "entities": list of 0-5 key tools, filenames, symbols, or domain concepts mentioned.\n'
+        f"{pinned_rule}\n\n"
+        "STRICT RULES:\n"
+        "- Output valid JSON ONLY, no prose or markdown outside JSON."
+    )
+
+    meta_parts: list[str] = []
+    if scope:
+        meta_parts.append(f"scope={scope}")
+    if project:
+        meta_parts.append(f"project={project}")
+    if existing_kind:
+        meta_parts.append(f"hint_kind={existing_kind}")
+    meta_line = f"Context: {', '.join(meta_parts)}\n" if meta_parts else ""
+    usr_prompt = f"{meta_line}Memory text:\n{text}"
+    return sys_prompt, usr_prompt
+
+
+def draft_memory_fields(
+    text: str,
+    *,
+    is_global: bool = True,
+    scope: str = "",
+    project: str = "",
+    existing_kind: str = "",
+    llm_fn: LLMCallable | None = None,
+    model: str | None = None,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    protocol: str = "openai",
+    disable_thinking: bool = False,
+    max_tokens: int = 1024,
+    config_dir: Path | str | None = None,
+    scrub_fn: Callable[[str], str] | None = scrub_secrets,
+) -> dict[str, Any]:
+    """Infer structured metadata (kind, triggers, why, tags, entities, pinned) for a single note."""
+    scrubber = scrub_fn or (lambda s: s)
+    clean_text = scrubber((text or "").strip())
+    if not clean_text:
+        raise ValueError("Memory text must not be empty")
+
+    allowed = GLOBAL_AUTOFILL_KINDS if is_global else VAULT_AUTOFILL_KINDS
+    default_kind = "fact" if is_global else "insight"
+    hint_norm = (existing_kind or "").strip().lower()
+    fallback_kind = hint_norm if hint_norm in allowed else default_kind
+
+    caller = _resolve_autofill_caller(
+        llm_fn=llm_fn,
+        model=model,
+        base_url=base_url,
+        api_key=api_key,
+        protocol=protocol,
+        disable_thinking=disable_thinking,
+        max_tokens=max_tokens,
+        config_dir=config_dir,
+    )
+    sys_p, usr_p = _build_autofill_prompts(
+        clean_text,
+        is_global=is_global,
+        scope=scope,
+        project=project,
+        existing_kind=hint_norm if hint_norm in allowed else "",
+    )
+    raw_resp = caller(sys_p, usr_p)
+    parsed = _extract_json_object(raw_resp)
+
+    raw_kind = str(parsed.get("kind") or "").strip().lower()
+    kind = raw_kind if raw_kind in allowed else fallback_kind
+
+    raw_triggers = parsed.get("triggers")
+    triggers = _clean_str_list(
+        [scrubber(str(x)) for x in raw_triggers] if isinstance(raw_triggers, list) else (),
+        limit=12,
+    )
+    raw_tags = parsed.get("tags")
+    tags = _clean_str_list(
+        [scrubber(str(x)) for x in raw_tags] if isinstance(raw_tags, list) else (),
+        limit=8,
+        tag_mode=True,
+    )
+    raw_entities = parsed.get("entities")
+    entities = _clean_str_list(
+        [scrubber(str(x)) for x in raw_entities] if isinstance(raw_entities, list) else (),
+        limit=10,
+    )
+    why = scrubber(str(parsed.get("why") or "").strip())
+    if is_global:
+        pinned = True if kind in CORE_MEMORY_KINDS else bool(parsed.get("pinned", False))
+    else:
+        pinned = False
+
+    return {
+        "kind": kind,
+        "triggers": triggers,
+        "why": why,
+        "tags": tags,
+        "entities": entities,
+        "pinned": pinned,
+    }
+
+
+def enrich_memory_note(
+    engine: MemoryEngine,
+    note_id: str,
+    *,
+    auto_kind: bool = True,
+    auto_pinned: bool = True,
+    overwrite_existing: bool = False,
+    llm_fn: LLMCallable | None = None,
+    model: str | None = None,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    protocol: str = "openai",
+    disable_thinking: bool = False,
+    max_tokens: int = 1024,
+    config_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Enrich an existing saved memory note non-destructively using LLM metadata inference."""
+    note = engine.get_note(note_id)
+    if note is None:
+        raise KeyError(f"Memory note '{note_id}' not found")
+
+    draft = draft_memory_fields(
+        note.text,
+        is_global=not engine.flat_layout,
+        scope=note.scope,
+        project=note.project,
+        existing_kind=note.kind,
+        llm_fn=llm_fn,
+        model=model,
+        base_url=base_url,
+        api_key=api_key,
+        protocol=protocol,
+        disable_thinking=disable_thinking,
+        max_tokens=max_tokens,
+        config_dir=config_dir,
+        scrub_fn=engine._scrub,
+    )
+
+    new_kind = draft["kind"] if auto_kind else note.kind
+    new_triggers = (
+        list(draft["triggers"])
+        if overwrite_existing
+        else _clean_str_list([*note.triggers, *draft["triggers"]], limit=20)
+    )
+    new_entities = (
+        list(draft["entities"])
+        if overwrite_existing
+        else _clean_str_list([*note.entities, *draft["entities"]], limit=16)
+    )
+    new_tags = (
+        list(draft["tags"])
+        if overwrite_existing
+        else _clean_str_list([*note.tags, *draft["tags"]], limit=16, tag_mode=True)
+    )
+    new_why = draft["why"] if (overwrite_existing or not note.why) else note.why
+    if engine.flat_layout:
+        new_pinned = note.pinned
+    elif auto_pinned:
+        new_pinned = True if (new_kind in CORE_MEMORY_KINDS or note.pinned or draft["pinned"]) else False
+    else:
+        new_pinned = note.pinned
+
+    updated = engine.update_note(
+        note_id,
+        kind=new_kind,
+        triggers=new_triggers,
+        entities=new_entities,
+        tags=new_tags,
+        why=new_why,
+        pinned=new_pinned,
+    )
+    if updated is None:
+        raise KeyError(f"Memory note '{note_id}' not found")
+
+    return {"note": updated, "draft": draft}

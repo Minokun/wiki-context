@@ -247,6 +247,32 @@ MEMORY_TOOLS_SPEC: list[dict[str, Any]] = [
 ]
 
 
+_CLIENT_ALIASES: tuple[tuple[str, str], ...] = (
+    ("antigravity", "agy"),
+    ("agy", "agy"),
+    ("claude", "claude"),
+    ("cursor", "cursor"),
+    ("codex", "codex"),
+    ("windsurf", "windsurf"),
+    ("trae", "trae"),
+    ("kiro", "kiro"),
+    ("cline", "cline"),
+    ("opencode", "opencode"),
+    ("zed", "zed"),
+)
+
+
+def normalize_client_name(raw: str) -> str:
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    low = s.lower()
+    for needle, canon in _CLIENT_ALIASES:
+        if needle in low:
+            return canon
+    return s
+
+
 class GlobalMemoryService:
     """Service layer backing `wctx memory serve` (stdio JSON-RPC 2.0 MCP)."""
 
@@ -270,8 +296,8 @@ class GlobalMemoryService:
     def set_client_info(self, params: dict[str, Any]) -> None:
         cinfo = params.get("clientInfo")
         if isinstance(cinfo, dict):
-            cname = str(cinfo.get("name") or "").strip()
-            if cname and self.client_name == "unknown":
+            cname = normalize_client_name(str(cinfo.get("name") or ""))
+            if cname and self.client_name in {"", "unknown", "cli"}:
                 self.client_name = cname
         roots = params.get("roots")
         if isinstance(roots, list) and roots:

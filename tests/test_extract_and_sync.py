@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import json
+import subprocess
 import sys
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -198,6 +201,154 @@ class TestExtractAndSync(unittest.TestCase):
             self.assertTrue(mirror_inner.is_file())
             self.assertIn("INNER_TARGET_987", mirror_inner.read_text(encoding="utf-8"))
             self.assertNotIn("OUTER_CONTENT", mirror_inner.read_text(encoding="utf-8"))
+
+    def test_pure_scanned_pdf_visual_pages_and_vlm_sync(self):
+        with tempfile.TemporaryDirectory() as td:
+            v = Path(td) / "scan-vault"
+            init_vault(v, name="ScanVault", layout="en")
+            pdf_path = v / "sources" / "scanned.pdf"
+            pdf_path.write_bytes(b"%PDF-1.4\n%fake-scanned-pdf\n")
+
+            def fake_run(cmd, **_kwargs):
+                exe = Path(cmd[0]).name
+                if exe == "pdftotext":
+                    return subprocess.CompletedProcess(cmd, 0, stdout="\f\f", stderr="")
+                if exe == "pdfinfo":
+                    return subprocess.CompletedProcess(cmd, 0, stdout="Pages: 2\n", stderr="")
+                if exe == "pdftoppm":
+                    out_stem = Path(cmd[-1])
+                    out_stem.parent.mkdir(parents=True, exist_ok=True)
+                    Path(f"{out_stem}.png").write_bytes(b"\x89PNG\r\n\x1a\nfake-page")
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="unexpected")
+
+            with (
+                mock.patch("wiki_context.extract.resolve_external_tool", side_effect=lambda name: f"/usr/bin/{name}"),
+                mock.patch("subprocess.run", side_effect=fake_run),
+            ):
+                doc = extract_document(pdf_path)
+                self.assertEqual(doc.visual_pages, [1, 2])
+                self.assertFalse(doc.usable)
+
+            class FakeVLM:
+                def caption_image(self, image_path: Path) -> str:
+                    return f"Transcribed content from {image_path.name}: Threshold 42ms"
+
+            with (
+                mock.patch("wiki_context.extract.resolve_external_tool", side_effect=lambda name: f"/usr/bin/{name}"),
+                mock.patch("wiki_context.sync.resolve_external_tool", side_effect=lambda name: f"/usr/bin/{name}"),
+                mock.patch("subprocess.run", side_effect=fake_run),
+            ):
+                rep = sync_vault(v, vlm_provider=FakeVLM(), rebuild=True)  # type: ignore[arg-type]
+                self.assertEqual(rep["converted"], 1)
+                self.assertEqual(rep["failed"], 0)
+                mirror_txt = (v / "mirrors" / "scanned.pdf.md").read_text(encoding="utf-8")
+                self.assertIn("Threshold 42ms", mirror_txt)
+                self.assertIn("page-001.png", mirror_txt)
+                self.assertIn("page-002.png", mirror_txt)
+
+    def test_console_vlm_ocr_config_and_http_vlm_protocols(self):
+        from wiki_context.console import ConsoleState
+        from wiki_context.sync import HttpVLMProvider
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_dir = root / "cfg"
+            home_dir = root / "home"
+            home_dir.mkdir(parents=True, exist_ok=True)
+            state = ConsoleState(config_dir=cfg_dir, client_home=home_dir, enable_watcher=False)
+            try:
+                # 1. Reuse main multimodal model
+                st1 = state.save_llm_compiler_config({
+                    "provider": "openai",
+                    "protocol": "openai",
+                    "base_url": "https://api.openai.com/v1",
+                    "model": "gpt-4o-mini",
+                    "api_key": "sk-main-secret-12345678",
+                    "supports_vision": True,
+                })
+                self.assertTrue(st1["supports_vision"])
+                self.assertEqual(st1["vlm_mode"], "reuse_main")
+                self.assertTrue(st1["vlm_ready"])
+                self.assertNotIn("api_key", st1)
+                self.assertNotIn("vlm_api_key", st1)
+
+                prov1, ocr1 = HttpVLMProvider.resolve_from_console_config(cfg_dir)
+                self.assertIsNotNone(prov1)
+                assert prov1 is not None
+                self.assertEqual(prov1.model, "gpt-4o-mini")
+                self.assertEqual(prov1.api_key, "sk-main-secret-12345678")
+                self.assertEqual(ocr1, "")
+
+                # 2. Switch to text-only main model + separate custom VLM & OCR cmd
+                st2 = state.save_llm_compiler_config({
+                    "provider": "deepseek",
+                    "model": "deepseek-chat",
+                    "base_url": "https://api.deepseek.com/v1",
+                    "supports_vision": False,
+                    "vlm_protocol": "anthropic",
+                    "vlm_base_url": "https://api.anthropic.com/v1",
+                    "vlm_model": "claude-sonnet-4-20250514",
+                    "vlm_api_key": "sk-ant-vlm-99998888",
+                    "ocr_cmd": "mineru -p {input} -o {output}",
+                })
+                self.assertFalse(st2["supports_vision"])
+                self.assertEqual(st2["vlm_mode"], "custom")
+                self.assertTrue(st2["vlm_ready"])
+                self.assertTrue(st2["has_vlm_api_key"])
+                self.assertTrue(st2["ocr_ready"])
+                self.assertEqual(st2["ocr_cmd"], "mineru -p {input} -o {output}")
+                # Main key must remain intact in llm_secret.json
+                self.assertEqual(state._load_llm_secret(), "sk-main-secret-12345678")
+
+                prov2, ocr2 = HttpVLMProvider.resolve_from_console_config(cfg_dir)
+                assert prov2 is not None
+                self.assertEqual(prov2.protocol, "anthropic")
+                self.assertEqual(prov2.model, "claude-sonnet-4-20250514")
+                self.assertEqual(prov2.api_key, "sk-ant-vlm-99998888")
+                self.assertEqual(ocr2, "mineru -p {input} -o {output}")
+            finally:
+                state.close()
+
+            # 3. Verify OpenAI and Anthropic request/response payloads on HttpVLMProvider
+            img = root / "fig.png"
+            img.write_bytes(b"\x89PNG\r\n\x1a\nimg")
+            seen_reqs: list[tuple[str, dict, dict]] = []
+
+            class _FakeResp:
+                def __init__(self, body: dict):
+                    self._raw = json.dumps(body).encode("utf-8")
+
+                def read(self) -> bytes:
+                    return self._raw
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_args):
+                    return False
+
+            def fake_urlopen(req, **_kwargs):
+                seen_reqs.append((
+                    req.full_url,
+                    {k.lower(): v for k, v in req.header_items()},
+                    json.loads(req.data.decode("utf-8")),
+                ))
+                if req.full_url.endswith("/messages"):
+                    return _FakeResp({"content": [{"type": "text", "text": "Anthropic OCR text"}]})
+                return _FakeResp({"choices": [{"message": {"content": "OpenAI OCR text"}}]})
+
+            with mock.patch("wiki_context.sync.urllib.request.urlopen", side_effect=fake_urlopen):
+                oa = HttpVLMProvider(model="gpt-4o-mini", api_key="sk-oa", base_url="https://api.openai.com/v1", protocol="openai")
+                self.assertEqual(oa.caption_image(img), "OpenAI OCR text")
+                ant = HttpVLMProvider(model="claude-sonnet-4-20250514", api_key="sk-ant", base_url="https://api.anthropic.com/v1", protocol="anthropic")
+                self.assertEqual(ant.caption_image(img), "Anthropic OCR text")
+
+            self.assertTrue(seen_reqs[0][0].endswith("/chat/completions"))
+            self.assertEqual(seen_reqs[0][1]["authorization"], "Bearer sk-oa")
+            self.assertTrue(seen_reqs[1][0].endswith("/messages"))
+            self.assertEqual(seen_reqs[1][1]["x-api-key"], "sk-ant")
+            self.assertEqual(seen_reqs[1][2]["messages"][0]["content"][0]["type"], "image")
 
 
 if __name__ == "__main__":

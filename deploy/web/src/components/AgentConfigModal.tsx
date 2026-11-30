@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { Check, Cpu, KeyRound, Loader2, X, Zap } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, Cpu, Eye, KeyRound, Loader2, X, Zap } from "lucide-react";
 import { api } from "../api/client";
 import type { LlmCompilerStatus } from "../types";
 
@@ -89,11 +89,20 @@ export const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
   const [disableThinking, setDisableThinking] = useState(llmCompiler?.disable_thinking ?? false);
   const [skipCsv, setSkipCsv] = useState(llmCompiler?.skip_csv ?? true);
   const [projectRollup, setProjectRollup] = useState(llmCompiler?.project_rollup ?? true);
+  const [supportsVision, setSupportsVision] = useState(llmCompiler?.supports_vision ?? false);
+  const [vlmProtocol, setVlmProtocol] = useState(llmCompiler?.vlm_protocol || "openai");
+  const [vlmBaseUrl, setVlmBaseUrl] = useState(llmCompiler?.vlm_base_url || "");
+  const [vlmModel, setVlmModel] = useState(llmCompiler?.vlm_model || "");
+  const [vlmApiKeyInput, setVlmApiKeyInput] = useState("");
+  const [ocrCmd, setOcrCmd] = useState(llmCompiler?.ocr_cmd || "");
+  const [showVisionOcr, setShowVisionOcr] = useState(false);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; msg: string } | null>(null);
 
   const keyOptional = provider === "local" || isLoopbackUrl(baseUrl);
+  const vlmEffBaseUrl = vlmBaseUrl.trim() || baseUrl.trim();
+  const vlmKeyOptional = isLoopbackUrl(vlmEffBaseUrl);
 
   useEffect(() => {
     if (!open || !llmCompiler) return;
@@ -108,6 +117,13 @@ export const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
     setDisableThinking(llmCompiler.disable_thinking ?? llmCompiler.provider === "local");
     setSkipCsv(llmCompiler.skip_csv ?? true);
     setProjectRollup(llmCompiler.project_rollup ?? true);
+    setSupportsVision(llmCompiler.supports_vision ?? false);
+    setVlmProtocol(llmCompiler.vlm_protocol || "openai");
+    setVlmBaseUrl(llmCompiler.vlm_base_url || "");
+    setVlmModel(llmCompiler.vlm_model || "");
+    setVlmApiKeyInput("");
+    setOcrCmd(llmCompiler.ocr_cmd || "");
+    setShowVisionOcr(false);
     setApiKeyInput("");
     setTestResult(null);
   }, [open, llmCompiler]);
@@ -153,8 +169,15 @@ export const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
         disable_thinking: disableThinking,
         skip_csv: skipCsv,
         project_rollup: projectRollup,
+        supports_vision: supportsVision,
+        vlm_protocol: vlmProtocol,
+        vlm_base_url: vlmBaseUrl.trim(),
+        vlm_model: vlmModel.trim(),
+        ...(vlmApiKeyInput.trim() ? { vlm_api_key: vlmApiKeyInput.trim() } : {}),
+        ocr_cmd: ocrCmd.trim(),
       });
       setApiKeyInput("");
+      setVlmApiKeyInput("");
       onToast(
         "success",
         saved.ready
@@ -177,6 +200,20 @@ export const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
       setApiKeyInput("");
       setTestResult(null);
       onToast("info", "已清除本机保存的 API Key");
+      onSaved();
+    } catch (e) {
+      onToast("error", e instanceof Error ? e.message : String(e));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleClearVlmKey = async () => {
+    setSaving(true);
+    try {
+      await api.saveLlmConfig({ clear_vlm_api_key: true });
+      setVlmApiKeyInput("");
+      onToast("info", "已清除独立视觉模型 API Key");
       onSaved();
     } catch (e) {
       onToast("error", e instanceof Error ? e.message : String(e));
@@ -215,8 +252,15 @@ export const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
           disable_thinking: disableThinking,
           skip_csv: skipCsv,
           project_rollup: projectRollup,
+          supports_vision: supportsVision,
+          vlm_protocol: vlmProtocol,
+          vlm_base_url: vlmBaseUrl.trim(),
+          vlm_model: vlmModel.trim(),
+          ...(vlmApiKeyInput.trim() ? { vlm_api_key: vlmApiKeyInput.trim() } : {}),
+          ocr_cmd: ocrCmd.trim(),
         });
         setApiKeyInput("");
+        setVlmApiKeyInput("");
         onSaved();
       }
     } catch (e) {
@@ -364,6 +408,170 @@ export const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
               }
               className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-subtle)] px-3 py-2 font-mono text-xs text-[var(--ink-primary)] focus:border-[var(--accent)] focus:outline-none"
             />
+          </div>
+
+          {/* Vision (VLM) Reuse Toggle + Collapsible Separate VLM / Local OCR Drawer */}
+          <div className="space-y-2.5">
+            <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-[var(--border-default)] bg-[var(--bg-subtle)] px-3.5 py-2.5">
+              <input
+                type="checkbox"
+                name="supports_vision"
+                checked={supportsVision}
+                onChange={(e) => setSupportsVision(e.target.checked)}
+                className="mt-0.5 size-4 shrink-0 cursor-pointer"
+              />
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-1.5 font-semibold text-[var(--ink-primary)]">
+                  <Eye className="h-3.5 w-3.5 text-[var(--accent)]" />
+                  <span>当前模型支持视觉识别 (VLM)，同步扫描 PDF / 图片时直接复用此模型</span>
+                </div>
+                <div className="mt-0.5 text-[var(--ink-muted)]">
+                  如 DeepSeek-Flash / GPT-4o / Qwen-VL / Claude 等多模态模型直接勾选即可，无需重复配置。
+                </div>
+              </div>
+            </label>
+
+            <div className="overflow-hidden rounded-xl border border-[var(--border-default)] bg-[var(--bg-subtle)]">
+              <button
+                type="button"
+                onClick={() => setShowVisionOcr((v) => !v)}
+                className="flex w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left text-xs font-semibold text-[var(--ink-secondary)] hover:bg-[var(--bg-muted)]/60 hover:text-[var(--ink-primary)]"
+              >
+                <span className="inline-flex items-center gap-1.5">
+                  {showVisionOcr ? (
+                    <ChevronDown className="h-3.5 w-3.5" />
+                  ) : (
+                    <ChevronRight className="h-3.5 w-3.5" />
+                  )}
+                  {supportsVision
+                    ? "本地 OCR / 独立视觉模型设置（可选）"
+                    : "单独配置多模态视觉模型 (VLM) / 本地 OCR（可选）"}
+                </span>
+                <span className="flex flex-wrap items-center gap-1.5">
+                  {supportsVision ? (
+                    <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300">
+                      VLM 复用主模型
+                    </span>
+                  ) : (vlmModel.trim() || llmCompiler?.vlm_ready) ? (
+                    <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300">
+                      独立 VLM 已配
+                    </span>
+                  ) : null}
+                  {(ocrCmd.trim() || llmCompiler?.ocr_ready) && (
+                    <span className="rounded bg-sky-100 px-1.5 py-0.5 text-[10px] font-semibold text-sky-800 dark:bg-sky-950/60 dark:text-sky-300">
+                      OCR 已配
+                    </span>
+                  )}
+                </span>
+              </button>
+
+              {showVisionOcr && (
+                <div className="space-y-3.5 border-t border-[var(--border-default)] bg-[var(--bg-surface)]/70 p-3.5">
+                  {/* A. Separate Multimodal VLM */}
+                  <div className="space-y-2.5">
+                    <div className="font-bold text-[var(--ink-primary)]">
+                      A. 独立多模态视觉模型 (VLM)
+                    </div>
+                    {supportsVision ? (
+                      <div className="rounded-lg border border-emerald-200 bg-emerald-50/60 px-3 py-2 text-[11px] text-emerald-900 dark:border-emerald-800/70 dark:bg-emerald-950/30 dark:text-emerald-200">
+                        当前已勾选复用主模型（<code className="font-mono">{model || "未填写"}</code>）进行视觉识别；如果主模型是纯文本模型、需要单独指定另一款视觉模型，取消上方勾选即可在此配置。
+                      </div>
+                    ) : (
+                      <div className="space-y-2.5">
+                        <p className="text-[11px] text-[var(--ink-muted)]">
+                          当上方整理模型为纯文本模型（如 DeepSeek-V3 / R1）时，可在此单独指定多模态模型，用于在同步扫描件 PDF 或图表时转写为 Markdown。
+                        </p>
+                        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                          <div>
+                            <label className="mb-1 block font-medium text-[var(--ink-secondary)]">
+                              视觉模型接口类型
+                            </label>
+                            <select
+                              value={vlmProtocol}
+                              onChange={(e) => setVlmProtocol(e.target.value)}
+                              className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--ink-primary)]"
+                            >
+                              <option value="openai">OpenAI 兼容接口</option>
+                              <option value="anthropic">Anthropic 接口</option>
+                            </select>
+                          </div>
+                          <div>
+                            <label className="mb-1 block font-medium text-[var(--ink-secondary)]">
+                              视觉模型名称
+                            </label>
+                            <input
+                              value={vlmModel}
+                              onChange={(e) => setVlmModel(e.target.value)}
+                              placeholder="如 qwen-vl-max / gpt-4o-mini / qwen2.5vl"
+                              className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-xs text-[var(--ink-primary)] focus:border-[var(--accent)] focus:outline-none"
+                            />
+                          </div>
+                        </div>
+                        <div>
+                          <label className="mb-1 block font-medium text-[var(--ink-secondary)]">
+                            视觉模型接口地址 (Base URL，可选)
+                          </label>
+                          <input
+                            value={vlmBaseUrl}
+                            onChange={(e) => setVlmBaseUrl(e.target.value)}
+                            placeholder={`留空则复用主模型地址 (${baseUrl || "https://api.openai.com/v1"})`}
+                            className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-xs text-[var(--ink-primary)] focus:border-[var(--accent)] focus:outline-none"
+                          />
+                        </div>
+                        <div>
+                          <div className="mb-1 flex items-center justify-between">
+                            <label className="font-medium text-[var(--ink-secondary)]">
+                              视觉模型 API Key{vlmKeyOptional ? "（本地模型可留空）" : "（可选）"}
+                            </label>
+                            {llmCompiler?.has_vlm_api_key && (
+                              <span className="font-mono text-[11px] text-emerald-700 dark:text-emerald-400">
+                                已配置: {llmCompiler.vlm_api_key_masked}
+                                <button
+                                  type="button"
+                                  onClick={() => void handleClearVlmKey()}
+                                  className="ml-2 text-rose-600 underline hover:text-rose-700 dark:text-rose-400"
+                                >
+                                  清除
+                                </button>
+                              </span>
+                            )}
+                          </div>
+                          <input
+                            type="password"
+                            value={vlmApiKeyInput}
+                            onChange={(e) => setVlmApiKeyInput(e.target.value)}
+                            placeholder={
+                              vlmKeyOptional
+                                ? "本地接口可免填"
+                                : llmCompiler?.has_vlm_api_key
+                                  ? "已配置独立 Key；留空保持不变"
+                                  : "留空则复用主模型 Key（同厂商接口可直接留空）"
+                            }
+                            className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-xs text-[var(--ink-primary)] focus:border-[var(--accent)] focus:outline-none"
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* B. External Local OCR Command */}
+                  <div className="space-y-1.5 border-t border-[var(--border-default)] pt-3">
+                    <div className="font-bold text-[var(--ink-primary)]">
+                      B. 外部本地 OCR 命令（可选，独立于 VLM）
+                    </div>
+                    <p className="text-[11px] text-[var(--ink-muted)]">
+                      专用于扫描件/图片文字识别的本地工具（如 MinerU / PaddleOCR / Tesseract），与 VLM 互不冲突；未配置 VLM 或 VLM 跳过时自动兜底。
+                    </p>
+                    <input
+                      value={ocrCmd}
+                      onChange={(e) => setOcrCmd(e.target.value)}
+                      placeholder="例如: mineru -p {input} -o {output}（支持 {input} / {output} 占位符）"
+                      className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-xs text-[var(--ink-primary)] focus:border-[var(--accent)] focus:outline-none"
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
 
           {/* Global Automation Policy */}

@@ -23,6 +23,7 @@ import urllib.request
 from pathlib import Path, PurePosixPath
 from typing import Protocol
 
+from .compiler import LLM_PROVIDER_PRESETS, is_local_llm_url
 from .config import VaultConfig
 from .net import resolve_llm_api_key, ssl_context, validate_llm_base_url
 from .state_lock import atomic_write_text, file_lock, resolve_external_tool
@@ -120,12 +121,22 @@ class CommandOCRProvider:
 
 
 class HttpVLMProvider:
-    """Zero-SDK OpenAI-compatible Vision captioner (`WCTX_VLM_MODEL`)."""
+    """Zero-SDK OpenAI / Anthropic Vision captioner (`WCTX_VLM_MODEL` or console config)."""
 
-    def __init__(self, *, model: str, api_key: str, base_url: str = "https://api.openai.com/v1", timeout_sec: int = 90):
+    def __init__(
+        self,
+        *,
+        model: str,
+        api_key: str = "",
+        base_url: str = "https://api.openai.com/v1",
+        protocol: str = "openai",
+        timeout_sec: int = 90,
+    ):
         self.model = model
-        self.api_key = api_key
+        self.api_key = (api_key or "").strip()
         self.base_url = validate_llm_base_url(base_url)
+        proto = (protocol or "openai").strip().lower()
+        self.protocol = proto if proto in {"openai", "anthropic"} else "openai"
         self.timeout_sec = timeout_sec
 
     @classmethod
@@ -133,19 +144,86 @@ class HttpVLMProvider:
         model = os.environ.get("WCTX_VLM_MODEL", "").strip()
         if not model:
             return None
+        proto = (os.environ.get("WCTX_VLM_PROTOCOL") or "openai").strip().lower()
+        default_base = "https://api.anthropic.com/v1" if proto == "anthropic" else "https://api.openai.com/v1"
         raw_base_url = (
             os.environ.get("WCTX_VLM_BASE_URL")
             or os.environ.get("WCTX_BASE_URL")
-            or "https://api.openai.com/v1"
+            or default_base
         ).strip()
         try:
             base_url = validate_llm_base_url(raw_base_url)
         except ValueError:
             return None
-        key = resolve_llm_api_key(base_url, vlm=True)
-        if not key:
+        key = resolve_llm_api_key(base_url, protocol=proto, vlm=True)
+        if not key and not is_local_llm_url(base_url):
             return None
-        return cls(model=model, api_key=key, base_url=base_url)
+        return cls(model=model, api_key=key, base_url=base_url, protocol=proto)
+
+    @classmethod
+    def resolve_from_console_config(cls, config_dir: Path | str) -> tuple[HttpVLMProvider | None, str]:
+        """Resolve optional Vision (VLM) provider & OCR command from `~/.wiki-context/console.json`."""
+        base = Path(config_dir).expanduser().resolve()
+        console_p = base / "console.json"
+        secret_p = base / "llm_secret.json"
+
+        cfg: dict = {}
+        if console_p.is_file():
+            try:
+                loaded = json.loads(console_p.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict) and isinstance(loaded.get("llm_compiler"), dict):
+                    cfg = loaded["llm_compiler"]
+            except (OSError, ValueError):
+                cfg = {}
+
+        saved_main_key = ""
+        saved_vlm_key = ""
+        if secret_p.is_file():
+            try:
+                sec = json.loads(secret_p.read_text(encoding="utf-8"))
+                if isinstance(sec, dict):
+                    saved_main_key = str(sec.get("api_key") or "").strip()
+                    saved_vlm_key = str(sec.get("vlm_api_key") or "").strip()
+            except (OSError, ValueError):
+                pass
+
+        ocr_cmd = str(cfg.get("ocr_cmd") or "").strip()
+        preset_map = {p["id"]: p for p in LLM_PROVIDER_PRESETS}
+        provider_id = str(cfg.get("provider") or "deepseek").strip().lower()
+        preset = preset_map.get(provider_id) or preset_map["custom"]
+        main_proto = str(cfg.get("protocol") or preset["protocol"] or "openai").strip().lower()
+        main_base = str(cfg.get("base_url") or preset["base_url"] or "").strip().rstrip("/")
+        main_model = str(cfg.get("model") or preset["model"] or "").strip()
+        main_key = saved_main_key or (resolve_llm_api_key(main_base, protocol=main_proto) if main_base else "")
+
+        supports_vision = bool(cfg.get("supports_vision", False))
+        if supports_vision:
+            eff_proto = main_proto
+            eff_base = main_base
+            eff_model = main_model
+            eff_key = main_key
+        else:
+            eff_model = str(cfg.get("vlm_model") or "").strip()
+            if not eff_model:
+                return None, ocr_cmd
+            eff_proto = str(cfg.get("vlm_protocol") or "openai").strip().lower()
+            vlm_base_raw = str(cfg.get("vlm_base_url") or "").strip().rstrip("/")
+            eff_base = vlm_base_raw or main_base
+            if not eff_base:
+                return None, ocr_cmd
+            same_endpoint = (not vlm_base_raw) or (vlm_base_raw == main_base)
+            env_vlm_key = resolve_llm_api_key(eff_base, protocol=eff_proto, vlm=True)
+            eff_key = saved_vlm_key or env_vlm_key or (main_key if same_endpoint else "")
+
+        if not eff_base or not eff_model:
+            return None, ocr_cmd
+        try:
+            validated_base = validate_llm_base_url(eff_base)
+        except ValueError:
+            return None, ocr_cmd
+        if not eff_key and not is_local_llm_url(validated_base):
+            return None, ocr_cmd
+        return cls(model=eff_model, api_key=eff_key, base_url=validated_base, protocol=eff_proto), ocr_cmd
 
     def caption_image(self, image_path: Path) -> str:
         raw = image_path.read_bytes()
@@ -157,33 +235,68 @@ class HttpVLMProvider:
             "Transcribe all visible text, numbers, table cells, component names, and flowchart arrows "
             "from this technical figure or scanned page accurately into concise Markdown."
         )
-        payload = json.dumps({
-            "model": self.model,
-            "temperature": 0.0,
-            "max_tokens": 1500,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": prompt},
-                        {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
-                    ],
-                }
-            ],
-        }).encode("utf-8")
-        endpoint = validate_llm_base_url(f"{self.base_url}/chat/completions")
+        if self.protocol == "anthropic":
+            endpoint = validate_llm_base_url(f"{self.base_url}/messages")
+            payload = json.dumps({
+                "model": self.model,
+                "max_tokens": 1500,
+                "temperature": 0.0,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image",
+                                "source": {"type": "base64", "media_type": mime, "data": b64},
+                            },
+                            {"type": "text", "text": prompt},
+                        ],
+                    }
+                ],
+            }).encode("utf-8")
+            headers = {
+                "Content-Type": "application/json",
+                "anthropic-version": "2023-06-01",
+            }
+            if self.api_key:
+                headers["x-api-key"] = self.api_key
+        else:
+            endpoint = validate_llm_base_url(f"{self.base_url}/chat/completions")
+            payload = json.dumps({
+                "model": self.model,
+                "temperature": 0.0,
+                "max_tokens": 1500,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": prompt},
+                            {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+                        ],
+                    }
+                ],
+            }).encode("utf-8")
+            headers = {"Content-Type": "application/json"}
+            if self.api_key:
+                headers["Authorization"] = f"Bearer {self.api_key}"
+
         req = urllib.request.Request(
             endpoint,
             data=payload,
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {self.api_key}",
-            },
+            headers=headers,
             method="POST",
         )
         try:
             with urllib.request.urlopen(req, timeout=self.timeout_sec, context=ssl_context()) as resp:
                 body = json.loads(resp.read().decode("utf-8"))
+            if self.protocol == "anthropic":
+                blocks = body.get("content") or []
+                txt = "\n".join(
+                    str(b.get("text") or "")
+                    for b in blocks
+                    if isinstance(b, dict) and b.get("type") == "text"
+                ).strip()
+                return txt
             choices = body.get("choices") or []
             if choices:
                 return str((choices[0].get("message") or {}).get("content") or "").strip()
@@ -244,6 +357,7 @@ def sync_vault(
     ocr_cmd: str | None = None,
     asr_cmd: str | None = None,
     vlm_provider: HttpVLMProvider | None = None,
+    config_dir: Path | str | None = None,
     rebuild: bool = True,
 ) -> dict:
     """Incrementally convert new/modified sources into ``mirrors/`` + ``mirrors/.assets/`` and rebuild index."""
@@ -256,13 +370,18 @@ def sync_vault(
             f"外部源目录当前不可访问或已移动：{cfg.sources_root}（历史索引已保留；请检查挂载点或使用重定位功能更新路径）"
         )
 
-    cmd_str = (ocr_cmd or os.environ.get("WCTX_OCR_CMD") or "").strip()
+    console_vlm: HttpVLMProvider | None = None
+    console_ocr_cmd = ""
+    if config_dir is not None:
+        console_vlm, console_ocr_cmd = HttpVLMProvider.resolve_from_console_config(config_dir)
+
+    cmd_str = (ocr_cmd or os.environ.get("WCTX_OCR_CMD") or console_ocr_cmd or "").strip()
     ocr = ocr_provider or (CommandOCRProvider(cmd_str, method_name="cmd-ocr") if cmd_str else None)
 
     asr_str = (asr_cmd or os.environ.get("WCTX_ASR_CMD") or "").strip()
     asr = CommandOCRProvider(asr_str, method_name="cmd-asr") if asr_str else None
 
-    vlm = vlm_provider or HttpVLMProvider.from_env()
+    vlm = vlm_provider or HttpVLMProvider.from_env() or console_vlm
 
     lock_path = cfg.mirrors_root / ".sync.lock"
     with file_lock(
@@ -441,7 +560,7 @@ def sync_vault(
                 # Selective VLM captioning on extracted diagrams / sparse visual pages
                 if saved_assets and vlm is not None:
                     fig_captions: list[str] = []
-                    for a_item in saved_assets[:8]:
+                    for a_item in saved_assets[:12]:
                         aid = a_item.get("asset_id") or ""
                         a_file = asset_dir / aid
                         if a_file.is_file():

@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Archive,
   Check,
+  ChevronDown,
+  ChevronRight,
   Edit3,
   Eye,
   Plus,
@@ -85,7 +87,7 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({
   const [showCore, setShowCore] = useState(false);
 
   const [editingId, setEditingId] = useState<string | null>(null);
-  const [formKind, setFormKind] = useState("preference");
+  const [formKind, setFormKind] = useState("auto");
   const [formScope, setFormScope] = useState<"global" | "project" | "agent">("global");
   const [formProject, setFormProject] = useState("");
   const [formText, setFormText] = useState("");
@@ -94,10 +96,13 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({
   const [formTags, setFormTags] = useState("");
   const [formSources, setFormSources] = useState("");
   const [formPinned, setFormPinned] = useState(false);
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [aiFilledText, setAiFilledText] = useState("");
+  const [enrichingIds, setEnrichingIds] = useState<string[]>([]);
 
   const [lintReport, setLintReport] = useState<MemoryLintReport | null>(null);
   const [dreamReport, setDreamReport] = useState<MemoryDreamReport | null>(null);
-  const [busy, setBusy] = useState<"" | "save" | "lint" | "dream" | "sync" | "import">("");
+  const [busy, setBusy] = useState<"" | "save" | "autofill" | "lint" | "dream" | "sync" | "import">("");
 
   const [showImport, setShowImport] = useState(false);
   const [importText, setImportText] = useState("");
@@ -144,7 +149,7 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({
 
   const resetForm = () => {
     setEditingId(null);
-    setFormKind(isGlobal ? "preference" : "errata");
+    setFormKind("auto");
     setFormScope("global");
     setFormProject("");
     setFormText("");
@@ -153,6 +158,8 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({
     setFormTags("");
     setFormSources("");
     setFormPinned(false);
+    setShowAdvanced(false);
+    setAiFilledText("");
   };
 
   const startEdit = (m: MemoryItem) => {
@@ -168,41 +175,135 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({
     setFormTags((m.tags || []).join(", "));
     setFormSources((m.related_sources || []).join(", "));
     setFormPinned(Boolean(m.pinned));
+    setShowAdvanced(true);
+    setAiFilledText("");
+  };
+
+  const handleAutofill = async () => {
+    const raw = formText.trim();
+    if (!raw) return;
+    if (!llmCompiler?.ready) {
+      onOpenAgentConfig();
+      onToast("info", "请先配置整理大模型 API Key");
+      return;
+    }
+    setBusy("autofill");
+    try {
+      const res = await api.autofillMemory({
+        vault_id: targetId,
+        text: raw,
+        ...(isGlobal ? { scope: formScope, project: formProject.trim() || undefined } : {}),
+        existing_kind: formKind !== "auto" ? formKind : undefined,
+      });
+      setFormKind(res.kind);
+      setFormTriggers((res.triggers || []).join(", "));
+      setFormWhy(res.why || "");
+      setFormTags((res.tags || []).join(", "));
+      if (isGlobal) {
+        setFormPinned(Boolean(res.pinned));
+      }
+      setAiFilledText(raw);
+      setShowAdvanced(true);
+      onToast(
+        "success",
+        `AI 已判断为「${KIND_LABELS[res.kind] || res.kind}」，生成 ${(res.triggers || []).length} 个触发词，可直接保存或微调`,
+      );
+    } catch (e) {
+      onToast("error", e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy("");
+    }
   };
 
   const handleSubmit = async () => {
-    if (!formText.trim()) return;
+    const rawText = formText.trim();
+    if (!rawText) return;
     setBusy("save");
     try {
       if (editingId) {
+        const resolvedEditKind = formKind === "auto" ? (isGlobal ? "fact" : "insight") : formKind;
         await api.updateMemory({
           vault_id: targetId,
           note_id: editingId,
-          kind: formKind,
+          kind: resolvedEditKind,
           ...(isGlobal ? { scope: formScope, project: formProject.trim() } : {}),
-          text: formText.trim(),
+          text: rawText,
           triggers: splitCsv(formTriggers),
           why: formWhy.trim(),
           tags: splitCsv(formTags),
           ...(isGlobal ? { pinned: formPinned } : { related_sources: splitCsv(formSources) }),
         });
         onToast("success", "已更新记忆");
+        resetForm();
+        await loadMemories();
+        onRefresh();
       } else {
+        const wasAutoKind = formKind === "auto";
+        const effectiveKind = wasAutoKind ? (isGlobal ? "fact" : "insight") : formKind;
+        const manualTriggers = splitCsv(formTriggers);
+        const manualTags = splitCsv(formTags);
+        const wasManualPinned = formPinned;
+        const savedTargetId = targetId;
+        const alreadyAiFilled = aiFilledText === rawText && !wasAutoKind;
+
         const res = await api.createMemory({
-          vault_id: targetId,
-          kind: formKind,
+          vault_id: savedTargetId,
+          kind: effectiveKind,
           ...(isGlobal ? { scope: formScope, project: formProject.trim() || undefined } : {}),
-          text: formText.trim(),
-          triggers: splitCsv(formTriggers),
+          text: rawText,
+          triggers: manualTriggers,
           why: formWhy.trim() || undefined,
-          tags: splitCsv(formTags),
-          ...(isGlobal ? { pinned: formPinned } : { related_sources: splitCsv(formSources) }),
+          tags: manualTags,
+          ...(isGlobal
+            ? { pinned: formPinned ? true : undefined }
+            : { related_sources: splitCsv(formSources) }),
         });
-        onToast("success", res.action === "merged" ? "已自动合并到相似记忆" : "已保存新记忆");
+
+        resetForm();
+        await loadMemories();
+        onRefresh();
+
+        const shouldAutoEnrich =
+          !alreadyAiFilled && (wasAutoKind || manualTriggers.length === 0 || manualTags.length === 0);
+
+        if (shouldAutoEnrich && llmCompiler?.ready && res.note_id) {
+          onToast(
+            "success",
+            res.action === "merged"
+              ? "已合并相似记忆，AI 正在自动补全..."
+              : "已保存记忆，AI 正在自动判断类型并补全触发词...",
+          );
+          const nid = res.note_id;
+          setEnrichingIds((prev) => (prev.includes(nid) ? prev : [...prev, nid]));
+          void api
+            .enrichMemory({
+              vault_id: savedTargetId,
+              note_id: nid,
+              auto_kind: wasAutoKind,
+              auto_pinned: wasAutoKind && !wasManualPinned,
+              overwrite_existing: false,
+            })
+            .then(async (enriched) => {
+              onToast(
+                "success",
+                `AI 补全完成：归类为「${KIND_LABELS[enriched.kind] || enriched.kind}」，触发词 ${(enriched.triggers || []).length} 个`,
+              );
+              await loadMemories();
+              onRefresh();
+            })
+            .catch((err) => {
+              const msg = err instanceof Error ? err.message : String(err);
+              onToast("error", `记忆已保存，但 AI 自动补全失败：${msg}`);
+            })
+            .finally(() => {
+              setEnrichingIds((prev) => prev.filter((id) => id !== nid));
+            });
+        } else if (wasAutoKind && !llmCompiler?.ready) {
+          onToast("info", "已保存记忆（配置整理大模型后可自动判断类型与触发词）");
+        } else {
+          onToast("success", res.action === "merged" ? "已自动合并到相似记忆" : "已保存新记忆");
+        }
       }
-      resetForm();
-      await loadMemories();
-      onRefresh();
     } catch (e) {
       onToast("error", e instanceof Error ? e.message : String(e));
     } finally {
@@ -371,7 +472,9 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({
                 const next = e.target.value;
                 setTargetId(next);
                 setEditingId(null);
-                setFormKind(next === "__global__" ? "preference" : "errata");
+                setFormKind("auto");
+                setShowAdvanced(false);
+                setAiFilledText("");
                 setLintReport(null);
                 setDreamReport(null);
               }}
@@ -520,6 +623,9 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({
               onChange={(e) => setFormKind(e.target.value)}
               className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs text-[var(--ink-primary)]"
             >
+              {!editingId && (
+                <option value="auto">✨ AI 自动判断类型（推荐）</option>
+              )}
               {isGlobal ? (
                 <>
                   <option value="preference">偏好习惯（自动常驻 Core）</option>
@@ -566,57 +672,105 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({
               rows={4}
               value={formText}
               onChange={(e) => setFormText(e.target.value)}
-              placeholder="输入一条清晰、可独立阅读的事实、偏好、规则或避坑经验..."
+              placeholder="直接写下想记住的偏好、规则、事实或踩坑经验…（类型/触发词/标签可交给 AI 自动填写）"
               className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2.5 text-xs text-[var(--ink-primary)] focus:border-[var(--accent)] focus:outline-none"
             />
-            <input
-              value={formTriggers}
-              onChange={(e) => setFormTriggers(e.target.value)}
-              placeholder="举一反三触发词（推荐 3-8 个口语别名/场景，逗号隔开）"
-              className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs text-[var(--ink-primary)]"
-            />
-            <input
-              value={formWhy}
-              onChange={(e) => setFormWhy(e.target.value)}
-              placeholder="原因 / 纠偏背景（可选）"
-              className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs text-[var(--ink-primary)]"
-            />
-            {!isGlobal && (
-              <input
-                value={formSources}
-                onChange={(e) => setFormSources(e.target.value)}
-                placeholder="关联文档/Wiki路径（可选，逗号分隔）"
-                className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 font-mono text-xs text-[var(--ink-primary)]"
-              />
-            )}
-            <div className="flex items-center gap-2">
-              <input
-                value={formTags}
-                onChange={(e) => setFormTags(e.target.value)}
-                placeholder="标签（可选，逗号分隔）"
-                className="flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs text-[var(--ink-primary)]"
-              />
-              {isGlobal && (
-                <label className="flex items-center gap-1.5 whitespace-nowrap text-xs text-[var(--ink-secondary)]">
-                  <input
-                    type="checkbox"
-                    checked={formPinned}
-                    onChange={(e) => setFormPinned(e.target.checked)}
-                  />
-                  置顶 Core
-                </label>
-              )}
-            </div>
 
-            <button
-              type="button"
-              disabled={!formText.trim() || busy === "save"}
-              onClick={() => void handleSubmit()}
-              className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--accent)] py-2 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-40"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              {busy === "save" ? "保存中..." : editingId ? "保存修改" : "保存记忆"}
-            </button>
+            {(() => {
+              const filledCount =
+                (formTriggers.trim() ? 1 : 0) +
+                (formWhy.trim() ? 1 : 0) +
+                (formTags.trim() ? 1 : 0) +
+                (!isGlobal && formSources.trim() ? 1 : 0) +
+                (isGlobal && formPinned ? 1 : 0);
+              return (
+                <div className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)]/70">
+                  <button
+                    type="button"
+                    onClick={() => setShowAdvanced((v) => !v)}
+                    className="flex w-full items-center justify-between px-2.5 py-1.5 text-[11px] font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+                  >
+                    <span className="inline-flex items-center gap-1">
+                      {showAdvanced ? (
+                        <ChevronDown className="h-3.5 w-3.5" />
+                      ) : (
+                        <ChevronRight className="h-3.5 w-3.5" />
+                      )}
+                      高级字段（可选 · 留空时保存后由 AI 自动补全）
+                    </span>
+                    {!showAdvanced && filledCount > 0 && (
+                      <span className="rounded-full bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--accent)]">
+                        已填 {filledCount} 项
+                      </span>
+                    )}
+                  </button>
+                  {showAdvanced && (
+                    <div className="space-y-2 border-t border-[var(--border-default)] p-2.5">
+                      <input
+                        value={formTriggers}
+                        onChange={(e) => setFormTriggers(e.target.value)}
+                        placeholder="举一反三触发词（推荐 3-8 个口语别名/场景，逗号隔开）"
+                        className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs text-[var(--ink-primary)]"
+                      />
+                      <input
+                        value={formWhy}
+                        onChange={(e) => setFormWhy(e.target.value)}
+                        placeholder="原因 / 纠偏背景（可选）"
+                        className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs text-[var(--ink-primary)]"
+                      />
+                      {!isGlobal && (
+                        <input
+                          value={formSources}
+                          onChange={(e) => setFormSources(e.target.value)}
+                          placeholder="关联文档/Wiki路径（可选，逗号分隔）"
+                          className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 font-mono text-xs text-[var(--ink-primary)]"
+                        />
+                      )}
+                      <div className="flex items-center gap-2">
+                        <input
+                          value={formTags}
+                          onChange={(e) => setFormTags(e.target.value)}
+                          placeholder="标签（可选，逗号分隔）"
+                          className="flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs text-[var(--ink-primary)]"
+                        />
+                        {isGlobal && (
+                          <label className="flex items-center gap-1.5 whitespace-nowrap text-xs text-[var(--ink-secondary)]">
+                            <input
+                              type="checkbox"
+                              checked={formPinned}
+                              onChange={(e) => setFormPinned(e.target.checked)}
+                            />
+                            置顶 Core
+                          </label>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={!formText.trim() || busy === "autofill" || busy === "save"}
+                onClick={() => void handleAutofill()}
+                title="先预览 AI 自动判断的类型、触发词与标签"
+                className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2 text-xs font-semibold text-[var(--ink-primary)] hover:bg-[var(--bg-muted)] disabled:opacity-40"
+              >
+                <Sparkles className={`h-3.5 w-3.5 text-[var(--accent)] ${busy === "autofill" ? "animate-pulse" : ""}`} />
+                {busy === "autofill" ? "AI 填写中..." : "AI 帮填"}
+              </button>
+              <button
+                type="button"
+                disabled={!formText.trim() || busy === "save" || busy === "autofill"}
+                onClick={() => void handleSubmit()}
+                className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-[var(--accent)] py-2 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-40"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                {busy === "save" ? "保存中..." : editingId ? "保存修改" : "保存记忆"}
+              </button>
+            </div>
           </div>
 
           {/* Right: Filters & Memory Cards */}
@@ -709,6 +863,12 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({
                             {m.superseded_by ? ` → ${m.superseded_by}` : ""}
                           </span>
                         )}
+                        {enrichingIds.includes(m.note_id) && (
+                          <span className="inline-flex animate-pulse items-center gap-1 rounded bg-violet-100 px-1.5 py-0.5 text-[11px] font-medium text-violet-700 dark:bg-violet-950/60 dark:text-violet-300">
+                            <Sparkles className="h-3 w-3" />
+                            AI 补全中…
+                          </span>
+                        )}
                         <span className="text-[11px] text-[var(--ink-muted)]">
                           {m.updated_at || m.created_at}
                         </span>
@@ -783,14 +943,22 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({
                         原因：{m.why}
                       </div>
                     )}
-                    {(m.triggers || []).length > 0 && (
+                    {((m.triggers || []).length > 0 || (m.tags || []).length > 0) && (
                       <div className="mt-2 flex flex-wrap gap-1">
                         {(m.triggers || []).map((t) => (
                           <span
-                            key={t}
+                            key={`trig-${t}`}
                             className="rounded-full bg-[var(--bg-muted)] px-2 py-0.5 text-[11px] text-[var(--ink-secondary)]"
                           >
                             #{t}
+                          </span>
+                        ))}
+                        {(m.tags || []).map((tg) => (
+                          <span
+                            key={`tag-${tg}`}
+                            className="rounded-full border border-[var(--border-default)] bg-[var(--bg-subtle)] px-2 py-0.5 text-[11px] text-[var(--ink-muted)]"
+                          >
+                            tag:{tg}
                           </span>
                         ))}
                       </div>

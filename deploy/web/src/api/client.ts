@@ -5,6 +5,7 @@ import type {
   LlmCompilerStatus,
   LogInvocation,
   LogStatsResponse,
+  MemoryAutofillResult,
   MemoryCoreInfo,
   MemoryDreamReport,
   MemoryItem,
@@ -173,6 +174,13 @@ export const api = {
     disable_thinking?: boolean;
     skip_csv?: boolean;
     project_rollup?: boolean;
+    supports_vision?: boolean;
+    vlm_protocol?: string;
+    vlm_base_url?: string;
+    vlm_model?: string;
+    vlm_api_key?: string;
+    clear_vlm_api_key?: boolean;
+    ocr_cmd?: string;
   }) => requestJson<LlmCompilerStatus>("/api/llm/config", payload),
   testLlmConfig: (payload?: {
     provider?: string;
@@ -449,6 +457,20 @@ export const api = {
     requestJson<MemoryLintReport>("/api/memory/lint", { vault_id, apply_expire }),
   dreamMemory: (vault_id: string, dry_run = false) =>
     requestJson<MemoryDreamReport>("/api/memory/dream", { vault_id, dry_run }),
+  autofillMemory: (payload: {
+    vault_id: string;
+    text: string;
+    scope?: string;
+    project?: string;
+    existing_kind?: string;
+  }) => requestJson<MemoryAutofillResult>("/api/memory/autofill", payload),
+  enrichMemory: (payload: {
+    vault_id: string;
+    note_id: string;
+    auto_kind?: boolean;
+    auto_pinned?: boolean;
+    overwrite_existing?: boolean;
+  }) => requestJson<MemoryItem & { ai_draft?: MemoryAutofillResult }>("/api/memory/enrich", payload),
 };
 
 /**

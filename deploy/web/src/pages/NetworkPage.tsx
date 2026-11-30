@@ -782,6 +782,27 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
                             </div>
                           )}
 
+                          {c.triggers_supported && (
+                            <div
+                              className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px]"
+                              title={
+                                c.triggers_configured
+                                  ? `已启用自动触发：${(c.trigger_items || []).join(", ")}`
+                                  : "尚未安装自动触发规则/Hook，点击「更新连接」即可自动启用"
+                              }
+                            >
+                              {c.triggers_configured ? (
+                                <span className="inline-flex items-center rounded border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 font-medium text-emerald-700 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300">
+                                  自动触发 · {(c.trigger_items || []).join("+")}
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center rounded border border-[var(--border-default)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[var(--ink-muted)]">
+                                  未启用自动触发（更新连接可启用）
+                                </span>
+                              )}
+                            </div>
+                          )}
+
                           {hasIssue && (
                             <div className="mt-2 rounded-lg border border-amber-300 bg-amber-50 p-2 text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-300">
                               <div className="font-semibold">检测到程序路径变更：</div>

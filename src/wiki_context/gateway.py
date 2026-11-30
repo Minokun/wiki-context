@@ -318,6 +318,8 @@ class GatewayRoutesMixin:
                             "name": svc.cfg.name,
                             "generation_id": st["generation_id"],
                             "docs": st["docs"],
+                            "source_bytes": int(st.get("source_bytes") or 0),
+                            "workspace_bytes": int(st.get("workspace_bytes") or 0),
                             "sections": st["sections"],
                         }
                 def_vid = (
@@ -374,6 +376,8 @@ class GatewayRoutesMixin:
                         "name": svc.cfg.name,
                         "layout": svc.cfg.layout,
                         "docs": st["docs"],
+                        "source_bytes": int(st.get("source_bytes") or 0),
+                        "workspace_bytes": int(st.get("workspace_bytes") or 0),
                         "sections": st["sections"],
                         "generation_id": st["generation_id"],
                     })
