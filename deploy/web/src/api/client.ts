@@ -2,6 +2,8 @@ import { getBootstrapConfig } from "../platform/adapter";
 import type {
   AsyncJobRecord,
   DoctorResponse,
+  IpAccessPolicy,
+  IpAccessResponse,
   LlmCompilerStatus,
   LogInvocation,
   LogStatsResponse,
@@ -340,18 +342,32 @@ export const api = {
     }>("/api/remotes/test", { vault_id }),
 
   // Tokens & ACL
-  createToken: (payload: { uid: string; label?: string; groups: string[]; allowed_vaults: string[] }) =>
-    requestJson<{ token: string; record: TokenRecord }>("/api/tokens/create", payload),
+  createToken: (payload: {
+    uid: string;
+    label?: string;
+    groups: string[];
+    allowed_vaults: string[];
+    expires_at?: string;
+  }) => requestJson<{ token: string; record: TokenRecord }>("/api/tokens/create", payload),
   updateToken: (payload: {
     id: string;
     label?: string;
     groups?: string[];
     allowed_vaults?: string[];
     disabled?: boolean;
+    expires_at?: string;
   }) => requestJson<{ updated: boolean }>("/api/tokens/update", payload),
   revealToken: (id: string) => requestJson<{ id: string; token: string }>("/api/tokens/reveal", { id }),
   rotateToken: (id: string) => requestJson<{ token: string; record: TokenRecord }>("/api/tokens/rotate", { id }),
   deleteToken: (id: string) => requestJson<{ deleted: boolean }>("/api/tokens/delete", { id }),
+  getIpAccess: () => requestJson<IpAccessResponse>("/api/network/ip-access"),
+  saveIpPolicy: (payload: {
+    mode?: "blocklist" | "allowlist";
+    allowed_ips?: string[];
+    blocked_ips?: string[];
+  }) => requestJson<{ policy: IpAccessPolicy }>("/api/network/ip-access/policy", payload),
+  applyIpAction: (payload: { ip: string; action: "allow" | "block" | "remove_rule" | "clear_record" }) =>
+    requestJson<{ policy: IpAccessPolicy; deleted?: boolean }>("/api/network/ip-access/action", payload),
   saveAcl: (acl: Record<string, { allow: string[]; deny: string[] }>) =>
     requestJson<{ acl: Record<string, { allow: string[]; deny: string[] }> }>("/api/acl/save", { acl }),
   simulateAcl: (token_id: string, vault_id: string) =>

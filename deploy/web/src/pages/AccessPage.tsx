@@ -8,11 +8,14 @@ import {
   Copy,
   Folder,
   FolderTree,
+  Globe,
   Key,
   Pencil,
   Plus,
+  RefreshCw,
   RotateCw,
   Send,
+  ShieldAlert,
   ShieldCheck,
   Trash2,
   X,
@@ -20,7 +23,20 @@ import {
 import { api } from "../api/client";
 import { copyToClipboard } from "../platform/adapter";
 import { buildTokenAgentPrompt } from "../utils/agentInstallPrompt";
-import type { AclRule, LanGatewayStatus, TokenRecord, VaultInfo } from "../types";
+import {
+  DEFAULT_FALLBACK_URL,
+  loadSavedShareBaseUrl,
+  pickDefaultShareBaseUrl,
+  SHARE_BASE_URL_STORAGE_KEY,
+  saveShareBaseUrl,
+} from "../utils/shareUrl";
+import type {
+  AclRule,
+  IpAccessResponse,
+  LanGatewayStatus,
+  TokenRecord,
+  VaultInfo,
+} from "../types";
 
 type McpClientFormat = "cursor" | "claude" | "vscode" | "workbuddy" | "codex" | "raw";
 
@@ -45,19 +61,41 @@ const CLIENT_FORMAT_OPTIONS: { id: McpClientFormat; label: string; targetHint: s
   { id: "raw", label: "URL + 密钥", targetHint: "在支持 Streamable HTTP 的工具中分别填入地址与请求头" },
 ];
 
-const SHARE_BASE_URL_STORAGE_KEY = "wctx-share-base-url";
-const DEFAULT_FALLBACK_URL = "http://服务器IP:8090";
+type ExpiryPreset = "never" | "24h" | "7d" | "30d" | "custom";
 
-function pickDefaultShareBaseUrl(lan: LanGatewayStatus | null, gatewayBaseUrl?: string): string {
-  const lanNonLoopback = (lan?.lan_urls || []).find(
-    (u) => u && !u.includes("127.0.0.1") && !u.includes("localhost"),
-  );
-  const raw =
-    lanNonLoopback ||
-    lan?.recommended_url ||
-    (gatewayBaseUrl && !gatewayBaseUrl.includes("127.0.0.1") ? gatewayBaseUrl : "") ||
-    DEFAULT_FALLBACK_URL;
-  return raw.replace(/\/+$/, "");
+function computeExpiresAtIso(preset: ExpiryPreset, customLocal: string): string {
+  if (preset === "never") return "";
+  if (preset === "custom") {
+    const trimmed = customLocal.trim();
+    if (!trimmed) return "";
+    const d = new Date(trimmed);
+    if (Number.isNaN(d.getTime())) {
+      throw new Error("请选择有效的过期时间");
+    }
+    return d.toISOString().replace(/\.\d{3}Z$/, "Z");
+  }
+  const hours = preset === "24h" ? 24 : preset === "7d" ? 24 * 7 : 24 * 30;
+  return new Date(Date.now() + hours * 3600 * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
+}
+
+function isoToLocalDatetimeInput(iso?: string): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function formatExpiryLabel(t: TokenRecord): { text: string; tone: "ok" | "warn" | "bad" | "muted" } {
+  if (t.disabled) return { text: "已禁用", tone: "bad" };
+  if (t.expired) return { text: "已过期", tone: "bad" };
+  if (!t.expires_at) return { text: "永久有效", tone: "muted" };
+  const msLeft = new Date(t.expires_at).getTime() - Date.now();
+  if (msLeft <= 0) return { text: "已过期", tone: "bad" };
+  const hoursLeft = Math.floor(msLeft / 3600000);
+  if (hoursLeft < 24) return { text: `${Math.max(1, hoursLeft)} 小时后过期`, tone: "warn" };
+  const daysLeft = Math.ceil(msLeft / 86400000);
+  return { text: `${daysLeft} 天后过期`, tone: daysLeft <= 3 ? "warn" : "ok" };
 }
 
 function buildTeammateMcpSnippet(
@@ -168,17 +206,13 @@ export const AccessPage: React.FC<AccessPageProps> = ({
   const [label, setLabel] = useState("");
   const [selectedGroups, setSelectedGroups] = useState<string[]>(["reader"]);
   const [selectedVaults, setSelectedVaults] = useState<string[]>(["*"]);
+  const [createExpiryPreset, setCreateExpiryPreset] = useState<ExpiryPreset>("never");
+  const [createExpiryCustom, setCreateExpiryCustom] = useState("");
   const [shareConfig, setShareConfig] = useState<ShareConfigState | null>(null);
   const [shareFormat, setShareFormat] = useState<McpClientFormat>("cursor");
-  const [shareBaseUrl, setShareBaseUrl] = useState<string>(() => {
-    try {
-      const saved = localStorage.getItem(SHARE_BASE_URL_STORAGE_KEY);
-      if (saved && saved.trim()) return saved.trim().replace(/\/+$/, "");
-    } catch {
-      // ignore storage errors
-    }
-    return pickDefaultShareBaseUrl(lan, gatewayBaseUrl);
-  });
+  const [shareBaseUrl, setShareBaseUrl] = useState<string>(() =>
+    loadSavedShareBaseUrl(lan, gatewayBaseUrl),
+  );
   const [copiedKind, setCopiedKind] = useState<"" | "token" | "snippet" | "message" | "cli" | "agent">("");
 
   // Visual Role ACL editor state
@@ -201,7 +235,7 @@ export const AccessPage: React.FC<AccessPageProps> = ({
     denied_wiki: string[];
   } | null>(null);
 
-  // Issued token row actions: one-click copy + edit (label / roles / vault scope)
+  // Issued token row actions: one-click copy + edit (label / roles / vault scope / expiry)
   const [copiedTokenId, setCopiedTokenId] = useState("");
   const [editTarget, setEditTarget] = useState<{
     id: string;
@@ -209,8 +243,17 @@ export const AccessPage: React.FC<AccessPageProps> = ({
     label: string;
     groups: string[];
     allowedVaults: string[];
+    disabled: boolean;
+    expiryPreset: ExpiryPreset;
+    expiryCustom: string;
   } | null>(null);
   const [editSaving, setEditSaving] = useState(false);
+
+  // Connected IP & Access Control state
+  const [ipAccess, setIpAccess] = useState<IpAccessResponse | null>(null);
+  const [ipLoading, setIpLoading] = useState(false);
+  const [ipRuleInput, setIpRuleInput] = useState("");
+  const [ipBusyKey, setIpBusyKey] = useState("");
 
   const localVaults = vaults.filter((v) => v.kind === "local");
 
@@ -231,17 +274,24 @@ export const AccessPage: React.FC<AccessPageProps> = ({
 
   const handleShareBaseUrlChange = (val: string) => {
     setShareBaseUrl(val);
+    saveShareBaseUrl(val);
+  };
+
+  const refreshIpAccess = async () => {
+    setIpLoading(true);
     try {
-      const trimmed = val.trim();
-      if (trimmed) {
-        localStorage.setItem(SHARE_BASE_URL_STORAGE_KEY, trimmed);
-      } else {
-        localStorage.removeItem(SHARE_BASE_URL_STORAGE_KEY);
-      }
+      const res = await api.getIpAccess();
+      setIpAccess(res);
     } catch {
-      // ignore storage errors
+      // ignore silent refresh errors
+    } finally {
+      setIpLoading(false);
     }
   };
+
+  useEffect(() => {
+    void refreshIpAccess();
+  }, []);
 
   const triggerCopied = (kind: "token" | "snippet" | "message" | "cli" | "agent", msg: string) => {
     setCopiedKind(kind);
@@ -289,11 +339,13 @@ export const AccessPage: React.FC<AccessPageProps> = ({
       const reqUid = uid.trim();
       const reqLabel = label.trim() || reqUid;
       const reqVaults = selectedVaults.length > 0 ? selectedVaults : ["*"];
+      const expiresAt = computeExpiresAtIso(createExpiryPreset, createExpiryCustom);
       const res = await api.createToken({
         uid: reqUid,
         label: reqLabel,
         groups: selectedGroups.length > 0 ? selectedGroups : ["reader"],
         allowed_vaults: reqVaults,
+        expires_at: expiresAt,
       });
       setShareConfig({
         token: res.token,
@@ -304,10 +356,43 @@ export const AccessPage: React.FC<AccessPageProps> = ({
       });
       setUid("");
       setLabel("");
+      setCreateExpiryPreset("never");
+      setCreateExpiryCustom("");
       onToast("success", "访问密钥已生成，可直接复制配置发给同事");
       onRefresh();
     } catch (e) {
       onToast("error", e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const handleOpenShareConfig = async (t: TokenRecord) => {
+    if (!t.copyable) {
+      setShareConfig({
+        token: "",
+        isPlaceholder: true,
+        uid: t.uid,
+        label: t.label || t.uid,
+        allowedVaults: t.allowed_vaults || ["*"],
+      });
+      return;
+    }
+    try {
+      const res = await api.revealToken(t.id);
+      setShareConfig({
+        token: res.token,
+        isPlaceholder: false,
+        uid: t.uid,
+        label: t.label || t.uid,
+        allowedVaults: t.allowed_vaults || ["*"],
+      });
+    } catch {
+      setShareConfig({
+        token: "",
+        isPlaceholder: true,
+        uid: t.uid,
+        label: t.label || t.uid,
+        allowedVaults: t.allowed_vaults || ["*"],
+      });
     }
   };
 
@@ -361,20 +446,70 @@ export const AccessPage: React.FC<AccessPageProps> = ({
     }
     setEditSaving(true);
     try {
+      const expiresAt = computeExpiresAtIso(editTarget.expiryPreset, editTarget.expiryCustom);
       const res = await api.updateToken({
         id: editTarget.id,
         label: editTarget.label.trim() || editTarget.uid,
         groups: editTarget.groups,
         allowed_vaults: editTarget.allowedVaults,
+        disabled: editTarget.disabled,
+        expires_at: expiresAt,
       });
       if (!res.updated) throw new Error("未找到该密钥，可能已被撤销");
-      onToast("success", "已保存，新的角色与权限立即生效");
+      onToast("success", "已保存，新的角色、有效期与权限立即生效");
       setEditTarget(null);
       onRefresh();
     } catch (e) {
       onToast("error", e instanceof Error ? e.message : String(e));
     } finally {
       setEditSaving(false);
+    }
+  };
+
+  const handleIpPolicyMode = async (mode: "blocklist" | "allowlist") => {
+    setIpBusyKey("mode");
+    try {
+      await api.saveIpPolicy({ mode });
+      onToast(
+        "success",
+        mode === "allowlist"
+          ? "已切换为白名单模式（仅允许列表内 IP 访问）"
+          : "已切换为黑名单模式（默认允许，可按 IP 禁止）",
+      );
+      await refreshIpAccess();
+      onRefresh();
+    } catch (e) {
+      onToast("error", e instanceof Error ? e.message : String(e));
+    } finally {
+      setIpBusyKey("");
+    }
+  };
+
+  const handleIpAction = async (
+    ip: string,
+    action: "allow" | "block" | "remove_rule" | "clear_record",
+    isCurrent = false,
+  ) => {
+    if (action === "block" && isCurrent) {
+      const confirmed = window.confirm(
+        `你即将禁止当前管理端来源 IP (${ip})，禁止后该 IP 将无法访问网关接口，确定继续吗？`,
+      );
+      if (!confirmed) return;
+    }
+    setIpBusyKey(`${action}:${ip}`);
+    try {
+      await api.applyIpAction({ ip, action });
+      if (action === "allow") onToast("success", `已允许 IP ${ip} 访问`);
+      else if (action === "block") onToast("info", `已禁止 IP ${ip} 访问`);
+      else if (action === "remove_rule") onToast("info", `已移除规则 ${ip}`);
+      else onToast("info", `已清除 ${ip} 连接记录`);
+      if (ip === ipRuleInput.trim()) setIpRuleInput("");
+      await refreshIpAccess();
+      onRefresh();
+    } catch (e) {
+      onToast("error", e instanceof Error ? e.message : String(e));
+    } finally {
+      setIpBusyKey("");
     }
   };
 
@@ -1080,12 +1215,23 @@ export const AccessPage: React.FC<AccessPageProps> = ({
                       <th className="px-3.5 py-2.5 font-semibold">设备 / 成员</th>
                       <th className="px-3.5 py-2.5 font-semibold">所属角色</th>
                       <th className="px-3.5 py-2.5 font-semibold">可访问的知识库</th>
+                      <th className="px-3.5 py-2.5 font-semibold">状态 / 有效期</th>
                       <th className="px-3.5 py-2.5 font-semibold">密钥尾号</th>
                       <th className="px-3.5 py-2.5 text-right font-semibold">操作</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[var(--border-subtle)]">
-                    {tokens.map((t) => (
+                    {tokens.map((t) => {
+                      const expMeta = formatExpiryLabel(t);
+                      const expBadgeCls =
+                        expMeta.tone === "bad"
+                          ? "bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300"
+                          : expMeta.tone === "warn"
+                            ? "bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300"
+                            : expMeta.tone === "ok"
+                              ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300"
+                              : "bg-[var(--bg-muted)] text-[var(--ink-muted)]";
+                      return (
                       <tr key={t.id} className="hover:bg-[var(--bg-subtle)]">
                         <td className="px-3.5 py-2.5">
                           <div className="font-semibold text-[var(--ink-primary)]">
@@ -1107,6 +1253,14 @@ export const AccessPage: React.FC<AccessPageProps> = ({
                         </td>
                         <td className="px-3.5 py-2.5 font-mono text-[var(--ink-secondary)]">
                           {(t.allowed_vaults || []).join(", ")}
+                        </td>
+                        <td className="px-3.5 py-2.5">
+                          <span
+                            title={t.expires_at ? `过期时间：${new Date(t.expires_at).toLocaleString()}` : "永久有效"}
+                            className={`inline-block rounded px-2 py-0.5 font-medium ${expBadgeCls}`}
+                          >
+                            {expMeta.text}
+                          </span>
                         </td>
                         <td className="px-3.5 py-2.5 font-mono text-[var(--ink-muted)]">
                           {t.token_preview}
@@ -1137,6 +1291,9 @@ export const AccessPage: React.FC<AccessPageProps> = ({
                                   label: t.label || t.uid,
                                   groups: [...(t.groups || [])],
                                   allowedVaults: [...(t.allowed_vaults || ["*"])],
+                                  disabled: Boolean(t.disabled),
+                                  expiryPreset: t.expires_at ? "custom" : "never",
+                                  expiryCustom: isoToLocalDatetimeInput(t.expires_at),
                                 })
                               }
                               className="inline-flex items-center gap-1 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-1 font-medium text-[var(--ink-secondary)] hover:bg-[var(--bg-muted)]"
@@ -1145,15 +1302,7 @@ export const AccessPage: React.FC<AccessPageProps> = ({
                             </button>
                             <button
                               type="button"
-                              onClick={() =>
-                                setShareConfig({
-                                  token: "",
-                                  isPlaceholder: true,
-                                  uid: t.uid,
-                                  label: t.label || t.uid,
-                                  allowedVaults: t.allowed_vaults || ["*"],
-                                })
-                              }
+                              onClick={() => void handleOpenShareConfig(t)}
                               className="inline-flex items-center gap-1 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-1 font-medium text-[var(--accent)] hover:border-[var(--accent)] hover:bg-[var(--accent-soft)]"
                             >
                               <Code2 className="h-3 w-3" /> MCP 配置
@@ -1181,7 +1330,237 @@ export const AccessPage: React.FC<AccessPageProps> = ({
                           </div>
                         </td>
                       </tr>
-                    ))}
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+
+          {/* Connected Client IPs & Access Control */}
+          <section className="space-y-3 rounded-xl border border-[var(--border-default)] bg-[var(--bg-subtle)] p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="flex items-center gap-1.5 text-[13px] font-bold text-[var(--ink-primary)]">
+                  <Globe className="h-4 w-4 text-[var(--accent)]" />
+                  已连接 IP 与访问控制
+                </h2>
+                <p className="mt-0.5 text-xs text-[var(--ink-muted)]">
+                  实时记录访问网关的来源 IP，可一键禁止或允许（规则热加载，无需重启服务；本机回环地址始终放行）。
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <div className="inline-flex rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] p-0.5">
+                  <button
+                    type="button"
+                    disabled={ipBusyKey === "mode"}
+                    onClick={() => void handleIpPolicyMode("blocklist")}
+                    className={`rounded-md px-2.5 py-1 font-semibold transition ${
+                      (ipAccess?.policy.mode || "blocklist") === "blocklist"
+                        ? "bg-[var(--accent)] text-white"
+                        : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+                    }`}
+                  >
+                    黑名单模式（默认允许）
+                  </button>
+                  <button
+                    type="button"
+                    disabled={ipBusyKey === "mode"}
+                    onClick={() => void handleIpPolicyMode("allowlist")}
+                    className={`rounded-md px-2.5 py-1 font-semibold transition ${
+                      ipAccess?.policy.mode === "allowlist"
+                        ? "bg-amber-600 text-white"
+                        : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+                    }`}
+                  >
+                    白名单模式（仅允许列表内 IP）
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void refreshIpAccess()}
+                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 font-medium text-[var(--ink-secondary)] hover:bg-[var(--bg-muted)]"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${ipLoading ? "animate-spin" : ""}`} />
+                  刷新
+                </button>
+              </div>
+            </div>
+
+            {/* Manual IP / CIDR rule input + active rule chips */}
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <input
+                value={ipRuleInput}
+                onChange={(e) => setIpRuleInput(e.target.value)}
+                placeholder="输入 IP 或 CIDR 网段，如 192.168.1.0/24 或 100.64.1.5"
+                className="min-w-[240px] flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 font-mono text-xs text-[var(--ink-primary)] focus:border-[var(--accent)] focus:outline-none"
+              />
+              <button
+                type="button"
+                disabled={!ipRuleInput.trim() || Boolean(ipBusyKey)}
+                onClick={() => void handleIpAction(ipRuleInput.trim(), "allow")}
+                className="rounded-lg border border-emerald-400 bg-emerald-50 px-3 py-1.5 font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-40 dark:border-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300"
+              >
+                加入允许
+              </button>
+              <button
+                type="button"
+                disabled={!ipRuleInput.trim() || Boolean(ipBusyKey)}
+                onClick={() => void handleIpAction(ipRuleInput.trim(), "block")}
+                className="rounded-lg border border-rose-400 bg-rose-50 px-3 py-1.5 font-semibold text-rose-800 hover:bg-rose-100 disabled:opacity-40 dark:border-rose-700 dark:bg-rose-950/50 dark:text-rose-300"
+              >
+                加入禁止
+              </button>
+            </div>
+
+            {((ipAccess?.policy.allowed_ips.length || 0) > 0 || (ipAccess?.policy.blocked_ips.length || 0) > 0) && (
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                {(ipAccess?.policy.allowed_ips || []).map((rule) => (
+                  <span
+                    key={`allow-${rule}`}
+                    className="inline-flex items-center gap-1 rounded-md border border-emerald-300 bg-emerald-50 px-2 py-0.5 font-mono font-semibold text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300"
+                  >
+                    允许 {rule}
+                    <button
+                      type="button"
+                      onClick={() => void handleIpAction(rule, "remove_rule")}
+                      className="rounded hover:bg-emerald-200/70 dark:hover:bg-emerald-900"
+                      title="移除规则"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </span>
+                ))}
+                {(ipAccess?.policy.blocked_ips || []).map((rule) => (
+                  <span
+                    key={`block-${rule}`}
+                    className="inline-flex items-center gap-1 rounded-md border border-rose-300 bg-rose-50 px-2 py-0.5 font-mono font-semibold text-rose-800 dark:border-rose-800 dark:bg-rose-950/40 dark:text-rose-300"
+                  >
+                    禁止 {rule}
+                    <button
+                      type="button"
+                      onClick={() => void handleIpAction(rule, "remove_rule")}
+                      className="rounded hover:bg-rose-200/70 dark:hover:bg-rose-900"
+                      title="移除规则"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+
+            {/* Connected IP Table */}
+            {(ipAccess?.clients || []).length === 0 ? (
+              <div className="rounded-xl border border-dashed border-[var(--border-strong)] bg-[var(--bg-surface)] p-6 text-center text-xs text-[var(--ink-muted)]">
+                暂无远程 IP 访问记录。当其他设备通过 MCP 或 REST 接口连接知识库后，来源 IP 会自动显示在这里。
+              </div>
+            ) : (
+              <div className="overflow-x-auto rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)]">
+                <table className="w-full border-collapse text-left text-xs">
+                  <thead className="border-b border-[var(--border-default)] bg-[var(--bg-subtle)] text-[var(--ink-muted)]">
+                    <tr>
+                      <th className="px-3.5 py-2.5 font-semibold">来源 IP</th>
+                      <th className="px-3.5 py-2.5 font-semibold">状态</th>
+                      <th className="px-3.5 py-2.5 font-semibold">最近成员 / 知识库</th>
+                      <th className="px-3.5 py-2.5 font-semibold">请求统计</th>
+                      <th className="px-3.5 py-2.5 font-semibold">最近活跃</th>
+                      <th className="px-3.5 py-2.5 text-right font-semibold">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[var(--border-subtle)]">
+                    {(ipAccess?.clients || []).map((row) => {
+                      const statusBadge =
+                        row.effective_status === "blocked"
+                          ? { text: "已禁止", cls: "bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300" }
+                          : row.effective_status === "pending"
+                            ? { text: "待允许", cls: "bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300" }
+                            : { text: "允许", cls: "bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300" };
+                      return (
+                        <tr key={row.ip} className="hover:bg-[var(--bg-subtle)]">
+                          <td className="px-3.5 py-2.5">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-mono font-semibold text-[var(--ink-primary)]">
+                                {row.ip}
+                              </span>
+                              {row.is_loopback && (
+                                <span className="rounded bg-[var(--bg-muted)] px-1.5 py-0.5 text-[10px] text-[var(--ink-muted)]">
+                                  本机
+                                </span>
+                              )}
+                              {row.is_current && (
+                                <span className="rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--accent)]">
+                                  当前
+                                </span>
+                              )}
+                            </div>
+                            {row.last_client && (
+                              <div className="mt-0.5 max-w-[220px] truncate text-[11px] text-[var(--ink-muted)]" title={row.last_client}>
+                                {row.last_client}
+                              </div>
+                            )}
+                          </td>
+                          <td className="px-3.5 py-2.5">
+                            <span className={`inline-block rounded px-2 py-0.5 font-semibold ${statusBadge.cls}`}>
+                              {statusBadge.text}
+                            </span>
+                          </td>
+                          <td className="px-3.5 py-2.5">
+                            <div className="font-mono text-[var(--ink-primary)]">
+                              {row.last_uid || "-"}
+                            </div>
+                            <div className="text-[11px] text-[var(--ink-muted)]">
+                              {row.last_vault_id || row.last_path || "-"}
+                            </div>
+                          </td>
+                          <td className="px-3.5 py-2.5 font-mono text-[var(--ink-secondary)]">
+                            <span>放行 {row.request_count}</span>
+                            {row.blocked_count > 0 && (
+                              <span className="ml-2 text-rose-600 dark:text-rose-400">
+                                拦截 {row.blocked_count}
+                              </span>
+                            )}
+                          </td>
+                          <td className="px-3.5 py-2.5 whitespace-nowrap font-mono text-[11px] text-[var(--ink-muted)]">
+                            {row.last_seen_ts ? new Date(row.last_seen_ts).toLocaleString() : "-"}
+                          </td>
+                          <td className="px-3.5 py-2.5 text-right">
+                            <div className="inline-flex items-center gap-1.5">
+                              {row.effective_status !== "allowed" && (
+                                <button
+                                  type="button"
+                                  disabled={Boolean(ipBusyKey)}
+                                  onClick={() => void handleIpAction(row.ip, "allow", row.is_current)}
+                                  className="inline-flex items-center gap-1 rounded-md border border-emerald-400 bg-emerald-50 px-2 py-1 font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-40 dark:border-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300"
+                                >
+                                  <Check className="h-3 w-3" /> 允许
+                                </button>
+                              )}
+                              {row.effective_status === "allowed" && !row.is_loopback && (
+                                <button
+                                  type="button"
+                                  disabled={Boolean(ipBusyKey)}
+                                  onClick={() => void handleIpAction(row.ip, "block", row.is_current)}
+                                  className="inline-flex items-center gap-1 rounded-md border border-rose-300 bg-rose-50 px-2 py-1 font-semibold text-rose-700 hover:bg-rose-100 disabled:opacity-40 dark:border-rose-800 dark:bg-rose-950/50 dark:text-rose-300"
+                                >
+                                  <ShieldAlert className="h-3 w-3" /> 禁止
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                disabled={Boolean(ipBusyKey)}
+                                onClick={() => void handleIpAction(row.ip, "clear_record")}
+                                className="rounded-md p-1 text-[var(--ink-muted)] hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/50 dark:hover:text-rose-400"
+                                title="清除该 IP 历史记录"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -1284,6 +1663,43 @@ export const AccessPage: React.FC<AccessPageProps> = ({
                   );
                 })}
               </div>
+            </div>
+            <div>
+              <label className="mb-1.5 block font-medium text-[var(--ink-secondary)]">
+                有效期（过期自动失效）
+              </label>
+              <div className="flex flex-wrap gap-1.5">
+                {(
+                  [
+                    { id: "never", label: "永久有效" },
+                    { id: "24h", label: "24 小时" },
+                    { id: "7d", label: "7 天" },
+                    { id: "30d", label: "30 天" },
+                    { id: "custom", label: "自定义" },
+                  ] as { id: ExpiryPreset; label: string }[]
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setCreateExpiryPreset(opt.id)}
+                    className={`rounded-md border px-2 py-0.5 font-medium ${
+                      createExpiryPreset === opt.id
+                        ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                        : "border-[var(--border-default)] bg-[var(--bg-subtle)] text-[var(--ink-secondary)]"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+              {createExpiryPreset === "custom" && (
+                <input
+                  type="datetime-local"
+                  value={createExpiryCustom}
+                  onChange={(e) => setCreateExpiryCustom(e.target.value)}
+                  className="mt-2 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-subtle)] px-2.5 py-1.5 font-mono text-xs text-[var(--ink-primary)] focus:border-[var(--accent)] focus:outline-none"
+                />
+              )}
             </div>
             <button
               type="button"
@@ -1506,6 +1922,52 @@ export const AccessPage: React.FC<AccessPageProps> = ({
                   修改立即生效，对方无需重新配置或重新配对。
                 </p>
               </div>
+
+              <div>
+                <label className="mb-1.5 block font-medium text-[var(--ink-secondary)]">有效期</label>
+                <div className="flex flex-wrap gap-1.5">
+                  {(
+                    [
+                      { id: "never", label: "永久有效" },
+                      { id: "24h", label: "续期 24 小时" },
+                      { id: "7d", label: "续期 7 天" },
+                      { id: "30d", label: "续期 30 天" },
+                      { id: "custom", label: "指定时间" },
+                    ] as { id: ExpiryPreset; label: string }[]
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setEditTarget({ ...editTarget, expiryPreset: opt.id })}
+                      className={`rounded-md border px-2 py-0.5 font-medium ${
+                        editTarget.expiryPreset === opt.id
+                          ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                          : "border-[var(--border-default)] bg-[var(--bg-subtle)] text-[var(--ink-secondary)]"
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+                {editTarget.expiryPreset === "custom" && (
+                  <input
+                    type="datetime-local"
+                    value={editTarget.expiryCustom}
+                    onChange={(e) => setEditTarget({ ...editTarget, expiryCustom: e.target.value })}
+                    className="mt-2 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-subtle)] px-2.5 py-1.5 font-mono text-xs text-[var(--ink-primary)] focus:border-[var(--accent)] focus:outline-none"
+                  />
+                )}
+              </div>
+
+              <label className="flex cursor-pointer items-center gap-2 pt-1 font-medium text-[var(--ink-secondary)]">
+                <input
+                  type="checkbox"
+                  checked={editTarget.disabled}
+                  onChange={(e) => setEditTarget({ ...editTarget, disabled: e.target.checked })}
+                  className="rounded border-[var(--border-strong)]"
+                />
+                暂时禁用该密钥（保留记录但拒绝访问）
+              </label>
             </div>
 
             <div className="mt-5 flex justify-end gap-2">

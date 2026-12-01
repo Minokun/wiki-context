@@ -1591,7 +1591,13 @@ class KBService:
         return {"archived": True, "note_id": nid}
 
     def dispatch_tool(
-        self, name: str, arguments: dict | None, *, principal: Principal | None = None, is_remote: bool = False
+        self,
+        name: str,
+        arguments: dict | None,
+        *,
+        principal: Principal | None = None,
+        is_remote: bool = False,
+        client_ip: str = "",
     ) -> tuple[str | list[dict], bool]:
         """Execute an MCP tool and return ``(text_or_blocks, is_error)``."""
         args = dict(arguments) if isinstance(arguments, dict) else {}
@@ -1662,6 +1668,7 @@ class KBService:
             elapsed_ms=elapsed_ms,
             is_err=is_err,
             is_remote=is_remote,
+            client_ip=client_ip,
         )
         return payload_out, is_err
 
@@ -1675,6 +1682,7 @@ class KBService:
         elapsed_ms: float,
         is_err: bool,
         is_remote: bool,
+        client_ip: str = "",
     ) -> None:
         if self.telemetry is None:
             return
@@ -1704,6 +1712,7 @@ class KBService:
             "client": client_lbl,
             "mode": mode_lbl,
             "principal_uid": principal.uid,
+            "client_ip": client_ip,
             "vault_id": self.telemetry_vault_id,
             "tool": tool,
             "query": query_str,
@@ -1754,6 +1763,7 @@ def handle_jsonrpc_message(
     *,
     principal: Principal | None = None,
     slim_remote: bool = False,
+    client_ip: str = "",
 ) -> dict | None:
     if not isinstance(msg, dict):
         return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
@@ -1807,7 +1817,9 @@ def handle_jsonrpc_message(
                 "result": {"content": [{"type": "text", "text": f"Tool '{tname}' disabled on remote gateway"}], "isError": True},
             }
         try:
-            payload, is_err = svc.dispatch_tool(tname, targs, principal=principal, is_remote=slim_remote)
+            payload, is_err = svc.dispatch_tool(
+                tname, targs, principal=principal, is_remote=slim_remote, client_ip=client_ip
+            )
         except IndexUnavailableError as exc:
             payload, is_err = json.dumps({"error": str(exc)}, ensure_ascii=False), True
         except Exception as exc:  # noqa: BLE001 - a tool failure must not take down the transport

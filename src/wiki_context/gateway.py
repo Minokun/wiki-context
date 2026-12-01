@@ -11,11 +11,14 @@ Supports hosting one or multiple vaults in a single threaded process:
 
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
@@ -34,15 +37,187 @@ def _sha256_hex(raw: str) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+def normalize_expires_at(raw: str | None) -> str:
+    """Validate and normalize an optional ISO-8601 UTC expiration timestamp (empty means permanent)."""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    iso_s = f"{s[:-1]}+00:00" if s.endswith(("Z", "z")) else s
+    try:
+        parsed = dt.datetime.fromisoformat(iso_s)
+    except ValueError as exc:
+        raise ValueError(f"过期时间格式无效（需 ISO-8601 时间）: {raw}") from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    else:
+        parsed = parsed.astimezone(dt.timezone.utc)
+    return parsed.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_expires_epoch(expires_at: str | None) -> float | None:
+    """Parse an ISO-8601 expiration timestamp into a UTC epoch float, or None if unset/invalid."""
+    s = str(expires_at or "").strip()
+    if not s:
+        return None
+    iso_s = f"{s[:-1]}+00:00" if s.endswith(("Z", "z")) else s
+    try:
+        parsed = dt.datetime.fromisoformat(iso_s)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.timestamp()
+
+
+def is_token_expired(expires_at: str | None, now_ts: float | None = None) -> bool:
+    """Return True if `expires_at` is configured and strictly at or before `now_ts`."""
+    exp_epoch = parse_expires_epoch(expires_at)
+    if exp_epoch is None:
+        return False
+    cur = time.time() if now_ts is None else float(now_ts)
+    return cur >= exp_epoch
+
+
+def normalize_client_ip(raw: str | None) -> str:
+    """Normalize a client IP string, unwrapping IPv4-mapped IPv6 addresses."""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    if s.startswith("[") and "]" in s:
+        s = s[1:s.index("]")]
+    # Strip zone index on IPv6 link-local addresses (e.g. fe80::1%en0)
+    if "%" in s:
+        s = s.split("%", 1)[0]
+    try:
+        addr = ipaddress.ip_address(s)
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        return str(addr)
+    except ValueError:
+        return s[:64]
+
+
+def is_loopback_ip(raw: str | None) -> bool:
+    """Return True if `raw` parses as a loopback IP address or loopback-only network."""
+    norm = normalize_client_ip(raw)
+    if not norm:
+        return False
+    try:
+        if "/" in norm:
+            net = ipaddress.ip_network(norm, strict=False)
+            return bool(net.is_loopback)
+        return bool(ipaddress.ip_address(norm).is_loopback)
+    except ValueError:
+        return False
+
+
+def normalize_ip_rule(raw: str | None) -> str:
+    """Validate and canonicalize a single IP address or CIDR rule."""
+    s = str(raw or "").strip()
+    if not s:
+        raise ValueError("IP 或网段不能为空")
+    if "/" in s:
+        try:
+            net = ipaddress.ip_network(s, strict=False)
+        except ValueError as exc:
+            raise ValueError(f"无效的网段规则: {s}") from exc
+        return str(net)
+    try:
+        addr = ipaddress.ip_address(s)
+    except ValueError as exc:
+        raise ValueError(f"无效的 IP 地址: {s}") from exc
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return str(addr)
+
+
+def _dedupe_rules(rules: Any, *, strict: bool, reject_loopback: bool = False) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    if not isinstance(rules, list):
+        return out
+    for item in rules:
+        raw = str(item or "").strip()
+        if not raw:
+            continue
+        try:
+            norm = normalize_ip_rule(raw)
+        except ValueError:
+            if strict:
+                raise
+            continue
+        if is_loopback_ip(norm):
+            if reject_loopback:
+                raise ValueError("不能禁止本机回环地址 (127.0.0.1 / ::1)")
+            continue
+        if norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+    return out
+
+
+def normalize_ip_policy(raw: dict[str, Any] | None, *, strict: bool = False) -> dict[str, Any]:
+    """Normalize a global IP access policy dict (`mode`, `allowed_ips`, `blocked_ips`)."""
+    src = raw if isinstance(raw, dict) else {}
+    raw_mode = str(src.get("mode") or "blocklist").strip().lower()
+    if strict and raw_mode not in {"blocklist", "allowlist"}:
+        raise ValueError(f"不支持的 IP 策略模式: {raw_mode}")
+    mode = "allowlist" if raw_mode == "allowlist" else "blocklist"
+    allowed_ips = _dedupe_rules(src.get("allowed_ips"), strict=strict, reject_loopback=False)
+    blocked_ips = _dedupe_rules(src.get("blocked_ips"), strict=strict, reject_loopback=strict)
+    return {
+        "mode": mode,
+        "allowed_ips": allowed_ips,
+        "blocked_ips": blocked_ips,
+    }
+
+
+def _parse_rule_networks(rules: list[str] | tuple[str, ...]) -> tuple[ipaddress._BaseNetwork, ...]:
+    nets: list[ipaddress._BaseNetwork] = []
+    for r in rules:
+        s = str(r or "").strip()
+        if not s:
+            continue
+        try:
+            if "/" in s:
+                nets.append(ipaddress.ip_network(s, strict=False))
+            else:
+                addr = ipaddress.ip_address(s)
+                if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+                    addr = addr.ipv4_mapped
+                nets.append(ipaddress.ip_network(addr))
+        except ValueError:
+            continue
+    return tuple(nets)
+
+
+def ip_matches_rules(ip_str: str, rules: list[str] | tuple[str, ...]) -> bool:
+    """Return True if `ip_str` falls within any IP or CIDR in `rules`."""
+    norm = normalize_client_ip(ip_str)
+    if not norm:
+        return False
+    try:
+        addr = ipaddress.ip_address(norm)
+    except ValueError:
+        return False
+    for net in _parse_rule_networks(rules):
+        if addr.version == net.version and addr in net:
+            return True
+    return False
+
+
 class TokenRegistry:
     """Bearer token store supporting env (`WCTX_TOKENS` / `GW_KB_TOKENS`) and mtime-reloaded JSON file."""
 
     def __init__(self, *, env_tokens: str = "", token_file: Path | str | None = None):
-        self._env_entries: list[tuple[str, Principal]] = []
+        self._env_entries: list[tuple[str, Principal, float | None, bool]] = []
         self._file_path = Path(token_file).expanduser().resolve() if token_file else None
         self._file_mtime_ns: int | None = None
-        self._file_entries: list[tuple[str, Principal]] = []
+        self._file_entries: list[tuple[str, Principal, float | None, bool]] = []
         self._file_acl: dict[str, dict[str, list[str]]] = {}
+        self._file_ip_policy: dict[str, Any] = normalize_ip_policy(None)
+        self._allowed_ip_nets: tuple[ipaddress._BaseNetwork, ...] = ()
+        self._blocked_ip_nets: tuple[ipaddress._BaseNetwork, ...] = ()
         self._lock = threading.Lock()
 
         raw_env = (
@@ -59,7 +234,7 @@ class TokenRegistry:
             uid_clean = uid_part.strip()
             sec_clean = secret.strip()
             if uid_clean and sec_clean:
-                self._env_entries.append((_sha256_hex(sec_clean), Principal(uid=uid_clean, groups=("all",))))
+                self._env_entries.append((_sha256_hex(sec_clean), Principal(uid=uid_clean, groups=("all",)), None, False))
 
         self._reload_file_if_needed()
 
@@ -78,15 +253,16 @@ class TokenRegistry:
             except (OSError, ValueError):
                 return
 
-            entries: list[tuple[str, Principal]] = []
+            entries: list[tuple[str, Principal, float | None, bool]] = []
             tokens_list = data.get("tokens") if isinstance(data, dict) else data
             if isinstance(tokens_list, list):
                 for row in tokens_list:
-                    if not isinstance(row, dict) or row.get("disabled") is True:
+                    if not isinstance(row, dict):
                         continue
                     uid = str(row.get("uid") or "").strip()
                     if not uid:
                         continue
+                    disabled = bool(row.get("disabled") is True)
                     groups = tuple(str(g) for g in (row.get("groups") or ["all"]))
                     raw_av = row.get("allowed_vaults")
                     if isinstance(raw_av, list) and raw_av:
@@ -96,12 +272,22 @@ class TokenRegistry:
                     tok_sha = str(row.get("token_sha256") or "").strip().lower()
                     if not tok_sha and row.get("token"):
                         tok_sha = _sha256_hex(str(row["token"]))
+                    exp_epoch = parse_expires_epoch(row.get("expires_at"))
                     if len(tok_sha) == 64:
-                        entries.append((tok_sha, Principal(uid=uid, groups=groups, allowed_vaults=allowed_vaults)))
+                        entries.append((
+                            tok_sha,
+                            Principal(uid=uid, groups=groups, allowed_vaults=allowed_vaults),
+                            exp_epoch,
+                            disabled,
+                        ))
 
             acl_cfg = data.get("acl") if isinstance(data, dict) and isinstance(data.get("acl"), dict) else {}
+            ip_pol = normalize_ip_policy(data.get("ip_policy") if isinstance(data, dict) else None)
             self._file_entries = entries
             self._file_acl = acl_cfg
+            self._file_ip_policy = ip_pol
+            self._allowed_ip_nets = _parse_rule_networks(ip_pol["allowed_ips"])
+            self._blocked_ip_nets = _parse_rule_networks(ip_pol["blocked_ips"])
             self._file_mtime_ns = st.st_mtime_ns
 
     def force_reload(self) -> None:
@@ -115,23 +301,77 @@ class TokenRegistry:
         return self._file_acl
 
     @property
+    def ip_policy(self) -> dict[str, Any]:
+        self._reload_file_if_needed()
+        return {
+            "mode": self._file_ip_policy["mode"],
+            "allowed_ips": list(self._file_ip_policy["allowed_ips"]),
+            "blocked_ips": list(self._file_ip_policy["blocked_ips"]),
+        }
+
+    def check_ip_access(self, ip_str: str) -> tuple[bool, str]:
+        """Check global IP access rules (`(allowed, reason)`). Loopback is always permitted."""
+        norm = normalize_client_ip(ip_str)
+        if not norm or is_loopback_ip(norm):
+            return True, "loopback"
+        self._reload_file_if_needed()
+        try:
+            addr = ipaddress.ip_address(norm)
+        except ValueError:
+            # Unparseable address cannot match explicit CIDR rules; allow in blocklist, hold in allowlist.
+            if self._file_ip_policy["mode"] == "allowlist":
+                return False, "pending"
+            return True, "allowed"
+
+        with self._lock:
+            mode = self._file_ip_policy["mode"]
+            blocked_nets = self._blocked_ip_nets
+            allowed_nets = self._allowed_ip_nets
+
+        for net in blocked_nets:
+            if addr.version == net.version and addr in net:
+                return False, "blocked"
+        if mode == "allowlist":
+            for net in allowed_nets:
+                if addr.version == net.version and addr in net:
+                    return True, "allowed"
+            return False, "pending"
+        return True, "allowed"
+
+    @property
     def has_any_token(self) -> bool:
         self._reload_file_if_needed()
-        return bool(self._env_entries or self._file_entries)
+        return bool(self._env_entries or any(not disabled for _, _, _, disabled in self._file_entries))
 
-    def authenticate(self, auth_header: str) -> Principal | None:
+    def authenticate_with_reason(self, auth_header: str) -> tuple[Principal | None, str]:
         if not auth_header or not auth_header.lower().startswith("bearer "):
-            return None
+            return None, "missing"
         raw_token = auth_header[7:].strip()
         if not raw_token:
-            return None
+            return None, "missing"
         self._reload_file_if_needed()
         cand_hash = _sha256_hex(raw_token)
-        matched: Principal | None = None
-        for digest, principal in (*self._env_entries, *self._file_entries):
+        now_ts = time.time()
+        matched_principal: Principal | None = None
+        matched_exp: float | None = None
+        matched_disabled = False
+        found = False
+        for digest, principal, exp_epoch, disabled in (*self._env_entries, *self._file_entries):
             if hmac.compare_digest(cand_hash, digest):
-                matched = principal
-        return matched
+                found = True
+                matched_principal = principal
+                matched_exp = exp_epoch
+                matched_disabled = disabled
+        if not found or matched_principal is None:
+            return None, "invalid"
+        if matched_disabled:
+            return None, "disabled"
+        if matched_exp is not None and now_ts >= matched_exp:
+            return None, "expired"
+        return matched_principal, "ok"
+
+    def authenticate(self, auth_header: str) -> Principal | None:
+        return self.authenticate_with_reason(auth_header)[0]
 
 
 class MultiVaultGateway:
@@ -266,14 +506,93 @@ class GatewayRoutesMixin:
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             self.close_connection = True
 
-    def _require_auth(self) -> Principal | None:
-        p = self.gateway.tokens.authenticate(self.headers.get("Authorization") or "")  # type: ignore[attr-defined]
+    def _client_ip(self) -> str:
+        addr = getattr(self, "client_address", None)
+        peer_raw = addr[0] if (isinstance(addr, (tuple, list)) and len(addr) >= 1) else ""
+        peer = normalize_client_ip(str(peer_raw or ""))
+        # Only trust proxy forwarding headers when the direct TCP peer is loopback (e.g. local Nginx/Caddy).
+        if is_loopback_ip(peer):
+            headers = getattr(self, "headers", None)
+            if headers is not None:
+                x_real = str(headers.get("X-Real-IP") or "").strip()
+                if x_real:
+                    cand = normalize_client_ip(x_real)
+                    if cand:
+                        return cand
+                xff = str(headers.get("X-Forwarded-For") or "").strip()
+                if xff:
+                    first = xff.split(",", 1)[0].strip()
+                    cand = normalize_client_ip(first)
+                    if cand:
+                        return cand
+        return peer
+
+    def _record_ip_activity(
+        self,
+        *,
+        client_ip: str,
+        status: str,
+        uid: str = "",
+        vault_id: str = "",
+        path: str = "",
+    ) -> None:
+        telemetry = getattr(self.gateway, "telemetry", None)
+        if telemetry is None or not client_ip:
+            return
+        headers = getattr(self, "headers", None)
+        ua = str(headers.get("User-Agent") or "")[:96] if headers is not None else ""
+        telemetry.record_ip_activity(
+            ip=client_ip,
+            status=status,
+            uid=uid,
+            vault_id=vault_id,
+            client=ua,
+            path=path,
+        )
+
+    def _require_auth(self, *, vault_id: str = "", path: str = "") -> Principal | None:
+        client_ip = self._client_ip()
+        p, reason = self.gateway.tokens.authenticate_with_reason(self.headers.get("Authorization") or "")  # type: ignore[attr-defined]
+        ip_ok, ip_reason = self.gateway.tokens.check_ip_access(client_ip)
+        if not ip_ok:
+            self._record_ip_activity(
+                client_ip=client_ip,
+                status="pending" if ip_reason == "pending" else "blocked",
+                uid=p.uid if p is not None else "",
+                vault_id=vault_id,
+                path=path,
+            )
+            self._send_json(
+                403,
+                {"error": f"Forbidden: client IP '{client_ip}' is not allowed ({ip_reason})"},
+            )
+            return None
         if p is None:
+            self._record_ip_activity(
+                client_ip=client_ip,
+                status="expired" if reason == "expired" else "unauthorized",
+                uid="",
+                vault_id=vault_id,
+                path=path,
+            )
+            msg = (
+                "Unauthorized: Bearer token expired"
+                if reason == "expired"
+                else "Unauthorized: valid Bearer token required"
+            )
             self._send_json(
                 401,
-                {"error": "Unauthorized: valid Bearer token required"},
+                {"error": msg},
                 {"WWW-Authenticate": 'Bearer realm="wiki-context"'},
             )
+            return None
+        self._record_ip_activity(
+            client_ip=client_ip,
+            status="allowed",
+            uid=p.uid,
+            vault_id=vault_id,
+            path=path,
+        )
         return p
 
     def _read_json_body(self, max_bytes: int = MAX_HTTP_BODY_BYTES) -> tuple[dict | list | None, str | None]:
@@ -337,7 +656,7 @@ class GatewayRoutesMixin:
 
         is_mcp, vid, _ = self._match_mcp_route(path)
         if is_mcp:
-            user = self._require_auth()
+            user = self._require_auth(vault_id=vid, path=path)
             if user is None:
                 return True
             if vid and not user.can_access_vault(vid):
@@ -347,7 +666,7 @@ class GatewayRoutesMixin:
             return True
 
         if path == "/v1/whoami":
-            user = self._require_auth()
+            user = self._require_auth(path=path)
             if user is None:
                 return True
             self._send_json(
@@ -361,7 +680,7 @@ class GatewayRoutesMixin:
             return True
 
         if path == "/v1/vaults":
-            user = self._require_auth()
+            user = self._require_auth(path=path)
             if user is None:
                 return True
             with self.gateway._lock:
@@ -390,7 +709,7 @@ class GatewayRoutesMixin:
     def try_gateway_delete(self, path: str) -> bool:
         is_mcp, vid, _ = self._match_mcp_route(path)
         if is_mcp:
-            user = self._require_auth()
+            user = self._require_auth(vault_id=vid, path=path)
             if user is None:
                 return True
             if vid and not user.can_access_vault(vid):
@@ -402,6 +721,19 @@ class GatewayRoutesMixin:
 
     def try_gateway_post(self, path: str) -> bool:
         if path == "/v1/pair/exchange":
+            client_ip = self._client_ip()
+            ip_ok, ip_reason = self.gateway.tokens.check_ip_access(client_ip)
+            if not ip_ok:
+                self._record_ip_activity(
+                    client_ip=client_ip,
+                    status="pending" if ip_reason == "pending" else "blocked",
+                    path=path,
+                )
+                self._send_json(
+                    403,
+                    {"error": f"Forbidden: client IP '{client_ip}' is not allowed ({ip_reason})"},
+                )
+                return True
             body, err = self._read_json_body()
             if err is not None or not isinstance(body, dict):
                 self._send_json(400, {"error": err or "JSON object body required"})
@@ -418,6 +750,13 @@ class GatewayRoutesMixin:
             except ValueError as exc:
                 self._send_json(403, {"error": str(exc)})
                 return True
+            rec = res.get("record") if isinstance(res, dict) else None
+            self._record_ip_activity(
+                client_ip=client_ip,
+                status="allowed",
+                uid=str(rec.get("uid") or "") if isinstance(rec, dict) else "",
+                path=path,
+            )
             self._send_json(200, res)
             return True
 
@@ -425,7 +764,8 @@ class GatewayRoutesMixin:
         if not is_mcp and path not in {"/v1/context", "/v1/read"}:
             return False
 
-        user = self._require_auth()
+        client_ip = self._client_ip()
+        user = self._require_auth(vault_id=mcp_vid, path=path)
         if user is None:
             return True
 
@@ -444,7 +784,7 @@ class GatewayRoutesMixin:
             if isinstance(body, list):
                 responses = []
                 for item in body:
-                    r = handle_jsonrpc_message(mcp_svc, item, principal=user, slim_remote=True)
+                    r = handle_jsonrpc_message(mcp_svc, item, principal=user, slim_remote=True, client_ip=client_ip)
                     if r is not None:
                         responses.append(r)
                 if not responses:
@@ -453,7 +793,7 @@ class GatewayRoutesMixin:
                     self._send_json(200, responses)
                 return True
             if isinstance(body, dict):
-                resp = handle_jsonrpc_message(mcp_svc, body, principal=user, slim_remote=True)
+                resp = handle_jsonrpc_message(mcp_svc, body, principal=user, slim_remote=True, client_ip=client_ip)
                 if resp is None:
                     self._send_empty(202)
                 else:
@@ -489,6 +829,7 @@ class GatewayRoutesMixin:
             elapsed_ms=float(out.get("elapsed_ms") or 0.0),
             is_err=("error" in out),
             is_remote=True,
+            client_ip=client_ip,
         )
         self._send_json(status, out)
         return True

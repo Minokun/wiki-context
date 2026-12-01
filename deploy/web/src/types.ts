@@ -168,8 +168,42 @@ export interface TokenRecord {
   allowed_vaults: string[];
   disabled: boolean;
   created_at: string;
+  expires_at?: string;
+  expired?: boolean;
   /** True when the console still holds this key's raw secret and can copy it in one click. */
   copyable?: boolean;
+}
+
+export interface IpAccessPolicy {
+  mode: "blocklist" | "allowlist";
+  allowed_ips: string[];
+  blocked_ips: string[];
+}
+
+export interface IpClientRecord {
+  ip: string;
+  first_seen_ts: string;
+  first_seen_epoch: number;
+  last_seen_ts: string;
+  last_seen_epoch: number;
+  request_count: number;
+  blocked_count: number;
+  last_uid: string;
+  last_vault_id: string;
+  last_client: string;
+  last_path: string;
+  last_status: string;
+  is_loopback: boolean;
+  is_current: boolean;
+  effective_status: "allowed" | "blocked" | "pending";
+  in_allowed_list: boolean;
+  in_blocked_list: boolean;
+}
+
+export interface IpAccessResponse {
+  policy: IpAccessPolicy;
+  clients: IpClientRecord[];
+  current_client_ip: string;
 }
 
 export interface AclRule {
@@ -238,6 +272,7 @@ export interface OverviewResponse {
   vaults: VaultInfo[];
   tokens: TokenRecord[];
   acl: Record<string, AclRule>;
+  ip_policy?: IpAccessPolicy;
   clients: ClientInfo[];
 }
 
@@ -265,6 +300,7 @@ export interface LogInvocation {
   client: string;
   mode: string;
   principal_uid: string;
+  client_ip?: string;
   vault_id: string;
   tool: string;
   query: string;

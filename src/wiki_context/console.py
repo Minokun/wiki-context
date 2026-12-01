@@ -70,6 +70,12 @@ from .gateway import (
     TokenRegistry,
     _HighBacklogHTTPServer,
     create_http_server,
+    is_loopback_ip,
+    is_token_expired,
+    normalize_client_ip,
+    normalize_expires_at,
+    normalize_ip_policy,
+    normalize_ip_rule,
 )
 from .lint import lint_vault
 from .indexer import compute_vault_storage_bytes
@@ -405,6 +411,7 @@ def _mint_token_into_file(
     label: str = "",
     groups: list[str] | None = None,
     allowed_vaults: list[str] | None = None,
+    expires_at: str = "",
 ) -> dict[str, Any]:
     """Atomically append a new SHA-256-hashed Bearer token to ``tokens.json`` under file lock."""
     uid_clean = re.sub(r"[^\w\u4e00-\u9fff.@:-]+", "-", uid.strip()).strip("-")
@@ -412,11 +419,12 @@ def _mint_token_into_file(
         raise ValueError("令牌身份标识 (uid) 不能为空")
     grp_clean = [str(g).strip() for g in (groups or ["all"]) if str(g).strip()] or ["all"]
     av_clean = [str(v).strip() for v in (allowed_vaults or ["*"]) if str(v).strip()] or ["*"]
+    exp_norm = normalize_expires_at(expires_at)
 
     raw_secret = f"wctx_{secrets.token_urlsafe(24)}"
     tok_id = f"tok_{secrets.token_hex(5)}"
     preview = f"{raw_secret[:9]}…{raw_secret[-4:]}"
-    record = {
+    record: dict[str, Any] = {
         "id": tok_id,
         "label": (label or uid_clean).strip()[:80],
         "uid": uid_clean,
@@ -427,6 +435,8 @@ def _mint_token_into_file(
         "disabled": False,
         "created_at": _now_iso(),
     }
+    if exp_norm:
+        record["expires_at"] = exp_norm
 
     tok_path.parent.mkdir(parents=True, exist_ok=True)
     with file_lock(lock_path, blocking=True):
@@ -812,7 +822,7 @@ class ConsoleState:
 
     def _load_tokens_doc(self) -> dict[str, Any]:
         if not self.tokens_file.is_file():
-            return {"version": 2, "host_secret": "", "tokens": [], "acl": {}}
+            return {"version": 2, "host_secret": "", "tokens": [], "acl": {}, "ip_policy": normalize_ip_policy(None)}
         try:
             d = json.loads(self.tokens_file.read_text(encoding="utf-8"))
             if isinstance(d, dict):
@@ -820,10 +830,11 @@ class ConsoleState:
                     d["tokens"] = []
                 if not isinstance(d.get("acl"), dict):
                     d["acl"] = {}
+                d["ip_policy"] = normalize_ip_policy(d.get("ip_policy"))
                 return d
         except (OSError, ValueError):
             pass
-        return {"version": 2, "host_secret": "", "tokens": [], "acl": {}}
+        return {"version": 2, "host_secret": "", "tokens": [], "acl": {}, "ip_policy": normalize_ip_policy(None)}
 
     def _save_tokens_doc(self, doc: dict[str, Any]) -> None:
         with file_lock(self.state_lock_file, blocking=True):
@@ -1296,7 +1307,15 @@ class ConsoleState:
             local_count = len(self.gateway.services)
             has_tokens = self.token_registry.has_any_token
             tok_doc = self._load_tokens_doc()
-            active_tok_count = len([t for t in (tok_doc.get("tokens") or []) if isinstance(t, dict) and not t.get("disabled")])
+            active_tok_count = len(
+                [
+                    t
+                    for t in (tok_doc.get("tokens") or [])
+                    if isinstance(t, dict)
+                    and not t.get("disabled")
+                    and not is_token_expired(t.get("expires_at"))
+                ]
+            )
             conflict_msg = self._lan_conflict
 
         cfg_host = str(lan_cfg.get("host") or "0.0.0.0")
@@ -3149,6 +3168,7 @@ class ConsoleState:
             elif not preview and row.get("token"):
                 t_raw = str(row["token"])
                 preview = f"{t_raw[:7]}…{t_raw[-4:]}" if len(t_raw) > 12 else "••••••"
+            exp_str = str(row.get("expires_at") or "").strip()
             out.append({
                 "id": tid,
                 "label": str(row.get("label") or row.get("uid") or ""),
@@ -3158,6 +3178,8 @@ class ConsoleState:
                 "allowed_vaults": [str(v) for v in (row.get("allowed_vaults") or ["*"])],
                 "disabled": bool(row.get("disabled") is True),
                 "created_at": str(row.get("created_at") or ""),
+                "expires_at": exp_str,
+                "expired": is_token_expired(exp_str),
                 "copyable": self._secret_matches(row, secret_map.get(tid)),
             })
         return out
@@ -3194,6 +3216,7 @@ class ConsoleState:
         label: str = "",
         groups: list[str] | None = None,
         allowed_vaults: list[str] | None = None,
+        expires_at: str = "",
     ) -> dict[str, Any]:
         with self._lock:
             res = _mint_token_into_file(
@@ -3203,6 +3226,7 @@ class ConsoleState:
                 label=label,
                 groups=groups,
                 allowed_vaults=allowed_vaults,
+                expires_at=expires_at,
             )
         self.token_registry.force_reload()
         return res
@@ -3215,7 +3239,9 @@ class ConsoleState:
         groups: list[str] | None = None,
         allowed_vaults: list[str] | None = None,
         disabled: bool | None = None,
+        expires_at: str | None = None,
     ) -> bool:
+        exp_norm = normalize_expires_at(expires_at) if expires_at is not None else None
         with self._lock:
             doc = self._load_tokens_doc()
             found = False
@@ -3233,6 +3259,11 @@ class ConsoleState:
                         r["allowed_vaults"] = [str(v).strip() for v in allowed_vaults if str(v).strip()] or ["*"]
                     if disabled is not None:
                         r["disabled"] = bool(disabled)
+                    if exp_norm is not None:
+                        if exp_norm:
+                            r["expires_at"] = exp_norm
+                        else:
+                            r.pop("expires_at", None)
                     found = True
                     break
             if found:
@@ -3282,6 +3313,99 @@ class ConsoleState:
                 _write_token_secret_locked(self.config_dir, token_id, None)
             return True
 
+    def get_ip_policy(self) -> dict[str, Any]:
+        with self._lock:
+            return normalize_ip_policy(self._load_tokens_doc().get("ip_policy"))
+
+    def save_ip_policy(
+        self,
+        *,
+        mode: str | None = None,
+        allowed_ips: list[str] | None = None,
+        blocked_ips: list[str] | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            doc = self._load_tokens_doc()
+            cur = normalize_ip_policy(doc.get("ip_policy"))
+            next_raw = {
+                "mode": cur["mode"] if mode is None else mode,
+                "allowed_ips": cur["allowed_ips"] if allowed_ips is None else allowed_ips,
+                "blocked_ips": cur["blocked_ips"] if blocked_ips is None else blocked_ips,
+            }
+            cleaned = normalize_ip_policy(next_raw, strict=True)
+            doc["ip_policy"] = cleaned
+            self._save_tokens_doc(doc)
+        return cleaned
+
+    def apply_ip_action(self, *, ip: str, action: str) -> dict[str, Any]:
+        act = str(action or "").strip().lower()
+        if act == "clear_record":
+            norm_ip = normalize_client_ip(ip)
+            if not norm_ip:
+                raise ValueError("IP 地址不能为空")
+            deleted = self.telemetry.delete_ip_client(norm_ip)
+            return {"policy": self.get_ip_policy(), "deleted": deleted}
+
+        norm_rule = normalize_ip_rule(ip)
+        if act == "block":
+            if is_loopback_ip(norm_rule):
+                raise ValueError("不能禁止本机回环地址 (127.0.0.1 / ::1)")
+            with self._lock:
+                doc = self._load_tokens_doc()
+                pol = normalize_ip_policy(doc.get("ip_policy"))
+                pol["allowed_ips"] = [r for r in pol["allowed_ips"] if r != norm_rule]
+                if norm_rule not in pol["blocked_ips"]:
+                    pol["blocked_ips"].append(norm_rule)
+                doc["ip_policy"] = pol
+                self._save_tokens_doc(doc)
+            return {"policy": pol}
+
+        if act == "allow":
+            with self._lock:
+                doc = self._load_tokens_doc()
+                pol = normalize_ip_policy(doc.get("ip_policy"))
+                pol["blocked_ips"] = [r for r in pol["blocked_ips"] if r != norm_rule]
+                if not is_loopback_ip(norm_rule) and norm_rule not in pol["allowed_ips"]:
+                    pol["allowed_ips"].append(norm_rule)
+                doc["ip_policy"] = pol
+                self._save_tokens_doc(doc)
+            return {"policy": pol}
+
+        if act == "remove_rule":
+            with self._lock:
+                doc = self._load_tokens_doc()
+                pol = normalize_ip_policy(doc.get("ip_policy"))
+                pol["allowed_ips"] = [r for r in pol["allowed_ips"] if r != norm_rule]
+                pol["blocked_ips"] = [r for r in pol["blocked_ips"] if r != norm_rule]
+                doc["ip_policy"] = pol
+                self._save_tokens_doc(doc)
+            return {"policy": pol}
+
+        raise ValueError(f"不支持的 IP 操作: {action}")
+
+    def list_ip_access(self, *, current_client_ip: str = "") -> dict[str, Any]:
+        policy = self.get_ip_policy()
+        rows = self.telemetry.list_ip_clients(limit=200)
+        enriched: list[dict[str, Any]] = []
+        norm_cur = normalize_client_ip(current_client_ip)
+        for row in rows:
+            ip_val = row["ip"]
+            ip_ok, ip_reason = self.token_registry.check_ip_access(ip_val)
+            eff_status = "allowed" if ip_ok else ("blocked" if ip_reason == "blocked" else "pending")
+            enriched.append({
+                **row,
+                "is_loopback": is_loopback_ip(ip_val),
+                "is_current": bool(norm_cur and ip_val == norm_cur),
+                "effective_status": eff_status,
+                "in_allowed_list": ip_val in policy["allowed_ips"],
+                "in_blocked_list": ip_val in policy["blocked_ips"],
+            })
+        return {
+            "policy": policy,
+            "clients": enriched,
+            "current_client_ip": norm_cur,
+        }
+
     def get_acl_rules(self) -> dict[str, dict[str, list[str]]]:
         with self._lock:
             return dict(self._load_tokens_doc().get("acl") or {})
@@ -3315,6 +3439,15 @@ class ConsoleState:
             return {
                 "vault_allowed": False,
                 "reason": "该令牌当前处于「已禁用」状态，网关会直接拒绝 (401)",
+                "allowed_sources": [],
+                "denied_sources": [],
+                "allowed_wiki": [],
+                "denied_wiki": [],
+            }
+        if tok.get("expired"):
+            return {
+                "vault_allowed": False,
+                "reason": "该令牌已过期，网关会直接拒绝 (401)",
                 "allowed_sources": [],
                 "denied_sources": [],
                 "allowed_wiki": [],
@@ -4039,6 +4172,7 @@ def create_console_server(
                 "vaults": vaults,
                 "tokens": state.list_tokens_public(),
                 "acl": state.get_acl_rules(),
+                "ip_policy": state.get_ip_policy(),
                 "clients": clients,
             }
 
@@ -4136,6 +4270,9 @@ def create_console_server(
                     if path == "/api/network/discover":
                         force = (qs.get("refresh") or ["0"])[0] in {"1", "true"}
                         self._send_json(200, state.discover_network(force_refresh=force))
+                        return
+                    if path == "/api/network/ip-access":
+                        self._send_json(200, state.list_ip_access(current_client_ip=self._client_ip()))
                         return
                     if path == "/api/clients/scan":
                         clients = self._inspect_clients_enriched()
@@ -4405,6 +4542,7 @@ def create_console_server(
                         label=str(body.get("label") or ""),
                         groups=body.get("groups"),
                         allowed_vaults=body.get("allowed_vaults"),
+                        expires_at=str(body.get("expires_at") or ""),
                     )
                     self._send_json(200, res)
                     return
@@ -4416,8 +4554,26 @@ def create_console_server(
                         groups=body.get("groups"),
                         allowed_vaults=body.get("allowed_vaults"),
                         disabled=body.get("disabled"),
+                        expires_at=body.get("expires_at") if "expires_at" in body else None,
                     )
                     self._send_json(200, {"updated": ok})
+                    return
+
+                if path == "/api/network/ip-access/policy":
+                    pol = state.save_ip_policy(
+                        mode=body.get("mode") if "mode" in body else None,
+                        allowed_ips=body.get("allowed_ips") if "allowed_ips" in body else None,
+                        blocked_ips=body.get("blocked_ips") if "blocked_ips" in body else None,
+                    )
+                    self._send_json(200, {"policy": pol})
+                    return
+
+                if path == "/api/network/ip-access/action":
+                    res = state.apply_ip_action(
+                        ip=str(body.get("ip") or ""),
+                        action=str(body.get("action") or ""),
+                    )
+                    self._send_json(200, res)
                     return
 
                 if path == "/api/tokens/reveal":

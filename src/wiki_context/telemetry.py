@@ -209,6 +209,27 @@ def _open_wal_connection(db_path: Path) -> sqlite3.Connection:
         con.execute("ALTER TABLE mcp_invocations ADD COLUMN focus_terms_json TEXT NOT NULL DEFAULT '[]'")
     if "expanded_terms_json" not in existing_cols:
         con.execute("ALTER TABLE mcp_invocations ADD COLUMN expanded_terms_json TEXT NOT NULL DEFAULT '[]'")
+    if "client_ip" not in existing_cols:
+        con.execute("ALTER TABLE mcp_invocations ADD COLUMN client_ip TEXT NOT NULL DEFAULT ''")
+    con.execute(
+        """
+        CREATE TABLE IF NOT EXISTS ip_clients (
+            ip TEXT PRIMARY KEY,
+            first_seen_ts TEXT NOT NULL,
+            first_seen_epoch REAL NOT NULL,
+            last_seen_ts TEXT NOT NULL,
+            last_seen_epoch REAL NOT NULL,
+            request_count INTEGER NOT NULL DEFAULT 0,
+            blocked_count INTEGER NOT NULL DEFAULT 0,
+            last_uid TEXT NOT NULL DEFAULT '',
+            last_vault_id TEXT NOT NULL DEFAULT '',
+            last_client TEXT NOT NULL DEFAULT '',
+            last_path TEXT NOT NULL DEFAULT '',
+            last_status TEXT NOT NULL DEFAULT 'allowed'
+        )
+        """
+    )
+    con.execute("CREATE INDEX IF NOT EXISTS idx_ip_clients_last_seen ON ip_clients(last_seen_epoch DESC)")
     con.commit()
     _ensure_private_file(db_path)
     return con
@@ -220,8 +241,25 @@ INSERT INTO mcp_invocations (
     query_redacted, route, elapsed_ms,
     wiki_count, primary_count, memory_count, acl_filtered_count,
     missing_concepts_json, hit_sources_json, is_error, error_text,
-    focus_terms_json, expanded_terms_json
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    focus_terms_json, expanded_terms_json, client_ip
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+"""
+
+_UPSERT_IP_SQL = """
+INSERT INTO ip_clients (
+    ip, first_seen_ts, first_seen_epoch, last_seen_ts, last_seen_epoch,
+    request_count, blocked_count, last_uid, last_vault_id, last_client, last_path, last_status
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(ip) DO UPDATE SET
+    last_seen_ts = excluded.last_seen_ts,
+    last_seen_epoch = excluded.last_seen_epoch,
+    request_count = ip_clients.request_count + excluded.request_count,
+    blocked_count = ip_clients.blocked_count + excluded.blocked_count,
+    last_uid = CASE WHEN excluded.last_uid != '' THEN excluded.last_uid ELSE ip_clients.last_uid END,
+    last_vault_id = CASE WHEN excluded.last_vault_id != '' THEN excluded.last_vault_id ELSE ip_clients.last_vault_id END,
+    last_client = CASE WHEN excluded.last_client != '' THEN excluded.last_client ELSE ip_clients.last_client END,
+    last_path = CASE WHEN excluded.last_path != '' THEN excluded.last_path ELSE ip_clients.last_path END,
+    last_status = excluded.last_status
 """
 
 
@@ -293,6 +331,7 @@ class TelemetryStore:
         )
         is_error = 1 if event.get("is_error") else 0
         error_text = scrub_telemetry_text(str(event.get("error_text") or ""))[:300]
+        client_ip = str(event.get("client_ip") or "")[:64]
         return (
             ts,
             ts_epoch,
@@ -314,7 +353,78 @@ class TelemetryStore:
             error_text,
             json.dumps(focus_terms, ensure_ascii=False),
             json.dumps(expanded_terms, ensure_ascii=False),
+            client_ip,
         )
+
+    @staticmethod
+    def _build_ip_row(
+        *,
+        ip: str,
+        status: str = "allowed",
+        uid: str = "",
+        vault_id: str = "",
+        client: str = "",
+        path: str = "",
+    ) -> tuple[Any, ...]:
+        now = time.time()
+        ts = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        clean_ip = str(ip or "").strip()[:64]
+        clean_status = str(status or "allowed").strip()[:24] or "allowed"
+        req_inc = 1 if clean_status == "allowed" else 0
+        blk_inc = 1 if clean_status in {"blocked", "pending", "unauthorized", "expired"} else 0
+        return (
+            clean_ip,
+            ts,
+            now,
+            ts,
+            now,
+            req_inc,
+            blk_inc,
+            str(uid or "").strip()[:64],
+            str(vault_id or "").strip()[:64],
+            str(client or "").strip()[:96],
+            str(path or "").strip()[:120],
+            clean_status,
+        )
+
+    def record_ip_activity(
+        self,
+        *,
+        ip: str,
+        status: str = "allowed",
+        uid: str = "",
+        vault_id: str = "",
+        client: str = "",
+        path: str = "",
+    ) -> None:
+        if not self.enabled or self._closed or not str(ip or "").strip():
+            return
+        try:
+            row = self._build_ip_row(
+                ip=ip,
+                status=status,
+                uid=uid,
+                vault_id=vault_id,
+                client=client,
+                path=path,
+            )
+        except Exception:
+            return
+
+        if self.async_writer:
+            if self._queue.qsize() >= QUEUE_MAX_SIZE:
+                return
+            self._queue.put(("ip", row))
+            return
+
+        with self._write_lock:
+            try:
+                if self._direct_con is None:
+                    self._direct_con = _open_wal_connection(self.db_path)
+                self._direct_con.execute(_UPSERT_IP_SQL, row)
+                self._direct_con.commit()
+            except sqlite3.Error:
+                pass
 
     def record(self, event: dict[str, Any]) -> None:
         if not self.enabled or self._closed:
@@ -327,7 +437,7 @@ class TelemetryStore:
         if self.async_writer:
             if self._queue.qsize() >= QUEUE_MAX_SIZE:
                 return  # Drop under extreme burst rather than blocking hot query path
-            self._queue.put(row)
+            self._queue.put(("inv", row))
             return
 
         with self._write_lock:
@@ -356,7 +466,7 @@ class TelemetryStore:
 
     def _writer_loop(self) -> None:
         con: sqlite3.Connection | None = None
-        batch: list[tuple[Any, ...]] = []
+        batch: list[tuple[str, tuple[Any, ...]]] = []
         last_flush = time.monotonic()
         writes_since_prune = 0
         try:
@@ -378,7 +488,8 @@ class TelemetryStore:
                     else:
                         if not batch:
                             last_flush = time.monotonic()
-                        batch.append(item)
+                        norm_item = item if (isinstance(item, tuple) and len(item) == 2 and item[0] in {"inv", "ip"}) else ("inv", item)
+                        batch.append(norm_item)
                         while len(batch) < BATCH_FLUSH_SIZE:
                             try:
                                 nxt = self._queue.get_nowait()
@@ -390,7 +501,8 @@ class TelemetryStore:
                             if isinstance(nxt, threading.Event):
                                 flush_events.append(nxt)
                             else:
-                                batch.append(nxt)
+                                norm_nxt = nxt if (isinstance(nxt, tuple) and len(nxt) == 2 and nxt[0] in {"inv", "ip"}) else ("inv", nxt)
+                                batch.append(norm_nxt)
                 except queue.Empty:
                     pass
 
@@ -405,10 +517,15 @@ class TelemetryStore:
                     )
                 )
                 if should_commit:
+                    inv_rows = [row for kind, row in batch if kind == "inv"]
+                    ip_rows = [row for kind, row in batch if kind == "ip"]
                     try:
-                        con.executemany(_INSERT_SQL, batch)
+                        if inv_rows:
+                            con.executemany(_INSERT_SQL, inv_rows)
+                        if ip_rows:
+                            con.executemany(_UPSERT_IP_SQL, ip_rows)
                         con.commit()
-                        writes_since_prune += len(batch)
+                        writes_since_prune += len(inv_rows)
                         if writes_since_prune >= 200:
                             self._prune_locked(con)
                             writes_since_prune = 0
@@ -493,6 +610,7 @@ class TelemetryStore:
             "error_text": r[18],
             "focus_terms": focus_terms,
             "expanded_terms": expanded_terms,
+            "client_ip": str(r[21]) if len(r) > 21 and r[21] else "",
         }
 
     def _open_ro(self) -> sqlite3.Connection:
@@ -546,7 +664,7 @@ class TelemetryStore:
             "SELECT id, ts, ts_epoch, client, mode, principal_uid, vault_id, tool, "
             "query_redacted, route, elapsed_ms, wiki_count, primary_count, memory_count, "
             "acl_filtered_count, missing_concepts_json, hit_sources_json, is_error, error_text, "
-            "focus_terms_json, expanded_terms_json "
+            "focus_terms_json, expanded_terms_json, client_ip "
             f"FROM mcp_invocations WHERE {' AND '.join(clauses)} ORDER BY id DESC LIMIT ?"
         )
         params.append(lim)
@@ -569,7 +687,7 @@ class TelemetryStore:
                 "SELECT id, ts, ts_epoch, client, mode, principal_uid, vault_id, tool, "
                 "query_redacted, route, elapsed_ms, wiki_count, primary_count, memory_count, "
                 "acl_filtered_count, missing_concepts_json, hit_sources_json, is_error, error_text, "
-                "focus_terms_json, expanded_terms_json "
+                "focus_terms_json, expanded_terms_json, client_ip "
                 "FROM mcp_invocations WHERE id > ? ORDER BY id ASC LIMIT ?",
                 (int(after_id), max(1, min(int(limit), 200))),
             ).fetchall()
@@ -701,6 +819,53 @@ class TelemetryStore:
             "top_missing_concepts": top_missing,
             "hourly": hourly,
         }
+
+    def list_ip_clients(self, *, limit: int = 200) -> list[dict[str, Any]]:
+        if not self.enabled:
+            return []
+        lim = max(1, min(int(limit), 500))
+        con = self._open_ro()
+        try:
+            rows = con.execute(
+                "SELECT ip, first_seen_ts, first_seen_epoch, last_seen_ts, last_seen_epoch, "
+                "request_count, blocked_count, last_uid, last_vault_id, last_client, last_path, last_status "
+                "FROM ip_clients ORDER BY last_seen_epoch DESC LIMIT ?",
+                (lim,),
+            ).fetchall()
+        except sqlite3.Error:
+            return []
+        finally:
+            con.close()
+        return [
+            {
+                "ip": str(r[0]),
+                "first_seen_ts": str(r[1]),
+                "first_seen_epoch": float(r[2]),
+                "last_seen_ts": str(r[3]),
+                "last_seen_epoch": float(r[4]),
+                "request_count": int(r[5]),
+                "blocked_count": int(r[6]),
+                "last_uid": str(r[7]),
+                "last_vault_id": str(r[8]),
+                "last_client": str(r[9]),
+                "last_path": str(r[10]),
+                "last_status": str(r[11]),
+            }
+            for r in rows
+        ]
+
+    def delete_ip_client(self, ip: str) -> bool:
+        clean_ip = str(ip or "").strip()
+        if not self.enabled or not clean_ip:
+            return False
+        with self._write_lock:
+            con = sqlite3.connect(str(self.db_path), timeout=3.0, check_same_thread=False)
+            try:
+                cur = con.execute("DELETE FROM ip_clients WHERE ip = ?", (clean_ip,))
+                con.commit()
+                return bool(cur.rowcount and cur.rowcount > 0)
+            finally:
+                con.close()
 
     def clear(self) -> int:
         if not self.enabled:

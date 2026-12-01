@@ -23,13 +23,21 @@ import {
 import { api } from "../api/client";
 import { BrandGlyph } from "../components/BrandIcons";
 import { copyToClipboard } from "../platform/adapter";
-import { buildPairingAgentPrompt } from "../utils/agentInstallPrompt";
+import { buildPairingAgentPrompt, buildTokenAgentPrompt } from "../utils/agentInstallPrompt";
+import {
+  DEFAULT_FALLBACK_URL,
+  loadSavedShareBaseUrl,
+  pickDefaultShareBaseUrl,
+  SHARE_BASE_URL_STORAGE_KEY,
+  saveShareBaseUrl,
+} from "../utils/shareUrl";
 import type {
   AclRule,
   ClientInfo,
   LanGatewayStatus,
   LogStatsResponse,
   NetworkDiscoveryResponse,
+  TokenRecord,
   VaultInfo,
 } from "../types";
 
@@ -37,7 +45,9 @@ interface NetworkPageProps {
   lan: LanGatewayStatus | null;
   vaults: VaultInfo[];
   clients: ClientInfo[];
+  tokens?: TokenRecord[];
   acl: Record<string, AclRule>;
+  gatewayBaseUrl?: string;
   stats: LogStatsResponse | null;
   memoryMcpEnabled?: boolean;
   focusPairSignal?: number;
@@ -49,7 +59,9 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
   lan,
   vaults,
   clients,
+  tokens = [],
   acl,
+  gatewayBaseUrl = "",
   stats,
   memoryMcpEnabled = false,
   focusPairSignal = 0,
@@ -59,8 +71,21 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
   const [discovery, setDiscovery] = useState<NetworkDiscoveryResponse | null>(null);
   const [scanning, setScanning] = useState(false);
 
-  // OTP Pairing generator (Provider side)
+  // Share to another computer: existing token (default) vs OTP pairing
   const localVaults = vaults.filter((v) => v.kind === "local");
+  const [shareMode, setShareMode] = useState<"existing" | "otp">("existing");
+  const [selectedShareTokenId, setSelectedShareTokenId] = useState<string>("");
+  const [shareBaseUrl, setShareBaseUrl] = useState<string>(() =>
+    loadSavedShareBaseUrl(lan, gatewayBaseUrl),
+  );
+  const [revealedTokenSecret, setRevealedTokenSecret] = useState<{
+    tokenId: string;
+    token: string;
+  } | null>(null);
+  const [revealingToken, setRevealingToken] = useState(false);
+  const [copiedExistingPrompt, setCopiedExistingPrompt] = useState(false);
+
+  // OTP Pairing generator (Provider side)
   const [pairVaults, setPairVaults] = useState<string[]>([]);
   const [pairGroups, setPairGroups] = useState<string[]>(["reader"]);
   const [generatedCode, setGeneratedCode] = useState<{
@@ -205,9 +230,95 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
 
   useEffect(() => {
     if (focusPairSignal > 0 && localVaults.length > 0 && !generatedCode) {
+      setShareMode("otp");
       void handleGenerateCode();
     }
   }, [focusPairSignal]);
+
+  useEffect(() => {
+    let hasSaved = false;
+    try {
+      hasSaved = Boolean(localStorage.getItem(SHARE_BASE_URL_STORAGE_KEY)?.trim());
+    } catch {
+      hasSaved = false;
+    }
+    if (!hasSaved && shareBaseUrl === DEFAULT_FALLBACK_URL) {
+      const nextUrl = pickDefaultShareBaseUrl(lan, gatewayBaseUrl);
+      if (nextUrl !== DEFAULT_FALLBACK_URL) {
+        setShareBaseUrl(nextUrl);
+      }
+    }
+  }, [lan, gatewayBaseUrl, shareBaseUrl]);
+
+  useEffect(() => {
+    if (tokens.length === 0) {
+      if (selectedShareTokenId) setSelectedShareTokenId("");
+      return;
+    }
+    const stillExists = tokens.some((t) => t.id === selectedShareTokenId);
+    if (!stillExists) {
+      const preferred =
+        tokens.find((t) => !t.disabled && !t.expired && t.copyable) ||
+        tokens.find((t) => !t.disabled && !t.expired) ||
+        tokens[0];
+      setSelectedShareTokenId(preferred?.id || "");
+    }
+  }, [tokens, selectedShareTokenId]);
+
+  const selectedShareToken = useMemo(
+    () => tokens.find((t) => t.id === selectedShareTokenId) || null,
+    [tokens, selectedShareTokenId],
+  );
+
+  const handleShareBaseUrlChange = (val: string) => {
+    setShareBaseUrl(val);
+    saveShareBaseUrl(val);
+  };
+
+  const existingTokenPrompt = useMemo(() => {
+    if (!selectedShareToken || !revealedTokenSecret || revealedTokenSecret.tokenId !== selectedShareToken.id) {
+      return "";
+    }
+    const allowAll = (selectedShareToken.allowed_vaults || ["*"]).includes("*");
+    const matched = allowAll
+      ? localVaults
+      : localVaults.filter((v) => (selectedShareToken.allowed_vaults || []).includes(v.id));
+    const vs = (
+      matched.length > 0
+        ? matched
+        : (selectedShareToken.allowed_vaults || [])
+            .filter((x) => x !== "*")
+            .map((id) => ({ id, name: id }))
+    ).map((v) => ({ id: v.id, name: v.name || v.id }));
+    return buildTokenAgentPrompt(shareBaseUrl, revealedTokenSecret.token, vs, DEFAULT_FALLBACK_URL);
+  }, [selectedShareToken, revealedTokenSecret, localVaults, shareBaseUrl]);
+
+  const handleGenerateExistingTokenPrompt = async () => {
+    if (!selectedShareToken) return;
+    if (selectedShareToken.disabled) {
+      onToast("error", "该令牌已被禁用，请先在「共享权限」启用后再生成");
+      return;
+    }
+    if (selectedShareToken.expired) {
+      onToast("error", "该令牌已过期，请先在「共享权限」延长有效期后再生成");
+      return;
+    }
+    if (!selectedShareToken.copyable) {
+      onToast("info", "该密钥创建于旧版本未保存原文，请先到「共享权限」点「重置密钥」");
+      return;
+    }
+    setRevealingToken(true);
+    setCopiedExistingPrompt(false);
+    try {
+      const res = await api.revealToken(selectedShareToken.id);
+      setRevealedTokenSecret({ tokenId: selectedShareToken.id, token: res.token });
+      onToast("success", `已基于令牌「${selectedShareToken.label || selectedShareToken.uid}」生成 AI 安装指令`);
+    } catch (e) {
+      onToast("error", e instanceof Error ? e.message : String(e));
+    } finally {
+      setRevealingToken(false);
+    }
+  };
 
   const agentPrompt = useMemo(() => {
     if (!generatedCode) return "";
@@ -1202,173 +1313,355 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
           <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
             {/* Provider Card */}
             <section className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-subtle)] p-4 text-xs">
-              <div className="flex items-center gap-2 text-[13px] font-bold text-[var(--ink-primary)]">
-                <KeyRound className="h-4 w-4 text-[var(--accent)]" />
-                共享给另一台电脑
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-[13px] font-bold text-[var(--ink-primary)]">
+                  <KeyRound className="h-4 w-4 text-[var(--accent)]" />
+                  共享给另一台电脑
+                </div>
+                <div className="inline-flex rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] p-0.5 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setShareMode("existing")}
+                    className={`rounded-md px-2.5 py-1 font-semibold transition ${
+                      shareMode === "existing"
+                        ? "bg-[var(--accent)] text-white"
+                        : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+                    }`}
+                  >
+                    使用已有令牌
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShareMode("otp")}
+                    className={`rounded-md px-2.5 py-1 font-semibold transition ${
+                      shareMode === "otp"
+                        ? "bg-[var(--accent)] text-white"
+                        : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+                    }`}
+                  >
+                    一次性配对码
+                  </button>
+                </div>
               </div>
-              <p className="mt-1 text-[var(--ink-muted)]">
-                生成一次性配对码（用完即失效，无需手动填写 IP 地址）；或生成 AI 安装指令，让对方的 AI 自动安装 wctx 并完成配对。
-              </p>
 
-              <div className="mt-3 space-y-2.5">
-                <div>
-                  <div className="mb-1 font-medium text-[var(--ink-secondary)]">
-                    选择共享的知识库
-                  </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {localVaults.map((v) => {
-                      const on = pairVaults.includes(v.id);
-                      return (
-                        <button
-                          key={v.id}
-                          type="button"
-                          onClick={() =>
-                            setPairVaults((prev) =>
-                              on ? prev.filter((x) => x !== v.id) : [...prev, v.id],
-                            )
-                          }
-                          className={`rounded-md border px-2.5 py-1 font-semibold ${
-                            on
-                              ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
-                              : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--ink-secondary)]"
-                          }`}
+              {shareMode === "existing" ? (
+                <div className="mt-2.5 space-y-2.5">
+                  <p className="text-[var(--ink-muted)]">
+                    选择一个在「共享权限」中创建的已有令牌，直接生成长期有效的 AI 安装指令（有效期完全跟随该令牌设置）。
+                  </p>
+
+                  {tokens.length === 0 ? (
+                    <div className="rounded-lg border border-dashed border-[var(--border-strong)] bg-[var(--bg-surface)] p-3 text-[var(--ink-muted)]">
+                      当前还没有任何访问令牌，请先前往「共享权限」新建一个令牌，或切换到右上角「一次性配对码」。
+                    </div>
+                  ) : (
+                    <>
+                      <div>
+                        <label className="mb-1 block font-medium text-[var(--ink-secondary)]">
+                          选择已有令牌
+                        </label>
+                        <select
+                          value={selectedShareTokenId}
+                          onChange={(e) => {
+                            setSelectedShareTokenId(e.target.value);
+                            setCopiedExistingPrompt(false);
+                          }}
+                          className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--ink-primary)] focus:border-[var(--accent)] focus:outline-none"
                         >
-                          {v.name}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
+                          {tokens.map((t) => {
+                            const flags: string[] = [];
+                            if (t.disabled) flags.push("已禁用");
+                            if (t.expired) flags.push("已过期");
+                            if (!t.copyable) flags.push("未存原文");
+                            const suffix = flags.length > 0 ? ` [${flags.join("·")}]` : "";
+                            return (
+                              <option key={t.id} value={t.id}>
+                                {t.label || t.uid} ({t.uid} · 角色: {(t.groups || []).join(",")}){suffix}
+                              </option>
+                            );
+                          })}
+                        </select>
+                        {selectedShareToken && (
+                          <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--ink-muted)]">
+                            <span>授权知识库：{(selectedShareToken.allowed_vaults || ["*"]).join(", ")}</span>
+                            <span>·</span>
+                            <span>
+                              {selectedShareToken.expires_at
+                                ? `有效期至 ${new Date(selectedShareToken.expires_at).toLocaleString()}`
+                                : "长期有效（无过期时间）"}
+                            </span>
+                          </div>
+                        )}
+                        {selectedShareToken && !selectedShareToken.copyable && (
+                          <p className="mt-1 text-[11px] text-amber-700 dark:text-amber-300">
+                            该密钥创建于旧版本未保存原文，请先到「共享权限」点击「重置密钥」后再生成。
+                          </p>
+                        )}
+                      </div>
 
-                <div>
-                  <div className="mb-1 font-medium text-[var(--ink-secondary)]">对方权限角色</div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {roleChoices.map((g) => {
-                      const on = pairGroups.includes(g);
-                      return (
-                        <button
-                          key={g}
-                          type="button"
-                          onClick={() =>
-                            setPairGroups((prev) =>
-                              on ? prev.filter((x) => x !== g) : [...prev, g],
-                            )
-                          }
-                          className={`rounded-md border px-2.5 py-1 font-mono font-semibold ${
-                            on
-                              ? "border-emerald-400 bg-emerald-50 text-emerald-800 dark:border-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300"
-                              : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--ink-secondary)]"
-                          }`}
-                        >
-                          {g}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
+                      <div>
+                        <label className="mb-1 block font-medium text-[var(--ink-secondary)]">
+                          服务器访问地址（对方电脑可访问的地址）
+                        </label>
+                        <input
+                          value={shareBaseUrl}
+                          onChange={(e) => handleShareBaseUrlChange(e.target.value)}
+                          placeholder="如 http://192.168.1.25:8090 或 https://kb.company.com"
+                          className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-xs text-[var(--ink-primary)] focus:border-[var(--accent)] focus:outline-none"
+                        />
+                        {(lan?.lan_urls || []).filter(
+                          (u) => !u.includes("127.0.0.1") && !u.includes("localhost"),
+                        ).length > 0 && (
+                          <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                            <span className="text-[11px] text-[var(--ink-muted)]">本机地址：</span>
+                            {(lan?.lan_urls || [])
+                              .filter((u) => !u.includes("127.0.0.1") && !u.includes("localhost"))
+                              .map((u) => {
+                                const clean = u.replace(/\/+$/, "");
+                                return (
+                                  <button
+                                    key={u}
+                                    type="button"
+                                    onClick={() => handleShareBaseUrlChange(clean)}
+                                    className={`rounded border px-2 py-0.5 font-mono text-[11px] ${
+                                      shareBaseUrl.replace(/\/+$/, "") === clean
+                                        ? "border-[var(--accent)] bg-[var(--accent-soft)] font-semibold text-[var(--accent)]"
+                                        : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--ink-secondary)] hover:border-[var(--accent)]"
+                                    }`}
+                                  >
+                                    {clean}
+                                  </button>
+                                );
+                              })}
+                          </div>
+                        )}
+                      </div>
 
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => void handleGenerateCode(false)}
-                    className="rounded-lg border border-[var(--accent)] bg-[var(--bg-surface)] py-2 font-semibold text-[var(--accent)] hover:bg-[var(--accent-soft)]"
-                  >
-                    生成一次性配对码
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleGenerateCode(true)}
-                    title="生成 15 分钟有效的一次性配对码，并包装成可直接粘贴给 AI 的安装指令"
-                    className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-[var(--accent)] py-2 font-semibold text-white hover:bg-[var(--accent-hover)]"
-                  >
-                    <Bot className="h-3.5 w-3.5" />
-                    生成 AI 安装指令
-                  </button>
-                </div>
-
-                {/* OTP Ticket Readout */}
-                {generatedCode && (
-                  <div className="overflow-hidden rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] p-3 text-[var(--ink-primary)]">
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="font-mono font-semibold text-[var(--chart-amber)]">
-                        {remainSec > 0 ? `${fmtCountdown} 后过期` : "已过期"}
-                      </span>
                       <button
                         type="button"
-                        onClick={() => {
-                          if (copyCodeTimerRef.current !== null) {
-                            window.clearTimeout(copyCodeTimerRef.current);
-                            copyCodeTimerRef.current = null;
-                          }
-                          void copyToClipboard(generatedCode.code).then((ok) => {
-                            if (ok) {
-                              setCopiedCode(true);
-                              onToast("info", "已复制一次性配对码");
-                              copyCodeTimerRef.current = window.setTimeout(() => {
-                                setCopiedCode(false);
-                                copyCodeTimerRef.current = null;
-                              }, 1800);
-                            } else {
-                              onToast("error", "浏览器限制自动复制，请选中下方配对码手动复制");
-                            }
-                          });
-                        }}
-                        className="inline-flex items-center gap-1 font-semibold text-[var(--accent)] hover:underline"
+                        disabled={
+                          revealingToken ||
+                          !selectedShareToken ||
+                          selectedShareToken.disabled ||
+                          Boolean(selectedShareToken.expired) ||
+                          !selectedShareToken.copyable
+                        }
+                        onClick={() => void handleGenerateExistingTokenPrompt()}
+                        className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--accent)] py-2 font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-40"
                       >
-                        {copiedCode ? (
-                          <Check className="h-3.5 w-3.5 text-emerald-500" />
-                        ) : (
-                          <Copy className="h-3.5 w-3.5" />
-                        )}
-                        {copiedCode ? "已复制" : "复制配对码"}
+                        <Bot className="h-3.5 w-3.5" />
+                        {revealingToken ? "正在生成…" : "生成 AI 安装指令"}
+                      </button>
+
+                      {existingTokenPrompt && selectedShareToken && (
+                        <div className="overflow-hidden rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] p-3 text-[var(--ink-primary)]">
+                          <div className="flex items-center justify-between gap-2 text-xs">
+                            <span className="font-semibold text-emerald-700 dark:text-emerald-300">
+                              已生成「{selectedShareToken.label || selectedShareToken.uid}」AI 安装指令
+                              {selectedShareToken.expires_at ? "" : "（长期有效）"}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void copyToClipboard(existingTokenPrompt).then((ok) => {
+                                  if (ok) {
+                                    setCopiedExistingPrompt(true);
+                                    onToast("info", "已复制 AI 安装指令，发送给对方粘贴给 AI 即可");
+                                  } else {
+                                    onToast("error", "浏览器限制自动复制，请展开下方预览手动复制");
+                                  }
+                                })
+                              }
+                              className="inline-flex items-center gap-1 font-semibold text-[var(--accent)] hover:underline"
+                            >
+                              {copiedExistingPrompt ? (
+                                <Check className="h-3.5 w-3.5 text-emerald-500" />
+                              ) : (
+                                <Copy className="h-3.5 w-3.5" />
+                              )}
+                              {copiedExistingPrompt ? "已复制" : "复制 AI 安装指令"}
+                            </button>
+                          </div>
+                          <details open className="mt-2">
+                            <summary className="cursor-pointer select-none text-[11px] font-medium text-[var(--ink-secondary)] hover:text-[var(--accent)]">
+                              预览指令内容
+                            </summary>
+                            <pre className="mt-1.5 max-h-56 select-all overflow-auto whitespace-pre-wrap rounded-md border border-[var(--border-default)] bg-[var(--bg-subtle)] p-2 font-mono text-[11px]">
+                              {existingTokenPrompt}
+                            </pre>
+                          </details>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              ) : (
+                <>
+                  <p className="mt-1 text-[var(--ink-muted)]">
+                    生成一次性配对码（用完即失效，无需手动填写 IP 地址）；或生成 AI 安装指令，让对方的 AI 自动安装 wctx 并完成配对。
+                  </p>
+
+                  <div className="mt-3 space-y-2.5">
+                    <div>
+                      <div className="mb-1 font-medium text-[var(--ink-secondary)]">
+                        选择共享的知识库
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {localVaults.map((v) => {
+                          const on = pairVaults.includes(v.id);
+                          return (
+                            <button
+                              key={v.id}
+                              type="button"
+                              onClick={() =>
+                                setPairVaults((prev) =>
+                                  on ? prev.filter((x) => x !== v.id) : [...prev, v.id],
+                                )
+                              }
+                              className={`rounded-md border px-2.5 py-1 font-semibold ${
+                                on
+                                  ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                                  : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--ink-secondary)]"
+                              }`}
+                            >
+                              {v.name}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div>
+                      <div className="mb-1 font-medium text-[var(--ink-secondary)]">对方权限角色</div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {roleChoices.map((g) => {
+                          const on = pairGroups.includes(g);
+                          return (
+                            <button
+                              key={g}
+                              type="button"
+                              onClick={() =>
+                                setPairGroups((prev) =>
+                                  on ? prev.filter((x) => x !== g) : [...prev, g],
+                                )
+                              }
+                              className={`rounded-md border px-2.5 py-1 font-mono font-semibold ${
+                                on
+                                  ? "border-emerald-400 bg-emerald-50 text-emerald-800 dark:border-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300"
+                                  : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--ink-secondary)]"
+                              }`}
+                            >
+                              {g}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void handleGenerateCode(false)}
+                        className="rounded-lg border border-[var(--accent)] bg-[var(--bg-surface)] py-2 font-semibold text-[var(--accent)] hover:bg-[var(--accent-soft)]"
+                      >
+                        生成一次性配对码
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleGenerateCode(true)}
+                        title="生成 15 分钟有效的一次性配对码，并包装成可直接粘贴给 AI 的安装指令"
+                        className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-[var(--accent)] py-2 font-semibold text-white hover:bg-[var(--accent-hover)]"
+                      >
+                        <Bot className="h-3.5 w-3.5" />
+                        生成 AI 安装指令
                       </button>
                     </div>
-                    <div className="mt-1.5 select-all break-all rounded-md border border-[var(--border-default)] bg-[var(--bg-subtle)] p-2 font-mono text-xs text-emerald-700 dark:text-emerald-300">
-                      {generatedCode.code}
-                    </div>
-                    <div className="mt-2.5 space-y-1.5 border-t border-[var(--border-default)] pt-2.5">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-semibold text-[var(--ink-secondary)]">
-                          {generatedCode.forAgent ? "AI 安装指令（推荐发给同事）" : "也可以发 AI 安装指令"}
-                        </span>
-                        <button
-                          type="button"
-                          disabled={remainSec <= 0}
-                          onClick={() =>
-                            void copyToClipboard(agentPrompt).then((ok) => {
-                              if (ok) {
-                                setCopiedAgentPrompt(true);
-                                onToast("info", "已复制 AI 安装指令：对方粘贴给 AI 即可自动安装 wctx 并完成配对");
-                              } else {
-                                onToast("error", "浏览器限制自动复制，请展开预览手动复制");
+
+                    {/* OTP Ticket Readout */}
+                    {generatedCode && (
+                      <div className="overflow-hidden rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] p-3 text-[var(--ink-primary)]">
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="font-mono font-semibold text-[var(--chart-amber)]">
+                            {remainSec > 0 ? `${fmtCountdown} 后过期` : "已过期"}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (copyCodeTimerRef.current !== null) {
+                                window.clearTimeout(copyCodeTimerRef.current);
+                                copyCodeTimerRef.current = null;
                               }
-                            })
-                          }
-                          className="inline-flex items-center gap-1 font-semibold text-[var(--accent)] hover:underline disabled:opacity-40"
-                        >
-                          {copiedAgentPrompt ? (
-                            <Check className="h-3.5 w-3.5 text-emerald-500" />
-                          ) : (
-                            <Copy className="h-3.5 w-3.5" />
-                          )}
-                          {copiedAgentPrompt ? "已复制" : "复制 AI 安装指令"}
-                        </button>
+                              void copyToClipboard(generatedCode.code).then((ok) => {
+                                if (ok) {
+                                  setCopiedCode(true);
+                                  onToast("info", "已复制一次性配对码");
+                                  copyCodeTimerRef.current = window.setTimeout(() => {
+                                    setCopiedCode(false);
+                                    copyCodeTimerRef.current = null;
+                                  }, 1800);
+                                } else {
+                                  onToast("error", "浏览器限制自动复制，请选中下方配对码手动复制");
+                                }
+                              });
+                            }}
+                            className="inline-flex items-center gap-1 font-semibold text-[var(--accent)] hover:underline"
+                          >
+                            {copiedCode ? (
+                              <Check className="h-3.5 w-3.5 text-emerald-500" />
+                            ) : (
+                              <Copy className="h-3.5 w-3.5" />
+                            )}
+                            {copiedCode ? "已复制" : "复制配对码"}
+                          </button>
+                        </div>
+                        <div className="mt-1.5 select-all break-all rounded-md border border-[var(--border-default)] bg-[var(--bg-subtle)] p-2 font-mono text-xs text-emerald-700 dark:text-emerald-300">
+                          {generatedCode.code}
+                        </div>
+                        <div className="mt-2.5 space-y-1.5 border-t border-[var(--border-default)] pt-2.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold text-[var(--ink-secondary)]">
+                              {generatedCode.forAgent ? "AI 安装指令（推荐发给同事）" : "也可以发 AI 安装指令"}
+                            </span>
+                            <button
+                              type="button"
+                              disabled={remainSec <= 0}
+                              onClick={() =>
+                                void copyToClipboard(agentPrompt).then((ok) => {
+                                  if (ok) {
+                                    setCopiedAgentPrompt(true);
+                                    onToast("info", "已复制 AI 安装指令：对方粘贴给 AI 即可自动安装 wctx 并完成配对");
+                                  } else {
+                                    onToast("error", "浏览器限制自动复制，请展开预览手动复制");
+                                  }
+                                })
+                              }
+                              className="inline-flex items-center gap-1 font-semibold text-[var(--accent)] hover:underline disabled:opacity-40"
+                            >
+                              {copiedAgentPrompt ? (
+                                <Check className="h-3.5 w-3.5 text-emerald-500" />
+                              ) : (
+                                <Copy className="h-3.5 w-3.5" />
+                              )}
+                              {copiedAgentPrompt ? "已复制" : "复制 AI 安装指令"}
+                            </button>
+                          </div>
+                          <p className="text-[11px] text-[var(--ink-muted)]">
+                            对方粘贴给 Claude Code / Codex / Cursor 等 AI，AI 会安装 wctx 并执行 <code className="font-mono">wctx remote pair</code> 完成接入；配对码只能用一次，过期后需重新生成。
+                          </p>
+                          <details>
+                            <summary className="cursor-pointer select-none text-[11px] font-medium text-[var(--ink-secondary)] hover:text-[var(--accent)]">
+                              预览指令内容
+                            </summary>
+                            <pre className="mt-1.5 max-h-56 select-all overflow-auto whitespace-pre-wrap rounded-md border border-[var(--border-default)] bg-[var(--bg-subtle)] p-2 font-mono text-[11px]">
+                              {agentPrompt}
+                            </pre>
+                          </details>
+                        </div>
                       </div>
-                      <p className="text-[11px] text-[var(--ink-muted)]">
-                        对方粘贴给 Claude Code / Codex / Cursor 等 AI，AI 会安装 wctx 并执行 <code className="font-mono">wctx remote pair</code> 完成接入；配对码只能用一次，过期后需重新生成。
-                      </p>
-                      <details>
-                        <summary className="cursor-pointer select-none text-[11px] font-medium text-[var(--ink-secondary)] hover:text-[var(--accent)]">
-                          预览指令内容
-                        </summary>
-                        <pre className="mt-1.5 max-h-56 select-all overflow-auto whitespace-pre-wrap rounded-md border border-[var(--border-default)] bg-[var(--bg-subtle)] p-2 font-mono text-[11px]">
-                          {agentPrompt}
-                        </pre>
-                      </details>
-                    </div>
+                    )}
                   </div>
-                )}
-              </div>
+                </>
+              )}
             </section>
 
             {/* Consumer Card */}

@@ -763,6 +763,11 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({
                           </td>
                           <td className="px-3.5 py-2.5">
                             <ClientBadge client={row.client} />
+                            {row.client_ip && (
+                              <div className="mt-0.5 font-mono text-[10px] text-[var(--ink-muted)]">
+                                {row.client_ip}
+                              </div>
+                            )}
                           </td>
                           <td className="whitespace-nowrap px-3.5 py-2.5 text-[var(--ink-secondary)]">
                             {vaultNameMap[row.vault_id] || row.vault_id || "-"}
