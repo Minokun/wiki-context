@@ -22,6 +22,7 @@ import secrets
 import shutil
 import signal
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -170,41 +171,202 @@ def normalize_gateway_url(raw_url: str) -> str:
 
 
 _LAN_IPS_CACHE_LOCK = threading.Lock()
-_LAN_IPS_CACHE: tuple[float, list[str]] | None = None
+_LAN_IPS_CACHE: tuple[float, list[dict[str, str]]] | None = None
 _LAN_IPS_CACHE_TTL_SEC = 15.0
 
+_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_SKIP_IFACE_PREFIXES = (
+    "lo",
+    "docker",
+    "br-",
+    "veth",
+    "virbr",
+    "cni",
+    "flannel",
+    "kube",
+    "podman",
+    "vmnet",
+    "vboxnet",
+    "awdl",
+    "llw",
+    "anpi",
+    "bridge",
+    "gif",
+    "stf",
+)
+_IP_KIND_LABELS = {"lan": "局域网", "tailscale": "Tailscale", "public": "公网", "other": "本机"}
+_IP_KIND_ORDER = {"lan": 0, "tailscale": 1, "public": 2, "other": 3}
 
-def detect_lan_ips(*, force_refresh: bool = False) -> list[str]:
-    """Best-effort zero-dependency detection of local non-loopback IPv4 LAN addresses."""
+
+def is_unusable_share_ip(ip_str: str) -> bool:
+    """Return True if `ip_str` should not be offered as a shareable IPv4 endpoint."""
+    try:
+        addr = ipaddress.ip_address((ip_str or "").strip())
+    except ValueError:
+        return True
+    if addr.version != 4:
+        return True
+    return bool(
+        addr.is_loopback
+        or addr.is_link_local
+        or addr.is_unspecified
+        or addr.is_multicast
+        or addr.is_reserved
+        or addr in _FAKE_IP_NET
+    )
+
+
+def classify_host_ip(ip_str: str, iface: str = "") -> str:
+    """Classify a host IPv4 address into `'lan'`, `'tailscale'`, `'public'`, or `'other'`."""
+    addr = ipaddress.ip_address((ip_str or "").strip())
+    if addr.version != 4:
+        return "other"
+    if addr in _CGNAT_NET or iface.lower().startswith(("tailscale", "ts")):
+        return "tailscale"
+    if addr.is_private:
+        return "lan"
+    if addr.is_global:
+        return "public"
+    return "other"
+
+
+def _should_skip_iface(iface: str) -> bool:
+    low = (iface or "").strip().lower()
+    return bool(low) and low.startswith(_SKIP_IFACE_PREFIXES)
+
+
+def _parse_ifconfig_ipv4(text: str) -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
+    cur_iface = ""
+    cur_up = True
+    for raw_line in (text or "").splitlines():
+        if raw_line and not raw_line[0].isspace():
+            hdr_match = re.match(r"^([A-Za-z0-9_.:-]+):\s+flags=\d+<([^>]*)>", raw_line)
+            if hdr_match:
+                cur_iface = hdr_match.group(1)
+                flags = {f.strip().upper() for f in hdr_match.group(2).split(",")}
+                cur_up = "UP" in flags
+            else:
+                cur_iface = raw_line.split(":", 1)[0].strip()
+                cur_up = True
+            continue
+        if not cur_iface or not cur_up or _should_skip_iface(cur_iface):
+            continue
+        m = re.search(r"\binet\s+(\d{1,3}(?:\.\d{1,3}){3})\b", raw_line)
+        if m:
+            out.append((cur_iface, m.group(1)))
+    return out
+
+
+def _parse_ip_addr_ipv4(text: str) -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
+    for raw_line in (text or "").splitlines():
+        m = re.match(r"^\d+:\s+([^\s:@]+)(?:@[^\s:]+)?\s+inet\s+(\d{1,3}(?:\.\d{1,3}){3})(?:/\d+)?\b", raw_line.strip())
+        if not m:
+            continue
+        iface, ip = m.group(1), m.group(2)
+        if _should_skip_iface(iface):
+            continue
+        out.append((iface, ip))
+    return out
+
+
+def _enumerate_interface_ipv4() -> list[tuple[str, str]]:
+    if sys.platform == "darwin":
+        try:
+            proc = subprocess.run(
+                ["ifconfig"],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                return _parse_ifconfig_ipv4(proc.stdout)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    elif sys.platform.startswith("linux"):
+        try:
+            proc = subprocess.run(
+                ["ip", "-4", "-o", "addr", "show", "up"],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                return _parse_ip_addr_ipv4(proc.stdout)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        try:
+            proc = subprocess.run(
+                ["ifconfig"],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                return _parse_ifconfig_ipv4(proc.stdout)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    elif os.name == "nt":
+        try:
+            infos = socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)
+            return [("", str(info[4][0])) for info in infos if info and len(info) >= 5 and info[4]]
+        except OSError:
+            pass
+    return []
+
+
+def detect_host_ip_entries(*, force_refresh: bool = False) -> list[dict[str, str]]:
+    """Detect all usable non-loopback IPv4 addresses (LAN, Tailscale, Public), excluding proxy fake-IPs."""
     global _LAN_IPS_CACHE
     now = time.monotonic()
     if not force_refresh:
         with _LAN_IPS_CACHE_LOCK:
             if _LAN_IPS_CACHE is not None and (now - _LAN_IPS_CACHE[0]) < _LAN_IPS_CACHE_TTL_SEC:
-                return list(_LAN_IPS_CACHE[1])
+                return [dict(item) for item in _LAN_IPS_CACHE[1]]
 
-    found: list[str] = []
+    seen_ips: dict[str, dict[str, str]] = {}
 
-    def _add(ip: str) -> None:
-        ip = (ip or "").strip()
-        if not ip or ip in found:
+    def _add(ip: str, iface: str = "") -> None:
+        clean_ip = (ip or "").strip()
+        if not clean_ip or is_unusable_share_ip(clean_ip):
             return
+        kind = classify_host_ip(clean_ip, iface)
+        if clean_ip in seen_ips:
+            if iface and not seen_ips[clean_ip]["iface"]:
+                seen_ips[clean_ip]["iface"] = iface
+            return
+        seen_ips[clean_ip] = {
+            "ip": clean_ip,
+            "kind": kind,
+            "label": _IP_KIND_LABELS.get(kind, "本机"),
+            "iface": iface,
+        }
+
+    for iface, ip in _enumerate_interface_ipv4():
+        _add(ip, iface)
+
+    for probe_target in (("10.255.255.255", 1), ("1.1.1.1", 80)):
         try:
-            addr = ipaddress.ip_address(ip)
-        except ValueError:
-            return
-        if addr.version == 4 and not addr.is_loopback and not addr.is_link_local and not addr.is_unspecified:
-            found.append(ip)
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.connect(probe_target)
+                _add(s.getsockname()[0])
+        except OSError:
+            pass
 
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            s.connect(("10.255.255.255", 1))
-            _add(s.getsockname()[0])
-    except OSError:
-        pass
+    if not any(item["kind"] == "tailscale" for item in seen_ips.values()):
+        try:
+            ts = discover_tailscale_peers()
+            for tip in ts.get("self_ips") or []:
+                _add(str(tip), "tailscale")
+        except Exception:
+            pass
 
-    # Fallback only if UDP route probe found no IPv4 (avoids slow macOS mDNS `.local` lookups)
-    if not found:
+    if not seen_ips:
         try:
             _, _, ips = socket.gethostbyname_ex(socket.gethostname())
             for ip in ips:
@@ -212,9 +374,19 @@ def detect_lan_ips(*, force_refresh: bool = False) -> list[str]:
         except OSError:
             pass
 
+    entries = sorted(
+        seen_ips.values(),
+        key=lambda item: _IP_KIND_ORDER.get(item["kind"], 99),
+    )
+
     with _LAN_IPS_CACHE_LOCK:
-        _LAN_IPS_CACHE = (now, list(found))
-    return found
+        _LAN_IPS_CACHE = (now, [dict(item) for item in entries])
+    return entries
+
+
+def detect_lan_ips(*, force_refresh: bool = False) -> list[str]:
+    """Best-effort zero-dependency detection of usable non-loopback IPv4 addresses."""
+    return [e["ip"] for e in detect_host_ip_entries(force_refresh=force_refresh)]
 
 
 def _http_json_request(
@@ -1336,8 +1508,19 @@ class ConsoleState:
             running = ext_up
             mode = "external" if ext_up else "stopped"
 
-        lan_ips = detect_lan_ips()
+        ip_entries = detect_host_ip_entries()
+        lan_ips = [e["ip"] for e in ip_entries]
         lan_urls = [f"http://{ip}:{actual_port}" for ip in lan_ips]
+        endpoint_candidates = [
+            {
+                "url": f"http://{e['ip']}:{actual_port}",
+                "ip": e["ip"],
+                "kind": e["kind"],
+                "label": e["label"],
+                "iface": e["iface"],
+            }
+            for e in ip_entries
+        ]
         recommended_url = lan_urls[0] if lan_urls else f"http://127.0.0.1:{actual_port}"
         return {
             "running": running,
@@ -1346,6 +1529,7 @@ class ConsoleState:
             "port": int(actual_port),
             "lan_ips": lan_ips,
             "lan_urls": lan_urls,
+            "endpoint_candidates": endpoint_candidates,
             "recommended_url": recommended_url,
             "has_tokens": has_tokens,
             "active_token_count": active_tok_count,

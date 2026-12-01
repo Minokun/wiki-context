@@ -26,10 +26,13 @@ import { copyToClipboard } from "../platform/adapter";
 import { buildPairingAgentPrompt, buildTokenAgentPrompt } from "../utils/agentInstallPrompt";
 import {
   DEFAULT_FALLBACK_URL,
-  loadSavedShareBaseUrl,
-  pickDefaultShareBaseUrl,
-  SHARE_BASE_URL_STORAGE_KEY,
-  saveShareBaseUrl,
+  getDetectedEndpointCandidates,
+  inferEndpointMeta,
+  isFakeTunUrl,
+  loadSavedCustomShareUrls,
+  normalizeShareUrl,
+  saveCustomShareUrls,
+  type ShareEndpointOption,
 } from "../utils/shareUrl";
 import type {
   AclRule,
@@ -75,9 +78,9 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
   const localVaults = vaults.filter((v) => v.kind === "local");
   const [shareMode, setShareMode] = useState<"existing" | "otp">("existing");
   const [selectedShareTokenId, setSelectedShareTokenId] = useState<string>("");
-  const [shareBaseUrl, setShareBaseUrl] = useState<string>(() =>
-    loadSavedShareBaseUrl(lan, gatewayBaseUrl),
-  );
+  const [customShareUrls, setCustomShareUrls] = useState<string[]>(() => loadSavedCustomShareUrls());
+  const [customUrlInput, setCustomUrlInput] = useState("");
+  const [disabledEndpointUrls, setDisabledEndpointUrls] = useState<string[]>([]);
   const [revealedTokenSecret, setRevealedTokenSecret] = useState<{
     tokenId: string;
     token: string;
@@ -235,20 +238,55 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
     }
   }, [focusPairSignal]);
 
-  useEffect(() => {
-    let hasSaved = false;
-    try {
-      hasSaved = Boolean(localStorage.getItem(SHARE_BASE_URL_STORAGE_KEY)?.trim());
-    } catch {
-      hasSaved = false;
+  const detectedEndpoints = useMemo(
+    () => getDetectedEndpointCandidates(lan, gatewayBaseUrl),
+    [lan, gatewayBaseUrl],
+  );
+
+  const allEndpointOptions = useMemo<ShareEndpointOption[]>(() => {
+    const out: ShareEndpointOption[] = [...detectedEndpoints];
+    const seen = new Set(out.map((e) => e.url));
+    for (const raw of customShareUrls) {
+      const clean = normalizeShareUrl(raw);
+      if (!clean || seen.has(clean)) continue;
+      seen.add(clean);
+      const meta = inferEndpointMeta(clean);
+      out.push({ url: clean, kind: "custom", label: meta.label });
     }
-    if (!hasSaved && shareBaseUrl === DEFAULT_FALLBACK_URL) {
-      const nextUrl = pickDefaultShareBaseUrl(lan, gatewayBaseUrl);
-      if (nextUrl !== DEFAULT_FALLBACK_URL) {
-        setShareBaseUrl(nextUrl);
-      }
+    return out;
+  }, [detectedEndpoints, customShareUrls]);
+
+  const selectedEndpoints = useMemo(
+    () => allEndpointOptions.filter((ep) => !disabledEndpointUrls.includes(ep.url)),
+    [allEndpointOptions, disabledEndpointUrls],
+  );
+
+  const toggleEndpointUrl = (url: string) => {
+    setDisabledEndpointUrls((prev) =>
+      prev.includes(url) ? prev.filter((u) => u !== url) : [...prev, url],
+    );
+  };
+
+  const handleAddCustomShareUrl = () => {
+    const clean = normalizeShareUrl(customUrlInput);
+    if (!clean) return;
+    if (isFakeTunUrl(clean)) {
+      onToast("error", "198.18.x.x 是代理虚拟网卡地址，其他电脑无法连通，请填写真实局域网 / Tailscale / 公网地址");
+      return;
     }
-  }, [lan, gatewayBaseUrl, shareBaseUrl]);
+    const next = Array.from(new Set([...customShareUrls, clean]));
+    setCustomShareUrls(next);
+    saveCustomShareUrls(next);
+    setDisabledEndpointUrls((prev) => prev.filter((u) => u !== clean));
+    setCustomUrlInput("");
+  };
+
+  const handleRemoveCustomShareUrl = (url: string) => {
+    const next = customShareUrls.filter((u) => normalizeShareUrl(u) !== url);
+    setCustomShareUrls(next);
+    saveCustomShareUrls(next);
+    setDisabledEndpointUrls((prev) => prev.filter((u) => u !== url));
+  };
 
   useEffect(() => {
     if (tokens.length === 0) {
@@ -270,11 +308,6 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
     [tokens, selectedShareTokenId],
   );
 
-  const handleShareBaseUrlChange = (val: string) => {
-    setShareBaseUrl(val);
-    saveShareBaseUrl(val);
-  };
-
   const existingTokenPrompt = useMemo(() => {
     if (!selectedShareToken || !revealedTokenSecret || revealedTokenSecret.tokenId !== selectedShareToken.id) {
       return "";
@@ -290,8 +323,15 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
             .filter((x) => x !== "*")
             .map((id) => ({ id, name: id }))
     ).map((v) => ({ id: v.id, name: v.name || v.id }));
-    return buildTokenAgentPrompt(shareBaseUrl, revealedTokenSecret.token, vs, DEFAULT_FALLBACK_URL);
-  }, [selectedShareToken, revealedTokenSecret, localVaults, shareBaseUrl]);
+    const pendingCustom = normalizeShareUrl(customUrlInput);
+    const promptEndpoints =
+      selectedEndpoints.length > 0
+        ? selectedEndpoints.map((e) => ({ url: e.url, label: e.label }))
+        : pendingCustom && !isFakeTunUrl(pendingCustom)
+          ? [{ url: pendingCustom, label: inferEndpointMeta(pendingCustom).label }]
+          : DEFAULT_FALLBACK_URL;
+    return buildTokenAgentPrompt(promptEndpoints, revealedTokenSecret.token, vs, DEFAULT_FALLBACK_URL);
+  }, [selectedShareToken, revealedTokenSecret, localVaults, selectedEndpoints, customUrlInput]);
 
   const handleGenerateExistingTokenPrompt = async () => {
     if (!selectedShareToken) return;
@@ -1400,41 +1440,82 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
                       </div>
 
                       <div>
-                        <label className="mb-1 block font-medium text-[var(--ink-secondary)]">
-                          服务器访问地址（对方电脑可访问的地址）
-                        </label>
-                        <input
-                          value={shareBaseUrl}
-                          onChange={(e) => handleShareBaseUrlChange(e.target.value)}
-                          placeholder="如 http://192.168.1.25:8090 或 https://kb.company.com"
-                          className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-xs text-[var(--ink-primary)] focus:border-[var(--accent)] focus:outline-none"
-                        />
-                        {(lan?.lan_urls || []).filter(
-                          (u) => !u.includes("127.0.0.1") && !u.includes("localhost"),
-                        ).length > 0 && (
-                          <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                            <span className="text-[11px] text-[var(--ink-muted)]">本机地址：</span>
-                            {(lan?.lan_urls || [])
-                              .filter((u) => !u.includes("127.0.0.1") && !u.includes("localhost"))
-                              .map((u) => {
-                                const clean = u.replace(/\/+$/, "");
-                                return (
+                        <div className="mb-1 flex flex-wrap items-center justify-between gap-1">
+                          <label className="font-medium text-[var(--ink-secondary)]">
+                            写入安装指令的访问地址（可多选，服务端不做 IP 限制）
+                          </label>
+                          <span className="text-[11px] text-[var(--ink-muted)]">
+                            多选时对方 AI 会依次探测并自动连能通的入口
+                          </span>
+                        </div>
+
+                        {allEndpointOptions.length > 0 ? (
+                          <div className="flex flex-wrap gap-1.5">
+                            {allEndpointOptions.map((ep) => {
+                              const on = !disabledEndpointUrls.includes(ep.url);
+                              const isCustom = ep.kind === "custom";
+                              return (
+                                <div
+                                  key={ep.url}
+                                  className={`inline-flex items-center rounded-md border text-[11px] ${
+                                    on
+                                      ? "border-[var(--accent)] bg-[var(--accent-soft)] font-semibold text-[var(--accent)]"
+                                      : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--ink-secondary)] opacity-75"
+                                  }`}
+                                >
                                   <button
-                                    key={u}
                                     type="button"
-                                    onClick={() => handleShareBaseUrlChange(clean)}
-                                    className={`rounded border px-2 py-0.5 font-mono text-[11px] ${
-                                      shareBaseUrl.replace(/\/+$/, "") === clean
-                                        ? "border-[var(--accent)] bg-[var(--accent-soft)] font-semibold text-[var(--accent)]"
-                                        : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--ink-secondary)] hover:border-[var(--accent)]"
-                                    }`}
+                                    onClick={() => toggleEndpointUrl(ep.url)}
+                                    className="inline-flex items-center gap-1 px-2 py-1 font-mono"
+                                    title={on ? "点击取消纳入指令" : "点击纳入指令"}
                                   >
-                                    {clean}
+                                    <span className="rounded bg-black/5 px-1 py-0.2 text-[10px] font-sans dark:bg-white/10">
+                                      {ep.label}
+                                    </span>
+                                    <span>{ep.url}</span>
                                   </button>
-                                );
-                              })}
+                                  {isCustom && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleRemoveCustomShareUrl(ep.url)}
+                                      className="pr-1.5 text-[var(--ink-muted)] hover:text-rose-600"
+                                      title="删除自定义地址"
+                                    >
+                                      <X className="h-3 w-3" />
+                                    </button>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        ) : (
+                          <div className="rounded-lg border border-dashed border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11px] text-[var(--ink-muted)]">
+                            未检测到可用网卡地址，请在下方添加公网 IP、Tailscale IP 或域名。
                           </div>
                         )}
+
+                        <div className="mt-2 flex items-center gap-1.5">
+                          <input
+                            value={customUrlInput}
+                            onChange={(e) => setCustomUrlInput(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                handleAddCustomShareUrl();
+                              }
+                            }}
+                            placeholder="追加公网 IP 或域名，如 http://47.92.x.x:8090 或 https://kb.company.com"
+                            className="min-w-0 flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-xs text-[var(--ink-primary)] focus:border-[var(--accent)] focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            disabled={!customUrlInput.trim()}
+                            onClick={handleAddCustomShareUrl}
+                            className="shrink-0 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-semibold text-[var(--ink-secondary)] hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-40"
+                          >
+                            添加地址
+                          </button>
+                        </div>
                       </div>
 
                       <button

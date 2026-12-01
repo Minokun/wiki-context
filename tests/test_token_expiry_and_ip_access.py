@@ -16,7 +16,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from wiki_context.console import ConsoleState, create_console_server  # noqa: E402
+from wiki_context.console import (  # noqa: E402
+    ConsoleState,
+    _parse_ifconfig_ipv4,
+    _parse_ip_addr_ipv4,
+    classify_host_ip,
+    create_console_server,
+    is_unusable_share_ip,
+)
 from wiki_context.gateway import (  # noqa: E402
     MultiVaultGateway,
     TokenRegistry,
@@ -304,6 +311,61 @@ class TestTokenExpiryAndIpAccess(unittest.TestCase):
             gw_srv.server_close()
             gw.close()
             gw_tel.close()
+
+    def test_host_ip_enumeration_excludes_fake_tun_and_keeps_lan_tailscale_public(self) -> None:
+        self.assertTrue(is_unusable_share_ip("198.18.0.1"))
+        self.assertTrue(is_unusable_share_ip("198.19.12.34"))
+        self.assertTrue(is_unusable_share_ip("127.0.0.1"))
+        self.assertTrue(is_unusable_share_ip("169.254.1.5"))
+        self.assertFalse(is_unusable_share_ip("10.10.20.230"))
+        self.assertFalse(is_unusable_share_ip("100.82.130.80"))
+        self.assertFalse(is_unusable_share_ip("47.92.10.20"))
+
+        self.assertEqual(classify_host_ip("10.10.20.230", "en0"), "lan")
+        self.assertEqual(classify_host_ip("192.168.1.8", "eth0"), "lan")
+        self.assertEqual(classify_host_ip("100.82.130.80", "utun4"), "tailscale")
+        self.assertEqual(classify_host_ip("47.92.10.20", "eth0"), "public")
+
+        sample_ifconfig = """
+lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384
+\tinet 127.0.0.1 netmask 0xff000000
+awdl0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tinet 169.254.10.2 netmask 0xffff0000
+en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tinet 10.10.20.230 netmask 0xfffffe00 broadcast 10.10.21.255
+utun4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
+\tinet 100.82.130.80 --> 100.82.130.80 netmask 0xffffffff
+utun7: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 9000
+\tinet 198.18.0.1 --> 198.18.0.1 netmask 0xfffffffc
+"""
+        parsed_mac = [
+            (iface, ip)
+            for iface, ip in _parse_ifconfig_ipv4(sample_ifconfig)
+            if not is_unusable_share_ip(ip)
+        ]
+        self.assertEqual(parsed_mac, [("en0", "10.10.20.230"), ("utun4", "100.82.130.80")])
+
+        sample_ip_addr = """
+1: lo    inet 127.0.0.1/8 scope host lo
+2: eth0    inet 10.10.10.90/24 brd 10.10.10.255 scope global eth0
+3: docker0    inet 172.17.0.1/16 brd 172.17.255.255 scope global docker0
+4: tailscale0    inet 100.64.195.4/32 scope global tailscale0
+5: tun0    inet 198.18.0.1/30 scope global tun0
+"""
+        parsed_linux = [
+            (iface, ip)
+            for iface, ip in _parse_ip_addr_ipv4(sample_ip_addr)
+            if not is_unusable_share_ip(ip)
+        ]
+        self.assertEqual(parsed_linux, [("eth0", "10.10.10.90"), ("tailscale0", "100.64.195.4")])
+
+        lan_status = self.state.get_lan_gateway_status()
+        candidates = lan_status.get("endpoint_candidates") or []
+        for cand in candidates:
+            self.assertFalse(is_unusable_share_ip(cand["ip"]))
+            self.assertTrue(cand["url"].startswith("http://"))
+            self.assertIn(cand["kind"], {"lan", "tailscale", "public", "other"})
+            self.assertTrue(cand["label"])
 
 
 if __name__ == "__main__":

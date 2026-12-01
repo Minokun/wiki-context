@@ -25,6 +25,7 @@ import { copyToClipboard } from "../platform/adapter";
 import { buildTokenAgentPrompt } from "../utils/agentInstallPrompt";
 import {
   DEFAULT_FALLBACK_URL,
+  getDetectedEndpointCandidates,
   loadSavedShareBaseUrl,
   pickDefaultShareBaseUrl,
   SHARE_BASE_URL_STORAGE_KEY,
@@ -767,32 +768,30 @@ export const AccessPage: React.FC<AccessPageProps> = ({
                     placeholder="如 https://kb.company.com 或 http://192.168.1.25:8090"
                     className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-subtle)] px-3 py-1.5 font-mono text-xs text-[var(--ink-primary)] focus:border-[var(--accent)] focus:outline-none"
                   />
-                  {(lan?.lan_urls || []).filter(
-                    (u) => !u.includes("127.0.0.1") && !u.includes("localhost"),
-                  ).length > 0 && (
-                    <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                      <span className="text-[11px] text-[var(--ink-muted)]">本机检测地址：</span>
-                      {(lan?.lan_urls || [])
-                        .filter((u) => !u.includes("127.0.0.1") && !u.includes("localhost"))
-                        .map((u) => {
-                          const clean = u.replace(/\/+$/, "");
-                          return (
-                            <button
-                              key={u}
-                              type="button"
-                              onClick={() => handleShareBaseUrlChange(clean)}
-                              className={`rounded border px-2 py-0.5 font-mono text-[11px] ${
-                                shareBaseUrl.replace(/\/+$/, "") === clean
-                                  ? "border-[var(--accent)] bg-[var(--accent-soft)] font-semibold text-[var(--accent)]"
-                                  : "border-[var(--border-default)] bg-[var(--bg-subtle)] text-[var(--ink-secondary)] hover:border-[var(--accent)]"
-                              }`}
-                            >
-                              {clean}
-                            </button>
-                          );
-                        })}
-                    </div>
-                  )}
+                  {(() => {
+                    const eps = getDetectedEndpointCandidates(lan, gatewayBaseUrl);
+                    if (eps.length === 0) return null;
+                    return (
+                      <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                        <span className="text-[11px] text-[var(--ink-muted)]">本机检测地址：</span>
+                        {eps.map((ep) => (
+                          <button
+                            key={ep.url}
+                            type="button"
+                            onClick={() => handleShareBaseUrlChange(ep.url)}
+                            className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 font-mono text-[11px] ${
+                              shareBaseUrl.replace(/\/+$/, "") === ep.url
+                                ? "border-[var(--accent)] bg-[var(--accent-soft)] font-semibold text-[var(--accent)]"
+                                : "border-[var(--border-default)] bg-[var(--bg-subtle)] text-[var(--ink-secondary)] hover:border-[var(--accent)]"
+                            }`}
+                          >
+                            <span className="font-sans text-[10px] opacity-80">{ep.label}</span>
+                            <span>{ep.url}</span>
+                          </button>
+                        ))}
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 {/* Client Format Tabs */}

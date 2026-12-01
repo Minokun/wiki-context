@@ -14,6 +14,11 @@ export interface PromptVault {
   name: string;
 }
 
+export interface PromptEndpoint {
+  url: string;
+  label?: string;
+}
+
 const INTRO =
   "请帮我把团队知识库接入到本机的 AI 工具中。必须使用 wiki-context（命令 wctx）官方的接入方式完成：不要手动拼写 HTTP 型 MCP 配置、不要自行编写转发脚本、不要直接修改 ~/.wiki-context 下的文件。";
 
@@ -43,23 +48,59 @@ function vaultLines(vaults: PromptVault[]): string {
   return vaults.map((v) => `  - ${v.name}（ID: ${v.id}）`).join("\n");
 }
 
-/** Long-lived token variant: works with any reachable gateway (domain, LAN, VPN). */
+/** Long-lived token variant: supports single URL or multi-endpoint auto-probe fallback across LAN / Tailscale / Public. */
 export function buildTokenAgentPrompt(
-  baseUrl: string,
+  baseUrlOrEndpoints: string | PromptEndpoint[],
   token: string,
   targetVaults: PromptVault[],
   fallbackBaseUrl: string,
 ): string {
-  const effBase = (baseUrl.trim() || fallbackBaseUrl).replace(/\/+$/, "");
+  const rawList: PromptEndpoint[] = Array.isArray(baseUrlOrEndpoints)
+    ? baseUrlOrEndpoints
+    : [{ url: baseUrlOrEndpoints }];
+  const endpoints: PromptEndpoint[] = [];
+  const seen = new Set<string>();
+  for (const item of rawList) {
+    const clean = (item?.url || "").trim().replace(/\/+$/, "");
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    endpoints.push({ url: clean, label: item?.label });
+  }
+  if (endpoints.length === 0) {
+    endpoints.push({ url: fallbackBaseUrl.replace(/\/+$/, "") });
+  }
+
   const effToken = token || "wctx_请替换为你的密钥";
   const vaults = targetVaults.length > 0 ? targetVaults : [{ id: "wiki", name: "知识库" }];
   const vaultFlags = vaults.map((v) => `--vault ${v.id}`).join(" ");
+
+  const isMulti = endpoints.length > 1;
+  const endpointInfoLines = isMulti
+    ? [
+        "- 候选网关地址（同一知识库服务器在不同网络下的入口，请按顺序自动测试，选用第一个能连通的地址）：",
+        ...endpoints.map((ep, idx) => `  ${idx + 1}. ${ep.url}${ep.label ? `（${ep.label}）` : ""}`),
+      ]
+    : [`- 网关地址：${endpoints[0].url}${endpoints[0].label ? `（${endpoints[0].label}）` : ""}`];
+
+  const probeSteps = isMulti
+    ? [
+        "3. 按上面顺序依次探测网关地址（找到第一个返回成功的即可，记为 `<可用网关地址>`）：",
+        `   wctx remote probe --url <候选地址> --token <访问密钥>`,
+        "   若所有候选地址都连接失败，再检查网络（同一局域网 / Tailscale / 公网 VPN），把报错原文告诉我，不要反复重试。",
+        "4. 使用上一步测通的 `<可用网关地址>` 正式接入：",
+        `   wctx remote add --url <可用网关地址> --token <访问密钥>`,
+      ]
+    : [
+        `3. 探测网关：wctx remote probe --url ${endpoints[0].url} --token <访问密钥>`,
+        "   应能看到上述授权知识库；连接失败时检查网络（同一局域网 / Tailscale / 公网），把报错原文告诉我，不要反复重试。",
+        `4. 正式接入：wctx remote add --url ${endpoints[0].url} --token <访问密钥>`,
+      ];
 
   return [
     INTRO,
     "",
     "【连接信息】",
-    `- 网关地址：${effBase}`,
+    ...endpointInfoLines,
     `- 访问密钥：${effToken}`,
     "  （这是我的个人密钥：不要在回复中完整回显，不要写入任何会提交到 Git 的文件。）",
     "- 授权知识库：",
@@ -67,9 +108,7 @@ export function buildTokenAgentPrompt(
     "",
     "【请按顺序执行】",
     ...installSteps(),
-    `3. 探测网关：wctx remote probe --url ${effBase} --token <访问密钥>`,
-    "   应能看到上述授权知识库；连接失败时检查网络（同一局域网 / Tailscale / VPN），把报错原文告诉我，不要反复重试。",
-    `4. 正式接入：wctx remote add --url ${effBase} --token <访问密钥>`,
+    ...probeSteps,
     `   （只接入部分库时追加：${vaultFlags}）`,
     "   该命令会登记远程知识库，并自动把 MCP 配置同步到本机已安装的 AI 工具（Claude Code、Codex、Cursor、VS Code、Windsurf、Trae、Gemini CLI 等）。",
     ...syncCheckSteps(5),

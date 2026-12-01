@@ -243,6 +243,14 @@ export interface ClientInfo {
   command_issues?: string[];
 }
 
+export interface GatewayEndpointCandidate {
+  url: string;
+  ip: string;
+  kind: "lan" | "tailscale" | "public" | "other" | string;
+  label: string;
+  iface?: string;
+}
+
 export interface LanGatewayStatus {
   running: boolean;
   mode: "embedded" | "external" | "stopped";
@@ -250,6 +258,7 @@ export interface LanGatewayStatus {
   port: number;
   lan_ips: string[];
   lan_urls: string[];
+  endpoint_candidates?: GatewayEndpointCandidate[];
   recommended_url: string;
   has_tokens: boolean;
   active_token_count: number;
