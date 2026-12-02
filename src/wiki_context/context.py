@@ -1500,16 +1500,25 @@ class ContextPackEngine:
             allowed_l2=allowed_l2,
             doc_meta_map=doc_meta_map,
             docs_by_src=docs_by_src,
+            merged_pool=merged_pool,
         )
 
         # P-02 & P0-3: Index-backed exact-match rescue + ACL-safe Tier B confirmation BEFORE claiming any gap
-        def _compose_combined_text(w_blocks: list[dict], s_blocks: list[dict], pinned: list[str], mems: list[dict]) -> tuple[str, float]:
-            top_l2_v = max((float(s.get("score") or 0.0) for s in s_blocks), default=0.0)
+        def _compose_combined_text(
+            w_blocks: list[dict],
+            s_blocks: list[dict],
+            pinned: list[str],
+            mems: list[dict],
+            *,
+            include_residual: bool = True,
+        ) -> tuple[str, float]:
+            base_s = s_blocks if include_residual else [s for s in s_blocks if not s.get("via_residual_span")]
+            top_l2_v = max((float(s.get("score") or 0.0) for s in base_s), default=0.0)
             top_w_v = max((float(w.get("score") or 0.0) for w in w_blocks), default=0.0)
             sc_l2 = (
-                [s for s in s_blocks if float(s.get("score") or 0.0) >= top_l2_v * 0.35]
+                [s for s in base_s if float(s.get("score") or 0.0) >= top_l2_v * 0.35]
                 if top_l2_v >= 15.0
-                else s_blocks
+                else base_s
             )
             sc_w = (
                 [w for w in w_blocks if float(w.get("score") or 0.0) >= top_w_v * 0.50]
@@ -1526,7 +1535,7 @@ class ContextPackEngine:
             ).lower()
             return txt, top_l2_v
 
-        pre_combined, _ = _compose_combined_text(formatted_wiki, formatted_l2, [], [])
+        pre_combined, _ = _compose_combined_text(formatted_wiki, formatted_l2, [], [], include_residual=False)
         pre_missing = self._detect_missing_concepts(plan, pre_combined)
         confirmed_in_vault_concepts: set[str] = set()
         if pre_missing:
@@ -1655,6 +1664,7 @@ class ContextPackEngine:
                     allowed_l2=allowed_l2,
                     doc_meta_map=doc_meta_map,
                     docs_by_src=docs_by_src,
+                    merged_pool=merged_pool,
                 )
 
         # Layer-4 Operational Memory & 1-hop Source-Anchored Errata Pins
@@ -2574,6 +2584,7 @@ class ContextPackEngine:
         table_header: str,
         max_chars: int,
         base_line_start: int | None,
+        downweight_toks: set[str] | None = None,
     ) -> tuple[str, int | None, int | None, bool]:
         if not text:
             return "", base_line_start, base_line_start, False
@@ -2593,6 +2604,10 @@ class ContextPackEngine:
         body_budget = max(min(220, max_chars), max_chars - hdr_cost)
 
         tok_val = ContextPackEngine._build_window_tok_vals(plan, q_idf, hdr_low)
+        if downweight_toks:
+            for dt in downweight_toks:
+                if dt in tok_val:
+                    tok_val[dt] *= 0.20
         line_tok_sets, line_lens = ContextPackEngine._score_document_lines(lines, tok_val)
 
         best_l, best_r = 0, 0
@@ -3178,6 +3193,7 @@ class ContextPackEngine:
         allowed_l2: Callable[[str], bool] | None = None,
         doc_meta_map: dict[str, dict] | None = None,
         docs_by_src: dict[str, dict] | None = None,
+        merged_pool: list[dict] | None = None,
     ) -> list[dict]:
         if not l2_hits or total_budget <= 0:
             return []
@@ -3264,7 +3280,19 @@ class ContextPackEngine:
             return len(ml) if ml is not None else None
 
         out: list[dict] = []
-        promo_pool: list[tuple[float, int, dict, list[str], int, int, int, int, int | None, dict]] = []
+        promo_pool: list[tuple[float, int, dict, list[str], int, int, int, int | None, dict, dict]] = []
+        pool_by_src: dict[str, list[dict]] = {}
+        if merged_pool and _track2_windowing_enabled() and plan.route_mode == "complex" and plan.token_budget >= 3200:
+            for mc in merged_pool:
+                msrc = mc.get("source") or ""
+                if (
+                    msrc
+                    and (mc.get("kind") or "section") == "section"
+                    and isinstance(mc.get("line_start"), int)
+                    and isinstance(mc.get("line_end"), int)
+                    and (mc.get("text") or "").strip()
+                ):
+                    pool_by_src.setdefault(msrc, []).append(mc)
 
         for idx, (h, alloc) in enumerate(zip(l2_hits, allocs), 1):
             src = h["source"]
@@ -3378,7 +3406,6 @@ class ContextPackEngine:
                 _track2_windowing_enabled()
                 and idx <= 4
                 and not h.get("via_edge")
-                and scored_other_m
                 and isinstance(eff_sec_s, int)
                 and isinstance(shown_s, int)
                 and isinstance(shown_e, int)
@@ -3390,6 +3417,33 @@ class ContextPackEngine:
                         continue
                     prio = res_sc * (1.0 - 0.08 * (idx - 1))
                     promo_pool.append((prio, idx - 1, entry, raw_lines, eff_sec_s, shown_s, shown_e, tot_l, h, om))
+                extra_chunks = pool_by_src.get(src)
+                if extra_chunks and plan.route_mode == "complex" and plan.token_budget >= 3200:
+                    shown_toks_p = set(tokenize(content))
+                    base_tv = ContextPackEngine._build_window_tok_vals(plan, h.get("_q_idf"), "")
+                    res_tv = {t: (w * 0.20 if t in shown_toks_p else w) for t, w in base_tv.items()}
+                    for mc in extra_chunks:
+                        mc_s = int(mc["line_start"])
+                        mc_e = int(mc["line_end"])
+                        if not (mc_e < shown_s or mc_s > shown_e):
+                            continue
+                        mc_txt = mc.get("text") or ""
+                        mc_toks = set(tokenize(mc_txt)) & set(res_tv)
+                        if not mc_toks:
+                            continue
+                        mc_res_sc = sum(res_tv[t] for t in sorted(mc_toks))
+                        if mc_res_sc < 1.8:
+                            continue
+                        prio = mc_res_sc * (1.0 - 0.08 * (idx - 1))
+                        mc_om = {
+                            "start": mc_s,
+                            "end": mc_e,
+                            "_cross_text": mc_txt,
+                            "_cross_heading": mc.get("heading") or "",
+                            "_cross_table_hdr": mc.get("table_header") or "",
+                            "_shown_toks": shown_toks_p,
+                        }
+                        promo_pool.append((prio, idx - 1, entry, raw_lines, eff_sec_s, shown_s, shown_e, tot_l, h, mc_om))
 
         if (
             _track2_windowing_enabled()
@@ -3427,38 +3481,72 @@ class ContextPackEngine:
                 m_e = int(om["end"])
                 if not (m_e < p_shown_s or m_s > p_shown_e):
                     continue
-                ml = _get_mirror_lines(src) if resolve_mirror_fn is not None else None
-                if ml is not None and 1 <= m_s <= m_e <= len(ml):
-                    seg_lines = list(ml[m_s - 1 : m_e])
-                    seg_base = m_s
-                else:
-                    l_off = max(0, m_s - eff_sec_s)
-                    r_off = min(len(raw_lines) - 1, m_e - eff_sec_s)
-                    if r_off < l_off:
+                cross_text = om.get("_cross_text")
+                if cross_text is not None:
+                    if any(
+                        b.get("source") == src
+                        and isinstance(b.get("line_start"), int)
+                        and isinstance(b.get("line_end"), int)
+                        and not (m_e < b["line_start"] or m_s > b["line_end"])
+                        for b in out
+                    ):
                         continue
-                    seg_lines = list(raw_lines[l_off : r_off + 1])
-                    seg_base = eff_sec_s + l_off
-                while seg_lines and not seg_lines[0].strip():
-                    seg_lines.pop(0)
-                    seg_base += 1
-                while seg_lines and not seg_lines[-1].strip():
-                    seg_lines.pop()
-                if not seg_lines:
-                    continue
-                sub_text = "\n".join(seg_lines)
-                sub_content, sub_s, sub_e, sub_win = self._window_block_safely(
-                    sub_text,
-                    plan=plan,
-                    q_idf=h.get("_q_idf"),
-                    table_header=h.get("table_header") or "",
-                    max_chars=promo_char_cap,
-                    base_line_start=seg_base,
-                )
+                    ml = _get_mirror_lines(src) if resolve_mirror_fn is not None else None
+                    c_sec_s = self._align_section_line_start(cross_text, m_s, m_e, ml)
+                    sub_content, sub_s, sub_e, sub_win = self._window_block_safely(
+                        cross_text,
+                        plan=plan,
+                        q_idf=h.get("_q_idf"),
+                        table_header=om.get("_cross_table_hdr") or "",
+                        max_chars=promo_char_cap,
+                        base_line_start=c_sec_s,
+                        downweight_toks=om.get("_shown_toks"),
+                    )
+                    promo_sec_s = c_sec_s
+                    promo_sec_e = m_e
+                    promo_heading = om.get("_cross_heading") or parent_entry["heading"]
+                else:
+                    ml = _get_mirror_lines(src) if resolve_mirror_fn is not None else None
+                    if ml is not None and 1 <= m_s <= m_e <= len(ml):
+                        seg_lines = list(ml[m_s - 1 : m_e])
+                        seg_base = m_s
+                    else:
+                        l_off = max(0, m_s - eff_sec_s)
+                        r_off = min(len(raw_lines) - 1, m_e - eff_sec_s)
+                        if r_off < l_off:
+                            continue
+                        seg_lines = list(raw_lines[l_off : r_off + 1])
+                        seg_base = eff_sec_s + l_off
+                    while seg_lines and not seg_lines[0].strip():
+                        seg_lines.pop(0)
+                        seg_base += 1
+                    while seg_lines and not seg_lines[-1].strip():
+                        seg_lines.pop()
+                    if not seg_lines:
+                        continue
+                    sub_text = "\n".join(seg_lines)
+                    sub_content, sub_s, sub_e, sub_win = self._window_block_safely(
+                        sub_text,
+                        plan=plan,
+                        q_idf=h.get("_q_idf"),
+                        table_header=h.get("table_header") or "",
+                        max_chars=promo_char_cap,
+                        base_line_start=seg_base,
+                    )
+                    promo_sec_s = eff_sec_s
+                    promo_sec_e = parent_entry.get("section_line_end")
+                    promo_heading = parent_entry["heading"]
                 if not sub_content.strip() or not isinstance(sub_s, int) or not isinstance(sub_e, int):
                     continue
                 if tot_l is not None and sub_e > tot_l:
                     sub_e = tot_l
-                if not (sub_e < p_shown_s or sub_s > p_shown_e):
+                if any(
+                    b.get("source") == src
+                    and isinstance(b.get("line_start"), int)
+                    and isinstance(b.get("line_end"), int)
+                    and not (sub_e < b["line_start"] or sub_s > b["line_end"])
+                    for b in out
+                ):
                     continue
 
                 rem_om = [
@@ -3474,11 +3562,11 @@ class ContextPackEngine:
                     "id": f"S{len(out) + 1}",
                     "source": src,
                     "kind": parent_entry["kind"],
-                    "heading": parent_entry["heading"],
+                    "heading": promo_heading,
                     "line_start": sub_s,
                     "line_end": sub_e,
-                    "section_line_start": eff_sec_s,
-                    "section_line_end": parent_entry.get("section_line_end"),
+                    "section_line_start": promo_sec_s,
+                    "section_line_end": promo_sec_e,
                     "page_num": parent_entry.get("page_num"),
                     "score": round(float(parent_entry.get("score") or 0.0) * 0.85, 4),
                     "via_wiki": bool(parent_entry.get("via_wiki")),
