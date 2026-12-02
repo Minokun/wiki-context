@@ -19,6 +19,7 @@ import stat
 from pathlib import Path, PurePosixPath
 
 from .config import VaultConfig
+from .edges import extract_doc_links, extract_doc_targets
 from .freshness import clean_source_ref, compute_wiki_freshness, parse_wiki_frontmatter, split_frontmatter
 from .policy import POLICY_VERSION, mirror_skip_reason
 from .search import (
@@ -889,6 +890,8 @@ def rebuild_index(vault: Path | str, *, force: bool = False) -> dict:
         pages_by_src: dict[str, list[dict]] = {}
         secs_by_src: dict[str, list[dict]] = {}
         doc_meta_by_src: dict[str, dict] = {}
+        doc_targets_by_src: dict[str, list[tuple[str, str, str]]] = {}
+        doc_links_by_src: dict[str, list[tuple[str, str, str]]] = {}
         num_tokens_by_src: dict[str, set[str]] = {}
         policy_skipped: list[str] = []
         oversized_skipped = 0
@@ -977,6 +980,8 @@ def rebuild_index(vault: Path | str, *, force: bool = False) -> dict:
             d_meta = extract_doc_meta(raw)
             if d_meta is not None:
                 doc_meta_by_src[source_str] = {"source": source_str, **d_meta}
+            doc_targets_by_src[source_str] = extract_doc_targets(source_str, raw, cfg.source_prefix)
+            doc_links_by_src[source_str] = extract_doc_links(source_str, raw, cfg.source_prefix)
 
             if is_orphan:
                 orphan_docs += 1
@@ -1125,7 +1130,26 @@ def rebuild_index(vault: Path | str, *, force: bool = False) -> dict:
             for src, row in doc_meta_by_src.items()
             if src not in duplicate_sources and not is_excluded_source(src, exclude_pats)
         ]
-        build_fts_sqlite(gen_dir / "bm25.sqlite", l2_fts_rows, wiki_fts_rows, doc_meta_rows=doc_meta_rows)
+        doc_targets_rows = [
+            row
+            for src in sorted(doc_targets_by_src)
+            if src not in duplicate_sources and not is_excluded_source(src, exclude_pats)
+            for row in doc_targets_by_src[src]
+        ]
+        doc_links_rows = [
+            row
+            for src in sorted(doc_links_by_src)
+            if src not in duplicate_sources and not is_excluded_source(src, exclude_pats)
+            for row in doc_links_by_src[src]
+        ]
+        build_fts_sqlite(
+            gen_dir / "bm25.sqlite",
+            l2_fts_rows,
+            wiki_fts_rows,
+            doc_meta_rows=doc_meta_rows,
+            doc_targets_rows=doc_targets_rows,
+            doc_links_rows=doc_links_rows,
+        )
 
         # Dual-publish root JSONL for tooling compatibility, then atomically swap current.json
         for fname in ("docs.jsonl", "pages.jsonl", "sections.jsonl", "wiki_sections.jsonl", "summary.json"):

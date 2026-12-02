@@ -25,6 +25,7 @@ from statistics import median
 from typing import Any, Callable
 
 from .config import VaultConfig, format_domain_profile
+from .edges import extract_canonical_std_variants, p1_edges_enabled
 from .memory import MemoryNote, MemoryStore
 from .synonym_miner import _valid_term as _valid_synonym_term
 from .telemetry import apply_secret_scrub
@@ -46,6 +47,20 @@ from .search import (
     tokenize,
     tokenize_query,
 )
+
+
+def _hit_sort_key(item: dict) -> tuple[float, str, int, int, int]:
+    return (
+        -float(item.get("score") or 0.0),
+        str(item.get("source") or ""),
+        int(item.get("line_start") or 0),
+        int(item.get("line_end") or 0),
+        int(item.get("page_num") or 0),
+    )
+
+
+def _track2_windowing_enabled() -> bool:
+    return os.environ.get("WCTX_ENABLE_TRACK2_WINDOWING", "1").strip().lower() not in {"0", "false", "no"}
 
 
 def _default_scrub(text: str) -> str:
@@ -826,6 +841,28 @@ def build_query_plan(
                     weights[et] = max(weights.get(et, 0.0), 0.65)
                 groups.append(set(etoks))
 
+    # P1 A0: Normalize compact/hyphenated standard identifiers (`TBT-2075.1` -> `TB/T 2075.1`)
+    for raw_std, can_std in extract_canonical_std_variants(q):
+        if can_std.lower() == " ".join(raw_std.lower().split()):
+            continue
+        if can_std not in auto_syns:
+            auto_syns.append(can_std)
+        can_toks, _ = tokenize_query(can_std)
+        raw_toks, _ = tokenize_query(raw_std)
+        raw_tset = set(raw_toks)
+        can_tset = set(can_toks)
+        for ct in can_toks:
+            weights[ct] = max(weights.get(ct, 0.0), 1.35)
+            core_weights[ct] = max(core_weights.get(ct, 0.0), 1.35)
+        merged_std = False
+        if raw_tset:
+            for grp in groups:
+                if grp & raw_tset:
+                    grp.update(can_tset)
+                    merged_std = True
+        if not merged_std and can_tset:
+            groups.append(can_tset)
+
     if sanitized_focus:
         core_concepts: list[tuple[str, set[str]]] = []
         seen_c_low: set[str] = set()
@@ -1160,7 +1197,7 @@ class ContextPackEngine:
                     h["score"] = round(float(h.get("score") or 0.0) * 0.22, 4)
                 elif hd.rstrip().endswith(("?", "？")) or q_line_ratio >= 0.60:
                     h["score"] = round(float(h.get("score") or 0.0) * 0.28, 4)
-            l2_candidates.sort(key=lambda item: float(item.get("score") or 0.0), reverse=True)
+            l2_candidates.sort(key=_hit_sort_key)
 
         if include_debug and not acl_filter.allow_all:
             # Populate Playground X-Ray Shadow Diff for hits pruned inside SQLite FTS5 `acl_pfx`
@@ -1297,7 +1334,7 @@ class ContextPackEngine:
                     l2_candidates.append(rh)
                     existing_l2_sources.add(p_src)
 
-        l2_candidates.sort(key=lambda item: float(item.get("score") or 0.0), reverse=True)
+        l2_candidates.sort(key=_hit_sort_key)
 
         # Step 4: Bounded merge -> budget-aware Wiki & elastic L2 selection -> table-header-pinned windowing
         docs_by_src = getattr(snap, "docs_by_source", None)
@@ -1375,6 +1412,58 @@ class ContextPackEngine:
                         selected_l2.append(hh_copy)
                         seen_hop_srcs.add(hsrc)
                         added_hops += 1
+                    eff_l2_cap = max(eff_l2_cap, len(selected_l2))
+
+        # P1 A1: Controlled 1-hop explicit structural edge expansion (singleton links, strict ACL pre-filter)
+        if p1_edges_enabled() and getattr(index, "_has_doc_edges", False) and selected_l2:
+            top_edge_parents = [h for h in selected_l2[:2] if h.get("source") and not h.get("via_edge")]
+            top_edge_srcs = [str(h["source"]) for h in top_edge_parents]
+            edge_map = index.get_outgoing_singleton_edges(top_edge_srcs) if top_edge_srcs else {}
+            if any(edge_map.get(s) for s in top_edge_srcs):
+                seen_edge_srcs = {
+                    h.get("source") or "" for h in selected_l2
+                } | {
+                    fs for h in selected_l2 for fs in (h.get("_folded_sources") or ())
+                }
+                max_edge_add = 1 if plan.route_mode == "fact" else 2
+                added_edges = 0
+                for p_hit in top_edge_parents:
+                    if added_edges >= max_edge_add or len(selected_l2) >= 9:
+                        break
+                    p_src = str(p_hit.get("source") or "")
+                    p_sc = float(p_hit.get("score") or 0.0)
+                    for t_src, etype in edge_map.get(p_src, ()):
+                        if added_edges >= max_edge_add or len(selected_l2) >= 9:
+                            break
+                        if not t_src or t_src in seen_edge_srcs:
+                            continue
+                        # Mandatory ACL check BEFORE reading or scoring target content
+                        if not allowed_l2(t_src):
+                            continue
+                        scored_units = index.score_source_units(
+                            t_src, plan.core_weighted_tokens, probe_groups, top_n=2
+                        )
+                        target_u = next(
+                            (
+                                su for su in scored_units
+                                if BM25Index._is_substantive_unit_text(su.get("text") or "")
+                            ),
+                            None,
+                        )
+                        if target_u is None:
+                            target_u = index.get_source_lead_unit(t_src, skip_heading_only=True)
+                        if target_u is None:
+                            continue
+                        edge_hit = dict(target_u)
+                        raw_u_sc = float(edge_hit.get("score") or 0.0)
+                        bounded_sc = min(raw_u_sc if raw_u_sc > 0 else p_sc * 0.45, p_sc * 0.65) if p_sc > 0 else raw_u_sc
+                        edge_hit["score"] = round(max(bounded_sc, min(p_sc * 0.45, 5.0)), 4)
+                        edge_hit["via_edge"] = etype
+                        edge_hit["via_edge_from"] = p_src
+                        selected_l2.append(edge_hit)
+                        seen_edge_srcs.add(t_src)
+                        added_edges += 1
+                if added_edges > 0:
                     eff_l2_cap = max(eff_l2_cap, len(selected_l2))
 
         # Split dynamic overhead accounting (base framing + active blockquote metadata lines)
@@ -1486,7 +1575,7 @@ class ContextPackEngine:
                     continue
                 if mc_idx >= 2 and (time.perf_counter() - t0) * 1000.0 >= probe_budget_ms:
                     break
-                probe_weights = {t: 2.0 for t in mc_toks}
+                probe_weights = {t: 2.0 for t in sorted(mc_toks)}
                 for kt, kw in plan.core_weighted_tokens.items():
                     if kt not in probe_weights:
                         probe_weights[kt] = kw * 0.2
@@ -1767,7 +1856,7 @@ class ContextPackEngine:
         if re.fullmatch(r"[a-z0-9._\-/+ ]+", low_lbl) and " " in low_lbl:
             if re.search(rf"(?<![a-z0-9]){re.escape(low_lbl)}(?![a-z0-9])", blob):
                 return True
-        sig = [t for t in f_toks if len(t) >= 2 and t not in EN_STOPWORDS and t not in _GENERIC_CORE_WORDS]
+        sig = sorted(t for t in f_toks if len(t) >= 2 and t not in EN_STOPWORDS and t not in _GENERIC_CORE_WORDS)
         if not sig:
             return True
         hits = [
@@ -1782,7 +1871,7 @@ class ContextPackEngine:
         if len(sig) == 1:
             return len(hits) == 1
         if q_idf:
-            top_sig = max(sig, key=lambda t: q_idf.get(t, 0.0))
+            top_sig = max(sig, key=lambda t: (q_idf.get(t, 0.0), len(t), t))
             return top_sig in hits and len(hits) >= max(2, math.ceil(len(sig) * 0.6))
         if len(sig) <= 3:
             return len(hits) == len(sig)
@@ -1817,7 +1906,7 @@ class ContextPackEngine:
         main_top_wiki_sc = max((float(w.get("score") or 0.0) for w in wiki_candidates), default=0.0)
 
         for lbl, f_toks in use_facets:
-            sub_weights = {t: 1.5 for t in f_toks}
+            sub_weights = {t: 1.5 for t in sorted(f_toks)}
             for k_tok, v_w in plan.core_weighted_tokens.items():
                 if k_tok not in sub_weights:
                     sub_weights[k_tok] = v_w * 0.15
@@ -1922,7 +2011,7 @@ class ContextPackEngine:
             grouped.append(cur)
             merged_all.extend(grouped)
 
-        merged_all.sort(key=lambda x: float(x.get("score") or 0.0), reverse=True)
+        merged_all.sort(key=_hit_sort_key)
         return merged_all
 
     def _read_merged_lines(
@@ -2538,22 +2627,74 @@ class ContextPackEngine:
                 best_total_hits = total_hits
                 best_l, best_r = left, right
 
-        # Expand window within `body_budget` if the winning span is very short
         used_chars = sum(line_lens[best_l: best_r + 1])
-        while best_r + 1 < len(lines) and used_chars + line_lens[best_r + 1] <= body_budget:
-            best_r += 1
-            used_chars += line_lens[best_r]
-        while best_l > 0 and used_chars + line_lens[best_l - 1] <= body_budget:
-            best_l -= 1
-            used_chars += line_lens[best_l]
+        if _track2_windowing_enabled():
+            # Trim zero-match edge lines so unmatched filler doesn't starve score-aware expansion
+            if any(line_tok_sets[idx] for idx in range(best_l, best_r + 1)):
+                while best_l < best_r and not line_tok_sets[best_l]:
+                    used_chars -= line_lens[best_l]
+                    best_l += 1
+                while best_r > best_l and not line_tok_sets[best_r]:
+                    used_chars -= line_lens[best_r]
+                    best_r -= 1
+
+            shown_toks: set[str] = set()
+            for idx in range(best_l, best_r + 1):
+                shown_toks.update(line_tok_sets[idx])
+
+            def _edge_gain(idx: int) -> float:
+                tset = line_tok_sets[idx]
+                if not tset:
+                    return 0.0
+                return sum(tok_val[t] for t in tset if t not in shown_toks) + 0.15 * sum(tok_val[t] for t in tset)
+
+            pad_right = True
+            while True:
+                can_l = best_l > 0 and used_chars + line_lens[best_l - 1] <= body_budget
+                can_r = best_r + 1 < len(lines) and used_chars + line_lens[best_r + 1] <= body_budget
+                if not can_l and not can_r:
+                    break
+                if can_l and not can_r:
+                    pick_right = False
+                elif can_r and not can_l:
+                    pick_right = True
+                else:
+                    gain_l = _edge_gain(best_l - 1)
+                    gain_r = _edge_gain(best_r + 1)
+                    if abs(gain_l - gain_r) > 1e-9:
+                        pick_right = gain_r > gain_l
+                    else:
+                        pick_right = pad_right
+                        pad_right = not pad_right
+                if pick_right:
+                    best_r += 1
+                    used_chars += line_lens[best_r]
+                    shown_toks.update(line_tok_sets[best_r])
+                else:
+                    best_l -= 1
+                    used_chars += line_lens[best_l]
+                    shown_toks.update(line_tok_sets[best_l])
+        else:
+            # Expand window within `body_budget` if the winning span is very short
+            while best_r + 1 < len(lines) and used_chars + line_lens[best_r + 1] <= body_budget:
+                best_r += 1
+                used_chars += line_lens[best_r]
+            while best_l > 0 and used_chars + line_lens[best_l - 1] <= body_budget:
+                best_l -= 1
+                used_chars += line_lens[best_l]
 
         selected_slice = "\n".join(lines[best_l: best_r + 1])
         if len(selected_slice) > body_budget + 200:
-            low_s = selected_slice.lower()
-            top_toks = sorted(tok_val, key=lambda t: tok_val[t], reverse=True)
-            pos = next((low_s.find(t) for t in top_toks if low_s.find(t) >= 0), 0)
-            s_idx = max(0, min(pos - body_budget // 3, len(selected_slice) - body_budget))
-            selected_slice = selected_slice[s_idx: s_idx + body_budget]
+            if _track2_windowing_enabled():
+                selected_slice = self._slice_long_block_sentence_aware(
+                    selected_slice, tok_val=tok_val, body_budget=body_budget
+                )
+            else:
+                low_s = selected_slice.lower()
+                top_toks = sorted(tok_val, key=lambda t: (-tok_val[t], t))
+                pos = next((low_s.find(t) for t in top_toks if low_s.find(t) >= 0), 0)
+                s_idx = max(0, min(pos - body_budget // 3, len(selected_slice) - body_budget))
+                selected_slice = selected_slice[s_idx: s_idx + body_budget]
 
         is_full_span = (best_l == 0 and best_r == len(lines) - 1 and len(selected_slice) >= len(text) - 2)
         prefix = f"{hdr}\n" if (hdr and best_l > 0 and not selected_slice.lstrip().startswith(hdr[:40])) else ""
@@ -2562,7 +2703,97 @@ class ContextPackEngine:
         shown_e = (base_line_start + line_offsets[best_r]) if base_line_start is not None else None
         return out_text, shown_s, shown_e, (not is_full_span)
 
-    def _find_other_matches(
+    @staticmethod
+    def _slice_long_block_sentence_aware(
+        text: str,
+        *,
+        tok_val: dict[str, float],
+        body_budget: int,
+    ) -> str:
+        """Select highest-value contiguous sentence run inside an over-long line/paragraph."""
+        if len(text) <= body_budget or body_budget <= 0:
+            return text[:max(0, body_budget)]
+        sent_spans = [
+            (m.start(), m.end())
+            for m in re.finditer(r"[^.!?。！？\n]+(?:[.!?。！？]+(?:\s+|$)|$)", text)
+            if m.end() > m.start()
+        ]
+        if len(sent_spans) >= 2 and tok_val:
+            sent_texts = [text[s:e] for s, e in sent_spans]
+            sent_tok_sets, _ = ContextPackEngine._score_document_lines(sent_texts, tok_val)
+            best_si, best_sj = 0, 0
+            best_u = -1.0
+            best_h = -1
+            active: dict[str, int] = {}
+            u_sc = 0.0
+            h_cnt = 0
+            sl = 0
+            for sr in range(len(sent_spans)):
+                for tok in sent_tok_sets[sr]:
+                    prev = active.get(tok, 0)
+                    if prev == 0:
+                        u_sc += tok_val[tok]
+                    active[tok] = prev + 1
+                    h_cnt += 1
+                while sl < sr and (sent_spans[sr][1] - sent_spans[sl][0]) > body_budget:
+                    for tok in sent_tok_sets[sl]:
+                        active[tok] -= 1
+                        h_cnt -= 1
+                        if active[tok] == 0:
+                            u_sc -= tok_val[tok]
+                    sl += 1
+                if (sent_spans[sr][1] - sent_spans[sl][0]) <= body_budget and (
+                    u_sc > best_u + 1e-9 or (abs(u_sc - best_u) <= 1e-9 and h_cnt > best_h)
+                ):
+                    best_u = u_sc
+                    best_h = h_cnt
+                    best_si, best_sj = sl, sr
+            if best_u > 0.0:
+                while best_sj + 1 < len(sent_spans) and (sent_spans[best_sj + 1][1] - sent_spans[best_si][0]) <= body_budget:
+                    best_sj += 1
+                while best_si > 0 and (sent_spans[best_sj][1] - sent_spans[best_si - 1][0]) <= body_budget:
+                    best_si -= 1
+                cand = text[sent_spans[best_si][0]: sent_spans[best_sj][1]].strip()
+                if cand and len(cand) <= body_budget:
+                    return cand
+
+        # Single massive sentence fallback: center window around densest cluster of matched tokens
+        low_s = text.lower()
+        hits: list[tuple[int, str]] = []
+        for tok in sorted(tok_val, key=lambda t: (-tok_val[t], t)):
+            if tok.isascii() and tok.isalnum():
+                for m in re.finditer(rf"(?<![a-z0-9]){re.escape(tok)}(?![a-z0-9])", low_s):
+                    hits.append((m.start(), tok))
+            else:
+                p = low_s.find(tok)
+                if p >= 0:
+                    hits.append((p, tok))
+        if hits:
+            hits.sort()
+            best_pos = hits[0][0]
+            best_win_sc = -1.0
+            win_counts: dict[str, int] = {}
+            win_u = 0.0
+            hl = 0
+            for hr in range(len(hits)):
+                htok = hits[hr][1]
+                if win_counts.get(htok, 0) == 0:
+                    win_u += tok_val[htok]
+                win_counts[htok] = win_counts.get(htok, 0) + 1
+                while hl < hr and (hits[hr][0] - hits[hl][0]) > int(body_budget * 0.85):
+                    ltok = hits[hl][1]
+                    win_counts[ltok] -= 1
+                    if win_counts[ltok] == 0:
+                        win_u -= tok_val[ltok]
+                    hl += 1
+                if win_u > best_win_sc + 1e-9:
+                    best_win_sc = win_u
+                    best_pos = (hits[hl][0] + hits[hr][0]) // 2
+            s_idx = max(0, min(best_pos - body_budget // 2, len(text) - body_budget))
+            return text[s_idx: s_idx + body_budget]
+        return text[:body_budget]
+
+    def _find_other_matches_ranked(
         self,
         text: str,
         *,
@@ -2574,8 +2805,8 @@ class ContextPackEngine:
         shown_end: int | None,
         tot_lines: int | None,
         max_matches: int = 3,
-    ) -> list[dict]:
-        """Locate up to ``max_matches`` non-overlapping residual spans outside ``[shown_start..shown_end]``."""
+    ) -> list[tuple[float, dict]]:
+        """Locate up to ``max_matches`` scored non-overlapping residual spans outside ``[shown_start..shown_end]``."""
         if not text or base_line_start is None or shown_start is None or shown_end is None:
             return []
         raw_lines = text.splitlines()
@@ -2641,7 +2872,7 @@ class ContextPackEngine:
         floor_sc = max(0.8, candidates[0][0] * 0.25)
 
         picked_ranges: list[tuple[int, int]] = []
-        out: list[dict] = []
+        scored_out: list[tuple[float, dict]] = []
         for sc, l_idx, r_idx, utoks in candidates:
             if sc < floor_sc:
                 break
@@ -2657,16 +2888,48 @@ class ContextPackEngine:
             ranked_toks = sorted(utoks, key=lambda t: (-res_tok_val.get(t, 0.0), t))[:5]
             raw_snip = " ".join(ln.strip() for ln in lines[l_idx : r_idx + 1] if ln.strip())
             clean_snip = self._scrub(raw_snip)[:180]
-            out.append({
-                "start": m_s,
-                "end": m_e,
-                "matched": ranked_toks,
-                "snippet": clean_snip,
-            })
-            if len(out) >= max_matches:
+            scored_out.append((
+                sc,
+                {
+                    "start": m_s,
+                    "end": m_e,
+                    "matched": ranked_toks,
+                    "snippet": clean_snip,
+                },
+            ))
+            if len(scored_out) >= max_matches:
                 break
-        out.sort(key=lambda item: item["start"])
-        return out
+        scored_out.sort(key=lambda item: item[1]["start"])
+        return scored_out
+
+    def _find_other_matches(
+        self,
+        text: str,
+        *,
+        plan: QueryPlan,
+        q_idf: dict[str, float] | None,
+        table_header: str,
+        base_line_start: int | None,
+        shown_start: int | None,
+        shown_end: int | None,
+        tot_lines: int | None,
+        max_matches: int = 3,
+    ) -> list[dict]:
+        """Locate up to ``max_matches`` non-overlapping residual spans outside ``[shown_start..shown_end]``."""
+        return [
+            item
+            for _, item in self._find_other_matches_ranked(
+                text,
+                plan=plan,
+                q_idf=q_idf,
+                table_header=table_header,
+                base_line_start=base_line_start,
+                shown_start=shown_start,
+                shown_end=shown_end,
+                tot_lines=tot_lines,
+                max_matches=max_matches,
+            )
+        ]
 
     def _expand_heading_only_wiki_hit(self, w: dict, *, max_chars: int) -> tuple[str, int | None, int | None]:
         """P-09: When a Wiki hit contains only an H1/title line, append its opening `## 概览` / body lines."""
@@ -2922,7 +3185,10 @@ class ContextPackEngine:
         s0 = float(l2_hits[0].get("score") or 0.0)
         s1 = float(l2_hits[1].get("score") or 0.0) if n > 1 else 0.0
         lead_w = 1.85 if (n > 1 and s1 > 0 and s0 >= s1 * 1.55) else 1.40
-        weights = [lead_w if i == 0 else (1.05 if i == 1 else 0.85) for i in range(n)]
+        weights = [
+            0.45 if h.get("via_edge") else (lead_w if i == 0 else (1.05 if i == 1 else 0.85))
+            for i, h in enumerate(l2_hits)
+        ]
         w_sum = sum(weights) or 1.0
 
         # P-07 & Stage 0: Proportional per-block floor with strict total_budget conservation
@@ -2961,6 +3227,9 @@ class ContextPackEngine:
                     trim = min(excess, max(0, allocs[i] - hard_min))
                     allocs[i] -= trim
                     excess -= trim
+        for i, h in enumerate(l2_hits):
+            if h.get("via_edge"):
+                allocs[i] = min(allocs[i], 380)
 
         dup_map = getattr(snap, "duplicates_by_source", {}) or {}
         assets_map = getattr(snap, "assets_by_source", {}) or {}
@@ -2995,6 +3264,7 @@ class ContextPackEngine:
             return len(ml) if ml is not None else None
 
         out: list[dict] = []
+        promo_pool: list[tuple[float, int, dict, list[str], int, int, int, int, int | None, dict]] = []
 
         for idx, (h, alloc) in enumerate(zip(l2_hits, allocs), 1):
             src = h["source"]
@@ -3041,9 +3311,15 @@ class ContextPackEngine:
                 "page_num": h.get("page_num"),
                 "score": h.get("score"),
                 "via_wiki": bool(h.get("via_wiki")),
+                "via_edge": h.get("via_edge") or "",
+                "via_edge_from": h.get("via_edge_from") or "",
                 "windowed": windowed,
                 "content": content,
             }
+            if not entry["via_edge"]:
+                entry.pop("via_edge", None)
+                entry.pop("via_edge_from", None)
+            scored_other_m: list[tuple[float, dict]] = []
             if windowed and isinstance(shown_s, int) and isinstance(shown_e, int):
                 rm_start = max(1, shown_s - 40)
                 rm_end = min(shown_e + 80, tot_l) if tot_l is not None else (shown_e + 80)
@@ -3058,7 +3334,7 @@ class ContextPackEngine:
                         "start": rm_start,
                         "end": rm_end,
                     }
-                other_m = self._find_other_matches(
+                scored_other_m = self._find_other_matches_ranked(
                     raw_text,
                     plan=plan,
                     q_idf=h.get("_q_idf"),
@@ -3068,8 +3344,8 @@ class ContextPackEngine:
                     shown_end=shown_e,
                     tot_lines=tot_l,
                 )
-                if other_m:
-                    entry["other_matches"] = other_m
+                if scored_other_m:
+                    entry["other_matches"] = [om for _, om in scored_other_m]
             elif h.get("kind") == "page" and h.get("page_num") is not None and windowed:
                 entry["read_more"] = {"source": src, "page_num": h.get("page_num")}
 
@@ -3097,6 +3373,135 @@ class ContextPackEngine:
             if v_assets:
                 entry["visual_assets"] = [str(a.get("asset_id") or "") for a in v_assets[:4] if a.get("asset_id")]
             out.append(entry)
+
+            if (
+                _track2_windowing_enabled()
+                and idx <= 4
+                and not h.get("via_edge")
+                and scored_other_m
+                and isinstance(eff_sec_s, int)
+                and isinstance(shown_s, int)
+                and isinstance(shown_e, int)
+                and (h.get("kind") or "section") == "section"
+            ):
+                raw_lines = raw_text.splitlines()
+                for res_sc, om in scored_other_m:
+                    if res_sc < 1.5:
+                        continue
+                    prio = res_sc * (1.0 - 0.08 * (idx - 1))
+                    promo_pool.append((prio, idx - 1, entry, raw_lines, eff_sec_s, shown_s, shown_e, tot_l, h, om))
+
+        if (
+            _track2_windowing_enabled()
+            and promo_pool
+            and plan.route_mode == "complex"
+            and plan.token_budget >= 3200
+            and len(out) < 10
+        ):
+            promo_pool.sort(key=lambda item: (-item[0], item[1], item[9]["start"]))
+            max_promote = min(2, 10 - len(out))
+            promo_char_cap = 360
+            cur_est_chars = sum(
+                len(b["content"])
+                + 85
+                + (85 if "read_more" in b else 0)
+                + (len(b["other_matches"]) * 65 if b.get("other_matches") else 0)
+                + (95 if "doc_meta" in b else 0)
+                for b in out
+            ) + 420
+            max_safe_total = min(8420, int(plan.token_budget * 2.25))
+            promoted_srcs: set[str] = set()
+            promoted_cnt = 0
+
+            for _prio, _pidx, parent_entry, raw_lines, eff_sec_s, p_shown_s, p_shown_e, tot_l, h, om in promo_pool:
+                if promoted_cnt >= max_promote or len(out) >= 10:
+                    break
+                if promoted_cnt >= 1 and _prio < 3.0:
+                    break
+                if cur_est_chars + promo_char_cap + 140 > max_safe_total:
+                    break
+                src = parent_entry["source"]
+                if src in promoted_srcs:
+                    continue
+                m_s = int(om["start"])
+                m_e = int(om["end"])
+                if not (m_e < p_shown_s or m_s > p_shown_e):
+                    continue
+                ml = _get_mirror_lines(src) if resolve_mirror_fn is not None else None
+                if ml is not None and 1 <= m_s <= m_e <= len(ml):
+                    seg_lines = list(ml[m_s - 1 : m_e])
+                    seg_base = m_s
+                else:
+                    l_off = max(0, m_s - eff_sec_s)
+                    r_off = min(len(raw_lines) - 1, m_e - eff_sec_s)
+                    if r_off < l_off:
+                        continue
+                    seg_lines = list(raw_lines[l_off : r_off + 1])
+                    seg_base = eff_sec_s + l_off
+                while seg_lines and not seg_lines[0].strip():
+                    seg_lines.pop(0)
+                    seg_base += 1
+                while seg_lines and not seg_lines[-1].strip():
+                    seg_lines.pop()
+                if not seg_lines:
+                    continue
+                sub_text = "\n".join(seg_lines)
+                sub_content, sub_s, sub_e, sub_win = self._window_block_safely(
+                    sub_text,
+                    plan=plan,
+                    q_idf=h.get("_q_idf"),
+                    table_header=h.get("table_header") or "",
+                    max_chars=promo_char_cap,
+                    base_line_start=seg_base,
+                )
+                if not sub_content.strip() or not isinstance(sub_s, int) or not isinstance(sub_e, int):
+                    continue
+                if tot_l is not None and sub_e > tot_l:
+                    sub_e = tot_l
+                if not (sub_e < p_shown_s or sub_s > p_shown_e):
+                    continue
+
+                rem_om = [
+                    x for x in (parent_entry.get("other_matches") or ())
+                    if x["end"] < sub_s or x["start"] > sub_e
+                ]
+                if rem_om:
+                    parent_entry["other_matches"] = rem_om
+                else:
+                    parent_entry.pop("other_matches", None)
+
+                promo_entry: dict = {
+                    "id": f"S{len(out) + 1}",
+                    "source": src,
+                    "kind": parent_entry["kind"],
+                    "heading": parent_entry["heading"],
+                    "line_start": sub_s,
+                    "line_end": sub_e,
+                    "section_line_start": eff_sec_s,
+                    "section_line_end": parent_entry.get("section_line_end"),
+                    "page_num": parent_entry.get("page_num"),
+                    "score": round(float(parent_entry.get("score") or 0.0) * 0.85, 4),
+                    "via_wiki": bool(parent_entry.get("via_wiki")),
+                    "via_residual_span": True,
+                    "windowed": True,
+                    "content": sub_content,
+                }
+                rm_start = max(1, sub_s - 40)
+                rm_end = min(sub_e + 80, tot_l) if tot_l is not None else (sub_e + 80)
+                if rm_end >= rm_start:
+                    promo_entry["read_more"] = {
+                        "source": src,
+                        "start": rm_start,
+                        "end": rm_end,
+                    }
+                if "doc_meta" in parent_entry:
+                    promo_entry["doc_meta"] = parent_entry["doc_meta"]
+                if "also_at" in parent_entry:
+                    promo_entry["also_at"] = list(parent_entry["also_at"])
+                out.append(promo_entry)
+                promoted_srcs.add(src)
+                promoted_cnt += 1
+                cur_est_chars += len(sub_content) + 130
         return out
 
     @staticmethod
@@ -3458,6 +3863,9 @@ class ContextPackEngine:
                     meta_parts.append(f"Page {int(s['page_num']) + 1}")
 
                 tag_s = (" [Wiki关联溯源]" if is_zh else " [via Wiki provenance]") if s.get("via_wiki") else ""
+                if s.get("via_edge"):
+                    edge_lbl = s["via_edge"]
+                    tag_s += f" [引用关联:{edge_lbl}]" if is_zh else f" [via edge:{edge_lbl}]"
                 rm = s.get("read_more")
                 more_s = ""
                 if rm:

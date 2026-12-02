@@ -1882,7 +1882,7 @@ class MemoryEngine:
             for nid, sc in run_match(or_expr):
                 scores[str(nid)] = min(scores.get(str(nid), 0.0), float(sc))
 
-        return [k for k, _ in sorted(scores.items(), key=lambda kv: kv[1])]
+        return [k for k, _ in sorted(scores.items(), key=lambda kv: (kv[1], kv[0]))]
 
     def _fts_probe_scores(self, con: sqlite3.Connection, query: str, *, limit: int = 80) -> dict[str, float]:
         q_toks, q_groups = tokenize_query(query)
@@ -2060,7 +2060,7 @@ class MemoryEngine:
                     imp_factor = (0.7 + 0.6 * n.importance) * (1.15 if n.pinned else 1.0)
                     scored.append((n, 0.5 * imp_factor))
 
-        scored.sort(key=lambda x: (x[1], x[0].updated_at or x[0].created_at), reverse=True)
+        scored.sort(key=lambda x: (x[1], x[0].updated_at or x[0].created_at, x[0].note_id), reverse=True)
         picked = scored[:lim]
         if record_access and picked:
             self._bump_access([n.note_id for n, _ in picked], now)
@@ -2481,7 +2481,7 @@ class MemoryStore:
             elif tok_sc >= 1.0 or (src_hit and tok_sc >= 0.8):
                 scored_map[n.note_id] = (tok_sc, n)
 
-        ranked = sorted(scored_map.values(), key=lambda x: (x[0], x[1].importance), reverse=True)
+        ranked = sorted(scored_map.values(), key=lambda x: (x[0], x[1].importance, x[1].note_id), reverse=True)
         standalone = [n for _, n in ranked[:max_notes]]
         if standalone:
             self.engine._bump_access([n.note_id for n in standalone], _utc_now())

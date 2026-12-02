@@ -785,6 +785,8 @@ def build_fts_sqlite(
     wiki_rows: list[dict],
     *,
     doc_meta_rows: list[dict] | None = None,
+    doc_targets_rows: list[tuple[str, str, str]] | None = None,
+    doc_links_rows: list[tuple[str, str, str]] | None = None,
 ) -> None:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_db = db_path.with_name(f".{db_path.name}.tmp-{os.getpid()}")
@@ -804,6 +806,23 @@ def build_fts_sqlite(
                 meta_line_end INTEGER NOT NULL,
                 title TEXT NOT NULL,
                 fields_text TEXT NOT NULL
+            );
+            CREATE TABLE doc_targets (
+                target_key TEXT NOT NULL,
+                target_kind TEXT NOT NULL,
+                target_source TEXT NOT NULL
+            );
+            CREATE INDEX idx_doc_targets_key ON doc_targets(target_key);
+            CREATE TABLE doc_links (
+                src_source TEXT NOT NULL,
+                target_key TEXT NOT NULL,
+                edge_type TEXT NOT NULL
+            );
+            CREATE INDEX idx_doc_links_src ON doc_links(src_source);
+            CREATE TABLE doc_link_candidates (
+                target_key TEXT PRIMARY KEY,
+                cnt INTEGER NOT NULL,
+                is_singleton INTEGER NOT NULL
             );
             CREATE TABLE units (
                 id INTEGER PRIMARY KEY,
@@ -908,6 +927,22 @@ def build_fts_sqlite(
                     if r.get("source")
                 ],
             )
+        if doc_targets_rows:
+            con.executemany(
+                "INSERT INTO doc_targets (target_key, target_kind, target_source) VALUES (?, ?, ?)",
+                [(str(k), str(kd), str(src)) for k, kd, src in doc_targets_rows if k and src],
+            )
+            con.execute(
+                "INSERT INTO doc_link_candidates (target_key, cnt, is_singleton) "
+                "SELECT target_key, COUNT(DISTINCT target_source), "
+                "CASE WHEN COUNT(DISTINCT target_source) = 1 THEN 1 ELSE 0 END "
+                "FROM doc_targets GROUP BY target_key"
+            )
+        if doc_links_rows:
+            con.executemany(
+                "INSERT INTO doc_links (src_source, target_key, edge_type) VALUES (?, ?, ?)",
+                [(str(src), str(k), str(et)) for src, k, et in doc_links_rows if src and k and et],
+            )
 
         # Populate Layer-3 Wiki units
         _populate_wiki_tables(con, wiki_rows)
@@ -958,6 +993,7 @@ class BM25Index:
         self._sqlite_path: Path | None = None
         self._has_acl_pfx = False
         self._has_doc_meta = False
+        self._has_doc_edges = False
         self._con_pool: queue.LifoQueue[sqlite3.Connection] = queue.LifoQueue(maxsize=self.MAX_READ_POOL_SIZE)
         self._all_cons: set[sqlite3.Connection] = set()
         self._con_lock = threading.Lock()
@@ -970,6 +1006,7 @@ class BM25Index:
         self._unit_cache_max_bytes = 48 * 1024 * 1024
         self._vocab_df_cache: dict[str, int] = {}
         self._doc_meta_cache: dict[str, dict | None] = {}
+        self._doc_edges_cache: dict[str, list[tuple[str, str]]] = {}
         self._source_stems: list[tuple[str, str]] | None = None
         self._n_sources_cached = 0
 
@@ -1045,6 +1082,7 @@ class BM25Index:
             self._unit_cache_bytes = 0
             self._vocab_df_cache.clear()
             self._doc_meta_cache.clear()
+            self._doc_edges_cache.clear()
             self._source_stems = None
         while True:
             try:
@@ -1191,6 +1229,14 @@ class BM25Index:
                     self._has_acl_pfx = "acl_pfx" in fts_cols
                     dm_cols = {str(r[1]) for r in con.execute("PRAGMA table_info('doc_meta')").fetchall()}
                     self._has_doc_meta = {"source", "meta_line_start", "meta_line_end", "title", "fields_text"}.issubset(dm_cols)
+                    dt_cols = {str(r[1]) for r in con.execute("PRAGMA table_info('doc_targets')").fetchall()}
+                    dl_cols = {str(r[1]) for r in con.execute("PRAGMA table_info('doc_links')").fetchall()}
+                    dc_cols = {str(r[1]) for r in con.execute("PRAGMA table_info('doc_link_candidates')").fetchall()}
+                    self._has_doc_edges = (
+                        {"target_key", "target_kind", "target_source"}.issubset(dt_cols)
+                        and {"src_source", "target_key", "edge_type"}.issubset(dl_cols)
+                        and {"target_key", "cnt", "is_singleton"}.issubset(dc_cols)
+                    )
                     meta_map = dict(con.execute("SELECT key, value FROM meta").fetchall())
                     n_u = int(meta_map.get("n_units", "0"))
                     self._n_sources_cached = int(meta_map.get("n_sources", "0")) or n_u
@@ -1523,7 +1569,7 @@ class BM25Index:
                         scores[r_idx] += rrf_val
                     hybrid_marked.add(r_idx)
 
-        top_pairs = heapq.nlargest(max(k * 6, 40), scores.items(), key=lambda kv: kv[1])
+        top_pairs = heapq.nlargest(max(k * 6, 40), scores.items(), key=lambda kv: (kv[1], -kv[0]))
         scored_meta = [(idx, sc, self.units[idx]) for idx, sc in top_pairs]
         picked = _dedup_per_source(scored_meta, k=k, max_per_source=max_per_source)
         qt_set = set(q_counts)
@@ -1648,7 +1694,7 @@ class BM25Index:
 
             cand_set: set[int] = set()
             if q_idf:
-                raw_probe = list(dist_tokens) if dist_tokens else list(q_idf)
+                raw_probe = sorted(dist_tokens) if dist_tokens else list(q_idf)
                 probe_toks = _prune_stage1_probe_tokens(
                     raw_probe,
                     q_df,
@@ -1660,7 +1706,7 @@ class BM25Index:
                 # 1. Conjunctive leapfrog first (`AND` across distinctive concept groups skips 90%+ postings in C)
                 if len(dist_groups) >= 2:
                     and_clauses = [
-                        "(" + " OR ".join(encode_fts_token(t) for t in g if t in q_idf) + ")"
+                        "(" + " OR ".join(encode_fts_token(t) for t in sorted(g) if t in q_idf) + ")"
                         for g in dist_groups
                     ]
                     and_clauses = [c for c in and_clauses if c != "()"]
@@ -1669,11 +1715,11 @@ class BM25Index:
                         if len(and_clauses) > 4:
                             ranked_g = sorted(
                                 dist_groups,
-                                key=lambda g: max((q_idf.get(t, 0.0) for t in g), default=0.0),
+                                key=lambda g: (max((q_idf.get(t, 0.0) for t in g), default=0.0), tuple(sorted(g))),
                                 reverse=True,
                             )[:4]
                             and_clauses = [
-                                "(" + " OR ".join(encode_fts_token(t) for t in g if t in q_idf) + ")"
+                                "(" + " OR ".join(encode_fts_token(t) for t in sorted(g) if t in q_idf) + ")"
                                 for g in ranked_g
                             ]
                         cand_set.update(_run_fts(" AND ".join(and_clauses), 400))
@@ -1681,12 +1727,12 @@ class BM25Index:
                 # 2. Disjunctive rescue: if large vault already has rich multi-concept hits, probe top-3 rarest anchors;
                 #    otherwise run full pruned OR probe (capped at 10 highest-IDF tokens on large vaults to avoid massive union scans).
                 if n_units >= 5_000 and len(cand_set) >= max(k * 4, 120):
-                    rare_anchors = sorted(probe_toks, key=lambda t: (q_df.get(t, n), -q_idf.get(t, 0.0)))[:3]
+                    rare_anchors = sorted(probe_toks, key=lambda t: (q_df.get(t, n), -q_idf.get(t, 0.0), t))[:3]
                     if rare_anchors:
                         cand_set.update(_run_fts(" OR ".join(encode_fts_token(t) for t in rare_anchors), 300))
                 else:
                     or_toks = (
-                        sorted(probe_toks, key=lambda t: (-q_idf.get(t, 0.0), q_df.get(t, n)))[:10]
+                        sorted(probe_toks, key=lambda t: (-q_idf.get(t, 0.0), q_df.get(t, n), t))[:10]
                         if n_units >= 5_000 and len(probe_toks) > 10
                         else probe_toks
                     )
@@ -1706,7 +1752,7 @@ class BM25Index:
                 # 4. Under-filled fallback (`< k*2` candidates, or legacy 2-col index needing post-ACL breadth):
                 #    broaden to all in-vocab query tokens for parity with memory backend.
                 if (len(cand_set) < max(k * 2, 16) or need_legacy_acl_oversample) and len(q_idf) > len(probe_toks):
-                    all_or = " OR ".join(encode_fts_token(t) for t in q_idf)
+                    all_or = " OR ".join(encode_fts_token(t) for t in sorted(q_idf))
                     cand_set.update(_run_fts(all_or, stage1_or_limit))
 
             q_compact = _compact_filename_key(query_text)
@@ -1766,7 +1812,7 @@ class BM25Index:
             if not cand_set:
                 return []
 
-            c_ids = list(cand_set)
+            c_ids = sorted(cand_set)
             cached_entries: list[tuple[int, tuple, dict[str, float], set[str]]] = []
             missing_ids: list[int] = []
             with self._unit_cache_lock:
@@ -1868,7 +1914,7 @@ class BM25Index:
                 scored_meta.append((uid, sc, meta_item))
                 matched_map[uid] = sorted(matched_toks)[:12]
 
-            scored_meta.sort(key=lambda x: x[1], reverse=True)
+            scored_meta.sort(key=lambda x: (-x[1], x[0]))
             picked = _dedup_per_source(scored_meta, k=k, max_per_source=max_per_source)
             if not picked:
                 return []
@@ -1957,7 +2003,7 @@ class BM25Index:
             if _is_wiki_footer_heading(self.wiki_units[idx].get("heading") or ""):
                 scores[idx] *= 0.30
 
-        ordered = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
+        ordered = sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))
         picked = _dedup_per_source([(i, s, self.wiki_units[i]) for i, s in ordered], k=k, max_per_source=max_per_source)
         qt_set = set(q_counts)
         out: list[dict] = []
@@ -1997,7 +2043,7 @@ class BM25Index:
                 return []
 
             dist_groups, dist_tokens = _compute_distinctive_groups(groups, q_idf, q_df, n, self.COVERAGE_IDF_RATIO)
-            or_expr = " OR ".join(encode_fts_token(t) for t in q_idf)
+            or_expr = " OR ".join(encode_fts_token(t) for t in sorted(q_idf))
             cand_ids = [
                 rid for (rid,) in con.execute(
                     "SELECT rowid FROM fts_wiki WHERE fts_wiki MATCH ? ORDER BY bm25(fts_wiki) LIMIT 200",
@@ -2061,7 +2107,7 @@ class BM25Index:
                 }))
                 matched_map[uid] = sorted(matched_toks)[:12]
 
-            scored_meta.sort(key=lambda x: x[1], reverse=True)
+            scored_meta.sort(key=lambda x: (-x[1], x[0]))
             picked = _dedup_per_source(scored_meta, k=k, max_per_source=max_per_source)
             if not picked:
                 return []
@@ -2200,7 +2246,7 @@ class BM25Index:
                     "matched": sorted(matched)[:12],
                     "_q_idf": q_idf,
                 }))
-            candidates.sort(key=lambda x: x[0], reverse=True)
+            candidates.sort(key=lambda x: (-x[0], str(x[1].get("source") or ""), int(x[1].get("line_start") or 0), int(x[1].get("page_num") or 0)))
             return [c[1] for c in candidates[:top_n]]
 
         # Memory fallback
@@ -2234,8 +2280,122 @@ class BM25Index:
                 copy_u["matched"] = sorted(matched)[:12]
                 copy_u["_q_idf"] = q_idf
                 scored.append((sc, copy_u))
-        scored.sort(key=lambda x: x[0], reverse=True)
+        scored.sort(key=lambda x: (-x[0], str(x[1].get("source") or ""), int(x[1].get("line_start") or 0), int(x[1].get("page_num") or 0)))
         return [x[1] for x in scored[:top_n]]
+
+    def get_outgoing_singleton_edges(self, sources: Iterable[str]) -> dict[str, list[tuple[str, str]]]:
+        """Return ``{src: [(target_source, edge_type), ...]}`` for resolved singleton explicit edges."""
+        uniq = list(dict.fromkeys(s for s in sources if s))
+        if not uniq or self.backend_name != "sqlite" or not self._has_doc_edges or self._closed:
+            return {}
+        out: dict[str, list[tuple[str, str]]] = {}
+        missing: list[str] = []
+        with self._unit_cache_lock:
+            for src in uniq:
+                cached = self._doc_edges_cache.get(src)
+                if cached is not None:
+                    out[src] = cached
+                else:
+                    missing.append(src)
+        if missing and self._sqlite_path is not None and not self._closed:
+            edge_prio = {"wikilink": 0, "md_link": 1, "std_citation": 2}
+            fetched: dict[str, list[tuple[str, str]]] = {src: [] for src in missing}
+            with self._borrow_con() as con:
+                for i in range(0, len(missing), 100):
+                    chunk = missing[i : i + 100]
+                    ph = ",".join("?" for _ in chunk)
+                    try:
+                        rows = con.execute(
+                            f"SELECT DISTINCT dl.src_source, dt.target_source, dl.edge_type "
+                            f"FROM doc_links dl "
+                            f"JOIN doc_link_candidates dlc ON dlc.target_key = dl.target_key AND dlc.is_singleton = 1 "
+                            f"JOIN doc_targets dt ON dt.target_key = dl.target_key "
+                            f"WHERE dl.src_source IN ({ph})",
+                            chunk,
+                        ).fetchall()
+                    except sqlite3.Error:
+                        rows = []
+                    seen_pairs: dict[str, set[str]] = {}
+                    for s_src, t_src, etype in rows:
+                        s_str, t_str, e_str = str(s_src), str(t_src), str(etype)
+                        if not t_str or t_str == s_str or self._excluded(t_str):
+                            continue
+                        seen_t = seen_pairs.setdefault(s_str, set())
+                        if t_str in seen_t:
+                            continue
+                        seen_t.add(t_str)
+                        fetched.setdefault(s_str, []).append((t_str, e_str))
+            with self._unit_cache_lock:
+                for src in missing:
+                    edges = sorted(
+                        fetched.get(src) or (),
+                        key=lambda item: (edge_prio.get(item[1], 9), item[0]),
+                    )
+                    if len(self._doc_edges_cache) < 16384:
+                        self._doc_edges_cache[src] = edges
+                    out[src] = edges
+        return out
+
+    @staticmethod
+    def _is_substantive_unit_text(txt: str) -> bool:
+        non_h = [ln.strip() for ln in (txt or "").splitlines() if ln.strip() and not ln.strip().startswith("#")]
+        if not non_h:
+            return False
+        if len(non_h) == 1 and re.match(r"^(?:标准编号|Standard\s+ID)\s*[:：]", non_h[0], re.IGNORECASE):
+            return False
+        return len(non_h) >= 2 or len(non_h[0]) >= 12
+
+    def get_source_lead_unit(self, source: str, *, skip_heading_only: bool = True) -> dict | None:
+        """Return the lead substantive unit for ``source`` when lexical term overlap is zero."""
+        if not source or self._excluded(source) or self._closed:
+            return None
+
+        if self.backend_name == "sqlite":
+            with self._borrow_con() as con:
+                rows = con.execute(
+                    "SELECT kind, source, heading, table_header, line_start, line_end, page_num, mirror, text_z "
+                    "FROM units WHERE source = ? ORDER BY COALESCE(line_start, 0), COALESCE(page_num, 0), id LIMIT 4",
+                    (source,),
+                ).fetchall()
+            if not rows:
+                return None
+            chosen = None
+            first_u = None
+            for ukind, src, heading, table_header, ls, le, pnum, mirror, text_z in rows:
+                txt = zlib.decompress(text_z).decode("utf-8")
+                u = {
+                    "kind": ukind,
+                    "source": src,
+                    "heading": heading,
+                    "table_header": table_header or "",
+                    "line_start": ls,
+                    "line_end": le,
+                    "page_num": pnum,
+                    "mirror": mirror,
+                    "text": txt,
+                    "score": 0.0,
+                    "matched": [],
+                    "_q_idf": {},
+                }
+                if first_u is None:
+                    first_u = u
+                if not skip_heading_only or self._is_substantive_unit_text(txt):
+                    chosen = u
+                    break
+            return chosen or first_u
+
+        first_u = None
+        for u in self.units:
+            if u.get("source") == source:
+                copy_u = dict(u)
+                copy_u["score"] = 0.0
+                copy_u["matched"] = []
+                copy_u["_q_idf"] = {}
+                if first_u is None:
+                    first_u = copy_u
+                if not skip_heading_only or self._is_substantive_unit_text(copy_u.get("text") or ""):
+                    return copy_u
+        return first_u
 
     def get_source_outline(self, source: str, *, limit: int = 200) -> tuple[list[dict], int]:
         """Return indexed structural sections (headings + line/page ranges) for a document."""
