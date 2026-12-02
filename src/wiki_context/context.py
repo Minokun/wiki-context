@@ -656,6 +656,10 @@ def build_query_plan(
                 continue
             if low_lbl.isdigit() and len(low_lbl) <= 2:
                 continue
+            if re.fullmatch(r"\d{4}-\d{2}-\d{2}t\d{2}", low_lbl) or (
+                re.fullmatch(r"\d{2}[+\-]\d{2}", low_lbl) and m.start() > 0 and text_src[m.start() - 1] == ":"
+            ):
+                continue
             if len(low_lbl) < 2:
                 continue
             toks, _ = tokenize_query(low_lbl)
@@ -1132,8 +1136,8 @@ class ContextPackEngine:
         raw_l2 = index.search_weighted(
             plan.weighted_tokens,
             plan.groups,
-            k=28,
-            max_per_source=6,
+            k=36 if plan.route_mode == "complex" else 28,
+            max_per_source=3 if plan.route_mode == "complex" else 6,
             acl_filter=acl_filter,
             query_text=q,
         )
@@ -1525,14 +1529,23 @@ class ContextPackEngine:
                     pkey = (psrc, ph.get("line_start"), ph.get("page_num"))
                     if pkey in seen_sel_keys:
                         break
+                    raw_ph_sc = float(ph.get("score") or 0.0)
                     ph = dict(ph)
                     ph["facet_rescued"] = mc
-                    ph["score"] = max(float(ph.get("score") or 0.0), 18.0)
+                    ph["_p02_rescued"] = True
+                    ph["score"] = max(raw_ph_sc, 18.0)
                     if len(selected_l2) >= eff_l2_cap and len(selected_l2) >= 2:
-                        rep_idx = next(
-                            (i for i in range(len(selected_l2) - 1, 0, -1) if not selected_l2[i].get("facet_rescued")),
-                            len(selected_l2) - 1,
+                        top_sel_sc = float(selected_l2[0].get("score") or 0.0)
+                        rep_idx = min(
+                            range(len(selected_l2) - 1, 0, -1),
+                            key=lambda i: (
+                                1 if selected_l2[i].get("_p02_rescued") else 0,
+                                float(selected_l2[i].get("score") or 0.0),
+                            ),
                         )
+                        rep_sc = float(selected_l2[rep_idx].get("score") or 0.0)
+                        if rep_idx == 1 and top_sel_sc > 0.0 and rep_sc >= top_sel_sc * 0.50 and raw_ph_sc < rep_sc:
+                            break
                         selected_l2[rep_idx] = ph
                     else:
                         selected_l2.append(ph)
@@ -2307,20 +2320,30 @@ class ContextPackEngine:
                     per_src[src] = per_src.get(src, 0) + 1
                     cov_blob += " " + chosen_blob
 
-        for c in filtered:
+        pass_limits = (
+            (1, 2) if is_multi_facet_complex else (None,)
+        )
+        for pass_cap in pass_limits:
             if len(picked) >= eff_max_k:
                 break
-            if c in picked:
-                continue
-            src = c.get("source") or ""
-            sec_limit = 1 if (dist_subj_toks and src != top_src) else (2 if is_multi_facet_complex else 3)
-            ctoks = _cand_toks(c)
-            if per_src.get(src, 0) >= sec_limit or _try_fold(c, ctoks):
-                continue
-            picked.append(c)
-            picked_sets.append(ctoks)
-            picked_nums.append(_cand_nums(c))
-            per_src[src] = per_src.get(src, 0) + 1
+            for c in filtered:
+                if len(picked) >= eff_max_k:
+                    break
+                if c in picked:
+                    continue
+                src = c.get("source") or ""
+                sec_limit = (
+                    pass_cap
+                    if pass_cap is not None
+                    else (1 if (dist_subj_toks and src != top_src) else 3)
+                )
+                ctoks = _cand_toks(c)
+                if per_src.get(src, 0) >= sec_limit or _try_fold(c, ctoks):
+                    continue
+                picked.append(c)
+                picked_sets.append(ctoks)
+                picked_nums.append(_cand_nums(c))
+                per_src[src] = per_src.get(src, 0) + 1
 
         return picked, eff_max_k
 
@@ -2418,6 +2441,8 @@ class ContextPackEngine:
     ) -> dict[str, float]:
         tok_val: dict[str, float] = {}
         for tok, qw in plan.weighted_tokens.items():
+            if len(tok) == 1 and tok.isascii() and not tok.isdigit():
+                continue
             idf = (q_idf or {}).get(tok, 1.0)
             base_v = qw * (max(0.25, idf) ** 1.35) if q_idf else (qw * max(0.25, idf))
             if re.search(r"\d", tok):
@@ -2431,10 +2456,20 @@ class ContextPackEngine:
     def _score_document_lines(lines: list[str], tok_val: dict[str, float]) -> tuple[list[set[str]], list[int]]:
         line_tok_sets: list[set[str]] = []
         line_lens: list[int] = []
+        alnum_toks = [t for t in tok_val if t.isascii() and t.isalnum()]
+        other_toks = [t for t in tok_val if not (t.isascii() and t.isalnum())]
         tok_keys = set(tok_val)
         for ln in lines:
             low_ln = ln.lower()
-            matched_t = {t for t in tok_val if t in low_ln}
+            matched_t: set[str] = set()
+            if alnum_toks:
+                words = set(re.findall(r"[a-z0-9]+", low_ln))
+                for t in alnum_toks:
+                    if t in words:
+                        matched_t.add(t)
+            for t in other_toks:
+                if t in low_ln:
+                    matched_t.add(t)
             if not matched_t:
                 matched_t = set(tokenize(low_ln)) & tok_keys
             line_tok_sets.append(matched_t)
@@ -3193,6 +3228,7 @@ class ContextPackEngine:
             if lbl in confirmed:
                 tier_b.append(lbl)
                 continue
+            is_calendar_year = bool(re.fullmatch(r"(?:19|20)\d{2}", low_lbl))
             if (
                 allow_vocab_lookup
                 and vault_gap_only_en
@@ -3201,8 +3237,14 @@ class ContextPackEngine:
                 and not CJK_RUN_RE.search(lbl)
                 and not _STRUCTURED_STD_RE.fullmatch(lbl)
                 and not _TECH_CODE_RE.match(lbl)
-                and not re.search(r"\d", lbl)
+                and (not re.search(r"\d", lbl) or is_calendar_year)
             ):
+                if is_calendar_year:
+                    if df_map.get(low_lbl, 0) > 0:
+                        tier_b.append(lbl)
+                        continue
+                    tier_a.append(lbl)
+                    continue
                 sig_toks = [t for t in tset if t not in EN_STOPWORDS and t not in _GENERIC_CORE_WORDS]
                 if not sig_toks:
                     continue

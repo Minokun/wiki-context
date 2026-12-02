@@ -1438,6 +1438,8 @@ class BM25Index:
         dist_groups, dist_tokens = _compute_distinctive_groups(
             groups, q_idf, q_df, n, self.COVERAGE_IDF_RATIO, bridge_bigrams=bridges
         )
+        dist_group_idfs = [max(q_idf[t] for t in g) for g in dist_groups]
+        dist_idf_sum = sum(dist_group_idfs) or 1.0
         scores: dict[int, float] = defaultdict(float)
         covered: dict[int, set[str]] = defaultdict(set)
 
@@ -1465,9 +1467,13 @@ class BM25Index:
         for idx in list(scores):
             cov = covered.get(idx, ())
             if dist_groups and cov:
-                hit_g = sum(1 for g in dist_groups if g & cov)
-                if hit_g:
-                    scores[idx] *= 1 + self.COVERAGE_ALPHA * (hit_g / len(dist_groups))
+                hit_idf = sum(
+                    max(q_idf[t] for t in (g & cov))
+                    for g in dist_groups
+                    if g & cov
+                )
+                if hit_idf > 0.0:
+                    scores[idx] *= 1 + self.COVERAGE_ALPHA * (hit_idf / dist_idf_sum)
             if chain_pairs:
                 bset = self.body_tok_sets[idx]
                 c_hits = sum(1 for a, b in chain_pairs if a in bset and b in bset)
@@ -1613,6 +1619,8 @@ class BM25Index:
             dist_groups, dist_tokens = _compute_distinctive_groups(
                 groups, q_idf, q_df, n, self.COVERAGE_IDF_RATIO, bridge_bigrams=bridges
             )
+            dist_group_idfs = [max(q_idf[t] for t in g) for g in dist_groups]
+            dist_idf_sum = sum(dist_group_idfs) or 1.0
 
             use_fts_acl = bool(self._has_acl_pfx and acl_filter is not None and not acl_filter.allow_all and acl_filter.exact_fts)
             scoped_cols = self._has_acl_pfx
@@ -1824,9 +1832,13 @@ class BM25Index:
                         cov_toks.add(tok)
                 if sc > 0.0:
                     if dist_groups and cov_toks:
-                        hit_g = sum(1 for g in dist_groups if g & cov_toks)
-                        if hit_g:
-                            sc *= 1 + self.COVERAGE_ALPHA * (hit_g / len(dist_groups))
+                        hit_idf = sum(
+                            max(q_idf[t] for t in (g & cov_toks))
+                            for g in dist_groups
+                            if g & cov_toks
+                        )
+                        if hit_idf > 0.0:
+                            sc *= 1 + self.COVERAGE_ALPHA * (hit_idf / dist_idf_sum)
                     if chain_pairs:
                         c_hits = sum(1 for a, b in chain_pairs if a in body_set and b in body_set)
                         if c_hits:
