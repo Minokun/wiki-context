@@ -457,7 +457,7 @@ def extract_candidates(
             if not isinstance(item, dict):
                 continue
             dur = str(item.get("durability") or "").strip().lower()
-            if dur == "low":
+            if dur and dur != "high":
                 continue
             txt = strip_noise_and_echo(str(item.get("text") or ""))
             if len(txt) < 8:
