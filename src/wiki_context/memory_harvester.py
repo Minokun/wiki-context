@@ -327,28 +327,55 @@ def heuristic_extract_candidates(
 _GENERIC_ENTITIES = frozenset({"用户", "项目", "系统", "平台", "工具", "产品", "ai", "claude", "codex"})
 
 
+_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def _is_concrete_entity(entity: str) -> bool:
+    if entity in _GENERIC_ENTITIES:
+        return False
+    if _CJK_CHAR_RE.search(entity):
+        return len(entity) >= 2
+    return len(entity) >= 3
+
+
 def _consolidate_same_entity_facts(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Merge fragmented `fact` candidates sharing a concrete primary entity in one extraction call."""
+    """Merge fragmented `fact` candidates sharing any concrete entity and scope in one call."""
     out: list[dict[str, Any]] = []
-    fact_by_ent: dict[str, int] = {}
+    out_ents: list[set[str]] = []
     for cand in items:
         if cand.get("kind") != "fact":
             out.append(cand)
+            out_ents.append(set())
             continue
-        ents = [str(e or "").strip().lower() for e in (cand.get("entities") or ()) if len(str(e or "").strip()) >= 3]
-        primary = next((e for e in ents if e not in _GENERIC_ENTITIES), "")
-        if not primary:
+        ents = {
+            e for e in (str(x or "").strip().lower() for x in (cand.get("entities") or ()))
+            if e and _is_concrete_entity(e)
+        }
+        cand_scope = str(cand.get("scope") or "project")
+        match_idx = -1
+        if ents:
+            for idx, prev in enumerate(out):
+                if (
+                    prev.get("kind") == "fact"
+                    and str(prev.get("scope") or "project") == cand_scope
+                    and out_ents[idx]
+                    and (ents & out_ents[idx])
+                ):
+                    match_idx = idx
+                    break
+        if match_idx == -1:
             out.append(cand)
+            out_ents.append(ents)
             continue
-        if primary not in fact_by_ent:
-            fact_by_ent[primary] = len(out)
-            out.append(cand)
-            continue
-        prev = out[fact_by_ent[primary]]
+        prev = out[match_idx]
         merged_text = f"{prev['text'].rstrip('。；; ')}；{cand['text']}"
         prev["text"] = merged_text[:800]
+        if not prev.get("why") and cand.get("why"):
+            prev["why"] = cand["why"]
         prev["triggers"] = _clean_str_list(list(prev.get("triggers") or ()) + list(cand.get("triggers") or ()), limit=12)
         prev["entities"] = _clean_str_list(list(prev.get("entities") or ()) + list(cand.get("entities") or ()), limit=10)
+        prev["tags"] = _clean_str_list(list(prev.get("tags") or ()) + list(cand.get("tags") or ()), limit=8, tag_mode=True)
+        out_ents[match_idx] |= ents
     return out
 
 
@@ -372,7 +399,10 @@ def _build_harvest_prompts(utterances: Sequence[str], *, project: str = "") -> t
         "- ⑤ 系统提示词、项目规范文档内容或终端警告日志。\n\n"
         "【输出规范】：\n"
         "- `text`、`why`、`triggers` 统一使用简洁自然的简体中文（保留必要英文标识符、数字、域名、阈值）。\n"
-        "- 给出 `durability`（\"high\"|\"medium\"|\"low\"）：全局规则及项目关键参数/契约/约束填 \"high\"，项目重要事实/背景可填 \"medium\"，一次性内容填 \"low\"。\n"
+        "- 给出 `durability`（\"high\"|\"medium\"|\"low\"）：\n"
+        "  * \"high\"：全局长期准则/禁令/弃用声明，或项目核心现状总述、战略目标、历史重要变更、硬性业务/性能参数、固定域名/接口契约、持久界面红线与通用边界规则（只有 \"high\" 会被保留）；\n"
+        "  * \"medium\"：版本化的模型/代理配置、展示文稿补充或同一对象的拆碎子条（将被过滤）；\n"
+        "  * \"low\"：一次性提问、排错或闲聊（将被过滤）。\n"
         '仅返回严格 JSON：{"candidates": [{"text": "...", "kind": "preference|rule|fact|procedure|episode", '
         '"scope": "global|project", "durability": "high", "why": "...", "triggers": ["..."], "entities": ["..."], "tags": ["..."]}]}\n'
         '若无长期记忆价值，返回 {"candidates": []}。'

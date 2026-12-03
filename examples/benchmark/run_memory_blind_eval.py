@@ -130,9 +130,42 @@ def _match_candidate_context(candidate: dict[str, Any], utterances: list[str], l
     return [u[:360] for _, _, u in top]
 
 
+_NON_PROJECT_DIRS = frozenset({"", "tmp", "workspace", "desktop", "documents", "codex", Path.home().name.lower()})
+_DATE_DIR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _infer_jsonl_project(jsonl_path: Path) -> str:
+    """Best-effort repo/project name from JSONL metadata cwd without leaking full paths."""
+    try:
+        with jsonl_path.open("r", encoding="utf-8", errors="replace") as fh:
+            for _ in range(15):
+                line = fh.readline(65536).strip()
+                if not line:
+                    continue
+                obj = json.loads(line)
+                if not isinstance(obj, dict):
+                    continue
+                cwd_raw = obj.get("cwd") or (obj.get("payload") or {}).get("cwd") or ""
+                if not cwd_raw:
+                    continue
+                p = Path(str(cwd_raw))
+                parts_low = [part.lower() for part in p.parts]
+                # Codex scratch folders live directly under ~/Documents/Codex/<YYYY-MM-DD>/<slug>
+                if "codex" in parts_low and "documents" in parts_low:
+                    return ""
+                name = p.name.strip()
+                if name.lower() in _NON_PROJECT_DIRS or _DATE_DIR_RE.match(name):
+                    return ""
+                return name
+    except (OSError, ValueError):
+        return ""
+    return ""
+
+
 def _extract_session(job: dict[str, Any], *, use_llm: bool, config_dir: str | None) -> dict[str, Any]:
     kind = job["kind"]
     session_date = ""
+    project = str(job.get("project") or "")
     try:
         if kind == "jsonl":
             p = Path(job["path"])
@@ -140,6 +173,8 @@ def _extract_session(job: dict[str, Any], *, use_llm: bool, config_dir: str | No
                 session_date = dt.datetime.fromtimestamp(p.stat().st_mtime).strftime("%Y-%m-%d")
             except OSError:
                 session_date = ""
+            if not project:
+                project = _infer_jsonl_project(p)
             utterances, _ = parse_jsonl_utterances(p, start_offset=0, max_bytes=16 * 1024 * 1024)
         elif kind == "git":
             utterances, _ = _read_new_git_commits(Path(job["path"]), last_sha="", max_commits=30)
@@ -148,7 +183,7 @@ def _extract_session(job: dict[str, Any], *, use_llm: bool, config_dir: str | No
         cleaned_utterances = [strip_noise_and_echo(u) for u in utterances if strip_noise_and_echo(u)]
         cands = extract_candidates(
             cleaned_utterances,
-            project=str(job.get("project") or ""),
+            project=project,
             config_dir=config_dir,
             use_llm=use_llm,
         )

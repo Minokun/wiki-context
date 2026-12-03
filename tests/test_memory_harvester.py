@@ -583,6 +583,153 @@ class MemoryHarvesterTests(unittest.TestCase):
         self.assertEqual(len(seen_prompts), 1)
         self.assertEqual(len(llm_cands), 1)
 
+    def test_default_heuristic_fallback_disabled_and_cli_warnings_filtered(self) -> None:
+        from wiki_context.memory_harvester import extract_candidates
+
+        empty_cfg = self.root / "empty_cfg"
+        empty_cfg.mkdir(parents=True, exist_ok=True)
+        old_fb = os.environ.get("WCTX_MEMORY_HEURISTIC_FALLBACK")
+        os.environ.pop("WCTX_MEMORY_HEURISTIC_FALLBACK", None)
+        try:
+            self.assertEqual(
+                extract_candidates(["记住：提交前务必先运行完整单元测试"], config_dir=empty_cfg, use_llm=True),
+                [],
+            )
+            os.environ["WCTX_MEMORY_HEURISTIC_FALLBACK"] = "1"
+            self.assertEqual(
+                len(extract_candidates(["记住：提交前务必先运行完整单元测试"], config_dir=empty_cfg, use_llm=True)),
+                1,
+            )
+        finally:
+            if old_fb is None:
+                os.environ.pop("WCTX_MEMORY_HEURISTIC_FALLBACK", None)
+            else:
+                os.environ["WCTX_MEMORY_HEURISTIC_FALLBACK"] = old_fb
+
+        self.assertEqual(
+            extract_candidates(
+                [
+                    "Warning: apply_patch was requested via exec_command.",
+                    "Error: invalid port argument provided",
+                    "FATAL: connection aborted by peer",
+                ],
+                use_llm=False,
+            ),
+            [],
+        )
+
+    def test_candidate_linked_cross_session_recurrence_gate(self) -> None:
+        cfg_dir = self.root / "cfg_rec"
+        codex_dir = self.root / "codex_rec"
+        codex_dir.mkdir(parents=True)
+
+        def write_sess(name: str, utts: list[str]) -> None:
+            lines = [
+                json.dumps({
+                    "type": "response_item",
+                    "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": u}]},
+                }, ensure_ascii=False)
+                for u in utts
+            ]
+            (codex_dir / name).write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        def weak_llm(_sys: str, _usr: str) -> str:
+            return json.dumps({
+                "candidates": [{
+                    "text": "偏好用表格形式汇报进度",
+                    "kind": "preference",
+                    "scope": "global",
+                    "why": "汇报格式习惯",
+                }]
+            }, ensure_ascii=False)
+
+        # Unrelated turn with "以后" must NOT let an unrelated weak global preference bypass the gate
+        write_sess("s1.jsonl", ["以后所有日志都用 JSON 格式", "记住：这次表格排得挺清楚，先发出去。"])
+        r1 = harvest_codex_sessions(codex_dir, config_dir=cfg_dir, llm_fn=weak_llm)
+        self.assertEqual(r1["candidates"], 1)
+        self.assertEqual(r1["queued_inbox"], 0)
+
+        time.sleep(0.02)
+        write_sess("s2.jsonl", ["记住：周报也按表格形式汇总看看。"])
+        r2 = harvest_codex_sessions(codex_dir, config_dir=cfg_dir, llm_fn=weak_llm)
+        self.assertEqual(r2["queued_inbox"], 1)
+
+        def strong_llm(_sys: str, _usr: str) -> str:
+            return json.dumps({
+                "candidates": [{
+                    "text": "以后所有项目禁止默认全量加载记忆",
+                    "kind": "rule",
+                    "scope": "global",
+                    "why": "明确的全局红线",
+                }]
+            }, ensure_ascii=False)
+
+        time.sleep(0.02)
+        write_sess("s3.jsonl", ["以后所有项目禁止默认全量加载记忆。"])
+        r3 = harvest_codex_sessions(codex_dir, config_dir=cfg_dir, llm_fn=strong_llm)
+        self.assertEqual(r3["queued_inbox"], 1)
+
+    def test_same_entity_fact_consolidation_and_uniform_durability_filter(self) -> None:
+        from unittest.mock import patch
+        from wiki_context.memory_harvester import _consolidate_same_entity_facts, extract_candidates
+
+        merged = _consolidate_same_entity_facts([
+            {
+                "text": "图片上传走七牛云私有桶",
+                "kind": "fact",
+                "scope": "project",
+                "why": "",
+                "triggers": ["图床"],
+                "entities": ["七牛"],
+                "tags": ["storage"],
+            },
+            {
+                "text": "图片对外访问域名是 source.example.com",
+                "kind": "fact",
+                "scope": "project",
+                "why": "静态域名约定",
+                "triggers": ["CDN"],
+                "entities": ["七牛", "source.example.com"],
+                "tags": ["cdn"],
+            },
+            {
+                "text": "个人图床账号由七牛提供",
+                "kind": "fact",
+                "scope": "global",
+                "why": "全局账号",
+                "triggers": ["账号"],
+                "entities": ["七牛"],
+                "tags": ["account"],
+            },
+        ])
+        self.assertEqual(len(merged), 2)
+        self.assertEqual(merged[0]["scope"], "project")
+        self.assertIn("私有桶", merged[0]["text"])
+        self.assertIn("source.example.com", merged[0]["text"])
+        self.assertEqual(merged[0]["why"], "静态域名约定")
+        self.assertEqual(merged[1]["scope"], "global")
+
+        payload = json.dumps({
+            "candidates": [
+                {"text": "核心规则：永远保留高置信约束", "kind": "rule", "scope": "global", "durability": "high"},
+                {"text": "未注明耐久度的兼容条目", "kind": "fact", "scope": "project"},
+                {"text": "版本化模型路由配置应被滤除", "kind": "preference", "scope": "global", "durability": "medium"},
+                {"text": "一次性排查废话应被滤除", "kind": "episode", "scope": "project", "durability": "low"},
+            ]
+        }, ensure_ascii=False)
+
+        c_injected = extract_candidates(["记住：永远保留高置信约束"], project="demo", llm_fn=lambda _s, _u: payload)
+        with (
+            patch("wiki_context.memory_harvester.resolve_console_llm_params", return_value={
+                "ready": True, "base_url": "http://mock.local/v1", "model": "mock-m",
+            }),
+            patch("wiki_context.memory_harvester.build_http_llm_caller", return_value=lambda _s, _u: payload),
+        ):
+            c_http = extract_candidates(["记住：永远保留高置信约束"], project="demo", use_llm=True)
+
+        self.assertEqual(len(c_injected), 2)
+        self.assertEqual(c_injected, c_http)
+
 
 if __name__ == "__main__":
     unittest.main()

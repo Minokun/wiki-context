@@ -55,7 +55,8 @@
 
   aside {
     background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
-    display: flex; flex-direction: column; max-height: calc(100dvh - var(--header-h, 108px) - 24px);
+    display: flex; flex-direction: column; min-width: 0;
+    max-height: calc(100dvh - var(--header-h, 108px) - 24px);
     position: sticky; top: calc(var(--header-h, 108px) + 12px);
   }
   .filters { display: grid; grid-template-columns: repeat(6, 1fr); gap: 5px; padding: 8px; border-bottom: 1px solid var(--border); }
