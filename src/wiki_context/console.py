@@ -81,7 +81,7 @@ from .lint import lint_vault
 from .indexer import compute_vault_storage_bytes
 from .mcp_server import scrub_secrets
 from .net import describe_trust_store, resolve_llm_api_key
-from .memory import MemoryEngine, MemoryNote, MemoryStore, resolve_project_key
+from .memory import MemoryEngine, MemoryNote, MemoryStore, resolve_project_key, resolve_project_local_path
 from .memory_dream import draft_memory_fields, dream_memory, enrich_memory_note
 from .ops import run_doctor
 from .scaffold import (
@@ -3802,18 +3802,22 @@ class ConsoleState:
         pinned: bool | None = None,
         expires_at: str = "",
         supersedes: str = "",
+        auto_supersede: bool = True,
         author: str = "console",
     ) -> dict[str, Any]:
         eng, _, _ = self._memory_engine_for(vault_id)
         proj_key = ""
+        proj_path = ""
         if not eng.flat_layout and project.strip():
             pk, _, _ = resolve_project_key(project.strip())
             proj_key = pk or project.strip()
+            proj_path = resolve_project_local_path(project.strip())
         note, meta = eng.save(
             text,
             kind=kind,
             scope=scope,
             project=proj_key,
+            project_path=proj_path,
             related_sources=related_sources or [],
             tags=tags or [],
             triggers=triggers or [],
@@ -3822,12 +3826,20 @@ class ConsoleState:
             pinned=pinned,
             expires_at=expires_at,
             supersedes=supersedes,
+            auto_supersede=auto_supersede,
             author=author or "console",
         )
         out = self._serialize_note_item(note)
         out["action"] = meta.get("action", "created")
+        if meta.get("auto_superseded_id"):
+            out["auto_superseded_id"] = meta["auto_superseded_id"]
+            out["auto_supersede_reason"] = meta.get("auto_supersede_reason", "")
         if meta.get("similar_existing"):
             out["similar_existing"] = meta["similar_existing"]
+        if meta.get("conflict_ids"):
+            out["conflict_ids"] = meta["conflict_ids"]
+        if meta.get("blocked_reasons"):
+            out["blocked_reasons"] = meta["blocked_reasons"]
         return out
 
     def update_memory(
@@ -4959,6 +4971,7 @@ def create_console_server(
                         pinned=body.get("pinned") if isinstance(body.get("pinned"), bool) else None,
                         expires_at=str(body.get("expires_at") or ""),
                         supersedes=str(body.get("supersedes") or ""),
+                        auto_supersede=bool(body.get("auto_supersede", True)),
                         author=str(body.get("author") or "console"),
                     )
                     self._send_json(200, res)

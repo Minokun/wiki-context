@@ -232,12 +232,13 @@ class TestMemoryUpdateAndConflicts(unittest.TestCase):
         eng = MemoryEngine(cfg_dir / "memory", flat_layout=False)
         proj = "github.com/wxk/ambig"
 
-        o1, _ = eng.save("推荐服务主机监听 8001 端口。", kind="fact", scope="project", project=proj)
-        o2, _ = eng.save("推荐服务备机监听 8002 端口。", kind="fact", scope="project", project=proj)
+        o1, _ = eng.save("推荐服务在线召回使用矩阵分解特征。", kind="fact", scope="project", project=proj)
+        o2, m_o2 = eng.save("推荐服务离线索引使用倒排快照归档。", kind="fact", scope="project", project=proj)
+        self.assertEqual(m_o2.get("conflict_ids", []), [])
 
         # New update overlaps similarly with both -> ambiguity guard refuses to guess
         n_amb, m_amb = eng.save(
-            "推荐服务监听改为 8099 端口。",
+            "推荐服务已迁移到统一向量检索架构。",
             kind="fact",
             scope="project",
             project=proj,
@@ -246,7 +247,7 @@ class TestMemoryUpdateAndConflicts(unittest.TestCase):
         self.assertEqual(m_amb["action"], "created")
         self.assertEqual(eng.get_note(o1.note_id).status, "active")
         self.assertEqual(eng.get_note(o2.note_id).status, "active")
-        self.assertGreaterEqual(len(m_amb["conflict_ids"]), 2)
+        self.assertEqual(len(m_amb["conflict_ids"]), 2)
         self.assertTrue(all(v == "ambiguous_multiple_candidates" for v in m_amb["blocked_reasons"].values()))
 
         # CLI `conflicts list` -> `resolve` (one coexist, one replace)
@@ -255,7 +256,7 @@ class TestMemoryUpdateAndConflicts(unittest.TestCase):
             rc = cli_main(["memory", "conflicts", "list", "--config-dir", str(cfg_dir)])
         self.assertEqual(rc, 0)
         c_list = json.loads(buf_l.getvalue())
-        self.assertGreaterEqual(c_list["count"], 2)
+        self.assertEqual(c_list["count"], 2)
         c1, c2 = c_list["conflicts"][0]["conflict_id"], c_list["conflicts"][1]["conflict_id"]
 
         buf_r1 = io.StringIO()

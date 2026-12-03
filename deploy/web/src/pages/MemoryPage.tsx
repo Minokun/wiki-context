@@ -1,11 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  AlertTriangle,
   Archive,
   Check,
   ChevronDown,
   ChevronRight,
   Edit3,
   Eye,
+  FolderArchive,
   Plus,
   RefreshCw,
   Sparkles,
@@ -18,9 +20,11 @@ import { formatShanghaiDateTime } from "../utils/time";
 import type {
   ClientInfo,
   LlmCompilerStatus,
+  MemoryConflictRecord,
   MemoryDreamReport,
   MemoryItem,
   MemoryLintReport,
+  MemoryProjectInfo,
   VaultInfo,
 } from "../types";
 
@@ -62,6 +66,38 @@ const splitCsv = (raw: string): string[] =>
     .split(/[,，]/)
     .map((s) => s.trim())
     .filter(Boolean);
+
+const formatProjectReason = (reason: string): string => {
+  if (!reason) return "";
+  if (reason === "paths_missing") return "本地目录已删除";
+  if (reason.startsWith("inactive>")) return `超 ${reason.slice(9).replace(/d$/, "")} 天未活跃`;
+  if (reason === "manual_archive") return "手动封存";
+  if (reason === "manual_dormant") return "手动休眠";
+  if (reason === "reactivated_on_activity" || reason === "reactivated_on_write") return "近期活跃恢复";
+  return reason;
+};
+
+const formatConflictReason = (rec: MemoryConflictRecord): { label: string; isGuard: boolean } => {
+  if (rec.blocked_reason === "pinned_core_guard") {
+    return { label: "置顶核心规则保护（未自动覆盖）", isGuard: true };
+  }
+  if (rec.blocked_reason === "trust_tier_guard") {
+    return { label: "高信任等级保护（未自动覆盖）", isGuard: true };
+  }
+  if (rec.blocked_reason === "ambiguous_multiple_candidates") {
+    return { label: "命中多条相似旧记忆（需人工确认）", isGuard: true };
+  }
+  if (rec.reason === "explicit_update_signal") {
+    return { label: "检测到替换 / 迁移描述", isGuard: false };
+  }
+  if (rec.reason.startsWith("slot_value_changed:")) {
+    return { label: "关键参数值变更", isGuard: false };
+  }
+  if (rec.reason === "rule_polarity_reversed") {
+    return { label: "规则方向反转", isGuard: false };
+  }
+  return { label: "同主题内容相似", isGuard: false };
+};
 
 export const MemoryPage: React.FC<MemoryPageProps> = ({
   vaults,
@@ -111,6 +147,13 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({
   const [showImport, setShowImport] = useState(false);
   const [importText, setImportText] = useState("");
 
+  const [projects, setProjects] = useState<MemoryProjectInfo[]>([]);
+  const [conflicts, setConflicts] = useState<MemoryConflictRecord[]>([]);
+  const [showProjects, setShowProjects] = useState(false);
+  const [showConflicts, setShowConflicts] = useState(false);
+  const [projectBusyKey, setProjectBusyKey] = useState("");
+  const [conflictBusyId, setConflictBusyId] = useState("");
+
   useEffect(() => {
     setMcpEnabled(memoryMcpEnabled);
   }, [memoryMcpEnabled]);
@@ -120,10 +163,23 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({
     [clients],
   );
 
+  const projectStatusMap = useMemo(() => {
+    const m: Record<string, MemoryProjectInfo> = {};
+    for (const p of projects) {
+      m[p.project] = p;
+    }
+    return m;
+  }, [projects]);
+
+  const inactiveProjectCount = useMemo(
+    () => projects.filter((p) => p.status === "dormant" || p.status === "archived").length,
+    [projects],
+  );
+
   const loadMemories = useCallback(async () => {
     setLoading(true);
     try {
-      const [res, coreRes] = await Promise.all([
+      const [res, coreRes, cflRes, projRes] = await Promise.all([
         api.listMemory(
           targetId,
           statusFilter,
@@ -133,6 +189,8 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({
           sortBy,
         ),
         api.getMemoryCore().catch(() => null),
+        api.listMemoryConflicts(targetId, "open").catch(() => null),
+        isGlobal ? api.listMemoryProjects().catch(() => null) : Promise.resolve(null),
       ]);
       setItems(Array.isArray(res.items) ? res.items : Array.isArray(res.notes) ? res.notes : []);
       setCounts(res.counts || {});
@@ -140,6 +198,16 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({
         setCoreMd(coreRes.core_markdown || "");
         setMemoryRoot(coreRes.memory_root || "");
         setMcpEnabled(Boolean(coreRes.memory_mcp_enabled));
+      }
+      if (cflRes && Array.isArray(cflRes.conflicts)) {
+        setConflicts(cflRes.conflicts);
+      } else {
+        setConflicts([]);
+      }
+      if (isGlobal && projRes && Array.isArray(projRes.projects)) {
+        setProjects(projRes.projects);
+      } else if (!isGlobal) {
+        setProjects([]);
       }
     } catch (e) {
       onToast("error", e instanceof Error ? e.message : String(e));
@@ -271,12 +339,18 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({
         const shouldAutoEnrich =
           !alreadyAiFilled && (wasAutoKind || manualTriggers.length === 0 || manualTags.length === 0);
 
+        if (res.conflict_ids && res.conflict_ids.length > 0) {
+          setShowConflicts(true);
+        }
+
         if (shouldAutoEnrich && llmCompiler?.ready && res.note_id) {
           onToast(
             "success",
             res.action === "merged"
               ? "已合并相似记忆，AI 正在自动补全..."
-              : "已保存记忆，AI 正在自动判断类型并补全触发词...",
+              : res.action === "superseded"
+                ? "已保存新记忆并自动替代旧条，AI 正在补全..."
+                : "已保存记忆，AI 正在自动判断类型并补全触发词...",
           );
           const nid = res.note_id;
           setEnrichingIds((prev) => (prev.includes(nid) ? prev : [...prev, nid]));
@@ -303,10 +377,19 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({
             .finally(() => {
               setEnrichingIds((prev) => prev.filter((id) => id !== nid));
             });
+        } else if (res.conflict_ids && res.conflict_ids.length > 0) {
+          onToast("info", "已保存记忆，检测到疑似新旧冲突，请在上方「待裁决冲突」中处理");
         } else if (wasAutoKind && !llmCompiler?.ready) {
           onToast("info", "已保存记忆（配置整理大模型后可自动判断类型与触发词）");
         } else {
-          onToast("success", res.action === "merged" ? "已自动合并到相似记忆" : "已保存新记忆");
+          onToast(
+            "success",
+            res.action === "merged"
+              ? "已自动合并到相似记忆"
+              : res.action === "superseded"
+                ? "已保存新记忆，并自动替代了旧记忆"
+                : "已保存新记忆",
+          );
         }
       }
     } catch (e) {
@@ -409,6 +492,46 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({
     }
   };
 
+  const handleProjectStatusChange = async (
+    projectKey: string,
+    nextStatus: "active" | "dormant" | "archived",
+  ) => {
+    setProjectBusyKey(projectKey);
+    try {
+      await api.setMemoryProjectStatus(projectKey, nextStatus);
+      const label = nextStatus === "active" ? "活跃" : nextStatus === "dormant" ? "休眠" : "封存";
+      onToast("success", `已将项目标记为「${label}」`);
+      await loadMemories();
+    } catch (e) {
+      onToast("error", e instanceof Error ? e.message : String(e));
+    } finally {
+      setProjectBusyKey("");
+    }
+  };
+
+  const handleResolveConflict = async (
+    conflictId: string,
+    decision: "replace" | "coexist" | "discard_new",
+  ) => {
+    setConflictBusyId(conflictId);
+    try {
+      await api.resolveMemoryConflict(targetId, conflictId, decision);
+      const label =
+        decision === "replace"
+          ? "以新代旧（旧条已标记被替代）"
+          : decision === "coexist"
+            ? "已设为两条并存"
+            : "已放弃并归档新记忆";
+      onToast("success", `冲突已裁决：${label}`);
+      await loadMemories();
+      onRefresh();
+    } catch (e) {
+      onToast("error", e instanceof Error ? e.message : String(e));
+    } finally {
+      setConflictBusyId("");
+    }
+  };
+
   return (
     <div className="flex min-w-0 flex-1 flex-col overflow-y-auto bg-[var(--bg-surface)]">
       <div className="mx-auto w-full max-w-6xl space-y-5 px-4 py-6 sm:px-6">
@@ -482,6 +605,9 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({
                 setAiFilledText("");
                 setLintReport(null);
                 setDreamReport(null);
+                if (next !== "__global__") {
+                  setShowProjects(false);
+                }
               }}
               className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-semibold text-[var(--ink-primary)]"
             >
@@ -498,6 +624,49 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
+            {isGlobal && (
+              <button
+                type="button"
+                onClick={() => setShowProjects((v) => !v)}
+                className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 transition ${
+                  showProjects
+                    ? "border-[var(--accent)] bg-[var(--accent-soft)] font-semibold text-[var(--accent)]"
+                    : "border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--ink-secondary)] hover:bg-[var(--bg-muted)]"
+                }`}
+              >
+                <FolderArchive className="h-3.5 w-3.5" />
+                项目状态
+                <span
+                  className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold ${
+                    inactiveProjectCount > 0
+                      ? "bg-amber-100 text-amber-800 dark:bg-amber-900/60 dark:text-amber-200"
+                      : "bg-[var(--bg-muted)] text-[var(--ink-muted)]"
+                  }`}
+                >
+                  {projects.length}
+                  {inactiveProjectCount > 0 ? ` · ${inactiveProjectCount}静默` : ""}
+                </span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setShowConflicts((v) => !v)}
+              className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 transition ${
+                showConflicts
+                  ? "border-[var(--accent)] bg-[var(--accent-soft)] font-semibold text-[var(--accent)]"
+                  : conflicts.length > 0
+                    ? "border-amber-300 bg-amber-50/70 font-semibold text-amber-800 hover:bg-amber-100/70 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200"
+                    : "border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--ink-secondary)] hover:bg-[var(--bg-muted)]"
+              }`}
+            >
+              <AlertTriangle className="h-3.5 w-3.5" />
+              待裁决冲突
+              {conflicts.length > 0 && (
+                <span className="rounded-full bg-amber-200/90 px-1.5 py-0.5 text-[10px] font-bold text-amber-950 dark:bg-amber-800 dark:text-amber-100">
+                  {conflicts.length}
+                </span>
+              )}
+            </button>
             <button
               type="button"
               disabled={busy !== ""}
@@ -570,11 +739,254 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({
           </div>
         )}
 
+        {showProjects && isGlobal && (
+          <div className="space-y-3 rounded-xl border border-[var(--border-default)] bg-[var(--bg-subtle)] p-4 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <span className="font-semibold text-[var(--ink-primary)]">
+                  项目记忆生命周期（90 天无活跃或本地目录已删除自动转休眠）
+                </span>
+                <p className="mt-0.5 text-[11px] text-[var(--ink-muted)]">
+                  休眠项目在日常检索默认过滤，在对话中直接点名该项目仍可召回；封存项目仅查历史时可见。两类均不删除原始 Markdown 文件。
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowProjects(false)}
+                className="text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+
+            {projects.length === 0 ? (
+              <div className="rounded-lg border border-dashed border-[var(--border-strong)] p-4 text-center text-[11px] text-[var(--ink-muted)]">
+                暂无按项目隔离的记忆记录
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {projects.map((p) => {
+                  const reasonText = formatProjectReason(p.reason);
+                  const isBusy = projectBusyKey === p.project;
+                  return (
+                    <div
+                      key={p.project}
+                      className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-3 py-2.5"
+                    >
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-semibold text-[var(--ink-primary)]">
+                            {p.display_name || p.project}
+                          </span>
+                          <span
+                            className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                              p.status === "active"
+                                ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300"
+                                : p.status === "dormant"
+                                  ? "bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300"
+                                  : "bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                            }`}
+                          >
+                            {p.status === "active" ? "活跃" : p.status === "dormant" ? "已休眠" : "已封存"}
+                          </span>
+                          {reasonText && (
+                            <span className="text-[11px] text-[var(--ink-muted)]">
+                              · {reasonText}
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--ink-muted)]">
+                          <span className="font-mono">{p.project}</span>
+                          <span>· 生效 {p.active_notes} 条</span>
+                          {p.last_active_at && (
+                            <span>· 最近活跃 {formatShanghaiDateTime(p.last_active_at)}</span>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setScopeFilter("project");
+                            setQueryText(p.project);
+                            setShowProjects(false);
+                          }}
+                          className="rounded-md border border-[var(--border-default)] bg-[var(--bg-subtle)] px-2 py-1 text-[11px] text-[var(--ink-secondary)] hover:bg-[var(--bg-muted)]"
+                        >
+                          筛选记忆
+                        </button>
+                        {p.status === "active" ? (
+                          <>
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleProjectStatusChange(p.project, "dormant")}
+                              className="rounded-md border border-amber-300 bg-amber-50/70 px-2 py-1 text-[11px] font-medium text-amber-800 hover:bg-amber-100 disabled:opacity-40 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200"
+                            >
+                              休眠
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleProjectStatusChange(p.project, "archived")}
+                              className="rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] text-[var(--ink-secondary)] hover:bg-[var(--bg-muted)] disabled:opacity-40"
+                            >
+                              封存
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleProjectStatusChange(p.project, "active")}
+                              className="rounded-md border border-emerald-300 bg-emerald-50/70 px-2 py-1 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-40 dark:border-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-200"
+                            >
+                              {p.status === "dormant" ? "重新激活" : "恢复活跃"}
+                            </button>
+                            {p.status === "dormant" && (
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => void handleProjectStatusChange(p.project, "archived")}
+                                className="rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] text-[var(--ink-secondary)] hover:bg-[var(--bg-muted)] disabled:opacity-40"
+                              >
+                                彻底封存
+                              </button>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {showConflicts && (
+          <div className="space-y-3 rounded-xl border border-amber-300/80 bg-amber-50/30 p-4 text-xs dark:border-amber-800/80 dark:bg-amber-950/20">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <span className="font-semibold text-[var(--ink-primary)]">
+                  待裁决记忆冲突（受信任/置顶护栏拦截或存在相似旧条目）
+                </span>
+                <p className="mt-0.5 text-[11px] text-[var(--ink-muted)]">
+                  选择「以新代旧」将自动把旧条标记为已被替代；若两段经验各自适用不同场景可点「两条并存」。
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowConflicts(false)}
+                className="text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+
+            {conflicts.length === 0 ? (
+              <div className="rounded-lg border border-dashed border-[var(--border-strong)] bg-[var(--bg-surface)] p-4 text-center text-[11px] text-[var(--ink-muted)]">
+                当前没有待处理的新旧记忆冲突
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {conflicts.map((c) => {
+                  const badge = formatConflictReason(c);
+                  const isBusy = conflictBusyId === c.conflict_id;
+                  return (
+                    <div
+                      key={c.conflict_id}
+                      className="space-y-2.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] p-3"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span
+                            className={`rounded px-2 py-0.5 text-[11px] font-semibold ${
+                              badge.isGuard
+                                ? "bg-amber-100 text-amber-900 dark:bg-amber-900/60 dark:text-amber-200"
+                                : "bg-sky-100 text-sky-900 dark:bg-sky-900/60 dark:text-sky-200"
+                            }`}
+                          >
+                            {badge.label}
+                          </span>
+                          <span className="rounded bg-[var(--bg-muted)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--ink-secondary)]">
+                            {c.scope}
+                            {c.project ? `:${c.project}` : ""}
+                          </span>
+                        </div>
+                        <span className="font-mono text-[11px] text-[var(--ink-muted)]">
+                          {formatShanghaiDateTime(c.created_at)}
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
+                        <div className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-subtle)] p-2.5">
+                          <div className="mb-1 flex items-center justify-between text-[11px] text-[var(--ink-muted)]">
+                            <span className="font-semibold text-[var(--ink-secondary)]">原有记忆</span>
+                            <span className="font-mono">{c.old_id}</span>
+                          </div>
+                          <p className="text-xs leading-relaxed text-[var(--ink-primary)]">
+                            {c.old_note?.text || "（记忆内容不可用）"}
+                          </p>
+                        </div>
+                        <div className="rounded-lg border border-[var(--accent)]/40 bg-[var(--accent-soft)]/30 p-2.5">
+                          <div className="mb-1 flex items-center justify-between text-[11px] text-[var(--ink-muted)]">
+                            <span className="font-semibold text-[var(--accent)]">新写入记忆</span>
+                            <span className="font-mono">{c.new_id}</span>
+                          </div>
+                          <p className="text-xs leading-relaxed text-[var(--ink-primary)]">
+                            {c.new_note?.text || "（记忆内容不可用）"}
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-end gap-2">
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => void handleResolveConflict(c.conflict_id, "replace")}
+                          className="rounded-lg bg-[var(--accent)] px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-40"
+                        >
+                          以新代旧
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => void handleResolveConflict(c.conflict_id, "coexist")}
+                          className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-[11px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-muted)] disabled:opacity-40"
+                        >
+                          两条并存
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => void handleResolveConflict(c.conflict_id, "discard_new")}
+                          className="rounded-lg border border-rose-300 bg-rose-50/70 px-3 py-1.5 text-[11px] font-medium text-rose-700 hover:bg-rose-100 disabled:opacity-40 dark:border-rose-800 dark:bg-rose-950/40 dark:text-rose-300"
+                        >
+                          放弃新条
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
         {lintReport && (
           <div className="rounded-xl border border-sky-300 bg-sky-50/50 p-3 text-xs text-sky-900 dark:border-sky-800 dark:bg-sky-950/30 dark:text-sky-200">
             <div className="flex items-center justify-between font-semibold">
               <span>
                 体检结果：活跃 {lintReport.active_count} 条 · 缺触发词 {lintReport.thin_triggers_count} 条 · 疑似重复 {lintReport.duplicate_clusters.length} 组 · 过期归档 {lintReport.expired_archived.length} 条
+                {lintReport.projects
+                  ? ` · 休眠项目 ${lintReport.projects.dormant_count} 个`
+                  : ""}
+                {typeof lintReport.open_conflicts_count === "number"
+                  ? ` · 待裁决冲突 ${lintReport.open_conflicts_count} 处`
+                  : ""}
               </span>
               <button type="button" onClick={() => setLintReport(null)} className="opacity-70 hover:opacity-100">
                 <X className="h-3.5 w-3.5" />
@@ -872,6 +1284,16 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({
                           <span className="rounded bg-[var(--bg-muted)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--ink-secondary)]">
                             {m.scope}
                             {m.project ? `:${m.project}` : ""}
+                          </span>
+                        )}
+                        {m.scope === "project" && m.project && projectStatusMap[m.project]?.status === "dormant" && (
+                          <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[11px] font-medium text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
+                            项目已休眠
+                          </span>
+                        )}
+                        {m.scope === "project" && m.project && projectStatusMap[m.project]?.status === "archived" && (
+                          <span className="rounded bg-slate-200 px-1.5 py-0.5 text-[11px] font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                            项目已封存
                           </span>
                         )}
                         {m.status !== "active" && (

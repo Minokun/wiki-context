@@ -8,10 +8,12 @@ import type {
   LogInvocation,
   LogStatsResponse,
   MemoryAutofillResult,
+  MemoryConflictRecord,
   MemoryCoreInfo,
   MemoryDreamReport,
   MemoryItem,
   MemoryLintReport,
+  MemoryProjectInfo,
   NetworkDiscoveryResponse,
   OverviewResponse,
   TokenRecord,
@@ -442,7 +444,17 @@ export const api = {
     pinned?: boolean;
     expires_at?: string;
     supersedes?: string;
-  }) => requestJson<MemoryItem & { action?: string }>("/api/memory/create", payload),
+    auto_supersede?: boolean;
+  }) =>
+    requestJson<
+      MemoryItem & {
+        action?: string;
+        auto_superseded_id?: string;
+        auto_supersede_reason?: string;
+        conflict_ids?: string[];
+        blocked_reasons?: Record<string, string>;
+      }
+    >("/api/memory/create", payload),
   updateMemory: (payload: {
     vault_id: string;
     note_id: string;
@@ -487,6 +499,26 @@ export const api = {
     auto_pinned?: boolean;
     overwrite_existing?: boolean;
   }) => requestJson<MemoryItem & { ai_draft?: MemoryAutofillResult }>("/api/memory/enrich", payload),
+  listMemoryProjects: (dormant_days = 90) =>
+    requestJson<{ count: number; projects: MemoryProjectInfo[] }>(
+      `/api/memory/projects?dormant_days=${dormant_days}`,
+    ),
+  setMemoryProjectStatus: (project: string, status: "active" | "dormant" | "archived", reason = "") =>
+    requestJson<MemoryProjectInfo>("/api/memory/project-status", { project, status, reason }),
+  listMemoryConflicts: (vault_id = "__global__", status = "open", project = "") =>
+    requestJson<{ vault_id: string; count: number; conflicts: MemoryConflictRecord[] }>(
+      `/api/memory/conflicts?vault_id=${encodeURIComponent(vault_id)}&status=${encodeURIComponent(status)}&project=${encodeURIComponent(project)}`,
+    ),
+  resolveMemoryConflict: (
+    vault_id: string,
+    conflict_id: string,
+    decision: "replace" | "coexist" | "discard_new",
+    reason = "",
+  ) =>
+    requestJson<{ resolved: boolean; conflict_id: string; decision: string }>(
+      "/api/memory/conflict-resolve",
+      { vault_id, conflict_id, decision, reason },
+    ),
 };
 
 /**

@@ -393,7 +393,62 @@ export interface MemoryLintReport {
   duplicate_clusters: { scope: string; project: string; ids: string[]; preview: string[] }[];
   dangling_sources: { id: string; missing_sources: string[] }[];
   stale_episodes: { id: string; created_at: string; text: string }[];
+  open_conflicts_count?: number;
+  projects?: {
+    dormant_days: number;
+    active_count: number;
+    dormant_count: number;
+    archived_count: number;
+    newly_dormant: string[];
+  };
   core_path: string;
+}
+
+export interface MemoryProjectInfo {
+  project: string;
+  display_name: string;
+  status: "active" | "dormant" | "archived";
+  stored_status: "active" | "dormant" | "archived";
+  reason: string;
+  known_paths: string[];
+  existing_paths: string[];
+  last_active_at: string;
+  status_updated_at: string;
+  dormant_days: number;
+  active_notes: number;
+  total_notes: number;
+}
+
+export interface MemoryConflictNotePreview {
+  id: string;
+  kind: string;
+  scope: string;
+  project: string;
+  status: string;
+  pinned: boolean;
+  trust_tier: number;
+  text: string;
+  updated_at: string;
+}
+
+export interface MemoryConflictRecord {
+  conflict_id: string;
+  status: string;
+  effective_status?: string;
+  new_id: string;
+  old_id: string;
+  scope: string;
+  project: string;
+  relation: string;
+  confidence: number;
+  reason: string;
+  blocked_reason: string;
+  created_at: string;
+  resolved_at: string;
+  decision: string;
+  resolution_reason: string;
+  new_note?: MemoryConflictNotePreview;
+  old_note?: MemoryConflictNotePreview;
 }
 
 export interface MemoryDreamReport {
