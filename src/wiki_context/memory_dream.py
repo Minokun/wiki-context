@@ -35,6 +35,7 @@ from .memory import (
 )
 from .net import resolve_llm_api_key
 from .state_lock import atomic_write_text
+from .time_utils import parse_iso_epoch, to_shanghai_iso
 
 _JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.I)
 
@@ -149,8 +150,8 @@ def _build_dream_prompts(
             "kind": n.kind,
             "pinned": n.pinned,
             "trust_tier": n.trust_tier,
-            "created_at": n.created_at,
-            "updated_at": n.updated_at or n.created_at,
+            "created_at": to_shanghai_iso(n.created_at),
+            "updated_at": to_shanghai_iso(n.updated_at or n.created_at),
             "text": scrubber(n.text),
             "why": scrubber(n.why),
             "triggers": [scrubber(t) for t in n.triggers],
@@ -569,7 +570,7 @@ def generate_portrait(
         key=lambda n: (
             {"rule": 0, "profile": 1, "preference": 2, "episode": 3}.get(n.kind, 4),
             -n.importance,
-            n.updated_at or n.created_at,
+            parse_iso_epoch(n.updated_at or n.created_at),
         )
     )
     if not confirmed:

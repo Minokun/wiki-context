@@ -417,7 +417,7 @@ export const api = {
     ),
 
   // Memory
-  listMemory: (vault_id: string, status = "all", kind = "all", q = "", scope = "all") =>
+  listMemory: (vault_id: string, status = "all", kind = "all", q = "", scope = "all", sort = "default") =>
     requestJson<{
       vault_id?: string;
       vault_name?: string;
@@ -426,7 +426,7 @@ export const api = {
       items?: MemoryItem[];
       notes?: MemoryItem[];
     }>(
-      `/api/memory/list?vault_id=${encodeURIComponent(vault_id)}&status=${encodeURIComponent(status)}&kind=${encodeURIComponent(kind)}&scope=${encodeURIComponent(scope)}&q=${encodeURIComponent(q)}`,
+      `/api/memory/list?vault_id=${encodeURIComponent(vault_id)}&status=${encodeURIComponent(status)}&kind=${encodeURIComponent(kind)}&scope=${encodeURIComponent(scope)}&q=${encodeURIComponent(q)}&sort=${encodeURIComponent(sort)}`,
     ),
   createMemory: (payload: {
     vault_id: string;

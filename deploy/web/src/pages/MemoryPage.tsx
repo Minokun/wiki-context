@@ -14,6 +14,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api/client";
+import { formatShanghaiDateTime } from "../utils/time";
 import type {
   ClientInfo,
   LlmCompilerStatus,
@@ -54,6 +55,8 @@ const STATUS_LABELS: Record<string, string> = {
   archived: "已归档",
 };
 
+type MemorySortOption = "updated_desc" | "updated_asc" | "created_desc" | "created_asc" | "default";
+
 const splitCsv = (raw: string): string[] =>
   raw
     .split(/[,，]/)
@@ -78,6 +81,7 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({
   const [statusFilter, setStatusFilter] = useState("active");
   const [scopeFilter, setScopeFilter] = useState("all");
   const [kindFilter, setKindFilter] = useState("all");
+  const [sortBy, setSortBy] = useState<MemorySortOption>("updated_desc");
   const [queryText, setQueryText] = useState("");
   const [loading, setLoading] = useState(false);
 
@@ -126,6 +130,7 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({
           kindFilter,
           queryText,
           isGlobal ? scopeFilter : "all",
+          sortBy,
         ),
         api.getMemoryCore().catch(() => null),
       ]);
@@ -141,11 +146,11 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({
     } finally {
       setLoading(false);
     }
-  }, [targetId, statusFilter, kindFilter, queryText, isGlobal, scopeFilter, onToast]);
+  }, [targetId, statusFilter, kindFilter, queryText, isGlobal, scopeFilter, sortBy, onToast]);
 
   useEffect(() => {
     void loadMemories();
-  }, [targetId, statusFilter, kindFilter, scopeFilter]);
+  }, [targetId, statusFilter, kindFilter, scopeFilter, sortBy]);
 
   const resetForm = () => {
     setEditingId(null);
@@ -811,6 +816,18 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({
                   </option>
                 ))}
               </select>
+              <select
+                value={sortBy}
+                onChange={(e) => setSortBy(e.target.value as MemorySortOption)}
+                aria-label="记忆时间排序"
+                className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--ink-primary)]"
+              >
+                <option value="updated_desc">最近更新（新→旧）</option>
+                <option value="updated_asc">最早更新（旧→新）</option>
+                <option value="created_desc">最近创建（新→旧）</option>
+                <option value="created_asc">最早创建（旧→新）</option>
+                <option value="default">默认（置顶优先）</option>
+              </select>
               <input
                 value={queryText}
                 onChange={(e) => setQueryText(e.target.value)}
@@ -869,8 +886,13 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({
                             AI 补全中…
                           </span>
                         )}
-                        <span className="text-[11px] text-[var(--ink-muted)]">
-                          {m.updated_at || m.created_at}
+                        <span
+                          title={`创建：${formatShanghaiDateTime(m.created_at)}\n更新：${formatShanghaiDateTime(m.updated_at || m.created_at)}（上海时间）`}
+                          className="font-mono text-[11px] text-[var(--ink-muted)]"
+                        >
+                          {sortBy === "created_desc" || sortBy === "created_asc"
+                            ? `创建 ${formatShanghaiDateTime(m.created_at)}`
+                            : formatShanghaiDateTime(m.updated_at || m.created_at)}
                         </span>
                       </div>
 

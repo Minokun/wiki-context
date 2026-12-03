@@ -7,6 +7,8 @@
  *   → only for undetected clients: stdio entry `wctx bridge --vault <id>`
  */
 
+import { formatShanghaiHM } from "./time";
+
 export const WCTX_REPO_URL = "https://github.com/Minokun/wiki-context.git";
 
 export interface PromptVault {
@@ -122,9 +124,7 @@ export function buildPairingAgentPrompt(
   hostLabel: string,
   targetVaults: PromptVault[],
 ): string {
-  const exp = new Date(expiresAt * 1000);
-  const hh = String(exp.getHours()).padStart(2, "0");
-  const mm = String(exp.getMinutes()).padStart(2, "0");
+  const hm = formatShanghaiHM(expiresAt * 1000);
   const vaults = targetVaults.length > 0 ? targetVaults : [];
 
   return [
@@ -132,7 +132,7 @@ export function buildPairingAgentPrompt(
     "",
     "【连接信息】",
     `- 共享电脑：${hostLabel || "团队知识库服务器"}（需与本机处于同一局域网或同一 Tailscale 网络）`,
-    `- 一次性配对码（${hh}:${mm} 前有效，只能使用一次）：`,
+    `- 一次性配对码（${hm} 前有效，只能使用一次）：`,
     `  ${code}`,
     ...(vaults.length > 0 ? ["- 共享知识库：", vaultLines(vaults)] : []),
     "",

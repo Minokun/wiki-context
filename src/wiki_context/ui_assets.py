@@ -757,6 +757,16 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
           </select>
         </div>
         <div>
+          <label style="font-size:12px;font-weight:600;display:block;margin-bottom:4px;">时间排序</label>
+          <select id="memSortFilter" onchange="loadMemories()">
+            <option value="updated_desc" selected>最近更新（新→旧）</option>
+            <option value="updated_asc">最早更新（旧→新）</option>
+            <option value="created_desc">最近创建（新→旧）</option>
+            <option value="created_asc">最早创建（旧→新）</option>
+            <option value="default">默认（置顶优先）</option>
+          </select>
+        </div>
+        <div>
           <label style="font-size:12px;font-weight:600;display:block;margin-bottom:4px;">搜索正文 / 标签 / 关联史料</label>
           <input type="text" id="memQueryInput" placeholder="输入关键词回车或即时过滤..." oninput="debouncedLoadMemories()" />
         </div>
@@ -789,6 +799,31 @@ let memTimer = null;
 
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function formatShanghai(iso) {
+  const s = String(iso || "").trim();
+  if (!s) return "";
+  const norm = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)?$/.test(s)
+    ? (s.includes("T") || s.includes(" ") ? s.replace(" ", "T") + "+08:00" : s + "T00:00:00+08:00")
+    : s;
+  const d = new Date(norm);
+  if (Number.isNaN(d.getTime())) return s;
+  const parts = {};
+  for (const p of new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Shanghai",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(d)) {
+    if (p.type !== "literal") parts[p.type] = p.value;
+  }
+  const hh = parts.hour === "24" ? "00" : (parts.hour || "00");
+  return `${parts.year}-${parts.month}-${parts.day} ${hh}:${parts.minute}:${parts.second}`;
 }
 
 function toast(msg, isErr = false) {
@@ -2156,9 +2191,10 @@ async function loadMemories() {
   }
   const kind = document.getElementById("memKindFilter").value;
   const status = document.getElementById("memStatusFilter").value;
+  const sort = document.getElementById("memSortFilter") ? document.getElementById("memSortFilter").value : "updated_desc";
   const q = document.getElementById("memQueryInput").value.trim();
   try {
-    const data = await api(`/api/memory/list?vault_id=${encodeURIComponent(vid)}&kind=${encodeURIComponent(kind)}&status=${encodeURIComponent(status)}&q=${encodeURIComponent(q)}`);
+    const data = await api(`/api/memory/list?vault_id=${encodeURIComponent(vid)}&kind=${encodeURIComponent(kind)}&status=${encodeURIComponent(status)}&sort=${encodeURIComponent(sort)}&q=${encodeURIComponent(q)}`);
     window.__currentMemories = data.notes || [];
     const c = data.counts || {};
     sumEl.innerHTML = `
@@ -2187,7 +2223,7 @@ async function loadMemories() {
             <span class="badge ${km.cls}">${km.label}</span>
             <span class="badge ${stCls}">${esc(n.status)}</span>
             <span class="mono" style="color:var(--muted);">${esc(n.note_id)}</span>
-            <span style="font-size:12px;color:var(--muted);">by ${esc(n.author)} · ${esc(n.created_at)}</span>
+            <span style="font-size:12px;color:var(--muted);">by ${esc(n.author)} · ${esc(formatShanghai(sort === "created_desc" || sort === "created_asc" ? n.created_at : (n.updated_at || n.created_at)))}</span>
           </div>
           <div class="btn-row">
             <button class="btn-sm" onclick="openMemoryEditor('${esc(n.note_id)}')">编辑</button>

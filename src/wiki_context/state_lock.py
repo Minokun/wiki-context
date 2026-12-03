@@ -15,7 +15,6 @@ Provides:
 from __future__ import annotations
 
 import contextlib
-import datetime as dt
 import json
 import os
 import secrets
@@ -35,9 +34,11 @@ else:
     import fcntl
     msvcrt = None  # type: ignore[assignment]
 
+from .time_utils import iso_shanghai
+
 
 def _now_iso() -> str:
-    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return iso_shanghai()
 
 
 def replace_with_retry(src: Path, dst: Path, *, attempts: int = 5, delay: float = 0.04) -> None:

@@ -33,6 +33,7 @@ from .remote_stdio import run_bridge
 from .scaffold import init_vault, mount_source_folder, relink_source_path, unmount_source_folder
 from .search import BM25Index, route
 from .sync import sync_vault
+from .time_utils import to_shanghai_iso
 from .synonym_miner import mine_synonyms
 
 
@@ -202,7 +203,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_m_save.add_argument("--why", default="", help="Reason or correction context")
     p_m_save.add_argument("--rejected-option", action="append", default=[], help="Rejected alternative for decision episodes (repeatable)")
     p_m_save.add_argument("--pinned", action="store_true", default=None, help="Pin into Core Memory")
-    p_m_save.add_argument("--expires-at", default="", help="ISO-8601 UTC expiration timestamp")
+    p_m_save.add_argument("--expires-at", default="", help="ISO-8601 expiration timestamp (Asia/Shanghai, +08:00)")
     p_m_save.add_argument("--id", default="", help="Existing ID to update in-place")
     p_m_save.add_argument("--supersedes", default="", help="Existing ID replaced by this memory")
     p_m_save.add_argument("--author", default="cli", help="Author identifier")
@@ -231,6 +232,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_m_lst.add_argument("--scope", choices=["global", "project", "agent", "vault", "all"], default="all")
     p_m_lst.add_argument("--project", help="Filter by project key")
     p_m_lst.add_argument("--kind", choices=sorted(VALID_MEMORY_KINDS))
+    p_m_lst.add_argument(
+        "--sort",
+        choices=["default", "updated_desc", "updated_asc", "created_desc", "created_asc"],
+        default="default",
+        help="Sort order (default: pinned/importance/updated, or by updated/created time)",
+    )
     p_m_lst.add_argument("--vault", help="Target a specific vault instead of global memory")
     p_m_lst.add_argument("--config-dir", help="Config directory when using global memory")
 
@@ -735,7 +742,13 @@ def main(argv: list[str] | None = None) -> int:
                 sc_arg = None if args.scope == "all" else args.scope
                 rows = [
                     n.to_dict()
-                    for n in eng.list_notes(status=st_arg, scope=sc_arg, project=proj_key, kind=args.kind)
+                    for n in eng.list_notes(
+                        status=st_arg,
+                        scope=sc_arg,
+                        project=proj_key,
+                        kind=args.kind,
+                        sort=getattr(args, "sort", "default"),
+                    )
                 ]
                 print(json.dumps({"count": len(rows), "memories": rows}, ensure_ascii=False, indent=2))
                 return 0
@@ -880,7 +893,8 @@ def main(argv: list[str] | None = None) -> int:
                     "kind": n.kind,
                     "status": n.status,
                     "author": n.author,
-                    "created_at": n.created_at,
+                    "created_at": to_shanghai_iso(n.created_at),
+                    "updated_at": to_shanghai_iso(n.updated_at or n.created_at),
                     "related_sources": list(n.related_sources),
                     "text": n.text,
                 }

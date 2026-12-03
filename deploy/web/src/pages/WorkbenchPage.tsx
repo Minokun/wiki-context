@@ -14,6 +14,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { api } from "../api/client";
+import { formatShanghaiDateTime, formatShanghaiTime } from "../utils/time";
 import { ClientBadge } from "../components/ClientBadge";
 import { TelemetryScopeDeck } from "../components/TelemetryScopeDeck";
 import { copyToClipboard } from "../platform/adapter";
@@ -758,8 +759,11 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({
                     ) : (
                       visibleLogs.slice(0, 80).map((row) => (
                         <tr key={row.id} className="hover:bg-[var(--bg-subtle)]">
-                          <td className="whitespace-nowrap px-3.5 py-2.5 font-mono text-[var(--ink-muted)]">
-                            {(row.ts.split("T")[1] || row.ts).replace("Z", "")}
+                          <td
+                            title={formatShanghaiDateTime(row.ts)}
+                            className="whitespace-nowrap px-3.5 py-2.5 font-mono text-[var(--ink-muted)]"
+                          >
+                            {formatShanghaiTime(row.ts)}
                           </td>
                           <td className="px-3.5 py-2.5">
                             <ClientBadge client={row.client} />

@@ -220,7 +220,7 @@ MEMORY_TOOLS_SPEC: list[dict[str, Any]] = [
                 },
                 "expires_at": {
                     "type": "string",
-                    "description": "Optional ISO-8601 UTC expiration timestamp (e.g. 2026-12-31T00:00:00Z) for temporary context.",
+                    "description": "Optional ISO-8601 expiration timestamp (Asia/Shanghai, +08:00, e.g. 2026-12-31T23:59:59+08:00) for temporary context.",
                 },
                 "id": {
                     "type": "string",

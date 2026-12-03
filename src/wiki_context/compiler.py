@@ -13,7 +13,6 @@ runs `lint_vault`, and refreshes the immutable FTS5 index.
 
 from __future__ import annotations
 
-import datetime as dt
 import hashlib
 import json
 import os
@@ -51,6 +50,7 @@ from .policy import IMAGE_EXTS, mirror_skip_reason
 from .search import is_excluded_source
 from .synonym_miner import _valid_term as _valid_synonym_term
 from .telemetry import scrub_telemetry_text
+from .time_utils import hm_shanghai, iso_shanghai, today_shanghai
 
 LLMCallable = Callable[[str, str], str]
 
@@ -1452,8 +1452,8 @@ def compile_vault(
         disable_thinking=eff_disable_thinking,
     )
     cfg.wiki_root.mkdir(parents=True, exist_ok=True)
-    today = dt.date.today().isoformat()
-    now_hm = dt.datetime.now().strftime("%H:%M")
+    today = today_shanghai()
+    now_hm = hm_shanghai()
 
     overview_filename = "知识库总览.md" if is_zh else "Overview.md"
     has_overview_page = (cfg.wiki_root / overview_filename).is_file()
@@ -2412,7 +2412,7 @@ def generate_domain_profile(
         "top_dirs_at_gen": signals["top_dirs"],
         "doc_count_at_gen": signals["doc_count"],
         "wiki_count_at_gen": signals["wiki_count"],
-        "updated_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "updated_at": iso_shanghai(),
     }
     saved = save_domain_profile(cfg.root, scrubbed_raw)
     if not saved or not saved.get("domain"):

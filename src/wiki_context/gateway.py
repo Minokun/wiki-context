@@ -11,7 +11,6 @@ Supports hosting one or multiple vaults in a single threaded process:
 
 from __future__ import annotations
 
-import datetime as dt
 import hashlib
 import hmac
 import ipaddress
@@ -26,6 +25,7 @@ from urllib.parse import urlparse
 
 from .context import PrefixACLPolicy, Principal
 from .mcp_server import KBService, handle_jsonrpc_message
+from .time_utils import iso_shanghai, parse_iso_shanghai
 
 if TYPE_CHECKING:
     from .telemetry import TelemetryStore
@@ -38,35 +38,23 @@ def _sha256_hex(raw: str) -> str:
 
 
 def normalize_expires_at(raw: str | None) -> str:
-    """Validate and normalize an optional ISO-8601 UTC expiration timestamp (empty means permanent)."""
+    """Validate and normalize an optional ISO-8601 expiration timestamp to Asia/Shanghai (+08:00)."""
     s = str(raw or "").strip()
     if not s:
         return ""
-    iso_s = f"{s[:-1]}+00:00" if s.endswith(("Z", "z")) else s
-    try:
-        parsed = dt.datetime.fromisoformat(iso_s)
-    except ValueError as exc:
-        raise ValueError(f"过期时间格式无效（需 ISO-8601 时间）: {raw}") from exc
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=dt.timezone.utc)
-    else:
-        parsed = parsed.astimezone(dt.timezone.utc)
-    return parsed.strftime("%Y-%m-%dT%H:%M:%SZ")
+    parsed = parse_iso_shanghai(s)
+    if parsed is None:
+        raise ValueError(f"过期时间格式无效（需 ISO-8601 时间）: {raw}")
+    return iso_shanghai(parsed)
 
 
 def parse_expires_epoch(expires_at: str | None) -> float | None:
-    """Parse an ISO-8601 expiration timestamp into a UTC epoch float, or None if unset/invalid."""
+    """Parse an ISO-8601 expiration timestamp into a Unix epoch float, or None if unset/invalid."""
     s = str(expires_at or "").strip()
     if not s:
         return None
-    iso_s = f"{s[:-1]}+00:00" if s.endswith(("Z", "z")) else s
-    try:
-        parsed = dt.datetime.fromisoformat(iso_s)
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=dt.timezone.utc)
-    return parsed.timestamp()
+    parsed = parse_iso_shanghai(s)
+    return parsed.timestamp() if parsed is not None else None
 
 
 def is_token_expired(expires_at: str | None, now_ts: float | None = None) -> bool:

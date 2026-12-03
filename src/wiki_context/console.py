@@ -10,7 +10,6 @@ Provides a zero-dependency local Web Control Plane for:
 
 from __future__ import annotations
 
-import datetime as dt
 import hashlib
 import hmac
 import ipaddress
@@ -105,12 +104,13 @@ from .state_lock import (
 )
 from .sync import HttpVLMProvider, sync_vault
 from .telemetry import TelemetryStore, is_telemetry_enabled
+from .time_utils import iso_shanghai, slug_shanghai, to_shanghai_iso
 from .ui_assets import render_console_html
 from .watcher import VaultWatcherManager
 
 
 def _now_iso() -> str:
-    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return iso_shanghai()
 
 
 def _sha256_hex(raw: str) -> str:
@@ -1916,7 +1916,7 @@ class ConsoleState:
                 entry.update({
                     "ready": True,
                     "generation_id": st.get("generation_id", ""),
-                    "generated_at": st.get("generated_at", ""),
+                    "generated_at": to_shanghai_iso(str(st.get("generated_at", "") or "")),
                     "docs": st.get("docs", 0),
                     "source_bytes": storage["source_bytes"],
                     "workspace_bytes": storage["workspace_bytes"],
@@ -2643,7 +2643,7 @@ class ConsoleState:
                         )
                         has_notes = cfg.notes_root.is_dir() and any(cfg.notes_root.rglob("*.md"))
                         if has_curated_wiki or has_notes:
-                            ts = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+                            ts = slug_shanghai()
                             trash_root = (self.config_dir / ".trash").resolve()
                             trash_root.mkdir(parents=True, exist_ok=True)
                             dest = trash_root / f"{vault_id}-{ts}"
@@ -3361,8 +3361,8 @@ class ConsoleState:
                 "groups": [str(g) for g in (row.get("groups") or ["all"])],
                 "allowed_vaults": [str(v) for v in (row.get("allowed_vaults") or ["*"])],
                 "disabled": bool(row.get("disabled") is True),
-                "created_at": str(row.get("created_at") or ""),
-                "expires_at": exp_str,
+                "created_at": to_shanghai_iso(str(row.get("created_at") or "")),
+                "expires_at": to_shanghai_iso(exp_str),
                 "expired": is_token_expired(exp_str),
                 "copyable": self._secret_matches(row, secret_map.get(tid)),
             })
@@ -3715,9 +3715,9 @@ class ConsoleState:
             "pinned": n.pinned,
             "importance": n.importance,
             "author": n.author,
-            "created_at": n.created_at,
-            "updated_at": n.updated_at or n.created_at,
-            "expires_at": n.expires_at,
+            "created_at": to_shanghai_iso(n.created_at),
+            "updated_at": to_shanghai_iso(n.updated_at or n.created_at),
+            "expires_at": to_shanghai_iso(n.expires_at),
             "supersedes": n.supersedes,
             "superseded_by": n.superseded_by,
             "consolidated_into": n.consolidated_into,
@@ -3747,11 +3747,12 @@ class ConsoleState:
         kind: str = "all",
         scope: str = "all",
         query: str = "",
+        sort: str = "default",
     ) -> dict[str, Any]:
         eng, vname, notes_dir = self._memory_engine_for(vault_id)
         st_arg = None if status in {"", "all"} else status
         sc_arg = None if scope in {"", "all"} else scope
-        notes = eng.list_notes(status=st_arg, scope=sc_arg, include_expired=True)
+        notes = eng.list_notes(status=st_arg, scope=sc_arg, include_expired=True, sort=sort)
         q_low = query.strip().lower()
         filtered: list[dict[str, Any]] = []
         for n in notes:
@@ -4478,7 +4479,11 @@ def create_console_server(
                         kd_f = (qs.get("kind") or ["all"])[0]
                         sc_f = (qs.get("scope") or ["all"])[0]
                         q_f = (qs.get("q") or [""])[0]
-                        self._send_json(200, state.list_memories(vid, status=st_f, kind=kd_f, scope=sc_f, query=q_f))
+                        sort_f = (qs.get("sort") or ["default"])[0]
+                        self._send_json(
+                            200,
+                            state.list_memories(vid, status=st_f, kind=kd_f, scope=sc_f, query=q_f, sort=sort_f),
+                        )
                         return
                     if path == "/api/memory/core":
                         self._send_json(200, state.get_global_memory_core())

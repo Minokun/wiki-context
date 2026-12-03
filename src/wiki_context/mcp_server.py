@@ -10,7 +10,6 @@ Features:
 from __future__ import annotations
 
 import base64
-import datetime as dt
 import errno
 import itertools
 import json
@@ -30,6 +29,7 @@ from .config import VaultConfig
 from .context import AccessPolicy, ContextPackEngine, Principal, SynonymBook, compile_acl_filter, policy_for_vault
 from .policy import mirror_skip_reason
 from .state_lock import resolve_external_tool
+from .time_utils import iso_shanghai, to_shanghai_iso
 from .search import (
     BM25Index,
     IndexUnavailableError,
@@ -358,7 +358,7 @@ TOOLS_SPEC: list[dict] = [
                     "description": "Optional topic tags.",
                 },
                 "why": {"type": "string", "description": "Optional reason or provenance context."},
-                "expires_at": {"type": "string", "description": "Optional ISO-8601 UTC expiration timestamp."},
+                "expires_at": {"type": "string", "description": "Optional ISO-8601 expiration timestamp (Asia/Shanghai, +08:00)."},
                 "id": {"type": "string", "description": "Optional existing note_id to update in-place."},
                 "supersedes": {"type": "string", "description": "Optional existing note_id superseded by this note."},
             },
@@ -1304,7 +1304,7 @@ class KBService:
             "active_memory_notes": len(self.context_engine.memory_store.list_notes(status="active")),
             "failed_count": eff_failed_count,
             "failed_sources": visible_failed[:20],
-            "generated_at": s.get("generated_at"),
+            "generated_at": to_shanghai_iso(str(s.get("generated_at") or "")) or None,
             **({"index_warning": self._snapshot_error} if self._snapshot_error else {}),
         }
 
@@ -1736,7 +1736,7 @@ class KBService:
         if not self._audit_log:
             return
         record = {
-            "ts": dt.datetime.now(dt.timezone.utc).isoformat(),
+            "ts": iso_shanghai(),
             "uid": uid,
             "vault": self.cfg.name,
             "tool": tool,

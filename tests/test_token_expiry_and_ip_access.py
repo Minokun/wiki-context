@@ -140,7 +140,9 @@ class TestTokenExpiryAndIpAccess(unittest.TestCase):
         )
         tok = created["token"]
         tid = created["record"]["id"]
-        self.assertEqual(created["record"]["expires_at"], soon_iso)
+        expected_exp = normalize_expires_at(soon_iso)
+        self.assertTrue(expected_exp.endswith("+08:00"))
+        self.assertEqual(created["record"]["expires_at"], expected_exp)
 
         code, body = self._gw_req("/v1/whoami", token=tok)
         self.assertEqual(code, 200)

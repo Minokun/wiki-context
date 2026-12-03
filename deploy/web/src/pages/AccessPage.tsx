@@ -24,6 +24,11 @@ import { api } from "../api/client";
 import { copyToClipboard } from "../platform/adapter";
 import { buildTokenAgentPrompt } from "../utils/agentInstallPrompt";
 import {
+  formatShanghaiDateTime,
+  toShanghaiDatetimeLocalInput,
+  toShanghaiIso,
+} from "../utils/time";
+import {
   DEFAULT_FALLBACK_URL,
   getDetectedEndpointCandidates,
   loadSavedShareBaseUrl,
@@ -69,22 +74,18 @@ function computeExpiresAtIso(preset: ExpiryPreset, customLocal: string): string 
   if (preset === "custom") {
     const trimmed = customLocal.trim();
     if (!trimmed) return "";
-    const d = new Date(trimmed);
-    if (Number.isNaN(d.getTime())) {
+    const iso = toShanghaiIso(trimmed);
+    if (!iso) {
       throw new Error("请选择有效的过期时间");
     }
-    return d.toISOString().replace(/\.\d{3}Z$/, "Z");
+    return iso;
   }
   const hours = preset === "24h" ? 24 : preset === "7d" ? 24 * 7 : 24 * 30;
-  return new Date(Date.now() + hours * 3600 * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
+  return toShanghaiIso(Date.now() + hours * 3600 * 1000);
 }
 
 function isoToLocalDatetimeInput(iso?: string): string {
-  if (!iso) return "";
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return "";
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  return toShanghaiDatetimeLocalInput(iso);
 }
 
 function formatExpiryLabel(t: TokenRecord): { text: string; tone: "ok" | "warn" | "bad" | "muted" } {
@@ -1255,7 +1256,7 @@ export const AccessPage: React.FC<AccessPageProps> = ({
                         </td>
                         <td className="px-3.5 py-2.5">
                           <span
-                            title={t.expires_at ? `过期时间：${new Date(t.expires_at).toLocaleString()}` : "永久有效"}
+                            title={t.expires_at ? `过期时间：${formatShanghaiDateTime(t.expires_at)}（上海时间）` : "永久有效"}
                             className={`inline-block rounded px-2 py-0.5 font-medium ${expBadgeCls}`}
                           >
                             {expMeta.text}
@@ -1522,7 +1523,7 @@ export const AccessPage: React.FC<AccessPageProps> = ({
                             )}
                           </td>
                           <td className="px-3.5 py-2.5 whitespace-nowrap font-mono text-[11px] text-[var(--ink-muted)]">
-                            {row.last_seen_ts ? new Date(row.last_seen_ts).toLocaleString() : "-"}
+                            {row.last_seen_ts ? formatShanghaiDateTime(row.last_seen_ts, "-") : "-"}
                           </td>
                           <td className="px-3.5 py-2.5 text-right">
                             <div className="inline-flex items-center gap-1.5">

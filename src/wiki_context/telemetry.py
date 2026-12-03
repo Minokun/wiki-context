@@ -12,7 +12,6 @@ Design:
 
 from __future__ import annotations
 
-import datetime as dt
 import json
 import os
 import queue
@@ -22,6 +21,8 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
+
+from .time_utils import iso_shanghai, to_shanghai_iso
 
 MAX_TELEMETRY_ROWS = 10000
 MAX_TELEMETRY_AGE_DAYS = 30
@@ -338,7 +339,7 @@ class TelemetryStore:
 
     def _build_row(self, event: dict[str, Any]) -> tuple[Any, ...]:
         now = time.time()
-        ts = str(event.get("ts") or dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        ts = to_shanghai_iso(str(event.get("ts") or "")) or iso_shanghai()
         ts_epoch = float(event.get("ts_epoch") or now)
         client = str(event.get("client") or "unknown")[:48]
         mode = str(event.get("mode") or "stdio")[:24]
@@ -405,7 +406,7 @@ class TelemetryStore:
         path: str = "",
     ) -> tuple[Any, ...]:
         now = time.time()
-        ts = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        ts = iso_shanghai()
         clean_ip = str(ip or "").strip()[:64]
         clean_status = str(status or "allowed").strip()[:24] or "allowed"
         req_inc = 1 if clean_status == "allowed" else 0
@@ -628,7 +629,7 @@ class TelemetryStore:
             expanded_terms = []
         return {
             "id": int(r[0]),
-            "ts": r[1],
+            "ts": to_shanghai_iso(str(r[1] or "")),
             "ts_epoch": float(r[2]),
             "client": r[3],
             "mode": r[4],
@@ -877,9 +878,9 @@ class TelemetryStore:
         return [
             {
                 "ip": str(r[0]),
-                "first_seen_ts": str(r[1]),
+                "first_seen_ts": to_shanghai_iso(str(r[1])),
                 "first_seen_epoch": float(r[2]),
-                "last_seen_ts": str(r[3]),
+                "last_seen_ts": to_shanghai_iso(str(r[3])),
                 "last_seen_epoch": float(r[4]),
                 "request_count": int(r[5]),
                 "blocked_count": int(r[6]),

@@ -24,6 +24,7 @@ import { api } from "../api/client";
 import { BrandGlyph } from "../components/BrandIcons";
 import { copyToClipboard } from "../platform/adapter";
 import { buildPairingAgentPrompt, buildTokenAgentPrompt } from "../utils/agentInstallPrompt";
+import { formatShanghaiDateTime } from "../utils/time";
 import {
   DEFAULT_FALLBACK_URL,
   getDetectedEndpointCandidates,
@@ -1427,7 +1428,7 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
                             <span>·</span>
                             <span>
                               {selectedShareToken.expires_at
-                                ? `有效期至 ${new Date(selectedShareToken.expires_at).toLocaleString()}`
+                                ? `有效期至 ${formatShanghaiDateTime(selectedShareToken.expires_at)}（上海时间）`
                                 : "长期有效（无过期时间）"}
                             </span>
                           </div>

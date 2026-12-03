@@ -11,7 +11,6 @@ Scans ``<vault>/<sources_dir>/`` read-only, computes SHA-256 digests, extracts:
 from __future__ import annotations
 
 import base64
-import datetime as dt
 import hashlib
 import json
 import os
@@ -27,6 +26,7 @@ from .compiler import LLM_PROVIDER_PRESETS, is_local_llm_url
 from .config import VaultConfig
 from .net import resolve_llm_api_key, ssl_context, validate_llm_base_url
 from .state_lock import atomic_write_text, file_lock, resolve_external_tool
+from .time_utils import iso_shanghai
 from .extract import (
     ExtractedDocument,
     _extract_transcript,
@@ -609,7 +609,7 @@ def sync_vault(
                 failed_now += 1
                 failed_map[rel] = {
                     "error": "Source file changed during extraction; skipped write",
-                    "at": dt.datetime.now(dt.timezone.utc).isoformat(),
+                    "at": iso_shanghai(),
                 }
                 continue
 
@@ -625,7 +625,7 @@ def sync_vault(
                 err_msg = "; ".join(doc.warnings) if (doc and doc.warnings) else "Extraction returned empty/unusable output"
                 failed_map[rel] = {
                     "error": err_msg,
-                    "at": dt.datetime.now(dt.timezone.utc).isoformat(),
+                    "at": iso_shanghai(),
                 }
                 continue
 
@@ -637,7 +637,7 @@ def sync_vault(
                 backup.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(mirror_file, backup)
 
-            now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            now_iso = iso_shanghai()
             source_ref = f"{cfg.source_prefix}{rel}"
             frontmatter = (
                 "---\n"

@@ -27,6 +27,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api/client";
+import { formatShanghaiDateTime } from "../utils/time";
 import { BrandGlyph } from "../components/BrandIcons";
 import { FolderPickerModal } from "../components/FolderPickerModal";
 import {
@@ -324,6 +325,7 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
   const [memItems, setMemItems] = useState<MemoryItem[]>([]);
   const [memStatusFilter, setMemStatusFilter] = useState("active");
   const [memKindFilter, setMemKindFilter] = useState("all");
+  const [memSortBy, setMemSortBy] = useState<"updated_desc" | "updated_asc" | "created_desc" | "created_asc" | "default">("updated_desc");
   const [memQ, setMemQ] = useState("");
   const [newKind, setNewKind] = useState<string>("auto");
   const [newText, setNewText] = useState("");
@@ -737,7 +739,7 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
       return;
     }
     try {
-      const res = await api.listMemory(activeVault.id, memStatusFilter, memKindFilter, memQ);
+      const res = await api.listMemory(activeVault.id, memStatusFilter, memKindFilter, memQ, "all", memSortBy);
       setMemItems(
         Array.isArray(res.items) ? res.items : Array.isArray(res.notes) ? res.notes : [],
       );
@@ -753,7 +755,7 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
     } else if (subTab === "memory") {
       void loadMemory();
     }
-  }, [activeVault?.id, subTab, memStatusFilter, memKindFilter]);
+  }, [activeVault?.id, subTab, memStatusFilter, memKindFilter, memSortBy]);
 
   const handleAutofillMemory = async () => {
     const raw = newText.trim();
@@ -2031,6 +2033,18 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                         <option value="glossary">名词解释</option>
                         <option value="procedure">实操流程</option>
                       </select>
+                      <select
+                        value={memSortBy}
+                        onChange={(e) => setMemSortBy(e.target.value as typeof memSortBy)}
+                        aria-label="记忆时间排序"
+                        className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--ink-primary)]"
+                      >
+                        <option value="updated_desc">最近更新（新→旧）</option>
+                        <option value="updated_asc">最早更新（旧→新）</option>
+                        <option value="created_desc">最近创建（新→旧）</option>
+                        <option value="created_asc">最早创建（旧→新）</option>
+                        <option value="default">默认（置顶优先）</option>
+                      </select>
                       <input
                         value={memQ}
                         onChange={(e) => setMemQ(e.target.value)}
@@ -2078,8 +2092,13 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                                     AI 补全中…
                                   </span>
                                 )}
-                                <span className="text-xs text-[var(--ink-muted)]">
-                                  {m.updated_at || m.created_at}
+                                <span
+                                  title={`创建：${formatShanghaiDateTime(m.created_at)}\n更新：${formatShanghaiDateTime(m.updated_at || m.created_at)}（上海时间）`}
+                                  className="font-mono text-xs text-[var(--ink-muted)]"
+                                >
+                                  {memSortBy === "created_desc" || memSortBy === "created_asc"
+                                    ? `创建 ${formatShanghaiDateTime(m.created_at)}`
+                                    : formatShanghaiDateTime(m.updated_at || m.created_at)}
                                 </span>
                               </div>
                               <div className="flex items-center gap-1">
@@ -2786,7 +2805,7 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                       <span className="text-[var(--ink-muted)]">最近更新时间</span>
                       <span className="font-mono text-[var(--ink-primary)]">
                         {activeVault.generated_at
-                          ? activeVault.generated_at.slice(0, 19).replace("T", " ")
+                          ? formatShanghaiDateTime(activeVault.generated_at)
                           : "—"}
                       </span>
                     </div>

@@ -6,7 +6,6 @@ Supports `--layout en` (`sources/ mirrors/ wiki/ index.md log.md`) and
 
 from __future__ import annotations
 
-import datetime as dt
 import json
 import os
 import shutil
@@ -15,6 +14,7 @@ from pathlib import Path
 from .config import LAYOUT_PRESETS, VaultConfig, validate_external_source_path
 from .policy import AUDIO_VIDEO_EXTS, IMAGE_EXTS, READABLE_EXTS
 from .state_lock import atomic_write_text
+from .time_utils import hm_shanghai, today_shanghai
 
 _IGNORED_DOT_NAMES = frozenset({".DS_Store", ".git", ".obsidian", ".vscode", ".idea", "__pycache__", "Thumbs.db"})
 _VAULT_MARKER_NAMES = frozenset({
@@ -121,8 +121,8 @@ def init_vault(
 
     preset = LAYOUT_PRESETS[lay]
     vault_name = (name or (resolved_source_dir.name if resolved_source_dir else "") or root.name or "knowledge-vault").strip()
-    today = dt.date.today().isoformat()
-    now_hm = dt.datetime.now().strftime("%H:%M")
+    today = today_shanghai()
+    now_hm = hm_shanghai()
 
     sources_d = preset["sources_dir"]
     mirrors_d = preset["mirrors_dir"]
@@ -591,8 +591,8 @@ def _scaffold_missing_files(
             encoding="utf-8",
         )
 
-    today = dt.date.today().isoformat()
-    now_hm = dt.datetime.now().strftime("%H:%M")
+    today = today_shanghai()
+    now_hm = hm_shanghai()
     if layout == "zh":
         if not (root / catalog_f).is_file():
             (root / catalog_f).write_text(

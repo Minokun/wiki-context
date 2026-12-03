@@ -31,6 +31,14 @@ from .freshness import parse_wiki_frontmatter, split_frontmatter
 from .search import encode_fts_token, tokenize, tokenize_query
 from .state_lock import atomic_write_text, file_lock
 from .telemetry import apply_secret_scrub
+from .time_utils import (
+    iso_shanghai,
+    now_shanghai,
+    parse_iso_epoch,
+    parse_iso_shanghai,
+    slug_shanghai,
+    to_shanghai_iso,
+)
 
 MEMORY_SCHEMA_VERSION = 1
 
@@ -114,26 +122,15 @@ _NON_PROJECT_ABS_PATHS = frozenset({
 
 
 def _utc_now() -> dt.datetime:
-    return dt.datetime.now(dt.timezone.utc)
+    return now_shanghai()
 
 
 def _iso_utc(ts: dt.datetime | None = None) -> str:
-    return (ts or _utc_now()).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return iso_shanghai(ts)
 
 
 def _parse_iso_utc(raw: str) -> dt.datetime | None:
-    s = (raw or "").strip()
-    if not s:
-        return None
-    try:
-        if s.endswith("Z"):
-            s = s[:-1] + "+00:00"
-        parsed = dt.datetime.fromisoformat(s)
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=dt.timezone.utc)
-        return parsed.astimezone(dt.timezone.utc)
-    except ValueError:
-        return None
+    return parse_iso_shanghai(raw)
 
 
 def _canonical_kind(kind: str) -> str:
@@ -223,7 +220,7 @@ def load_privacy_policy(
                     exp_dt = _parse_iso_utc(exp_s)
                     if exp_dt is not None and exp_dt > _utc_now():
                         incognito_active = True
-                        incognito_expires_at = exp_s
+                        incognito_expires_at = to_shanghai_iso(exp_s)
         except (OSError, ValueError):
             pass
 
@@ -458,11 +455,11 @@ class MemoryNote:
             "importance": self.importance,
             "trust_tier": self.trust_tier,
             "author": self.author,
-            "created_at": self.created_at,
-            "updated_at": self.updated_at or self.created_at,
-            "valid_from": self.valid_from,
-            "valid_until": self.valid_until,
-            "expires_at": self.expires_at,
+            "created_at": to_shanghai_iso(self.created_at),
+            "updated_at": to_shanghai_iso(self.updated_at or self.created_at),
+            "valid_from": to_shanghai_iso(self.valid_from),
+            "valid_until": to_shanghai_iso(self.valid_until),
+            "expires_at": to_shanghai_iso(self.expires_at),
             "supersedes": self.supersedes,
             "superseded_by": self.superseded_by,
             "consolidated_into": self.consolidated_into,
@@ -1489,7 +1486,7 @@ class MemoryEngine:
                 0 if n.pinned else 1,
                 {"rule": 0, "profile": 1, "preference": 2}.get(n.kind, 3),
                 -n.importance,
-                n.updated_at or n.created_at,
+                parse_iso_epoch(n.updated_at or n.created_at),
             ),
         )
 
@@ -1547,6 +1544,7 @@ class MemoryEngine:
         agent: str | None = None,
         kind: str | None = None,
         include_expired: bool = False,
+        sort: str = "default",
     ) -> list[MemoryNote]:
         notes_map = self._ensure_synced()
         now = _utc_now()
@@ -1566,7 +1564,51 @@ class MemoryEngine:
                 if n.kind != kind and _canonical_kind(n.kind) != _canonical_kind(kind):
                     continue
             out.append(n)
-        out.sort(key=lambda x: (x.pinned, x.importance, x.updated_at or x.created_at, x.note_id), reverse=True)
+        sort_mode = (sort or "default").strip().lower()
+        if sort_mode in {"updated_desc", "time_desc"}:
+            out.sort(
+                key=lambda x: (
+                    parse_iso_epoch(x.updated_at or x.created_at),
+                    parse_iso_epoch(x.created_at),
+                    x.note_id,
+                ),
+                reverse=True,
+            )
+        elif sort_mode in {"updated_asc", "time_asc"}:
+            out.sort(
+                key=lambda x: (
+                    parse_iso_epoch(x.updated_at or x.created_at),
+                    parse_iso_epoch(x.created_at),
+                    x.note_id,
+                ),
+            )
+        elif sort_mode == "created_desc":
+            out.sort(
+                key=lambda x: (
+                    parse_iso_epoch(x.created_at),
+                    parse_iso_epoch(x.updated_at or x.created_at),
+                    x.note_id,
+                ),
+                reverse=True,
+            )
+        elif sort_mode == "created_asc":
+            out.sort(
+                key=lambda x: (
+                    parse_iso_epoch(x.created_at),
+                    parse_iso_epoch(x.updated_at or x.created_at),
+                    x.note_id,
+                ),
+            )
+        else:
+            out.sort(
+                key=lambda x: (
+                    x.pinned,
+                    x.importance,
+                    parse_iso_epoch(x.updated_at or x.created_at),
+                    x.note_id,
+                ),
+                reverse=True,
+            )
         return out
 
     def get_note(self, note_id: str) -> MemoryNote | None:
@@ -1613,7 +1655,7 @@ class MemoryEngine:
             if nid in cand_by_id and nid not in seen_ids:
                 pool.append(cand_by_id[nid])
                 seen_ids.add(nid)
-        recent = sorted(candidates, key=lambda x: x.updated_at or x.created_at, reverse=True)[:25]
+        recent = sorted(candidates, key=lambda x: parse_iso_epoch(x.updated_at or x.created_at), reverse=True)[:25]
         for n in recent:
             if n.note_id not in seen_ids:
                 pool.append(n)
@@ -1653,7 +1695,7 @@ class MemoryEngine:
                 "id": n.note_id,
                 "kind": n.kind,
                 "text": n.text[:220],
-                "updated_at": n.updated_at or n.created_at,
+                "updated_at": to_shanghai_iso(n.updated_at or n.created_at),
             }
             for _, n in conflicts[:3]
         ]
@@ -1701,8 +1743,11 @@ class MemoryEngine:
                 norm_srcs.append(self.cfg.normalize_memory_ref(s_str) if self.cfg is not None else s_str)
 
         exp_str = (expires_at or "").strip()
-        if exp_str and _parse_iso_utc(exp_str) is None:
-            raise ValueError(f"Invalid ISO-8601 expires_at timestamp: '{expires_at}'")
+        if exp_str:
+            parsed_exp = parse_iso_shanghai(exp_str)
+            if parsed_exp is None:
+                raise ValueError(f"Invalid ISO-8601 expires_at timestamp: '{expires_at}'")
+            exp_str = iso_shanghai(parsed_exp)
 
         default_kind = "insight" if self.flat_layout else "fact"
         k_norm = (kind or default_kind).strip().lower()
@@ -1930,7 +1975,7 @@ class MemoryEngine:
                             return merged_note, {"action": "merged", "similar_existing": []}
 
                     # 4. Create new Markdown note
-                    ts_slug = now_utc.strftime("%Y%m%d-%H%M%S")
+                    ts_slug = slug_shanghai(now_utc)
                     digest = hashlib.sha256(f"{ts_slug}:{author_clean}:{sc_norm}:{proj_norm}:{clean_text}".encode("utf-8")).hexdigest()[:6]
                     new_id = f"mem-{ts_slug}-{digest}"
                     target_dir = self._target_dir_for(sc_norm, proj_norm, agent_norm)
@@ -2189,8 +2234,11 @@ class MemoryEngine:
                     final_pinned = (bool(pinned) if pinned is not None else target.pinned) if new_tier >= TRUST_TIER_CONFIRMED else False
                     final_imp = _clamp_importance(importance, default=target.importance) if importance is not None else target.importance
                     final_exp = expires_at.strip() if expires_at is not None else target.expires_at
-                    if final_exp and _parse_iso_utc(final_exp) is None:
-                        raise ValueError(f"Invalid expires_at: {expires_at}")
+                    if final_exp:
+                        parsed_exp = parse_iso_shanghai(final_exp)
+                        if parsed_exp is None:
+                            raise ValueError(f"Invalid expires_at: {expires_at}")
+                        final_exp = iso_shanghai(parsed_exp)
                     final_extra = dict(target.extra_fm or {})
                     if extra_fm:
                         for k, v in extra_fm.items():
@@ -2355,7 +2403,7 @@ class MemoryEngine:
                     n.trust_tier = TRUST_TIER_UNTRUSTED
                     n.pinned = False
                     items.append(n)
-        items.sort(key=lambda x: (x.updated_at or x.created_at, x.note_id), reverse=True)
+        items.sort(key=lambda x: (parse_iso_epoch(x.updated_at or x.created_at), x.note_id), reverse=True)
         return items
 
     def list_inbox(self) -> list[MemoryNote]:
@@ -2400,8 +2448,11 @@ class MemoryEngine:
                 norm_srcs.append(self.cfg.normalize_memory_ref(s_str) if self.cfg is not None else s_str)
 
         exp_str = (expires_at or "").strip()
-        if exp_str and _parse_iso_utc(exp_str) is None:
-            raise ValueError(f"Invalid ISO-8601 expires_at timestamp: '{expires_at}'")
+        if exp_str:
+            parsed_exp = parse_iso_shanghai(exp_str)
+            if parsed_exp is None:
+                raise ValueError(f"Invalid ISO-8601 expires_at timestamp: '{expires_at}'")
+            exp_str = iso_shanghai(parsed_exp)
 
         default_kind = "insight" if self.flat_layout else "fact"
         k_norm = (kind or default_kind).strip().lower()
@@ -2442,7 +2493,7 @@ class MemoryEngine:
                     if self.normalize_fingerprint(existing.text) == fp:
                         return existing, {"action": "inbox_duplicate", "fingerprint": fp}
 
-                ts_slug = now_utc.strftime("%Y%m%d-%H%M%S")
+                ts_slug = slug_shanghai(now_utc)
                 digest = hashlib.sha256(f"{ts_slug}:{fp}".encode("utf-8")).hexdigest()[:6]
                 cand_id = f"inbox-{ts_slug}-{digest}"
                 out_path = self._inbox_dir / f"{cand_id}.md"
@@ -2508,7 +2559,7 @@ class MemoryEngine:
 
                 con, notes_map = self._sync_locked()
                 try:
-                    ts_slug = now_utc.strftime("%Y%m%d-%H%M%S")
+                    ts_slug = slug_shanghai(now_utc)
                     digest = hashlib.sha256(f"{ts_slug}:{src_note.note_id}:{src_note.text}".encode("utf-8")).hexdigest()[:6]
                     new_id = f"mem-{ts_slug}-{digest}"
                     target_dir = self._target_dir_for(src_note.scope, src_note.project, src_note.agent)
@@ -3001,8 +3052,8 @@ class MemoryStore:
         )
         self._wiki_refs_cache: dict[str, tuple[int, tuple[str, ...]]] = {}
 
-    def list_notes(self, *, status: str | None = "active") -> list[MemoryNote]:
-        return self.engine.list_notes(status=status)
+    def list_notes(self, *, status: str | None = "active", sort: str = "default") -> list[MemoryNote]:
+        return self.engine.list_notes(status=status, sort=sort)
 
     def _wiki_page_sources(self, wiki_ref: str) -> tuple[str, ...]:
         """Frontmatter ``sources`` of a Layer-3 page (mtime-cached), used for ACL provenance inheritance."""

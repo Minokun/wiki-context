@@ -7,7 +7,6 @@ hot reloads.
 
 from __future__ import annotations
 
-import datetime as dt
 import hashlib
 import json
 import os
@@ -32,6 +31,7 @@ from .search import (
     refresh_wiki_fts_sqlite,
 )
 from .state_lock import atomic_write_bytes, atomic_write_text, file_lock, replace_with_retry
+from .time_utils import compact_slug_shanghai, iso_shanghai
 
 SCHEMA_VERSION = INDEX_SCHEMA_VERSION
 MAX_SECTION_LINES = 400
@@ -814,7 +814,7 @@ def rebuild_index(vault: Path | str, *, force: bool = False) -> dict:
                         and not any(is_excluded_source(r, exclude_pats) for r in w["sources"])
                     ]
 
-                    ts_str = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                    ts_str = compact_slug_shanghai()
                     gen_id = f"gen-{ts_str}-{sig[:8]}"
                     gen_dir = cfg.index_root / gen_id
                     while gen_dir.exists():
@@ -826,7 +826,7 @@ def rebuild_index(vault: Path | str, *, force: bool = False) -> dict:
                         _link_or_copy(prev_gen_dir / fname, gen_dir / fname)
                     wiki_stat = _stream_write_jsonl(gen_dir / "wiki_sections.jsonl", wiki_sections)
 
-                    now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
+                    now_iso = iso_shanghai()
                     summary = {
                         **prev_summary,
                         "schema_version": SCHEMA_VERSION,
@@ -1066,7 +1066,7 @@ def rebuild_index(vault: Path | str, *, force: bool = False) -> dict:
             and not any(is_excluded_source(r, exclude_pats) for r in w["sources"])
         ]
 
-        ts_str = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        ts_str = compact_slug_shanghai()
         gen_id = f"gen-{ts_str}-{sig[:8]}"
         gen_dir = cfg.index_root / gen_id
         while gen_dir.exists():
@@ -1094,7 +1094,7 @@ def rebuild_index(vault: Path | str, *, force: bool = False) -> dict:
             "schema_version": SCHEMA_VERSION,
             "generator": "wiki-context",
             "generation_id": gen_id,
-            "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+            "generated_at": iso_shanghai(),
             "vault": cfg.name,
             "layout": cfg.layout,
             "docs": len(docs),

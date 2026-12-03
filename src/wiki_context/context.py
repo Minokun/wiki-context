@@ -29,6 +29,7 @@ from .edges import extract_canonical_std_variants, p1_edges_enabled
 from .memory import MemoryNote, MemoryStore
 from .synonym_miner import _valid_term as _valid_synonym_term
 from .telemetry import apply_secret_scrub
+from .time_utils import to_shanghai_iso
 from .search import (
     ACLFilter,
     BM25Index,
@@ -1730,8 +1731,8 @@ class ContextPackEngine:
                 "id": n.note_id,
                 "kind": n.kind,
                 "author": n.author,
-                "created_at": n.created_at,
-                "updated_at": n.updated_at or n.created_at,
+                "created_at": to_shanghai_iso(n.created_at),
+                "updated_at": to_shanghai_iso(n.updated_at or n.created_at),
                 "why": n.why,
                 "triggers": list(n.triggers),
                 "related_sources": list(n.related_sources),
