@@ -15,11 +15,13 @@ Design constraints (hardened by 6-round adversarial review):
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -436,21 +438,68 @@ def extract_candidates(
     return out
 
 
+_STRONG_GLOBAL_INTENT_RE = re.compile(
+    r"(?:以后|今后|永远|总是|不要再|别再|禁止|必须|弃用|所有项目|全局|红线|长期|统一|"
+    r"\b(?:always|never|must|forbid|forbidden|all projects|deprecated|permanently)\b)",
+    re.I,
+)
+
+
+def _text_token_set(text: str) -> set[str]:
+    low = (text or "").lower()
+    tokens = set(re.findall(r"[a-z0-9_./-]{2,}", low))
+    for chunk in re.findall(r"[\u4e00-\u9fff]{2,}", text or ""):
+        for idx in range(len(chunk) - 1):
+            tokens.add(chunk[idx : idx + 2])
+    return tokens
+
+
+def _has_explicit_durable_global_intent(source_utterances: Sequence[str], candidate_text: str) -> bool:
+    """Check candidate text and overlapping source utterances for explicit cross-session global intent."""
+    if _STRONG_GLOBAL_INTENT_RE.search(candidate_text or ""):
+        return True
+    cand_tokens = _text_token_set(candidate_text)
+    for u in source_utterances:
+        if not u or not _STRONG_GLOBAL_INTENT_RE.search(u):
+            continue
+        if not cand_tokens:
+            return True
+        u_tokens = _text_token_set(u)
+        overlap = len(cand_tokens & u_tokens)
+        if overlap >= 2 or (len(cand_tokens) == 1 and overlap == 1):
+            return True
+    return False
+
+
+def _pending_global_fp(kind: str, text: str) -> str:
+    norm = re.sub(r"[\W_]+", "", (text or "").lower())
+    digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:24]
+    return f"{kind}:{digest}"
+
+
 def _load_harvest_state(state_path: Path) -> dict[str, Any]:
     if not state_path.is_file():
-        return {"files": {}, "git": {}}
+        return {"files": {}, "git": {}, "pending_global": {}}
     try:
         loaded = json.loads(state_path.read_text(encoding="utf-8"))
         if isinstance(loaded, dict):
             loaded.setdefault("files", {})
             loaded.setdefault("git", {})
+            loaded.setdefault("pending_global", {})
             return loaded
     except (OSError, ValueError):
         pass
-    return {"files": {}, "git": {}}
+    return {"files": {}, "git": {}, "pending_global": {}}
 
 
 def _save_harvest_state(state_path: Path, state: dict[str, Any]) -> None:
+    pending = state.get("pending_global")
+    if isinstance(pending, dict):
+        cutoff = time.time() - (60 * 86400)
+        state["pending_global"] = {
+            k: v for k, v in pending.items()
+            if isinstance(v, dict) and float(v.get("last_seen") or 0.0) >= cutoff
+        }
     atomic_write_text(state_path, json.dumps(state, ensure_ascii=False, indent=2) + "\n")
 
 
@@ -461,14 +510,22 @@ def _persist_candidates(
     project_key: str,
     agent_name: str,
     dry_run: bool,
+    harvest_state: dict[str, Any] | None = None,
+    session_id: str = "",
+    source_utterances: Sequence[str] = (),
 ) -> dict[str, Any]:
     queued = 0
     saved_direct = 0
     skipped_rejected = 0
     duplicates = 0
+    deferred_global = 0
+    state_mutated = False
     previews: list[dict[str, Any]] = []
 
     inbox_only = is_inbox_only_mode()
+    pending = harvest_state.setdefault("pending_global", {}) if (harvest_state is not None and not dry_run) else None
+    now_ts = time.time()
+
     for c in candidates:
         kind = str(c.get("kind") or "fact")
         scope = str(c.get("scope") or ("project" if project_key else "global"))
@@ -492,6 +549,27 @@ def _persist_candidates(
         if eng.is_recently_rejected(c["text"], ttl_days=30):
             skipped_rejected += 1
             continue
+
+        # Cross-session recurrence / candidate-linked strong-intent gate for global preferences & rules.
+        if (
+            pending is not None
+            and session_id
+            and scope == "global"
+            and kind in {"preference", "rule"}
+            and not _has_explicit_durable_global_intent(source_utterances, c["text"])
+        ):
+            fp = _pending_global_fp(kind, c["text"])
+            entry = pending.get(fp)
+            seen_sessions = list(entry.get("sessions") or []) if isinstance(entry, dict) else []
+            if session_id not in seen_sessions:
+                seen_sessions.append(session_id)
+                pending[fp] = {"sessions": seen_sessions[-8:], "last_seen": now_ts}
+                state_mutated = True
+            if len(seen_sessions) < 2:
+                deferred_global += 1
+                continue
+            pending.pop(fp, None)
+            state_mutated = True
 
         must_inbox = inbox_only or (kind in CORE_MEMORY_KINDS) or (extractor == "harvester-heuristic")
         if must_inbox:
@@ -542,6 +620,8 @@ def _persist_candidates(
         "saved_direct": saved_direct,
         "skipped_rejected": skipped_rejected,
         "duplicates": duplicates,
+        "deferred_global": deferred_global,
+        "state_mutated": state_mutated,
         "previews": previews,
     }
 
@@ -600,8 +680,11 @@ def harvest_claude_transcript(
                 project_key=proj_key,
                 agent_name="claude",
                 dry_run=dry_run,
+                harvest_state=state,
+                session_id=f"claude:{fkey}",
+                source_utterances=utterances,
             )
-            if not dry_run and new_offset != prev_offset:
+            if not dry_run and (new_offset != prev_offset or summary.get("state_mutated")):
                 state["files"][fkey] = new_offset
                 _save_harvest_state(state_path, state)
             return {
@@ -689,6 +772,9 @@ def harvest_codex_sessions(
                         project_key=proj_key,
                         agent_name="codex",
                         dry_run=dry_run,
+                        harvest_state=state,
+                        session_id=f"codex:{fkey}",
+                        source_utterances=utterances,
                     )
                     total_cands += res["candidates"]
                     total_queued += res["queued_inbox"]
@@ -696,6 +782,8 @@ def harvest_codex_sessions(
                     total_rej += res["skipped_rejected"]
                     total_dup += res["duplicates"]
                     all_previews.extend(res["previews"])
+                    if not dry_run and res.get("state_mutated"):
+                        state_changed = True
                 if not dry_run and new_offset != prev_offset:
                     state["files"][fkey] = new_offset
                     state_changed = True
@@ -825,9 +913,13 @@ def harvest_git_commits(
                 project_key=proj_key,
                 agent_name="git",
                 dry_run=dry_run,
+                harvest_state=state,
+                session_id=f"git:{rkey}",
+                source_utterances=msgs,
             )
-            if not dry_run and new_sha and new_sha != last_sha:
-                state["git"][rkey] = new_sha
+            if not dry_run and ((new_sha and new_sha != last_sha) or summary.get("state_mutated")):
+                if new_sha:
+                    state["git"][rkey] = new_sha
                 _save_harvest_state(state_path, state)
             return {
                 "channel": "git",
