@@ -91,7 +91,7 @@ _LLM_SIGNAL_EXTRA_RE = re.compile(
 )
 
 _NOISE_LINE_RE = re.compile(
-    r"^(?:\s*Traceback \(most recent call last\):|\s*File \".*\", line \d+|diff --git |@@ -\d+|\+\+\+ |--- |\s*⏺\s+)",
+    r"^(?:\s*Traceback \(most recent call last\):|\s*File \".*\", line \d+|diff --git |@@ -\d+|\+\+\+ |--- |\s*⏺\s+|\s*(?:Warning|Error|FATAL):\s+)",
     re.I,
 )
 
@@ -107,6 +107,11 @@ def is_harvest_enabled() -> bool:
 
 def is_inbox_only_mode() -> bool:
     return os.environ.get("WCTX_MEMORY_INBOX_ONLY", "1").strip().lower() not in {"0", "false", "no", "off"}
+
+
+def is_heuristic_fallback_enabled() -> bool:
+    """Disable silent heuristic fallback in LLM mode by default to prevent noisy inbox pollution."""
+    return os.environ.get("WCTX_MEMORY_HEURISTIC_FALLBACK", "0").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def strip_noise_and_echo(text: str) -> str:
@@ -361,6 +366,8 @@ def extract_candidates(
             )
 
     if caller is None:
+        if use_llm and not is_heuristic_fallback_enabled():
+            return []
         signals = [u for u in cleaned if is_signal_utterance(u)]
         return heuristic_extract_candidates(signals, project=project) if signals else []
 
@@ -384,10 +391,11 @@ def extract_candidates(
 
     out: list[dict[str, Any]] = []
     max_llm_batches = 12
+    fallback_on = is_heuristic_fallback_enabled()
     for b_idx, batch in enumerate(batches):
         if b_idx >= max_llm_batches:
-            # Bound LLM cost; overflow still goes through the deterministic fallback instead of being dropped.
-            out.extend(heuristic_extract_candidates(batch, project=project))
+            if fallback_on:
+                out.extend(heuristic_extract_candidates(batch, project=project))
             continue
         sys_p, usr_p = _build_harvest_prompts(batch, project=project)
         try:
@@ -395,10 +403,12 @@ def extract_candidates(
             parsed = _extract_json_object(raw)
             raw_cands = parsed.get("candidates")
             if not isinstance(raw_cands, list):
-                out.extend(heuristic_extract_candidates(batch, project=project))
+                if fallback_on:
+                    out.extend(heuristic_extract_candidates(batch, project=project))
                 continue
         except Exception:  # noqa: BLE001
-            out.extend(heuristic_extract_candidates(batch, project=project))
+            if fallback_on:
+                out.extend(heuristic_extract_candidates(batch, project=project))
             continue
 
         for item in raw_cands[:15]:
