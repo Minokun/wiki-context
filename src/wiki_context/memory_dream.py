@@ -23,13 +23,18 @@ from .compiler import LLMCallable, LLM_PROVIDER_PRESETS, build_http_llm_caller, 
 from .mcp_server import scrub_secrets
 from .memory import (
     CORE_MEMORY_KINDS,
+    TRUST_TIER_CONFIRMED,
     VALID_MEMORY_KINDS,
     MemoryEngine,
     MemoryNote,
     _clean_str_list,
+    _is_expired,
+    _iso_utc,
+    _utc_now,
     resolve_project_key,
 )
 from .net import resolve_llm_api_key
+from .state_lock import atomic_write_text
 
 _JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.I)
 
@@ -114,7 +119,13 @@ def _extract_json_object(raw: str) -> dict[str, Any]:
     return loaded
 
 
-def _build_dream_prompts(bucket_label: str, notes: list[MemoryNote]) -> tuple[str, str]:
+def _build_dream_prompts(
+    bucket_label: str,
+    notes: list[MemoryNote],
+    *,
+    scrub_fn: Callable[[str], str] | None = None,
+) -> tuple[str, str]:
+    scrubber = scrub_fn or scrub_secrets
     sys_prompt = (
         "You are a precision Agent Memory Consolidation Engine (AutoDream).\n"
         "Your job is to review a bucket of active memories and return a STRICT JSON object with 3 keys:\n"
@@ -137,13 +148,14 @@ def _build_dream_prompts(bucket_label: str, notes: list[MemoryNote]) -> tuple[st
             "id": n.note_id,
             "kind": n.kind,
             "pinned": n.pinned,
+            "trust_tier": n.trust_tier,
             "created_at": n.created_at,
             "updated_at": n.updated_at or n.created_at,
-            "text": n.text,
-            "why": n.why,
-            "triggers": list(n.triggers),
-            "entities": list(n.entities),
-            "tags": list(n.tags),
+            "text": scrubber(n.text),
+            "why": scrubber(n.why),
+            "triggers": [scrubber(t) for t in n.triggers],
+            "entities": [scrubber(e) for e in n.entities],
+            "tags": [scrubber(t) for t in n.tags],
         }
         for n in notes
     ]
@@ -170,6 +182,7 @@ def dream_memory(
     project: str | None = None,
     dry_run: bool = False,
     max_notes: int = 80,
+    update_portrait: bool = False,
     on_progress: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Run sleep-time consolidation over a `MemoryEngine` (global or vault store)."""
@@ -239,7 +252,7 @@ def dream_memory(
             on_progress({"stage": "dreaming", "bucket": b_label, "done": idx - 1, "total": total_b})
 
         by_id = {n.note_id: n for n in b_notes}
-        sys_p, usr_p = _build_dream_prompts(b_label, b_notes)
+        sys_p, usr_p = _build_dream_prompts(b_label, b_notes, scrub_fn=engine._scrub)
         try:
             raw_resp = caller(sys_p, usr_p)
             plan_obj = _extract_json_object(raw_resp)
@@ -266,6 +279,11 @@ def dream_memory(
                 continue
 
             src_notes = [by_id[sid] for sid in src_ids]
+            min_tier = min(sn.trust_tier for sn in src_notes)
+            max_tier = max(sn.trust_tier for sn in src_notes)
+            if min_tier < TRUST_TIER_CONFIRMED and max_tier >= TRUST_TIER_CONFIRMED:
+                continue
+
             cand_kind = str(m.get("kind") or src_notes[0].kind).strip().lower()
             if cand_kind not in VALID_MEMORY_KINDS or cand_kind == "errata":
                 cand_kind = src_notes[0].kind
@@ -285,7 +303,8 @@ def dream_memory(
             )
             all_srcs = list(dict.fromkeys(rs for sn in src_notes for rs in sn.related_sources))
             m_why = engine._scrub(str(m.get("why") or "dream-consolidated").strip())
-            m_pinned = bool(m.get("pinned")) if isinstance(m.get("pinned"), bool) else any(sn.pinned for sn in src_notes)
+            raw_m_pinned = bool(m.get("pinned")) if isinstance(m.get("pinned"), bool) else any(sn.pinned for sn in src_notes)
+            m_pinned = raw_m_pinned if min_tier >= TRUST_TIER_CONFIRMED else False
 
             merged_source_ids.update(src_ids)
             if dry_run:
@@ -313,6 +332,7 @@ def dream_memory(
                 author="dream",
                 pinned=m_pinned,
                 auto_merge=False,
+                trust_tier=min_tier,
             )
             for sid in src_ids:
                 if engine.update_status(
@@ -321,6 +341,7 @@ def dream_memory(
                     superseded_by=new_note.note_id,
                     consolidated_into=new_note.note_id,
                     reason=f"dream-merged into {new_note.note_id}",
+                    caller_trust_tier=min_tier,
                 ):
                     superseded_ids.append(sid)
             merged_out.append({
@@ -389,7 +410,22 @@ def dream_memory(
     if not dry_run and not engine.flat_layout:
         engine.rebuild_index()
 
-    return {
+    portrait_rep: dict[str, Any] | None = None
+    if update_portrait and not engine.flat_layout:
+        portrait_rep = generate_portrait(
+            engine,
+            llm_fn=llm_fn,
+            model=model,
+            base_url=base_url,
+            api_key=api_key,
+            protocol=protocol,
+            disable_thinking=disable_thinking,
+            max_tokens=min(2048, max_tokens),
+            config_dir=config_dir,
+            dry_run=dry_run,
+        )
+
+    out: dict[str, Any] = {
         "dry_run": dry_run,
         "processed_notes": len(eligible),
         "buckets": total_b,
@@ -400,6 +436,209 @@ def dream_memory(
         "errors": errors,
         "lint": lint_report,
         "core_path": str(engine._core_path) if not engine.flat_layout else "",
+    }
+    if portrait_rep is not None:
+        out["portrait"] = portrait_rep
+    return out
+
+
+def _cap_portrait_summary(summary: str, max_chars: int = 350) -> str:
+    cap = min(max(0, int(max_chars)), 350)
+    if cap <= 0:
+        return ""
+    s = re.sub(r"\s+", " ", (summary or "").strip())
+    if len(s) <= cap:
+        return s
+    return s[: max(1, cap - 1)].rstrip() + "…"
+
+
+def read_portrait_summary(memory_root: Path | str, *, max_chars: int = 350) -> str:
+    """Read only the `## Compact Summary` block from standalone `PORTRAIT.md` (<=350 chars)."""
+    cap = min(max(0, int(max_chars)), 350)
+    if cap <= 0:
+        return ""
+    portrait_p = Path(memory_root).expanduser().resolve() / "PORTRAIT.md"
+    if not portrait_p.is_file():
+        return ""
+    try:
+        raw = portrait_p.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    in_summary = False
+    buf: list[str] = []
+    for ln in raw.splitlines():
+        s = ln.strip()
+        if s.startswith("## "):
+            if s.lower() == "## compact summary":
+                in_summary = True
+                continue
+            if in_summary:
+                break
+        elif in_summary:
+            if s and not s.startswith(">"):
+                buf.append(s)
+    return _cap_portrait_summary(scrub_secrets(" ".join(buf)), max_chars=cap)
+
+
+def _deterministic_portrait_data(confirmed_notes: list[MemoryNote], scrubber: Callable[[str], str]) -> dict[str, Any]:
+    working_style: list[str] = []
+    preferences: list[str] = []
+    boundaries: list[str] = []
+    evidence_ids: list[str] = []
+    for n in confirmed_notes[:18]:
+        snippet = re.sub(r"\s+", " ", scrubber(n.text).strip())[:140]
+        if not snippet:
+            continue
+        evidence_ids.append(n.note_id)
+        if n.kind == "rule" and len(boundaries) < 5:
+            boundaries.append(snippet)
+        elif n.kind == "preference" and len(preferences) < 5:
+            preferences.append(snippet)
+        elif len(working_style) < 5:
+            working_style.append(snippet)
+
+    summary_parts = [*boundaries[:2], *preferences[:2], *working_style[:2]]
+    summary = _cap_portrait_summary("; ".join(summary_parts), max_chars=350)
+    return {
+        "summary": summary,
+        "working_style": working_style,
+        "preferences": preferences,
+        "boundaries": boundaries,
+        "evidence_ids": evidence_ids,
+    }
+
+
+def _render_portrait_markdown(data: dict[str, Any], now_iso: str) -> str:
+    summary = _cap_portrait_summary(str(data.get("summary") or ""), max_chars=350)
+    lines = [
+        "# User Portrait (`PORTRAIT.md`)",
+        "",
+        "> Auto-generated standalone read-only user portrait from confirmed (`trust_tier>=2`) memories.",
+        f"> Last updated: {now_iso} | Isolated from `CORE.md` & `memory.sqlite`; set `WCTX_PROFILE_INJECT=0` to disable injection.",
+        "",
+        "## Compact Summary",
+        summary or "(No confirmed memories yet.)",
+        "",
+    ]
+    for title, key in (
+        ("Boundaries & Rules", "boundaries"),
+        ("Preferences", "preferences"),
+        ("Working Style & Context", "working_style"),
+    ):
+        items = [str(x).strip() for x in (data.get(key) or ()) if str(x).strip()]
+        if items:
+            lines.append(f"## {title}")
+            for it in items[:8]:
+                lines.append(f"- {it}")
+            lines.append("")
+    eids = [str(x).strip() for x in (data.get("evidence_ids") or ()) if str(x).strip()]
+    if eids:
+        lines.append("## Evidence IDs")
+        lines.append(", ".join(f"`{eid}`" for eid in eids[:24]))
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def generate_portrait(
+    engine: MemoryEngine,
+    *,
+    llm_fn: LLMCallable | None = None,
+    model: str | None = None,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    protocol: str = "openai",
+    disable_thinking: bool = False,
+    max_tokens: int = 1024,
+    config_dir: Path | str | None = None,
+    dry_run: bool = False,
+    use_llm: bool = True,
+) -> dict[str, Any]:
+    """Synthesize standalone read-only `PORTRAIT.md` strictly from confirmed (`trust_tier>=2`) memories."""
+    if engine.flat_layout:
+        return {"skipped": True, "reason": "portrait only supported for global memory"}
+
+    now = _utc_now()
+    now_iso = _iso_utc(now)
+    scrubber = engine._scrub
+    confirmed = [
+        n
+        for n in engine.list_notes(status="active")
+        if n.trust_tier >= TRUST_TIER_CONFIRMED and not _is_expired(n.expires_at, now)
+    ]
+    confirmed.sort(
+        key=lambda n: (
+            {"rule": 0, "profile": 1, "preference": 2, "episode": 3}.get(n.kind, 4),
+            -n.importance,
+            n.updated_at or n.created_at,
+        )
+    )
+    if not confirmed:
+        return {"skipped": True, "reason": "no confirmed (trust_tier>=2) memories available"}
+
+    valid_ids = {n.note_id for n in confirmed}
+    caller: LLMCallable | None = llm_fn
+    if caller is None and use_llm:
+        rt = resolve_console_llm_params(config_dir=config_dir)
+        if model or base_url or api_key is not None or rt.get("ready"):
+            caller = _resolve_autofill_caller(
+                llm_fn=None,
+                model=model,
+                base_url=base_url,
+                api_key=api_key,
+                protocol=protocol,
+                disable_thinking=disable_thinking,
+                max_tokens=max_tokens,
+                config_dir=config_dir,
+            )
+
+    portrait_data: dict[str, Any] | None = None
+    if caller is not None:
+        sys_p = (
+            "You synthesize an actionable, standalone User Portrait from confirmed engineering memories.\n"
+            "Do NOT output personality test labels (no MBTI / Big Five scores). Cite ONLY exact input `id` values.\n"
+            'Return STRICT JSON: {"summary": "<=350 chars concise summary>", "boundaries": [...], '
+            '"preferences": [...], "working_style": [...], "evidence_ids": [...]}.'
+        )
+        items = [
+            {
+                "id": n.note_id,
+                "kind": n.kind,
+                "scope": n.scope,
+                "text": scrubber(n.text),
+                "why": scrubber(n.why),
+            }
+            for n in confirmed[:40]
+        ]
+        usr_p = "Confirmed memories:\n" + json.dumps(items, ensure_ascii=False, indent=2)
+        try:
+            parsed = _extract_json_object(caller(sys_p, usr_p))
+            raw_eids = [str(x).strip() for x in (parsed.get("evidence_ids") or ()) if str(x).strip() in valid_ids]
+            portrait_data = {
+                "summary": _cap_portrait_summary(scrubber(str(parsed.get("summary") or "")), max_chars=350),
+                "boundaries": [scrubber(str(x).strip())[:160] for x in (parsed.get("boundaries") or ()) if str(x).strip()][:8],
+                "preferences": [scrubber(str(x).strip())[:160] for x in (parsed.get("preferences") or ()) if str(x).strip()][:8],
+                "working_style": [scrubber(str(x).strip())[:160] for x in (parsed.get("working_style") or ()) if str(x).strip()][:8],
+                "evidence_ids": raw_eids or [n.note_id for n in confirmed[:12]],
+            }
+        except Exception:  # noqa: BLE001
+            portrait_data = None
+
+    if portrait_data is None or not portrait_data.get("summary"):
+        portrait_data = _deterministic_portrait_data(confirmed, scrubber)
+
+    md_text = _render_portrait_markdown(portrait_data, now_iso)
+    portrait_path = engine.root_dir / "PORTRAIT.md"
+    if not dry_run:
+        engine.root_dir.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(portrait_path, md_text)
+
+    return {
+        "dry_run": dry_run,
+        "portrait_path": str(portrait_path),
+        "summary": portrait_data["summary"],
+        "summary_chars": len(portrait_data["summary"]),
+        "confirmed_count": len(confirmed),
+        "evidence_ids": portrait_data["evidence_ids"],
     }
 
 
@@ -635,6 +874,8 @@ def enrich_memory_note(
     new_why = draft["why"] if (overwrite_existing or not note.why) else note.why
     if engine.flat_layout:
         new_pinned = note.pinned
+    elif note.trust_tier < TRUST_TIER_CONFIRMED:
+        new_pinned = False
     elif auto_pinned:
         new_pinned = True if (new_kind in CORE_MEMORY_KINDS or note.pinned or draft["pinned"]) else False
     else:

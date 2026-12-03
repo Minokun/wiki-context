@@ -1503,6 +1503,7 @@ class KBService:
             limit=limit,
             policy=self.policy,
             principal=user,
+            record_access=False,
         )
         return {
             "vault": self.cfg.name,

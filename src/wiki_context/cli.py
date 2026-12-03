@@ -200,6 +200,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_m_save.add_argument("--tag", action="append", default=[], help="Tag (repeatable)")
     p_m_save.add_argument("--source", action="append", default=[], help="Related vault source/wiki path (repeatable)")
     p_m_save.add_argument("--why", default="", help="Reason or correction context")
+    p_m_save.add_argument("--rejected-option", action="append", default=[], help="Rejected alternative for decision episodes (repeatable)")
     p_m_save.add_argument("--pinned", action="store_true", default=None, help="Pin into Core Memory")
     p_m_save.add_argument("--expires-at", default="", help="ISO-8601 UTC expiration timestamp")
     p_m_save.add_argument("--id", default="", help="Existing ID to update in-place")
@@ -260,8 +261,43 @@ def _build_parser() -> argparse.ArgumentParser:
     p_m_dream.add_argument("--base-url", help="Override LLM base URL")
     p_m_dream.add_argument("--api-key", help="Override LLM API key")
     p_m_dream.add_argument("--protocol", choices=["openai", "anthropic"], help="LLM API protocol")
+    p_m_dream.add_argument("--portrait", action="store_true", help="Also refresh standalone read-only PORTRAIT.md")
     p_m_dream.add_argument("--vault", help="Target a specific vault instead of global memory")
     p_m_dream.add_argument("--config-dir", help="Config directory (default: ~/.wiki-context)")
+
+    p_m_portrait = mem_sub.add_parser("portrait", help="Inspect or generate standalone read-only PORTRAIT.md")
+    p_m_portrait.add_argument("--generate", action="store_true", help="Synthesize PORTRAIT.md from confirmed memories")
+    p_m_portrait.add_argument("--dry-run", action="store_true", help="Preview portrait without writing PORTRAIT.md")
+    p_m_portrait.add_argument("--no-llm", action="store_true", help="Use deterministic zero-LLM summary fallback")
+    p_m_portrait.add_argument("--model", help="Override LLM model")
+    p_m_portrait.add_argument("--base-url", help="Override LLM base URL")
+    p_m_portrait.add_argument("--api-key", help="Override LLM API key")
+    p_m_portrait.add_argument("--protocol", choices=["openai", "anthropic"], help="LLM API protocol")
+    p_m_portrait.add_argument("--config-dir", help="Config directory (default: ~/.wiki-context)")
+
+    p_m_inbox = mem_sub.add_parser("inbox", help="Inspect, approve, or reject isolated .inbox/ memory candidates")
+    p_m_inbox.add_argument("inbox_action", choices=["list", "approve", "reject"], nargs="?", default="list")
+    p_m_inbox.add_argument("target_id", nargs="?", default="", help="Candidate inbox ID to approve or reject")
+    p_m_inbox.add_argument("--id", default="", help="Candidate inbox ID override")
+    p_m_inbox.add_argument("--reason", default="", help="Optional rejection reason")
+    p_m_inbox.add_argument("--vault", help="Target a specific vault instead of global memory")
+    p_m_inbox.add_argument("--config-dir", help="Config directory (default: ~/.wiki-context)")
+
+    p_m_rebuild = mem_sub.add_parser("rebuild", help="Rebuild .index/memory.sqlite losslessly from Markdown")
+    p_m_rebuild.add_argument("--vault", help="Target a specific vault instead of global memory")
+    p_m_rebuild.add_argument("--config-dir", help="Config directory (default: ~/.wiki-context)")
+
+    p_m_harv = mem_sub.add_parser(
+        "harvest",
+        help="Incrementally harvest memory candidates from Claude/Codex/Git into .inbox/",
+    )
+    p_m_harv.add_argument("--claude-transcript", default="", help="Path to a Claude Code JSONL transcript")
+    p_m_harv.add_argument("--codex-dir", default="", help="Path to Codex sessions directory (default: ~/.codex/sessions)")
+    p_m_harv.add_argument("--git-repo", default="", help="Path to a Git repository to scan commit history")
+    p_m_harv.add_argument("--project", default="", help="Optional workspace path or canonical project key")
+    p_m_harv.add_argument("--no-llm", action="store_true", help="Disable LLM extraction and use zero-LLM heuristic fallback")
+    p_m_harv.add_argument("--dry-run", action="store_true", help="Preview extracted candidates without writing or advancing cursor")
+    p_m_harv.add_argument("--config-dir", help="Config directory (default: ~/.wiki-context)")
 
     # synonyms (auto-mine domain glossaries & acronyms)
     p_syn = sub.add_parser("synonyms", help="Mine bilingual glossary tables & inline acronyms into synonyms.json")
@@ -336,9 +372,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_remote.add_argument("--no-sync-clients", action="store_true", help="Register remote vaults without auto-writing local AI client configs")
     p_remote.add_argument("--config-dir", help="Console & token storage directory (default: ~/.wiki-context)")
 
-    # hook (SessionStart dynamic auto-trigger injector for AI clients)
-    p_hook = sub.add_parser("hook", help="Run SessionStart auto-trigger hook for AI clients (agy, claude, print)")
-    p_hook.add_argument("target", choices=["agy", "claude", "print"], help="Hook output format")
+    # hook (SessionStart & lifecycle hook runner for AI clients)
+    p_hook = sub.add_parser("hook", help="Run lifecycle hook for AI clients (agy, claude, claude-harvest, print)")
+    p_hook.add_argument("target", choices=["agy", "claude", "claude-harvest", "print"], help="Hook output format")
     p_hook.add_argument("--config-dir", help="Console & memory config directory (default: ~/.wiki-context)")
     p_hook.add_argument("--project", help="Explicit workspace path or project key override")
 
@@ -660,6 +696,7 @@ def main(argv: list[str] | None = None) -> int:
                     expires_at=args.expires_at,
                     note_id=args.id,
                     supersedes=args.supersedes,
+                    rejected_options=(args.rejected_option or None),
                 )
                 print(json.dumps({"saved": True, **meta, "memory": note.to_dict()}, ensure_ascii=False, indent=2))
                 return 0
@@ -676,6 +713,7 @@ def main(argv: list[str] | None = None) -> int:
                     tags=args.tag,
                     include_history=args.include_history,
                     limit=args.limit,
+                    record_access=False,
                 )
                 print(json.dumps({
                     "count": len(hits),
@@ -728,8 +766,95 @@ def main(argv: list[str] | None = None) -> int:
                     project=args.project,
                     dry_run=args.dry_run,
                     max_notes=args.max_notes,
+                    update_portrait=bool(getattr(args, "portrait", False)),
                 )
                 print(json.dumps(rep, ensure_ascii=False, indent=2))
+                return 0
+
+            if args.mem_action == "portrait":
+                from .memory_dream import generate_portrait
+
+                if args.generate:
+                    rep = generate_portrait(
+                        eng,
+                        model=args.model,
+                        base_url=args.base_url,
+                        api_key=args.api_key,
+                        protocol=args.protocol or "openai",
+                        config_dir=args.config_dir,
+                        dry_run=args.dry_run,
+                        use_llm=not bool(args.no_llm),
+                    )
+                    print(json.dumps(rep, ensure_ascii=False, indent=2))
+                    return 0
+                pp = eng.root_dir / "PORTRAIT.md"
+                if pp.is_file():
+                    print(pp.read_text(encoding="utf-8", errors="replace"), end="")
+                else:
+                    print(json.dumps({"exists": False, "portrait_path": str(pp)}, ensure_ascii=False, indent=2))
+                return 0
+
+            if args.mem_action == "inbox":
+                act = args.inbox_action
+                if act == "list":
+                    rows = [n.to_dict() for n in eng.list_inbox()]
+                    print(json.dumps({"count": len(rows), "inbox": rows}, ensure_ascii=False, indent=2))
+                    return 0
+                cid = (args.id or args.target_id or "").strip()
+                if not cid:
+                    raise ValueError(f"--id or target_id is required for `wctx memory inbox {act}`")
+                if act == "approve":
+                    note, meta = eng.approve_inbox(cid)
+                    print(json.dumps({"approved": True, **meta, "memory": note.to_dict()}, ensure_ascii=False, indent=2))
+                    return 0
+                res = eng.reject_inbox(cid, reason=args.reason)
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+                return 0
+
+            if args.mem_action == "rebuild":
+                count = eng.rebuild_index()
+                print(json.dumps({"rebuilt": True, "total_indexed": count}, ensure_ascii=False, indent=2))
+                return 0
+
+            if args.mem_action == "harvest":
+                from .memory_harvester import (
+                    harvest_claude_transcript,
+                    harvest_codex_sessions,
+                    harvest_git_commits,
+                )
+
+                results: list[dict[str, object]] = []
+                use_llm = not bool(args.no_llm)
+                if args.claude_transcript:
+                    results.append(
+                        harvest_claude_transcript(
+                            args.claude_transcript,
+                            config_dir=args.config_dir,
+                            project=args.project,
+                            use_llm=use_llm,
+                            dry_run=args.dry_run,
+                        )
+                    )
+                if args.git_repo:
+                    results.append(
+                        harvest_git_commits(
+                            args.git_repo,
+                            config_dir=args.config_dir,
+                            use_llm=use_llm,
+                            dry_run=args.dry_run,
+                        )
+                    )
+                if args.codex_dir or (not args.claude_transcript and not args.git_repo):
+                    results.append(
+                        harvest_codex_sessions(
+                            args.codex_dir or None,
+                            config_dir=args.config_dir,
+                            project=args.project,
+                            use_llm=use_llm,
+                            dry_run=args.dry_run,
+                        )
+                    )
+                print(json.dumps({"results": results}, ensure_ascii=False, indent=2))
                 return 0
 
         if args.cmd == "notes":

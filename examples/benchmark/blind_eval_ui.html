@@ -1,0 +1,743 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>记忆采集盲评 · 效果验收工具</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: light-dark(#f5f7fa, #101216);
+    --panel: light-dark(#ffffff, #191c22);
+    --panel-2: light-dark(#f0f3f7, #222730);
+    --panel-3: light-dark(#e9eef6, #272e3a);
+    --text: light-dark(#181c23, #eaedf2);
+    --muted: light-dark(#596370, #9da6b3);
+    --border: light-dark(#dce1e8, #2f3540);
+    --accent: light-dark(#2463eb, #6c9eff);
+    --a: light-dark(#178046, #3ccf7c);
+    --b: light-dark(#9a6300, #e5b349);
+    --c: light-dark(#c0352d, #ff6c64);
+    --warn-bg: light-dark(#fff7e6, #2b2212);
+    --warn-border: light-dark(#f0c36d, #73561d);
+    --radius: 12px;
+    font-family: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); line-height: 1.6; }
+
+  header {
+    position: sticky; top: 0; z-index: 5;
+    display: flex; flex-wrap: wrap; gap: 10px 20px; align-items: center;
+    padding: 12px 20px; background: var(--panel); border-bottom: 1px solid var(--border);
+  }
+  .brand { display: flex; flex-direction: column; min-width: 220px; }
+  .brand h1 { font-size: 1.05rem; margin: 0; line-height: 1.3; }
+  .brand small { font-size: .78rem; color: var(--muted); }
+  .progress-wrap { display: flex; align-items: center; gap: 8px; min-width: 200px; flex: 1; }
+  progress { flex: 1; height: 10px; accent-color: var(--accent); }
+  .stats { display: flex; gap: 12px; font-variant-numeric: tabular-nums; flex-wrap: wrap; font-size: .9rem; }
+  .stat { color: var(--muted); }
+  .stat b { color: var(--text); font-weight: 600; }
+  .stat.A b { color: var(--a); }
+  .stat.B b { color: var(--b); }
+  .stat.C b { color: var(--c); }
+  .gate {
+    padding: 4px 12px; border-radius: 999px; font-size: .84rem; font-weight: 600;
+    border: 1px solid var(--border); background: var(--panel-2);
+  }
+  .gate.pass { color: var(--a); border-color: var(--a); background: color-mix(in srgb, var(--a) 10%, var(--panel)); }
+  .gate.fail { color: var(--c); border-color: var(--c); background: color-mix(in srgb, var(--c) 10%, var(--panel)); }
+
+  .layout { display: grid; grid-template-columns: 280px 1fr; gap: 16px; padding: 16px 20px; max-width: 1320px; margin: 0 auto; }
+  @media (max-width: 880px) { .layout { grid-template-columns: 1fr; } aside { max-height: 240px; position: static; } }
+
+  aside {
+    background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+    display: flex; flex-direction: column; max-height: calc(100dvh - var(--header-h, 108px) - 24px);
+    position: sticky; top: calc(var(--header-h, 108px) + 12px);
+  }
+  .filters { display: grid; grid-template-columns: repeat(6, 1fr); gap: 5px; padding: 8px; border-bottom: 1px solid var(--border); }
+  .filters button {
+    grid-column: span 2; font: inherit; padding: 4px 6px; font-size: .78rem; border-radius: 7px;
+    border: 1px solid var(--border); background: var(--panel-2); color: inherit; cursor: pointer;
+    font-variant-numeric: tabular-nums; white-space: nowrap;
+  }
+  .filters button[data-filter="all"], .filters button[data-filter="todo"] { grid-column: span 3; }
+  .filters button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, var(--panel)); font-weight: 600; }
+  #list { list-style: none; margin: 0; padding: 6px; overflow: auto; }
+  #list button {
+    width: 100%; text-align: left; display: flex; gap: 8px; align-items: center;
+    padding: 7px 8px; border-radius: 8px; border: 0; background: transparent; color: inherit; font: inherit; cursor: pointer;
+  }
+  #list button:hover { background: var(--panel-2); }
+  #list button[aria-current="true"] { background: color-mix(in srgb, var(--accent) 16%, transparent); }
+  #list .id-num { font-size: .78rem; color: var(--muted); font-variant-numeric: tabular-nums; flex: none; }
+  #list .snippet { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .86rem; }
+  .dot {
+    width: 22px; height: 22px; flex: none; border-radius: 6px; display: grid; place-items: center;
+    font-size: .75rem; font-weight: 700; border: 1px dashed var(--border); color: var(--muted);
+  }
+  .dot.A { background: var(--a); color: #fff; border: 0; }
+  .dot.B { background: var(--b); color: #fff; border: 0; }
+  .dot.C { background: var(--c); color: #fff; border: 0; }
+
+  main { min-width: 0; display: flex; flex-direction: column; gap: 16px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 18px 22px; }
+
+  /* 30s guide */
+  .guide-box { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 12px 18px; }
+  .guide-box summary {
+    cursor: pointer; font-weight: 600; font-size: .98rem; list-style: none;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .guide-box summary::-webkit-details-marker { display: none; }
+  .guide-box summary .hint { font-weight: 400; font-size: .82rem; color: var(--muted); }
+  .guide-body { margin-top: 12px; border-top: 1px solid var(--border); padding-top: 12px; }
+  .core-question {
+    margin: 0 0 12px; padding: 10px 12px; border-radius: 8px;
+    background: color-mix(in srgb, var(--accent) 10%, var(--panel));
+    border-left: 4px solid var(--accent); font-size: .92rem;
+  }
+  .rubric-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+  @media (max-width: 760px) { .rubric-grid { grid-template-columns: 1fr; } }
+  .rubric-item { border: 1px solid var(--border); border-radius: 9px; padding: 10px 12px; background: var(--panel-2); font-size: .85rem; }
+  .rubric-item h3 { margin: 0 0 4px; font-size: .92rem; }
+  .rubric-item.A h3 { color: var(--a); }
+  .rubric-item.B h3 { color: var(--b); }
+  .rubric-item.C h3 { color: var(--c); }
+  .rubric-item p { margin: 0 0 6px; }
+  .rubric-item .ex { color: var(--muted); font-size: .81rem; margin: 0; }
+  .blind-note { margin: 10px 0 0; font-size: .81rem; color: var(--muted); }
+
+  /* Completion banner */
+  .done-banner {
+    display: none; border-radius: var(--radius); padding: 16px 20px; border: 2px solid var(--border);
+    background: var(--panel);
+  }
+  .done-banner.show { display: block; }
+  .done-banner.pass { border-color: var(--a); background: color-mix(in srgb, var(--a) 8%, var(--panel)); }
+  .done-banner.fail { border-color: var(--c); background: color-mix(in srgb, var(--c) 8%, var(--panel)); }
+  .done-banner h2 { margin: 0 0 6px; font-size: 1.08rem; }
+  .cmd-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 8px; }
+  .cmd-code {
+    flex: 1; min-width: 240px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .82rem;
+    padding: 8px 10px; border-radius: 8px; background: var(--panel-2); border: 1px solid var(--border);
+    overflow-x: auto; white-space: nowrap;
+  }
+
+  /* Grading card */
+  .meta { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; color: var(--muted); font-size: .84rem; margin-bottom: 14px; }
+  .cid { font-weight: 600; color: var(--text); }
+  .badge { padding: 2px 9px; border-radius: 999px; background: var(--panel-2); border: 1px solid var(--border); color: var(--text); font-size: .8rem; }
+
+  .sec-label {
+    font-size: .82rem; font-weight: 600; color: var(--muted); margin: 0 0 6px;
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .memory-box {
+    border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--border));
+    background: color-mix(in srgb, var(--accent) 6%, var(--panel));
+    border-radius: 10px; padding: 14px 16px; margin-bottom: 16px;
+  }
+  .candidate-text { font-size: 1.15rem; font-weight: 600; margin: 0 0 10px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .why { color: var(--muted); margin: 0 0 8px; font-size: .92rem; overflow-wrap: anywhere; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .chips-title { font-size: .8rem; color: var(--muted); }
+  .chip { font-size: .8rem; padding: 2px 8px; border-radius: 6px; background: var(--panel); border: 1px solid var(--border); }
+
+  .ctx-box {
+    border: 1px solid var(--border); background: var(--panel-2);
+    border-radius: 10px; padding: 12px 16px; margin-bottom: 18px;
+  }
+  .ctx-box ol { margin: 6px 0 0; padding-left: 20px; }
+  .ctx-box li { margin-bottom: 8px; overflow-wrap: anywhere; font-size: .9rem; line-height: 1.55; }
+  .ctx-box li:last-child { margin-bottom: 0; }
+  .ctx-empty {
+    border: 1px solid var(--warn-border); background: var(--warn-bg);
+    border-radius: 10px; padding: 10px 14px; margin-bottom: 18px; font-size: .88rem;
+  }
+
+  fieldset { border: 0; padding: 0; margin: 0 0 14px; }
+  legend { font-weight: 600; margin-bottom: 8px; font-size: .96rem; }
+  .choices { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+  @media (max-width: 620px) { .choices { grid-template-columns: 1fr; } }
+  .choice { position: relative; }
+  .choice input { position: absolute; opacity: 0; inset: 0; margin: 0; cursor: pointer; }
+  .choice label {
+    display: block; height: 100%; padding: 11px 13px; border-radius: 10px; border: 2px solid var(--border);
+    background: var(--panel); cursor: pointer; transition: border-color .12s ease, background-color .12s ease;
+  }
+  .choice label:hover { background: var(--panel-2); }
+  .choice label strong { display: flex; justify-content: space-between; align-items: center; font-size: .96rem; margin-bottom: 3px; }
+  .choice label span { display: block; color: var(--muted); font-size: .82rem; line-height: 1.45; }
+  .choice input:focus-visible + label { outline: 3px solid var(--accent); outline-offset: 2px; }
+  .choice.A input:checked + label { border-color: var(--a); background: color-mix(in srgb, var(--a) 14%, var(--panel)); }
+  .choice.B input:checked + label { border-color: var(--b); background: color-mix(in srgb, var(--b) 14%, var(--panel)); }
+  .choice.C input:checked + label { border-color: var(--c); background: color-mix(in srgb, var(--c) 14%, var(--panel)); }
+
+  .quick-notes { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 0 0 8px; }
+  .quick-note {
+    font: inherit; font-size: .8rem; padding: 3px 9px; border-radius: 999px;
+    border: 1px solid var(--border); background: var(--panel-2); color: var(--muted); cursor: pointer;
+  }
+  .quick-note:hover { color: var(--text); border-color: var(--accent); }
+  textarea {
+    width: 100%; min-height: 54px; resize: vertical; padding: 8px 10px; border-radius: 8px;
+    border: 1px solid var(--border); background: var(--panel); color: inherit; font: inherit; font-size: .9rem;
+  }
+  .actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 14px; }
+  button.btn {
+    font: inherit; font-size: .9rem; padding: 7px 13px; border-radius: 8px; border: 1px solid var(--border);
+    background: var(--panel-2); color: inherit; cursor: pointer;
+  }
+  button.btn:hover { background: var(--panel-3); }
+  button.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+  .spacer { flex: 1; }
+  #save-status { font-size: .85rem; color: var(--muted); min-height: 1.2em; margin-top: 8px; }
+  .help { color: var(--muted); font-size: .82rem; margin: 10px 0 0; }
+  kbd { font-family: ui-monospace, monospace; font-size: .76rem; padding: 1px 5px; border: 1px solid var(--border); border-radius: 4px; background: var(--panel-2); }
+  .empty { padding: 40px; text-align: center; color: var(--muted); }
+  .toggle { display: inline-flex; align-items: center; gap: 6px; font-size: .85rem; color: var(--muted); cursor: pointer; }
+
+  .score-panel h2 { font-size: 1rem; margin: 0 0 8px; }
+  .score-panel table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; font-size: .9rem; }
+  .score-panel th, .score-panel td { padding: 6px 8px; border-bottom: 1px solid var(--border); text-align: left; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <h1>记忆采集盲评</h1>
+    <small>检验 AI 从历史对话自动提取的“长期记忆”是否准确、真有用</small>
+  </div>
+  <div class="progress-wrap">
+    <progress id="progress" max="1" value="0" aria-label="评分进度"></progress>
+    <span id="progress-text" class="stat"><b>0 / 0</b></span>
+  </div>
+  <div class="stats" aria-live="polite">
+    <span class="stat A">高价值 A：<b id="cnt-A">0</b></span>
+    <span class="stat B">一般 B：<b id="cnt-B">0</b></span>
+    <span class="stat C">垃圾 C：<b id="cnt-C">0</b></span>
+    <span class="stat">有效率(目标 ≥85%)：<b id="snr">–</b></span>
+    <span class="stat">垃圾率(目标 &lt;10%)：<b id="junk">–</b></span>
+  </div>
+  <span id="gate" class="gate">待评分</span>
+</header>
+
+<div class="layout">
+  <aside aria-label="待评记忆列表">
+    <div class="filters" role="group" aria-label="筛选条件">
+      <button type="button" data-filter="all" aria-pressed="true">全部 (0)</button>
+      <button type="button" data-filter="todo" aria-pressed="false">未评 (0)</button>
+      <button type="button" data-filter="A" aria-pressed="false">A (0)</button>
+      <button type="button" data-filter="B" aria-pressed="false">B (0)</button>
+      <button type="button" data-filter="C" aria-pressed="false">C (0)</button>
+    </div>
+    <ul id="list"></ul>
+  </aside>
+
+  <main>
+    <details class="guide-box" id="rubric-guide" open>
+      <summary>
+        <span>怎么评？30 秒上手指南（第一次来建议看一眼）</span>
+        <span class="hint">点击可折叠 / 展开</span>
+      </summary>
+      <div class="guide-body">
+        <p class="core-question">
+          <b>一句话判断标准：</b>假设下个月你新开一个对话，AI 自动带着下面这条记忆来配合你——它能<b>真正帮上忙（选 A）</b>、<b>没说错但可有可无（选 B）</b>，还是<b>会误导你 / 记错了 / 不该记（选 C）</b>？
+        </p>
+        <div class="rubric-grid">
+          <div class="rubric-item A">
+            <h3>A · 值得长期记住（高价值）</h3>
+            <p>确实是你本人表达过的偏好、红线规则、工作方法、避坑经验或重要技术选型，换个新对话依然成立。</p>
+            <p class="ex"><b>例子：</b>“宣讲 HTML 页面架构图尽量用 SVG 画清楚”“Python 核心库保持零外部依赖”。</p>
+          </div>
+          <div class="rubric-item B">
+            <h3>B · 属实但鸡肋 / 重复（一般）</h3>
+            <p>原话确实是你说的、意思也没曲解，但只针对某一次临时修改，或太笼统太空泛，或和前面记忆重复。</p>
+            <p class="ex"><b>例子：</b>“首页加一个体验链接”“代码质量要高、排版要美观”。</p>
+          </div>
+          <div class="rubric-item C">
+            <h3>C · 垃圾 / 提错了 / 不该记</h3>
+            <p>只要占一条就选 C：① 把系统提示词/工具日志当成你的话；② 曲解原意、把一次性报错当习惯；③ 含密码、账号等隐私。</p>
+            <p class="ex"><b>例子：</b>“默认不要读记忆文件”（其实是系统规则）、记下某个临时端口/报错堆栈。</p>
+          </div>
+        </div>
+        <p class="blind-note">盲评说明：为避免先入为主，打分期间不显示条目来自 Claude、Codex 还是 Git；全部打完后在终端执行统计命令即可查看分来源结论。</p>
+      </div>
+    </details>
+
+    <section class="done-banner" id="done-banner" aria-live="polite">
+      <h2 id="done-title">全部评完了！</h2>
+      <p id="done-desc" style="margin:0"></p>
+      <div class="cmd-row">
+        <code class="cmd-code" id="done-cmd"></code>
+        <button type="button" class="btn primary" id="copy-cmd">复制解盲命令</button>
+      </div>
+    </section>
+
+    <section class="card" id="card" aria-live="polite">
+      <div class="empty">正在加载待评记忆…</div>
+    </section>
+
+    <section class="card score-panel" aria-labelledby="score-title">
+      <h2 id="score-title">按记忆类型统计</h2>
+      <div id="by-kind"><p class="help">还没有评分记录，先在上方给第 1 条打个分吧。</p></div>
+      <p class="help">验收门禁标准：全部评完后，有效率（A 占比）≥ 85.0% 且垃圾率（C 占比）&lt; 10.0%，才建议进入下一阶段（自动画像与意图预测）。</p>
+    </section>
+  </main>
+</div>
+
+<template id="card-tpl">
+  <div class="meta">
+    <span class="cid"></span>
+    <span class="badge kind"></span>
+    <span class="badge scope"></span>
+    <span class="badge session"></span>
+    <span class="badge date"></span>
+  </div>
+
+  <p class="sec-label"><span>第一步：看 AI 准备记住什么</span></p>
+  <div class="memory-box">
+    <p class="candidate-text"></p>
+    <p class="why"></p>
+    <div class="chips"><span class="chips-title">触发关键词：</span></div>
+  </div>
+
+  <p class="sec-label"><span>第二步：对照你当时在会话里说的原话（已自动脱敏）</span></p>
+  <div class="ctx-box"><ol></ol></div>
+  <div class="ctx-empty">未在会话中匹配到原话片段，请仔细核对这条记忆是否为 AI 臆造或系统提示词泄漏；若无依据请直接判为 C。</div>
+
+  <fieldset>
+    <legend>第三步：给出你的判定</legend>
+    <div class="choices">
+      <div class="choice A">
+        <input type="radio" name="label" value="A" id="lbl-A">
+        <label for="lbl-A">
+          <strong><span>A · 值得长期记住</span><kbd>1 / A</kbd></strong>
+          <span>确实是我说的，且以后新对话依然能直接帮上忙</span>
+        </label>
+      </div>
+      <div class="choice B">
+        <input type="radio" name="label" value="B" id="lbl-B">
+        <label for="lbl-B">
+          <strong><span>B · 属实但没必要</span><kbd>2 / B</kbd></strong>
+          <span>原话没错，但太零碎/太泛，或和别的条目重复</span>
+        </label>
+      </div>
+      <div class="choice C">
+        <input type="radio" name="label" value="C" id="lbl-C">
+        <label for="lbl-C">
+          <strong><span>C · 垃圾 / 提错了</span><kbd>3 / C</kbd></strong>
+          <span>系统提示词污染、曲解原意、一次性排查或涉隐私</span>
+        </label>
+      </div>
+    </div>
+  </fieldset>
+
+  <p class="sec-label"><span>快捷批注（可选，点击直接填入备注）</span></p>
+  <div class="quick-notes">
+    <button type="button" class="quick-note">系统提示词污染</button>
+    <button type="button" class="quick-note">一次性排查</button>
+    <button type="button" class="quick-note">曲解原意</button>
+    <button type="button" class="quick-note">粒度太窄</button>
+    <button type="button" class="quick-note">重复记忆</button>
+    <button type="button" class="quick-note">隐私风险</button>
+  </div>
+  <textarea id="note" placeholder="补充说明（可选，输入框失焦后会自动保存）"></textarea>
+
+  <div class="actions">
+    <button type="button" class="btn" id="prev">← 上一条</button>
+    <button type="button" class="btn" id="next">下一条 →</button>
+    <button type="button" class="btn primary" id="next-todo">跳到下一条未评</button>
+    <button type="button" class="btn" id="clear">清除当前评分</button>
+    <span class="spacer"></span>
+    <label class="toggle"><input type="checkbox" id="auto-advance" checked> 评分后自动跳到下一条未评</label>
+  </div>
+  <div id="save-status" role="status"></div>
+  <p class="help">键盘快捷键：<kbd>1</kbd>/<kbd>A</kbd> 选 A · <kbd>2</kbd>/<kbd>B</kbd> 选 B · <kbd>3</kbd>/<kbd>C</kbd> 选 C · <kbd>←</kbd>/<kbd>→</kbd> 翻页 · <kbd>N</kbd> 下一条未评 · <kbd>0</kbd> 清除评分</p>
+</template>
+
+<script>
+(() => {
+  "use strict";
+  const KIND_ZH = {
+    rule: "规则红线",
+    preference: "工作偏好",
+    profile: "个人画像",
+    fact: "背景事实",
+    procedure: "复用流程",
+    episode: "关键决策",
+    reference: "参考资料",
+  };
+  const SCOPE_ZH = { global: "全局生效", project: "仅当前项目", agent: "客户端级" };
+  const GUIDE_KEY = "wctx_blind_eval_guide_open_v1";
+  const state = { rows: [], idx: 0, filter: "all", autoAdvance: true, filePath: "" };
+
+  const $ = (sel, root = document) => root.querySelector(sel);
+  const pct = (v) => (v === null || v === undefined ? "–" : `${(v * 100).toFixed(1)}%`);
+
+  async function api(path, opts) {
+    const res = await fetch(path, opts);
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || res.statusText);
+    return data;
+  }
+
+  function initGuideState() {
+    const guide = $("#rubric-guide");
+    if (!guide) return;
+    try {
+      const saved = localStorage.getItem(GUIDE_KEY);
+      if (saved === "0") guide.open = false;
+    } catch { /* ignore storage errors */ }
+    guide.addEventListener("toggle", () => {
+      try {
+        localStorage.setItem(GUIDE_KEY, guide.open ? "1" : "0");
+      } catch { /* ignore */ }
+    });
+  }
+
+  function updateFilterCounts() {
+    const counts = { all: state.rows.length, todo: 0, A: 0, B: 0, C: 0 };
+    for (const r of state.rows) {
+      const lbl = r.label || "";
+      if (!lbl) counts.todo += 1;
+      else if (counts[lbl] !== undefined) counts[lbl] += 1;
+    }
+    const labels = {
+      all: `全部 (${counts.all})`,
+      todo: `未评 (${counts.todo})`,
+      A: `A (${counts.A})`,
+      B: `B (${counts.B})`,
+      C: `C (${counts.C})`,
+    };
+    for (const btn of document.querySelectorAll(".filters button")) {
+      const k = btn.dataset.filter;
+      if (labels[k]) btn.textContent = labels[k];
+    }
+  }
+
+  function visibleIndices() {
+    return state.rows.map((_, i) => i).filter((i) => {
+      const lbl = state.rows[i].label || "";
+      if (state.filter === "all") return true;
+      if (state.filter === "todo") return !lbl;
+      return lbl === state.filter;
+    });
+  }
+
+  function renderList() {
+    updateFilterCounts();
+    const ul = $("#list");
+    const frag = document.createDocumentFragment();
+    for (const i of visibleIndices()) {
+      const r = state.rows[i];
+      const li = document.createElement("li");
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.dataset.idx = String(i);
+      if (i === state.idx) btn.setAttribute("aria-current", "true");
+      const dot = document.createElement("span");
+      dot.className = `dot ${r.label || ""}`;
+      dot.textContent = r.label || "·";
+      dot.setAttribute("aria-label", r.label ? `已评 ${r.label}` : "未评");
+      const id = document.createElement("span");
+      id.className = "id-num";
+      id.textContent = (r.candidate_id || "").replace("eval-", "#");
+      const snip = document.createElement("span");
+      snip.className = "snippet";
+      snip.textContent = r.text || "";
+      btn.append(dot, id, snip);
+      li.append(btn);
+      frag.append(li);
+    }
+    ul.replaceChildren(frag);
+    const cur = ul.querySelector('[aria-current="true"]');
+    if (cur) cur.scrollIntoView({ block: "nearest" });
+  }
+
+  function renderCard() {
+    const card = $("#card");
+    const r = state.rows[state.idx];
+    if (!r) {
+      const empty = document.createElement("div");
+      empty.className = "empty";
+      empty.textContent = "暂无候选记忆，请先运行 export 命令从会话导出。";
+      card.replaceChildren(empty);
+      return;
+    }
+
+    const node = $("#card-tpl").content.cloneNode(true);
+    const shortId = (r.candidate_id || "").replace("eval-", "#");
+    $(".cid", node).textContent = `第 ${state.idx + 1} / ${state.rows.length} 条（${shortId}）`;
+    $(".kind", node).textContent = `类型：${KIND_ZH[r.kind] || r.kind || "其他"}`;
+    $(".scope", node).textContent = `范围：${SCOPE_ZH[r.scope] || r.scope || "未指定"}`;
+    $(".session", node).textContent = `匿名会话：${r.session_slice || "–"}`;
+    const dateBadge = $(".date", node);
+    if (r.session_date) dateBadge.textContent = `日期：${r.session_date}`;
+    else dateBadge.remove();
+
+    $(".candidate-text", node).textContent = r.text || "";
+    const why = $(".why", node);
+    if (r.why) why.textContent = `AI 提取理由：${r.why}`;
+    else why.remove();
+
+    const chips = $(".chips", node);
+    const triggers = r.triggers || [];
+    if (triggers.length) {
+      for (const t of triggers) {
+        const c = document.createElement("span");
+        c.className = "chip";
+        c.textContent = t;
+        chips.append(c);
+      }
+    } else {
+      chips.remove();
+    }
+
+    const ctx = r.context || [];
+    const ctxBox = $(".ctx-box", node);
+    const ctxEmpty = $(".ctx-empty", node);
+    if (ctx.length) {
+      ctxEmpty.remove();
+      const ol = ctxBox.querySelector("ol");
+      for (const u of ctx) {
+        const li = document.createElement("li");
+        li.textContent = u;
+        ol.append(li);
+      }
+    } else {
+      ctxBox.remove();
+    }
+
+    card.replaceChildren(node);
+
+    for (const input of card.querySelectorAll('input[name="label"]')) {
+      input.checked = input.value === (r.label || "");
+      input.addEventListener("change", () => setLabel(input.value));
+    }
+
+    const noteEl = $("#note");
+    noteEl.value = r.note || "";
+    noteEl.addEventListener("blur", () => {
+      if ((r.note || "") !== noteEl.value) saveLabel(r, r.label || "", noteEl.value, true);
+    });
+
+    for (const qbtn of card.querySelectorAll(".quick-note")) {
+      qbtn.addEventListener("click", () => {
+        const tag = qbtn.textContent.trim();
+        const cur = noteEl.value.trim();
+        if (!cur) noteEl.value = tag;
+        else if (!cur.includes(tag)) noteEl.value = `${cur}；${tag}`;
+        saveLabel(r, r.label || "", noteEl.value, true);
+      });
+    }
+
+    $("#prev").addEventListener("click", () => go(-1));
+    $("#next").addEventListener("click", () => go(1));
+    $("#next-todo").addEventListener("click", nextTodo);
+    $("#clear").addEventListener("click", () => setLabel(""));
+    const auto = $("#auto-advance");
+    auto.checked = state.autoAdvance;
+    auto.addEventListener("change", () => { state.autoAdvance = auto.checked; });
+  }
+
+  function renderScore(score) {
+    const graded = score.total_graded || 0;
+    const total = score.total_candidates || state.rows.length;
+    $("#progress").max = Math.max(1, total);
+    $("#progress").value = graded;
+    $("#progress-text").textContent = `已评 ${graded} / ${total}`;
+    for (const k of ["A", "B", "C"]) $(`#cnt-${k}`).textContent = String(score.counts?.[k] ?? 0);
+    $("#snr").textContent = pct(score.snr);
+    $("#junk").textContent = pct(score.junk_rate);
+
+    const gate = $("#gate");
+    gate.className = "gate";
+    const banner = $("#done-banner");
+    banner.className = "done-banner";
+
+    if (!graded) {
+      gate.textContent = "待评分";
+    } else {
+      const ok = score.snr >= score.thresholds.min_snr && score.junk_rate < score.thresholds.max_junk_rate_exclusive;
+      gate.classList.add(ok ? "pass" : "fail");
+      const done = total > 0 && graded === total;
+      gate.textContent = done
+        ? (ok ? "最终结论：通过（解锁阶段二）" : "最终结论：未通过（冻结阶段二）")
+        : (ok ? "当前趋势：通过（达标中）" : "当前趋势：未通过");
+
+      if (done) {
+        banner.classList.add("show", ok ? "pass" : "fail");
+        $("#done-title").textContent = ok
+          ? "全部评完 · 验收通过，可以解锁阶段二（自动画像与意图预测）"
+          : "全部评完 · 暂未达标，建议先优化记忆抽取规则后再解锁阶段二";
+        $("#done-desc").textContent =
+          `共评分 ${total} 条：高价值 A = ${score.counts.A}（${pct(score.snr)}），一般 B = ${score.counts.B}，垃圾 C = ${score.counts.C}（${pct(score.junk_rate)}）。`;
+        const target = state.filePath || "tmp/memory_blind_eval/blind_eval_candidates.json";
+        $("#done-cmd").textContent = `PYTHONPATH=src python3 examples/benchmark/run_memory_blind_eval.py score --input ${target}`;
+      }
+    }
+
+    const byKind = score.by_kind || {};
+    const wrap = $("#by-kind");
+    const kinds = Object.keys(byKind);
+    if (!kinds.length) {
+      const p = document.createElement("p");
+      p.className = "help";
+      p.textContent = "还没有评分记录，先在上方给第 1 条打个分吧。";
+      wrap.replaceChildren(p);
+      return;
+    }
+
+    const table = document.createElement("table");
+    const head = table.createTHead().insertRow();
+    for (const h of ["记忆类型", "高价值 (A)", "一般 (B)", "垃圾 (C)", "有效率 (A 占比)"]) {
+      const th = document.createElement("th");
+      th.textContent = h;
+      head.append(th);
+    }
+    const body = table.createTBody();
+    for (const k of kinds) {
+      const c = byKind[k];
+      const n = c.A + c.B + c.C;
+      const row = body.insertRow();
+      for (const v of [KIND_ZH[k] || k, c.A, c.B, c.C, n ? pct(c.A / n) : "–"]) {
+        row.insertCell().textContent = String(v);
+      }
+    }
+    wrap.replaceChildren(table);
+  }
+
+  async function saveLabel(r, label, note, noteOnly = false) {
+    const status = $("#save-status");
+    try {
+      const res = await api("/api/label", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ candidate_id: r.candidate_id, label, ...(note !== undefined ? { note } : {}) }),
+      });
+      r.label = res.label;
+      r.note = res.note;
+      if (status) {
+        const shortId = (r.candidate_id || "").replace("eval-", "#");
+        if (noteOnly) status.textContent = `已自动保存 ${shortId} 备注`;
+        else status.textContent = res.label ? `已自动保存 ${shortId} → ${res.label}` : `已清除 ${shortId} 的评分`;
+      }
+      renderScore(res.score);
+      renderList();
+      return true;
+    } catch (err) {
+      if (status) status.textContent = `保存失败：${err.message}`;
+      return false;
+    }
+  }
+
+  async function setLabel(label) {
+    const r = state.rows[state.idx];
+    if (!r) return;
+    const note = $("#note") ? $("#note").value : undefined;
+    const ok = await saveLabel(r, label, note);
+    if (ok && label && state.autoAdvance) nextTodo();
+    else renderCard();
+  }
+
+  function select(i) {
+    if (i < 0 || i >= state.rows.length) return;
+    state.idx = i;
+    renderCard();
+    renderList();
+  }
+
+  function go(delta) {
+    const vis = visibleIndices();
+    if (!vis.length) return;
+    const pos = vis.indexOf(state.idx);
+    const nextPos = pos === -1 ? 0 : Math.min(vis.length - 1, Math.max(0, pos + delta));
+    select(vis[nextPos]);
+  }
+
+  function nextTodo() {
+    const n = state.rows.length;
+    for (let step = 1; step <= n; step++) {
+      const i = (state.idx + step) % n;
+      if (!state.rows[i].label) return select(i);
+    }
+    renderCard();
+    const status = $("#save-status");
+    if (status) status.textContent = "全部评完了！请看上方总结论，或复制命令在终端查看解盲报告。";
+  }
+
+  document.addEventListener("keydown", (e) => {
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    const tag = (e.target && e.target.tagName) || "";
+    if (tag === "TEXTAREA" || (tag === "INPUT" && e.target.type === "text")) return;
+    const k = e.key.toLowerCase();
+    const map = { "1": "A", a: "A", "2": "B", b: "B", "3": "C", c: "C" };
+    if (map[k]) { e.preventDefault(); setLabel(map[k]); }
+    else if (k === "0") { e.preventDefault(); setLabel(""); }
+    else if (k === "arrowright" || k === "j") { e.preventDefault(); go(1); }
+    else if (k === "arrowleft" || k === "k") { e.preventDefault(); go(-1); }
+    else if (k === "n") { e.preventDefault(); nextTodo(); }
+  });
+
+  $("#list").addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-idx]");
+    if (btn) select(Number(btn.dataset.idx));
+  });
+
+  for (const btn of document.querySelectorAll(".filters button")) {
+    btn.addEventListener("click", () => {
+      state.filter = btn.dataset.filter;
+      for (const b of document.querySelectorAll(".filters button")) {
+        b.setAttribute("aria-pressed", String(b === btn));
+      }
+      renderList();
+    });
+  }
+
+  $("#copy-cmd").addEventListener("click", async () => {
+    const cmd = $("#done-cmd").textContent || "";
+    const btn = $("#copy-cmd");
+    try {
+      await navigator.clipboard.writeText(cmd);
+      btn.textContent = "已复制";
+      setTimeout(() => { btn.textContent = "复制解盲命令"; }, 1800);
+    } catch {
+      btn.textContent = "请手动复制左侧命令";
+    }
+  });
+
+  initGuideState();
+  const hdr = $("header");
+  if (hdr && typeof ResizeObserver === "function") {
+    const syncHdr = () => document.documentElement.style.setProperty("--header-h", `${hdr.offsetHeight}px`);
+    syncHdr();
+    new ResizeObserver(syncHdr).observe(hdr);
+  }
+
+  (async () => {
+    try {
+      const [data, score] = await Promise.all([api("/api/candidates"), api("/api/score")]);
+      state.rows = data.candidates || [];
+      state.filePath = data.file || "";
+      const firstTodo = state.rows.findIndex((r) => !r.label);
+      state.idx = firstTodo === -1 ? 0 : firstTodo;
+      renderScore(score);
+      renderList();
+      renderCard();
+    } catch (err) {
+      const empty = document.createElement("div");
+      empty.className = "empty";
+      empty.textContent = `加载失败：${err.message}`;
+      $("#card").replaceChildren(empty);
+    }
+  })();
+})();
+</script>
+</body>
+</html>

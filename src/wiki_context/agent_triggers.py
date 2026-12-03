@@ -290,10 +290,31 @@ def build_session_bootstrap(
             "states a rule/preference, or corrects you."
         )
 
+        prof_cap = _resolve_profile_inject_cap()
+        if prof_cap > 0 and (mem_root / "PORTRAIT.md").is_file():
+            from .memory_dream import read_portrait_summary
+
+            portrait_summary = read_portrait_summary(mem_root, max_chars=prof_cap)
+            if portrait_summary:
+                lines.append(f"- **User Portrait Summary** (read-only): {portrait_summary}")
+
     if not vaults and mem_enabled and not mem_root.is_dir():
         return ""
     body = "\n".join(lines).strip()
     return _truncate_at_line_boundary(body, max_chars) if body else ""
+
+
+def _resolve_profile_inject_cap() -> int:
+    raw = (os.environ.get("WCTX_PROFILE_INJECT") or "0").strip().lower()
+    if raw in {"", "0", "false", "no", "off"}:
+        return 0
+    if raw in {"1", "true", "yes", "on"}:
+        return 350
+    try:
+        val = int(raw)
+    except ValueError:
+        return 0
+    return min(350, max(0, val))
 
 
 def _extract_workspace_from_hook_payload(raw_stdin: str) -> str:
@@ -327,10 +348,15 @@ def run_session_hook(
     project: str | None = None,
     stdin_text: str | None = None,
 ) -> tuple[str, int]:
-    """Execute a `SessionStart` hook (`agy` | `claude` | `print`) and return `(stdout, exit_code)`."""
+    """Execute a client lifecycle hook (`agy` | `claude` | `claude-harvest` | `print`)."""
     t = (target or "").strip().lower()
+    if t == "claude-harvest":
+        from .memory_harvester import run_claude_harvest_hook
+
+        return run_claude_harvest_hook(config_dir=config_dir, project=project, stdin_text=stdin_text)
+
     if t not in {"agy", "claude", "print"}:
-        raise ValueError(f"Unsupported hook target '{target}' (expected agy, claude, or print)")
+        raise ValueError(f"Unsupported hook target '{target}' (expected agy, claude, claude-harvest, or print)")
 
     try:
         if stdin_text is None:
@@ -547,7 +573,9 @@ def _is_wctx_claude_hook_entry(entry: Any) -> bool:
             continue
         cmd_s = str(item.get("command") or "")
         low = cmd_s.lower()
-        if "hook claude" in low and ("wctx" in low or "wiki_context" in low or "wiki-context" in low):
+        if ("hook claude" in low or "hook claude-harvest" in low) and (
+            "wctx" in low or "wiki_context" in low or "wiki-context" in low
+        ):
             return True
     return False
 
@@ -587,7 +615,12 @@ def _sync_agy_hooks_json(path: Path, hook_cmd: str | None) -> bool:
     return _write_file_preserving_mode(path, serialized, backup=True)
 
 
-def _sync_claude_settings_hooks(path: Path, hook_cmd: str | None) -> bool:
+def _sync_claude_settings_hooks(
+    path: Path,
+    hook_cmd: str | None,
+    *,
+    harvest_cmd: str | None = None,
+) -> bool:
     data: dict[str, Any] = {}
     if path.is_file():
         try:
@@ -596,41 +629,51 @@ def _sync_claude_settings_hooks(path: Path, hook_cmd: str | None) -> bool:
                 data = loaded
         except (OSError, ValueError):
             data = {}
-    elif not hook_cmd:
+    elif not hook_cmd and not harvest_cmd:
         return False
 
     hooks_obj = data.get("hooks")
     if hooks_obj is not None and not isinstance(hooks_obj, dict):
         return False
     hooks_dict: dict[str, Any] = dict(hooks_obj) if isinstance(hooks_obj, dict) else {}
-    raw_ss = hooks_dict.get("SessionStart")
-    ss_list: list[Any] = list(raw_ss) if isinstance(raw_ss, list) else []
 
-    filtered = [item for item in ss_list if not _is_wctx_claude_hook_entry(item)]
-    if hook_cmd:
-        desired_item = {
-            "hooks": [
-                {
-                    "type": "command",
-                    "command": hook_cmd,
-                    "timeout": 10,
-                }
-            ]
-        }
-        filtered.append(desired_item)
-        hooks_dict["SessionStart"] = filtered
-        data["hooks"] = hooks_dict
-    else:
-        if len(filtered) == len(ss_list):
+    def _sync_event(event_name: str, cmd_val: str | None, timeout_sec: int) -> bool:
+        raw_ev = hooks_dict.get(event_name)
+        ev_list: list[Any] = list(raw_ev) if isinstance(raw_ev, list) else []
+        filtered = [item for item in ev_list if not _is_wctx_claude_hook_entry(item)]
+        if cmd_val:
+            desired_item = {
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": cmd_val,
+                        "timeout": timeout_sec,
+                    }
+                ]
+            }
+            if ev_list == [*filtered, desired_item]:
+                return False
+            hooks_dict[event_name] = [*filtered, desired_item]
+            return True
+        if len(filtered) == len(ev_list):
             return False
         if filtered:
-            hooks_dict["SessionStart"] = filtered
+            hooks_dict[event_name] = filtered
         else:
-            hooks_dict.pop("SessionStart", None)
-        if hooks_dict:
-            data["hooks"] = hooks_dict
-        else:
-            data.pop("hooks", None)
+            hooks_dict.pop(event_name, None)
+        return True
+
+    changed = False
+    changed = _sync_event("SessionStart", hook_cmd, 10) or changed
+    changed = _sync_event("PreCompact", harvest_cmd, 5) or changed
+    changed = _sync_event("SessionEnd", harvest_cmd, 5) or changed
+    if not changed:
+        return False
+
+    if hooks_dict:
+        data["hooks"] = hooks_dict
+    else:
+        data.pop("hooks", None)
 
     serialized = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
     return _write_file_preserving_mode(path, serialized, backup=True)
@@ -729,7 +772,12 @@ def sync_client_triggers(
             _record("GEMINI.md", _patch_markdown_managed_block(h / ".gemini" / "GEMINI.md", rule_block), active)
     elif client_id == "claude":
         hook_cmd = _format_hook_command(cmd, base_args, "claude", config_dir=config_dir) if active else None
-        _record("settings.json", _sync_claude_settings_hooks(h / ".claude" / "settings.json", hook_cmd), active)
+        harvest_cmd = _format_hook_command(cmd, base_args, "claude-harvest", config_dir=config_dir) if active else None
+        _record(
+            "settings.json",
+            _sync_claude_settings_hooks(h / ".claude" / "settings.json", hook_cmd, harvest_cmd=harvest_cmd),
+            active,
+        )
         _record("CLAUDE.md", _patch_markdown_managed_block(h / ".claude" / "CLAUDE.md", rule_block), active)
     elif client_id == "codex":
         _record("AGENTS.md", _patch_markdown_managed_block(h / ".codex" / "AGENTS.md", rule_block), active)

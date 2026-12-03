@@ -22,7 +22,7 @@ import os
 import re
 import sqlite3
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -30,8 +30,23 @@ from .config import VaultConfig
 from .freshness import parse_wiki_frontmatter, split_frontmatter
 from .search import encode_fts_token, tokenize, tokenize_query
 from .state_lock import atomic_write_text, file_lock
+from .telemetry import apply_secret_scrub
 
 MEMORY_SCHEMA_VERSION = 1
+
+TRUST_TIER_UNTRUSTED = 0
+TRUST_TIER_OBSERVED = 1
+TRUST_TIER_CONFIRMED = 2
+VALID_TRUST_TIERS = frozenset({TRUST_TIER_UNTRUSTED, TRUST_TIER_OBSERVED, TRUST_TIER_CONFIRMED})
+
+_SYSTEM_MARKDOWN_FILES = frozenset({"CORE.md", "PORTRAIT.md"})
+
+_STANDARD_FRONTMATTER_KEYS = frozenset({
+    "id", "kind", "scope", "project", "agent", "status", "pinned", "importance",
+    "trust_tier", "author", "created_at", "updated_at", "valid_from", "valid_until",
+    "expires_at", "supersedes", "superseded_by", "consolidated_into", "why",
+    "triggers", "entities", "tags", "related_sources", "rejected_options",
+})
 
 VALID_MEMORY_KINDS = frozenset({
     "profile",
@@ -132,6 +147,122 @@ def _clamp_importance(val: Any, *, default: float = 0.7) -> float:
     except (TypeError, ValueError):
         return default
     return max(0.1, min(1.0, round(f, 3)))
+
+
+def _normalize_trust_tier(raw: Any, *, default: int = TRUST_TIER_CONFIRMED) -> int:
+    if raw is None or raw == "":
+        return default
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        s = str(raw).strip().lower()
+        mapping = {
+            "external_untrusted": TRUST_TIER_UNTRUSTED,
+            "untrusted": TRUST_TIER_UNTRUSTED,
+            "pending": TRUST_TIER_UNTRUSTED,
+            "session_observed": TRUST_TIER_OBSERVED,
+            "observed": TRUST_TIER_OBSERVED,
+            "user_explicit": TRUST_TIER_CONFIRMED,
+            "confirmed": TRUST_TIER_CONFIRMED,
+        }
+        return mapping.get(s, default)
+    return max(TRUST_TIER_UNTRUSTED, min(TRUST_TIER_CONFIRMED, val))
+
+
+def _default_memory_scrub(text: str) -> str:
+    if not text:
+        return ""
+    if os.environ.get("WCTX_SCRUB_SECRETS", "1").strip() in {"0", "false", "no"}:
+        return text
+    return apply_secret_scrub(text)
+
+
+def load_privacy_policy(
+    config_dir: Path | str | None = None,
+    memory_root: Path | str | None = None,
+) -> dict[str, Any]:
+    """Load privacy settings from ``console.json`` and ``incognito.json``."""
+    cfg_dir = (
+        Path(config_dir).expanduser().resolve()
+        if config_dir is not None
+        else Path(os.environ.get("WCTX_HOME") or (Path.home() / ".wiki-context")).expanduser().resolve()
+    )
+    mem_dir = (
+        Path(memory_root).expanduser().resolve()
+        if memory_root is not None
+        else (cfg_dir / "memory")
+    )
+    private_projects: list[str] = []
+    private_vaults: list[str] = []
+
+    console_p = cfg_dir / "console.json"
+    if console_p.is_file():
+        try:
+            data = json.loads(console_p.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                raw_pp = data.get("private_projects")
+                if isinstance(raw_pp, list):
+                    private_projects = [str(x).strip() for x in raw_pp if str(x).strip()]
+                raw_pv = data.get("private_vaults")
+                if isinstance(raw_pv, list):
+                    private_vaults = [str(x).strip() for x in raw_pv if str(x).strip()]
+        except (OSError, ValueError):
+            pass
+
+    incognito_active = False
+    incognito_expires_at = ""
+    incognito_p = mem_dir / "incognito.json"
+    if incognito_p.is_file():
+        try:
+            inc = json.loads(incognito_p.read_text(encoding="utf-8"))
+            if isinstance(inc, dict) and bool(inc.get("enabled", True)):
+                exp_s = str(inc.get("expires_at") or "").strip()
+                if not exp_s:
+                    incognito_active = True
+                else:
+                    exp_dt = _parse_iso_utc(exp_s)
+                    if exp_dt is not None and exp_dt > _utc_now():
+                        incognito_active = True
+                        incognito_expires_at = exp_s
+        except (OSError, ValueError):
+            pass
+
+    return {
+        "private_projects": private_projects,
+        "private_vaults": private_vaults,
+        "incognito_active": incognito_active,
+        "incognito_expires_at": incognito_expires_at,
+    }
+
+
+def is_incognito_active(memory_root: Path | str | None = None) -> bool:
+    return bool(load_privacy_policy(memory_root=memory_root).get("incognito_active"))
+
+
+def is_project_private(
+    project_key: str,
+    *,
+    config_dir: Path | str | None = None,
+    project_path: str = "",
+) -> bool:
+    pol = load_privacy_policy(config_dir=config_dir)
+    blocked = [p.strip().lower() for p in pol.get("private_projects", ()) if p.strip()]
+    if not blocked:
+        return False
+    candidates = {s.strip().lower() for s in (project_key, project_path) if s and s.strip()}
+    for cand in candidates:
+        for rule in blocked:
+            if cand == rule or cand.endswith(f"/{rule}") or cand.startswith(f"{rule}/"):
+                return True
+    return False
+
+
+def is_vault_private(vault_id: str, *, config_dir: Path | str | None = None, vault_path: str = "") -> bool:
+    pol = load_privacy_policy(config_dir=config_dir)
+    blocked = {v.strip().lower() for v in pol.get("private_vaults", ()) if v.strip()}
+    if not blocked:
+        return False
+    return (vault_id.strip().lower() in blocked) or (bool(vault_path) and vault_path.strip().lower() in blocked)
 
 
 def _clean_str_list(items: Sequence[Any] | None, *, limit: int = 16, tag_mode: bool = False) -> list[str]:
@@ -310,6 +441,9 @@ class MemoryNote:
     entities: tuple[str, ...] = ()
     access_count: int = 0
     last_accessed_at: str = ""
+    trust_tier: int = TRUST_TIER_CONFIRMED
+    rejected_options: tuple[str, ...] = ()
+    extra_fm: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self, *, score: float | None = None, source_vault: str = "") -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -322,6 +456,7 @@ class MemoryNote:
             "status": self.status,
             "pinned": self.pinned,
             "importance": self.importance,
+            "trust_tier": self.trust_tier,
             "author": self.author,
             "created_at": self.created_at,
             "updated_at": self.updated_at or self.created_at,
@@ -339,6 +474,10 @@ class MemoryNote:
             "text": self.text,
             "access_count": self.access_count,
         }
+        if self.rejected_options:
+            out["rejected_options"] = list(self.rejected_options)
+        if self.extra_fm:
+            out["extra_fm"] = dict(self.extra_fm)
         if score is not None:
             out["score"] = round(float(score), 4)
         if source_vault:
@@ -392,7 +531,7 @@ def _parse_bool(raw: Any, default: bool = False) -> bool:
 
 
 def _parse_simple_note_frontmatter(fm: str) -> dict[str, Any]:
-    list_keys = {"related_sources", "tags", "triggers", "entities"}
+    list_keys = {"related_sources", "tags", "triggers", "entities", "rejected_options"}
     scalar_keys = {
         "id",
         "kind",
@@ -402,6 +541,7 @@ def _parse_simple_note_frontmatter(fm: str) -> dict[str, Any]:
         "status",
         "pinned",
         "importance",
+        "trust_tier",
         "author",
         "created_at",
         "updated_at",
@@ -413,6 +553,7 @@ def _parse_simple_note_frontmatter(fm: str) -> dict[str, Any]:
         "consolidated_into",
         "why",
     }
+    extra_fm: dict[str, Any] = {}
     meta: dict[str, Any] = {
         "id": "",
         "kind": "insight",
@@ -422,6 +563,7 @@ def _parse_simple_note_frontmatter(fm: str) -> dict[str, Any]:
         "status": "active",
         "pinned": None,
         "importance": None,
+        "trust_tier": None,
         "author": "agent",
         "created_at": "",
         "updated_at": "",
@@ -436,21 +578,30 @@ def _parse_simple_note_frontmatter(fm: str) -> dict[str, Any]:
         "tags": [],
         "triggers": [],
         "entities": [],
+        "rejected_options": [],
+        "_extra_fm": extra_fm,
     }
     cur_list: str | None = None
+    cur_extra_list: str | None = None
     for raw_ln in fm.splitlines():
         s = raw_ln.strip()
         if not s or s.startswith("#"):
             continue
-        if s.startswith("- ") and cur_list in list_keys:
+        if s.startswith("- "):
             val = _unquote_yaml_scalar(s[2:])
-            if val:
-                meta[cur_list].append(val)
-            continue
+            if cur_list in list_keys:
+                if val:
+                    meta[cur_list].append(val)
+                continue
+            if cur_extra_list is not None:
+                if val:
+                    extra_fm.setdefault(cur_extra_list, []).append(val)
+                continue
         if ":" in raw_ln and not raw_ln.startswith((" ", "\t")):
             k, v = raw_ln.split(":", 1)
             key = k.strip().lower()
             cur_list = None
+            cur_extra_list = None
             if key in list_keys:
                 rest = v.strip()
                 if not rest:
@@ -459,6 +610,15 @@ def _parse_simple_note_frontmatter(fm: str) -> dict[str, Any]:
                     meta[key] = _parse_yaml_list_inline(rest)
             elif key in scalar_keys:
                 meta[key] = _unquote_yaml_scalar(v)
+            elif key:
+                rest = v.strip()
+                if not rest:
+                    extra_fm[key] = []
+                    cur_extra_list = key
+                elif rest.startswith("[") and rest.endswith("]"):
+                    extra_fm[key] = _parse_yaml_list_inline(rest)
+                else:
+                    extra_fm[key] = _unquote_yaml_scalar(rest)
     return meta
 
 
@@ -481,6 +641,8 @@ def _serialize_note(
     agent: str = "",
     pinned: bool = False,
     importance: float = 0.7,
+    trust_tier: int = TRUST_TIER_CONFIRMED,
+    extra_fm: dict[str, Any] | None = None,
     updated_at: str = "",
     valid_from: str = "",
     valid_until: str = "",
@@ -491,6 +653,7 @@ def _serialize_note(
     why: str = "",
     triggers: Sequence[str] = (),
     entities: Sequence[str] = (),
+    rejected_options: Sequence[str] = (),
 ) -> str:
     lines = [
         "---",
@@ -506,6 +669,7 @@ def _serialize_note(
         f"status: {_yaml_quote(status)}",
         f"pinned: {'true' if pinned else 'false'}",
         f"importance: {round(float(importance), 3)}",
+        f"trust_tier: {_normalize_trust_tier(trust_tier)}",
         f"author: {_yaml_quote(author)}",
         f"created_at: {_yaml_quote(created_at)}",
         f"updated_at: {_yaml_quote(updated_at or created_at)}",
@@ -537,6 +701,27 @@ def _serialize_note(
                 lines.append(f"  - {_yaml_quote(item)}")
         else:
             lines.append(f"{key}: []")
+
+    if rejected_options:
+        lines.append("rejected_options:")
+        for item in rejected_options:
+            lines.append(f"  - {_yaml_quote(item)}")
+
+    if extra_fm:
+        for ek in sorted(extra_fm):
+            k_clean = str(ek).strip().lower()
+            if not k_clean or k_clean in _STANDARD_FRONTMATTER_KEYS:
+                continue
+            ev = extra_fm[ek]
+            if isinstance(ev, (list, tuple)):
+                if ev:
+                    lines.append(f"{k_clean}:")
+                    for item in ev:
+                        lines.append(f"  - {_yaml_quote(str(item))}")
+                else:
+                    lines.append(f"{k_clean}: []")
+            else:
+                lines.append(f"{k_clean}: {_yaml_quote(str(ev if ev is not None else ''))}")
 
     lines.append("---")
     lines.append("")
@@ -586,12 +771,14 @@ class MemoryEngine:
         self.root_dir = Path(root_dir).expanduser().resolve()
         self.flat_layout = flat_layout
         self.cfg = vault_cfg
-        self._scrub = scrub_fn or (lambda s: s)
+        self._scrub = scrub_fn or _default_memory_scrub
         self._lock = threading.Lock()
         self._index_dir = self.root_dir / ".index"
         self._db_path = self._index_dir / "memory.sqlite"
         self._lock_path = self.root_dir / ".memory.lock"
         self._core_path = self.root_dir / "CORE.md"
+        self._inbox_dir = self.root_dir / ".inbox"
+        self._rejected_path = self._inbox_dir / "rejected.jsonl"
         self._cached_sig: str = ""
         self._notes_by_id: dict[str, MemoryNote] = {}
         self._wiki_refs_cache: dict[str, tuple[int, tuple[str, ...]]] = {}
@@ -604,7 +791,7 @@ class MemoryEngine:
         files: list[Path] = []
         if self.flat_layout:
             for p in sorted(self.root_dir.glob("*.md")):
-                if p.is_file() and not p.is_symlink() and p.name != "CORE.md":
+                if p.is_file() and not p.is_symlink() and p.name not in _SYSTEM_MARKDOWN_FILES:
                     files.append(p)
             return files
 
@@ -623,7 +810,7 @@ class MemoryEngine:
                             if p.is_file() and not p.is_symlink():
                                 files.append(p)
         for p in sorted(self.root_dir.glob("*.md")):
-            if p.is_file() and not p.is_symlink() and p.name != "CORE.md":
+            if p.is_file() and not p.is_symlink() and p.name not in _SYSTEM_MARKDOWN_FILES:
                 files.append(p)
         return files
 
@@ -674,17 +861,22 @@ class MemoryEngine:
         raw_srcs = meta.get("related_sources") or ()
         if self.cfg is not None:
             norm_srcs = tuple(
-                self.cfg.normalize_memory_ref(str(s).strip())
+                self.cfg.normalize_memory_ref(self._scrub(str(s).strip()))
                 for s in raw_srcs
                 if str(s).strip()
             )
         else:
-            norm_srcs = tuple(str(s).strip() for s in raw_srcs if str(s).strip())
+            norm_srcs = tuple(self._scrub(str(s).strip()) for s in raw_srcs if str(s).strip())
 
-        triggers_tup = tuple(_clean_str_list(meta.get("triggers"), limit=20))
-        entities_tup = tuple(_clean_str_list(meta.get("entities"), limit=16))
-        tags_tup = tuple(_clean_str_list(meta.get("tags"), limit=16, tag_mode=True))
+        triggers_tup = tuple(_clean_str_list([self._scrub(str(x)) for x in (meta.get("triggers") or ())], limit=20))
+        entities_tup = tuple(_clean_str_list([self._scrub(str(x)) for x in (meta.get("entities") or ())], limit=16))
+        tags_tup = tuple(_clean_str_list([self._scrub(str(x)) for x in (meta.get("tags") or ())], limit=16, tag_mode=True))
+        rejected_tup = tuple(_clean_str_list([self._scrub(str(x)) for x in (meta.get("rejected_options") or ())], limit=10))
         why_str = self._scrub(str(meta.get("why") or "").strip())
+        trust_tier = _normalize_trust_tier(meta.get("trust_tier"), default=TRUST_TIER_CONFIRMED)
+        proj_val = self._scrub(str(meta.get("project") or "").strip())
+        agent_val = self._scrub(str(meta.get("agent") or "").strip())
+        extra_fm = dict(meta.get("_extra_fm") or {})
 
         default_imp = DEFAULT_IMPORTANCE_BY_KIND.get(kind, 0.7)
         imp = _clamp_importance(meta.get("importance"), default=default_imp)
@@ -693,6 +885,8 @@ class MemoryEngine:
             pinned = (not self.flat_layout) and (kind in CORE_MEMORY_KINDS)
         else:
             pinned = _parse_bool(pinned_raw, default=False)
+        if trust_tier < TRUST_TIER_CONFIRMED:
+            pinned = False
 
         created_at = str(meta.get("created_at") or "").strip()
         updated_at = str(meta.get("updated_at") or created_at).strip()
@@ -703,6 +897,7 @@ class MemoryEngine:
             entities=entities_tup,
             tags=tags_tup,
             related_sources=norm_srcs,
+            rejected_options=rejected_tup,
         )
         return MemoryNote(
             note_id=str(meta.get("id") or path.stem),
@@ -716,8 +911,8 @@ class MemoryEngine:
             file_path=path,
             tokens=toks,
             scope=scope,
-            project=str(meta.get("project") or "").strip(),
-            agent=str(meta.get("agent") or "").strip(),
+            project=proj_val,
+            agent=agent_val,
             pinned=pinned,
             importance=imp,
             updated_at=updated_at,
@@ -730,6 +925,9 @@ class MemoryEngine:
             why=why_str,
             triggers=triggers_tup,
             entities=entities_tup,
+            trust_tier=trust_tier,
+            rejected_options=rejected_tup,
+            extra_fm=extra_fm,
         )
 
     @staticmethod
@@ -741,6 +939,7 @@ class MemoryEngine:
         entities: Sequence[str] = (),
         tags: Sequence[str] = (),
         related_sources: Sequence[str] = (),
+        rejected_options: Sequence[str] = (),
     ) -> frozenset[str]:
         blob = " ".join(
             x
@@ -751,6 +950,7 @@ class MemoryEngine:
                 " ".join(entities),
                 " ".join(tags),
                 " ".join(related_sources),
+                " ".join(rejected_options),
             )
             if x
         )
@@ -760,20 +960,55 @@ class MemoryEngine:
 
     def _connect(self) -> sqlite3.Connection:
         self._index_dir.mkdir(parents=True, exist_ok=True)
-        con = sqlite3.connect(str(self._db_path), timeout=5.0, check_same_thread=False)
+        con = sqlite3.connect(
+            str(self._db_path),
+            timeout=10.0,
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        con.execute("PRAGMA busy_timeout=10000;")
         con.execute("PRAGMA journal_mode=WAL;")
         con.execute("PRAGMA synchronous=NORMAL;")
-        con.execute("PRAGMA busy_timeout=5000;")
+        return con
+
+    def _connect_ro(self) -> sqlite3.Connection:
+        uri = f"{self._db_path.as_uri()}?mode=ro"
+        con = sqlite3.connect(
+            uri,
+            uri=True,
+            timeout=10.0,
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        con.execute("PRAGMA busy_timeout=10000;")
         return con
 
     @staticmethod
+    def _begin_immediate(con: sqlite3.Connection) -> None:
+        con.execute("BEGIN IMMEDIATE")
+
+    @staticmethod
+    def _commit(con: sqlite3.Connection) -> None:
+        con.execute("COMMIT")
+
+    @staticmethod
+    def _rollback(con: sqlite3.Connection) -> None:
+        try:
+            if con.in_transaction:
+                con.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+
+    @staticmethod
     def _init_schema(con: sqlite3.Connection) -> None:
-        con.executescript(
+        stmts = (
             """
             CREATE TABLE IF NOT EXISTS meta (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
-            );
+            )
+            """,
+            """
             CREATE TABLE IF NOT EXISTS memories (
                 id TEXT PRIMARY KEY,
                 file_path TEXT NOT NULL,
@@ -802,10 +1037,15 @@ class MemoryEngine:
                 text TEXT NOT NULL,
                 tokens_json TEXT NOT NULL DEFAULT '[]',
                 access_count INTEGER NOT NULL DEFAULT 0,
-                last_accessed_at TEXT NOT NULL DEFAULT ''
-            );
-            CREATE INDEX IF NOT EXISTS idx_mem_filter ON memories(status, scope, project, kind);
-            CREATE INDEX IF NOT EXISTS idx_mem_pinned ON memories(status, pinned, importance);
+                last_accessed_at TEXT NOT NULL DEFAULT '',
+                trust_tier INTEGER NOT NULL DEFAULT 2,
+                extra_fm_json TEXT NOT NULL DEFAULT '{}',
+                rejected_options_json TEXT NOT NULL DEFAULT '[]'
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_mem_filter ON memories(status, scope, project, kind)",
+            "CREATE INDEX IF NOT EXISTS idx_mem_pinned ON memories(status, pinned, importance)",
+            """
             CREATE VIRTUAL TABLE IF NOT EXISTS fts_memories USING fts5(
                 id UNINDEXED,
                 triggers,
@@ -813,13 +1053,25 @@ class MemoryEngine:
                 tags,
                 body,
                 tokenize='ascii'
-            );
-            """
+            )
+            """,
         )
+        for stmt in stmts:
+            con.execute(stmt)
         con.execute(
             "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
             (str(MEMORY_SCHEMA_VERSION),),
         )
+
+    @staticmethod
+    def _ensure_optional_columns(con: sqlite3.Connection) -> None:
+        cols = {str(r[1]) for r in con.execute("PRAGMA table_info('memories')").fetchall()}
+        if "trust_tier" not in cols:
+            con.execute("ALTER TABLE memories ADD COLUMN trust_tier INTEGER NOT NULL DEFAULT 2")
+        if "extra_fm_json" not in cols:
+            con.execute("ALTER TABLE memories ADD COLUMN extra_fm_json TEXT NOT NULL DEFAULT '{}'")
+        if "rejected_options_json" not in cols:
+            con.execute("ALTER TABLE memories ADD COLUMN rejected_options_json TEXT NOT NULL DEFAULT '[]'")
 
     def _schema_ok(self, con: sqlite3.Connection) -> bool:
         try:
@@ -837,7 +1089,16 @@ class MemoryEngine:
         ent_toks = tokenize(" ".join(note.entities))
         tag_toks = tokenize(" ".join(note.tags))
         body_toks = tokenize(
-            " ".join(x for x in (note.text, note.why, " ".join(note.related_sources)) if x)
+            " ".join(
+                x
+                for x in (
+                    note.text,
+                    note.why,
+                    " ".join(note.related_sources),
+                    " ".join(note.rejected_options),
+                )
+                if x
+            )
         )
         return (
             " ".join(encode_fts_token(t) for t in trig_toks),
@@ -864,8 +1125,9 @@ class MemoryEngine:
                 pinned, importance, author, created_at, updated_at, valid_from, valid_until,
                 expires_at, supersedes, superseded_by, consolidated_into, why,
                 triggers_json, entities_json, tags_json, related_sources_json,
-                text, tokens_json, access_count, last_accessed_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                text, tokens_json, access_count, last_accessed_at,
+                trust_tier, extra_fm_json, rejected_options_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 note.note_id,
@@ -896,6 +1158,9 @@ class MemoryEngine:
                 json.dumps(sorted(note.tokens), ensure_ascii=False),
                 acc_cnt,
                 last_acc,
+                _normalize_trust_tier(note.trust_tier),
+                json.dumps(note.extra_fm or {}, ensure_ascii=False),
+                json.dumps(list(note.rejected_options), ensure_ascii=False),
             ),
         )
         con.execute("DELETE FROM fts_memories WHERE id=?", (note.note_id,))
@@ -940,24 +1205,39 @@ class MemoryEngine:
             tokens_json,
             access_count,
             last_accessed_at,
+            trust_tier_raw,
+            extra_fm_json,
+            rejected_options_json,
         ) = row
         clean_text = self._scrub(str(text))
         clean_why = self._scrub(str(why or ""))
+        tier = _normalize_trust_tier(trust_tier_raw, default=TRUST_TIER_CONFIRMED)
+        try:
+            raw_efm = json.loads(extra_fm_json or "{}")
+            extra_fm = raw_efm if isinstance(raw_efm, dict) else {}
+        except ValueError:
+            extra_fm = {}
+        try:
+            raw_rej = json.loads(rejected_options_json or "[]")
+            rej_opts = tuple(self._scrub(str(r)) for r in raw_rej if str(r).strip()) if isinstance(raw_rej, list) else ()
+        except ValueError:
+            rej_opts = ()
+        eff_pinned = bool(pinned) and (tier >= TRUST_TIER_CONFIRMED)
         return MemoryNote(
             note_id=str(note_id),
             kind=str(kind),
             status=str(status),
             author=str(author),
             created_at=str(created_at),
-            related_sources=tuple(json.loads(related_sources_json or "[]")),
-            tags=tuple(json.loads(tags_json or "[]")),
+            related_sources=tuple(self._scrub(str(s)) for s in json.loads(related_sources_json or "[]")),
+            tags=tuple(self._scrub(str(t)) for t in json.loads(tags_json or "[]")),
             text=clean_text,
             file_path=self.root_dir / str(rel_path),
             tokens=frozenset(json.loads(tokens_json or "[]")),
             scope=str(scope),
-            project=str(project or ""),
-            agent=str(agent or ""),
-            pinned=bool(pinned),
+            project=self._scrub(str(project or "")),
+            agent=self._scrub(str(agent or "")),
+            pinned=eff_pinned,
             importance=float(importance),
             updated_at=str(updated_at or created_at),
             valid_from=str(valid_from or ""),
@@ -967,20 +1247,28 @@ class MemoryEngine:
             superseded_by=str(superseded_by or ""),
             consolidated_into=str(consolidated_into or ""),
             why=clean_why,
-            triggers=tuple(json.loads(triggers_json or "[]")),
-            entities=tuple(json.loads(entities_json or "[]")),
+            triggers=tuple(self._scrub(str(t)) for t in json.loads(triggers_json or "[]")),
+            entities=tuple(self._scrub(str(e)) for e in json.loads(entities_json or "[]")),
             access_count=int(access_count or 0),
             last_accessed_at=str(last_accessed_at or ""),
+            trust_tier=tier,
+            rejected_options=rej_opts,
+            extra_fm=extra_fm,
         )
 
     def _load_all_from_sql(self, con: sqlite3.Connection) -> dict[str, MemoryNote]:
+        cols = {str(r[1]) for r in con.execute("PRAGMA table_info('memories')").fetchall()}
+        tier_sel = "trust_tier" if "trust_tier" in cols else "2 AS trust_tier"
+        efm_sel = "extra_fm_json" if "extra_fm_json" in cols else "'{}' AS extra_fm_json"
+        rej_sel = "rejected_options_json" if "rejected_options_json" in cols else "'[]' AS rejected_options_json"
         rows = con.execute(
-            """
+            f"""
             SELECT id, file_path, file_mtime_ns, kind, scope, project, agent, status,
                    pinned, importance, author, created_at, updated_at, valid_from, valid_until,
                    expires_at, supersedes, superseded_by, consolidated_into, why,
                    triggers_json, entities_json, tags_json, related_sources_json,
-                   text, tokens_json, access_count, last_accessed_at
+                   text, tokens_json, access_count, last_accessed_at,
+                   {tier_sel}, {efm_sel}, {rej_sel}
             FROM memories
             """
         ).fetchall()
@@ -990,23 +1278,35 @@ class MemoryEngine:
             out[n.note_id] = n
         return out
 
-    def _sync_locked(self, *, force_rebuild: bool = False) -> tuple[sqlite3.Connection, dict[str, MemoryNote]]:
-        sig, disk_entries = self._compute_disk_signature()
-        if force_rebuild and self._db_path.exists():
-            try:
-                self._db_path.unlink()
-            except OSError:
-                pass
+    def _unlink_corrupt_db(self) -> None:
+        for p in (
+            self._db_path,
+            Path(f"{self._db_path}-wal"),
+            Path(f"{self._db_path}-shm"),
+        ):
+            if p.exists():
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
 
+    def _sync_locked_attempt(
+        self,
+        sig: str,
+        disk_entries: list[tuple[Path, int]],
+        *,
+        force_rebuild: bool,
+    ) -> tuple[sqlite3.Connection, dict[str, MemoryNote]]:
         con = self._connect()
         try:
+            self._begin_immediate(con)
             if not self._schema_ok(con):
-                con.executescript(
-                    "DROP TABLE IF EXISTS meta; DROP TABLE IF EXISTS memories; DROP TABLE IF EXISTS fts_memories;"
-                )
+                for tbl in ("meta", "memories", "fts_memories"):
+                    con.execute(f"DROP TABLE IF EXISTS {tbl}")
                 self._init_schema(con)
                 db_sig = ""
             else:
+                self._ensure_optional_columns(con)
                 row = con.execute("SELECT value FROM meta WHERE key='last_sync_sig'").fetchone()
                 db_sig = str(row[0]) if row else ""
 
@@ -1027,25 +1327,37 @@ class MemoryEngine:
                     prev = existing_rows.get(rel_p)
                     if prev is not None and prev[1] == mtime_ns and not force_rebuild:
                         continue
-                    if prev is not None:
-                        self._delete_sql_row(con, prev[0])
                     note = self._parse_markdown_note(p)
-                    if note is not None:
-                        self._upsert_sql_row(con, note, mtime_ns)
+                    if note is None:
+                        if prev is not None:
+                            self._delete_sql_row(con, prev[0])
+                        continue
+                    if prev is not None and prev[0] != note.note_id:
+                        self._delete_sql_row(con, prev[0])
+                    self._upsert_sql_row(con, note, mtime_ns)
 
                 con.execute(
                     "INSERT OR REPLACE INTO meta(key, value) VALUES('last_sync_sig', ?)",
                     (sig,),
                 )
-                con.commit()
+            self._commit(con)
 
             notes_map = self._load_all_from_sql(con)
             self._notes_by_id = notes_map
             self._cached_sig = sig
             return con, notes_map
         except Exception:
+            self._rollback(con)
             con.close()
             raise
+
+    def _sync_locked(self, *, force_rebuild: bool = False) -> tuple[sqlite3.Connection, dict[str, MemoryNote]]:
+        sig, disk_entries = self._compute_disk_signature()
+        try:
+            return self._sync_locked_attempt(sig, disk_entries, force_rebuild=force_rebuild)
+        except sqlite3.DatabaseError:
+            self._unlink_corrupt_db()
+            return self._sync_locked_attempt(sig, disk_entries, force_rebuild=True)
 
     def _ensure_synced(self) -> dict[str, MemoryNote]:
         sig, _ = self._compute_disk_signature()
@@ -1058,6 +1370,25 @@ class MemoryEngine:
                 self._notes_by_id = {}
                 self._cached_sig = sig
             return {}
+
+        if self._db_path.is_file():
+            con_ro: sqlite3.Connection | None = None
+            try:
+                con_ro = self._connect_ro()
+                if self._schema_ok(con_ro):
+                    row = con_ro.execute("SELECT value FROM meta WHERE key='last_sync_sig'").fetchone()
+                    db_sig = str(row[0]) if row else ""
+                    if db_sig == sig:
+                        notes_map = self._load_all_from_sql(con_ro)
+                        with self._lock:
+                            self._notes_by_id = notes_map
+                            self._cached_sig = sig
+                        return dict(notes_map)
+            except sqlite3.Error:
+                pass
+            finally:
+                if con_ro is not None:
+                    con_ro.close()
 
         with file_lock(self._lock_path, blocking=True):
             with self._lock:
@@ -1121,6 +1452,8 @@ class MemoryEngine:
             agent=note.agent,
             pinned=note.pinned,
             importance=note.importance,
+            trust_tier=note.trust_tier,
+            extra_fm=note.extra_fm,
             updated_at=note.updated_at or note.created_at,
             valid_from=note.valid_from,
             valid_until=note.valid_until,
@@ -1131,6 +1464,7 @@ class MemoryEngine:
             why=note.why,
             triggers=note.triggers,
             entities=note.entities,
+            rejected_options=note.rejected_options,
         )
         atomic_write_text(note.file_path, payload)
         return int(note.file_path.stat().st_mtime_ns)
@@ -1148,7 +1482,7 @@ class MemoryEngine:
         core = [
             n
             for n in active
-            if n.pinned or n.kind in CORE_MEMORY_KINDS
+            if n.trust_tier >= TRUST_TIER_CONFIRMED and (n.pinned or n.kind in CORE_MEMORY_KINDS)
         ]
         core.sort(
             key=lambda n: (
@@ -1345,6 +1679,9 @@ class MemoryEngine:
         note_id: str = "",
         supersedes: str = "",
         auto_merge: bool = True,
+        trust_tier: int | None = None,
+        extra_fm: dict[str, Any] | None = None,
+        rejected_options: Sequence[str] | None = None,
     ) -> tuple[MemoryNote, dict[str, Any]]:
         """Create, update, merge, or supersede a memory note with WAL SQLite sync."""
         clean_text = self._scrub((text or "").strip())
@@ -1355,10 +1692,11 @@ class MemoryEngine:
         clean_triggers = _clean_str_list([self._scrub(str(x)) for x in (triggers or ())], limit=20)
         clean_entities = _clean_str_list([self._scrub(str(x)) for x in (entities or ())], limit=16)
         clean_tags = _clean_str_list([self._scrub(str(x)) for x in (tags or ())], limit=16, tag_mode=True)
+        clean_rejected = _clean_str_list([self._scrub(str(x)) for x in (rejected_options or ())], limit=10)
 
         norm_srcs: list[str] = []
         for s in (related_sources or ()):
-            s_str = str(s).strip()
+            s_str = self._scrub(str(s).strip())
             if s_str:
                 norm_srcs.append(self.cfg.normalize_memory_ref(s_str) if self.cfg is not None else s_str)
 
@@ -1379,23 +1717,32 @@ class MemoryEngine:
             sc_norm = (scope or ("global" if k_norm in CORE_MEMORY_KINDS else ("project" if project else "global"))).strip().lower()
             if sc_norm not in VALID_MEMORY_SCOPES or sc_norm == "vault":
                 raise ValueError(f"Unsupported global memory scope '{scope}'; choose from global, project, agent")
-            proj_norm = project.strip() if sc_norm == "project" else ""
+            proj_norm = self._scrub(project.strip()) if sc_norm == "project" else ""
             if sc_norm == "project" and not proj_norm:
                 sc_norm = "global"
-            agent_norm = (agent or author or "").strip() if sc_norm == "agent" else ""
+            agent_norm = self._scrub((agent or author or "").strip()) if sc_norm == "agent" else ""
 
+        eff_tier = _normalize_trust_tier(trust_tier, default=TRUST_TIER_CONFIRMED)
         eff_pinned = (
             bool(pinned)
             if pinned is not None
             else ((not self.flat_layout) and (k_norm in CORE_MEMORY_KINDS))
         )
+        if eff_tier < TRUST_TIER_CONFIRMED:
+            eff_pinned = False
+
         eff_imp = _clamp_importance(
             importance,
             default=DEFAULT_IMPORTANCE_BY_KIND.get(k_norm, 0.7),
         )
+        eff_extra_fm = {
+            str(k).strip().lower(): v
+            for k, v in (extra_fm or {}).items()
+            if str(k).strip().lower() not in _STANDARD_FRONTMATTER_KEYS
+        }
         now_utc = _utc_now()
         now_iso = _iso_utc(now_utc)
-        author_clean = (author or "agent").strip()[:64] or "agent"
+        author_clean = self._scrub((author or "agent").strip())[:64] or "agent"
 
         self.root_dir.mkdir(parents=True, exist_ok=True)
         with file_lock(self._lock_path, blocking=True):
@@ -1407,22 +1754,29 @@ class MemoryEngine:
                         target = notes_map.get(note_id)
                         if target is None or not target.file_path.is_file():
                             raise ValueError(f"Memory note not found: {note_id}")
+                        if eff_tier < target.trust_tier:
+                            raise PermissionError(
+                                f"Cannot modify trust_tier={target.trust_tier} memory with trust_tier={eff_tier}"
+                            )
                         u_kind = kind.strip().lower() if kind else target.kind
                         if u_kind not in VALID_MEMORY_KINDS:
                             raise ValueError(f"Unsupported memory kind '{kind}'")
+                        u_tier = max(target.trust_tier, eff_tier)
                         u_triggers = tuple(clean_triggers) if triggers is not None else target.triggers
                         u_entities = tuple(clean_entities) if entities is not None else target.entities
                         u_tags = tuple(clean_tags) if tags is not None else target.tags
+                        u_rejected = tuple(clean_rejected) if rejected_options is not None else target.rejected_options
                         u_srcs = tuple(norm_srcs) if related_sources is not None else target.related_sources
                         u_why = clean_why if why else target.why
-                        u_pinned = bool(pinned) if pinned is not None else target.pinned
+                        u_pinned = (bool(pinned) if pinned is not None else target.pinned) if u_tier >= TRUST_TIER_CONFIRMED else False
                         u_imp = _clamp_importance(importance, default=target.importance) if importance is not None else target.importance
                         u_exp = exp_str if expires_at else target.expires_at
+                        u_extra = {**(target.extra_fm or {}), **eff_extra_fm}
 
                         updated_note = MemoryNote(
                             note_id=target.note_id,
                             kind=u_kind,
-                            status="active" if target.status == "archived" else target.status,
+                            status=target.status,
                             author=target.author,
                             created_at=target.created_at,
                             related_sources=u_srcs,
@@ -1436,6 +1790,7 @@ class MemoryEngine:
                                 entities=u_entities,
                                 tags=u_tags,
                                 related_sources=u_srcs,
+                                rejected_options=u_rejected,
                             ),
                             scope=target.scope,
                             project=target.project,
@@ -1444,7 +1799,7 @@ class MemoryEngine:
                             importance=u_imp,
                             updated_at=now_iso,
                             valid_from=target.valid_from or target.created_at,
-                            valid_until="",
+                            valid_until=target.valid_until,
                             expires_at=u_exp,
                             supersedes=target.supersedes,
                             superseded_by=target.superseded_by,
@@ -1454,10 +1809,18 @@ class MemoryEngine:
                             entities=u_entities,
                             access_count=target.access_count,
                             last_accessed_at=target.last_accessed_at,
+                            trust_tier=u_tier,
+                            rejected_options=u_rejected,
+                            extra_fm=u_extra,
                         )
                         mtime_ns = self._write_note_file(updated_note)
-                        self._upsert_sql_row(con, updated_note, mtime_ns)
-                        con.commit()
+                        self._begin_immediate(con)
+                        try:
+                            self._upsert_sql_row(con, updated_note, mtime_ns)
+                            self._commit(con)
+                        except Exception:
+                            self._rollback(con)
+                            raise
                         notes_map[updated_note.note_id] = updated_note
                         self._notes_by_id = notes_map
                         self._cached_sig = self._compute_disk_signature()[0]
@@ -1471,6 +1834,10 @@ class MemoryEngine:
                         old_target = notes_map.get(supersedes)
                         if old_target is None or not old_target.file_path.is_file():
                             raise ValueError(f"Superseded memory note not found: {supersedes}")
+                        if eff_tier < old_target.trust_tier:
+                            raise PermissionError(
+                                f"Cannot supersede trust_tier={old_target.trust_tier} memory with trust_tier={eff_tier}"
+                            )
 
                     toks = self._note_token_set(
                         text=clean_text,
@@ -1479,6 +1846,7 @@ class MemoryEngine:
                         entities=clean_entities,
                         tags=clean_tags,
                         related_sources=norm_srcs,
+                        rejected_options=clean_rejected,
                     )
 
                     # 3. Auto-dedup & conflict detection for brand-new notes
@@ -1496,12 +1864,16 @@ class MemoryEngine:
                             entities=clean_entities,
                             related_sources=norm_srcs,
                         )
-                        if merge_target is not None and auto_merge:
+                        if merge_target is not None and auto_merge and eff_tier >= merge_target.trust_tier:
+                            m_tier = max(merge_target.trust_tier, eff_tier)
                             merged_triggers = tuple(_clean_str_list([*merge_target.triggers, *clean_triggers], limit=20))
                             merged_entities = tuple(_clean_str_list([*merge_target.entities, *clean_entities], limit=16))
                             merged_tags = tuple(_clean_str_list([*merge_target.tags, *clean_tags], limit=16, tag_mode=True))
+                            merged_rejected = tuple(_clean_str_list([*merge_target.rejected_options, *clean_rejected], limit=10))
                             merged_text = clean_text if len(clean_text) > len(merge_target.text) else merge_target.text
                             merged_why = clean_why or merge_target.why
+                            m_pinned = (merge_target.pinned or bool(pinned)) if m_tier >= TRUST_TIER_CONFIRMED else False
+                            m_extra = {**(merge_target.extra_fm or {}), **eff_extra_fm}
                             merged_note = MemoryNote(
                                 note_id=merge_target.note_id,
                                 kind=merge_target.kind,
@@ -1519,11 +1891,12 @@ class MemoryEngine:
                                     entities=merged_entities,
                                     tags=merged_tags,
                                     related_sources=merge_target.related_sources,
+                                    rejected_options=merged_rejected,
                                 ),
                                 scope=merge_target.scope,
                                 project=merge_target.project,
                                 agent=merge_target.agent,
-                                pinned=merge_target.pinned or bool(pinned),
+                                pinned=m_pinned,
                                 importance=max(merge_target.importance, eff_imp),
                                 updated_at=now_iso,
                                 valid_from=merge_target.valid_from or merge_target.created_at,
@@ -1537,10 +1910,18 @@ class MemoryEngine:
                                 entities=merged_entities,
                                 access_count=merge_target.access_count,
                                 last_accessed_at=merge_target.last_accessed_at,
+                                trust_tier=m_tier,
+                                rejected_options=merged_rejected,
+                                extra_fm=m_extra,
                             )
                             mtime_ns = self._write_note_file(merged_note)
-                            self._upsert_sql_row(con, merged_note, mtime_ns)
-                            con.commit()
+                            self._begin_immediate(con)
+                            try:
+                                self._upsert_sql_row(con, merged_note, mtime_ns)
+                                self._commit(con)
+                            except Exception:
+                                self._rollback(con)
+                                raise
                             notes_map[merged_note.note_id] = merged_note
                             self._notes_by_id = notes_map
                             self._cached_sig = self._compute_disk_signature()[0]
@@ -1585,48 +1966,59 @@ class MemoryEngine:
                         why=clean_why,
                         triggers=tuple(clean_triggers),
                         entities=tuple(clean_entities),
+                        trust_tier=eff_tier,
+                        rejected_options=tuple(clean_rejected),
+                        extra_fm=eff_extra_fm,
                     )
                     mtime_ns = self._write_note_file(new_note)
-                    self._upsert_sql_row(con, new_note, mtime_ns)
-                    notes_map[new_note.note_id] = new_note
 
                     action = "created"
-                    if old_target is not None:
-                        sup_old = MemoryNote(
-                            note_id=old_target.note_id,
-                            kind=old_target.kind,
-                            status="superseded",
-                            author=old_target.author,
-                            created_at=old_target.created_at,
-                            related_sources=old_target.related_sources,
-                            tags=old_target.tags,
-                            text=old_target.text,
-                            file_path=old_target.file_path,
-                            tokens=old_target.tokens,
-                            scope=old_target.scope,
-                            project=old_target.project,
-                            agent=old_target.agent,
-                            pinned=False,
-                            importance=old_target.importance,
-                            updated_at=now_iso,
-                            valid_from=old_target.valid_from or old_target.created_at,
-                            valid_until=now_iso,
-                            expires_at=old_target.expires_at,
-                            supersedes=old_target.supersedes,
-                            superseded_by=new_note.note_id,
-                            consolidated_into=old_target.consolidated_into,
-                            why=old_target.why,
-                            triggers=old_target.triggers,
-                            entities=old_target.entities,
-                            access_count=old_target.access_count,
-                            last_accessed_at=old_target.last_accessed_at,
-                        )
-                        old_mtime = self._write_note_file(sup_old)
-                        self._upsert_sql_row(con, sup_old, old_mtime)
-                        notes_map[sup_old.note_id] = sup_old
-                        action = "superseded"
+                    self._begin_immediate(con)
+                    try:
+                        self._upsert_sql_row(con, new_note, mtime_ns)
+                        notes_map[new_note.note_id] = new_note
+                        if old_target is not None:
+                            sup_old = MemoryNote(
+                                note_id=old_target.note_id,
+                                kind=old_target.kind,
+                                status="superseded",
+                                author=old_target.author,
+                                created_at=old_target.created_at,
+                                related_sources=old_target.related_sources,
+                                tags=old_target.tags,
+                                text=old_target.text,
+                                file_path=old_target.file_path,
+                                tokens=old_target.tokens,
+                                scope=old_target.scope,
+                                project=old_target.project,
+                                agent=old_target.agent,
+                                pinned=False,
+                                importance=old_target.importance,
+                                updated_at=now_iso,
+                                valid_from=old_target.valid_from or old_target.created_at,
+                                valid_until=now_iso,
+                                expires_at=old_target.expires_at,
+                                supersedes=old_target.supersedes,
+                                superseded_by=new_note.note_id,
+                                consolidated_into=old_target.consolidated_into,
+                                why=old_target.why,
+                                triggers=old_target.triggers,
+                                entities=old_target.entities,
+                                access_count=old_target.access_count,
+                                last_accessed_at=old_target.last_accessed_at,
+                                trust_tier=old_target.trust_tier,
+                                rejected_options=old_target.rejected_options,
+                                extra_fm=old_target.extra_fm,
+                            )
+                            old_mtime = self._write_note_file(sup_old)
+                            self._upsert_sql_row(con, sup_old, old_mtime)
+                            notes_map[sup_old.note_id] = sup_old
+                            action = "superseded"
+                        self._commit(con)
+                    except Exception:
+                        self._rollback(con)
+                        raise
 
-                    con.commit()
                     self._notes_by_id = notes_map
                     self._cached_sig = self._compute_disk_signature()[0]
                     if not self.flat_layout:
@@ -1643,6 +2035,7 @@ class MemoryEngine:
         consolidated_into: str = "",
         superseded_by: str = "",
         reason: str = "",
+        caller_trust_tier: int | None = None,
     ) -> bool:
         if new_status not in VALID_MEMORY_STATUSES:
             raise ValueError(f"Invalid status: {new_status}")
@@ -1656,6 +2049,10 @@ class MemoryEngine:
                     target = notes_map.get(note_id)
                     if target is None or not target.file_path.is_file():
                         return False
+                    if caller_trust_tier is not None and _normalize_trust_tier(caller_trust_tier) < target.trust_tier:
+                        raise PermissionError(
+                            f"Cannot change status of trust_tier={target.trust_tier} memory with caller_trust_tier={caller_trust_tier}"
+                        )
                     why_new = target.why
                     if reason:
                         clean_r = self._scrub(reason.strip())
@@ -1688,10 +2085,18 @@ class MemoryEngine:
                         entities=target.entities,
                         access_count=target.access_count,
                         last_accessed_at=target.last_accessed_at,
+                        trust_tier=target.trust_tier,
+                        rejected_options=target.rejected_options,
+                        extra_fm=target.extra_fm,
                     )
                     mtime_ns = self._write_note_file(upd)
-                    self._upsert_sql_row(con, upd, mtime_ns)
-                    con.commit()
+                    self._begin_immediate(con)
+                    try:
+                        self._upsert_sql_row(con, upd, mtime_ns)
+                        self._commit(con)
+                    except Exception:
+                        self._rollback(con)
+                        raise
                     notes_map[upd.note_id] = upd
                     self._notes_by_id = notes_map
                     self._cached_sig = self._compute_disk_signature()[0]
@@ -1718,6 +2123,10 @@ class MemoryEngine:
         pinned: bool | None = None,
         importance: float | None = None,
         expires_at: str | None = None,
+        trust_tier: int | None = None,
+        caller_trust_tier: int | None = None,
+        extra_fm: dict[str, Any] | None = None,
+        rejected_options: Sequence[str] | None = None,
     ) -> MemoryNote | None:
         if not self.root_dir.exists():
             return None
@@ -1729,6 +2138,15 @@ class MemoryEngine:
                     target = notes_map.get(note_id)
                     if target is None or not target.file_path.is_file():
                         return None
+                    eff_caller_tier = _normalize_trust_tier(
+                        caller_trust_tier if caller_trust_tier is not None else trust_tier,
+                        default=target.trust_tier,
+                    )
+                    if eff_caller_tier < target.trust_tier:
+                        raise PermissionError(
+                            f"Cannot update trust_tier={target.trust_tier} memory with trust_tier={eff_caller_tier}"
+                        )
+                    new_tier = max(target.trust_tier, _normalize_trust_tier(trust_tier, default=target.trust_tier))
                     new_text = self._scrub(text.strip()) if text is not None else target.text
                     if not new_text:
                         raise ValueError("Memory text must not be empty")
@@ -1742,28 +2160,43 @@ class MemoryEngine:
                     new_scope = target.scope if self.flat_layout else ((scope or target.scope).strip().lower())
                     if new_scope not in VALID_MEMORY_SCOPES:
                         raise ValueError(f"Invalid scope: {scope}")
-                    new_project = target.project if project is None else project.strip()
+                    new_project = target.project if project is None else self._scrub(project.strip())
                     if new_scope != "project":
                         new_project = ""
 
                     if related_sources is not None:
                         final_srcs = tuple(
-                            (self.cfg.normalize_memory_ref(str(s).strip()) if self.cfg is not None else str(s).strip())
+                            (
+                                self.cfg.normalize_memory_ref(self._scrub(str(s).strip()))
+                                if self.cfg is not None
+                                else self._scrub(str(s).strip())
+                            )
                             for s in related_sources
                             if str(s).strip()
                         )
                     else:
                         final_srcs = target.related_sources
 
-                    final_tags = tuple(_clean_str_list(tags, limit=16, tag_mode=True)) if tags is not None else target.tags
+                    final_tags = tuple(_clean_str_list([self._scrub(str(x)) for x in tags], limit=16, tag_mode=True)) if tags is not None else target.tags
                     final_triggers = tuple(_clean_str_list([self._scrub(str(x)) for x in triggers], limit=20)) if triggers is not None else target.triggers
                     final_entities = tuple(_clean_str_list([self._scrub(str(x)) for x in entities], limit=16)) if entities is not None else target.entities
+                    final_rejected = (
+                        tuple(_clean_str_list([self._scrub(str(x)) for x in rejected_options], limit=10))
+                        if rejected_options is not None
+                        else target.rejected_options
+                    )
                     final_why = self._scrub(why.strip()) if why is not None else target.why
-                    final_pinned = bool(pinned) if pinned is not None else target.pinned
+                    final_pinned = (bool(pinned) if pinned is not None else target.pinned) if new_tier >= TRUST_TIER_CONFIRMED else False
                     final_imp = _clamp_importance(importance, default=target.importance) if importance is not None else target.importance
                     final_exp = expires_at.strip() if expires_at is not None else target.expires_at
                     if final_exp and _parse_iso_utc(final_exp) is None:
                         raise ValueError(f"Invalid expires_at: {expires_at}")
+                    final_extra = dict(target.extra_fm or {})
+                    if extra_fm:
+                        for k, v in extra_fm.items():
+                            k_clean = str(k).strip().lower()
+                            if k_clean and k_clean not in _STANDARD_FRONTMATTER_KEYS:
+                                final_extra[k_clean] = v
 
                     new_dir = self._target_dir_for(new_scope, new_project, target.agent)
                     new_path = new_dir / target.file_path.name
@@ -1790,6 +2223,7 @@ class MemoryEngine:
                             entities=final_entities,
                             tags=final_tags,
                             related_sources=final_srcs,
+                            rejected_options=final_rejected,
                         ),
                         scope=new_scope,
                         project=new_project,
@@ -1808,10 +2242,18 @@ class MemoryEngine:
                         entities=final_entities,
                         access_count=target.access_count,
                         last_accessed_at=target.last_accessed_at,
+                        trust_tier=new_tier,
+                        rejected_options=final_rejected,
+                        extra_fm=final_extra,
                     )
                     mtime_ns = self._write_note_file(upd)
-                    self._upsert_sql_row(con, upd, mtime_ns)
-                    con.commit()
+                    self._begin_immediate(con)
+                    try:
+                        self._upsert_sql_row(con, upd, mtime_ns)
+                        self._commit(con)
+                    except Exception:
+                        self._rollback(con)
+                        raise
                     notes_map[upd.note_id] = upd
                     self._notes_by_id = notes_map
                     self._cached_sig = self._compute_disk_signature()[0]
@@ -1821,7 +2263,7 @@ class MemoryEngine:
                 finally:
                     con.close()
 
-    def delete_note(self, note_id: str) -> bool:
+    def delete_note(self, note_id: str, *, caller_trust_tier: int | None = None) -> bool:
         if not self.root_dir.exists():
             return False
         with file_lock(self._lock_path, blocking=True):
@@ -1831,12 +2273,21 @@ class MemoryEngine:
                     target = notes_map.get(note_id)
                     if target is None or not target.file_path.is_file():
                         return False
+                    if caller_trust_tier is not None and _normalize_trust_tier(caller_trust_tier) < target.trust_tier:
+                        raise PermissionError(
+                            f"Cannot delete trust_tier={target.trust_tier} memory with caller_trust_tier={caller_trust_tier}"
+                        )
                     try:
                         target.file_path.unlink()
                     except OSError:
                         return False
-                    self._delete_sql_row(con, note_id)
-                    con.commit()
+                    self._begin_immediate(con)
+                    try:
+                        self._delete_sql_row(con, note_id)
+                        self._commit(con)
+                    except Exception:
+                        self._rollback(con)
+                        raise
                     notes_map.pop(note_id, None)
                     self._notes_by_id = notes_map
                     self._cached_sig = self._compute_disk_signature()[0]
@@ -1845,6 +2296,314 @@ class MemoryEngine:
                     return True
                 finally:
                     con.close()
+
+    # -- Isolated .inbox/ review queue & 30-day rejected fingerprint log --- #
+
+    @staticmethod
+    def normalize_fingerprint(text: str) -> str:
+        return hashlib.sha256(_norm_for_dedup(text).encode("utf-8")).hexdigest()
+
+    def _load_rejected_records_unlocked(self, now: dt.datetime) -> list[dict[str, Any]]:
+        if not self._rejected_path.is_file():
+            return []
+        kept: list[dict[str, Any]] = []
+        try:
+            raw_lines = self._rejected_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return []
+        for ln in raw_lines:
+            s = ln.strip()
+            if not s:
+                continue
+            try:
+                rec = json.loads(s)
+            except ValueError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            exp_dt = _parse_iso_utc(str(rec.get("expires_at") or ""))
+            if exp_dt is not None and exp_dt <= now:
+                continue
+            if rec.get("fingerprint"):
+                kept.append(rec)
+        return kept
+
+    def is_recently_rejected(
+        self,
+        text: str,
+        *,
+        ttl_days: int = 30,
+        now: dt.datetime | None = None,
+    ) -> bool:
+        now_dt = now or _utc_now()
+        fp = self.normalize_fingerprint(text)
+        for rec in self._load_rejected_records_unlocked(now_dt):
+            if rec.get("fingerprint") == fp:
+                rej_dt = _parse_iso_utc(str(rec.get("rejected_at") or ""))
+                if rej_dt is None or (now_dt - rej_dt) < dt.timedelta(days=ttl_days):
+                    return True
+        return False
+
+    def _list_inbox_unlocked(self) -> list[MemoryNote]:
+        if not self._inbox_dir.is_dir():
+            return []
+        items: list[MemoryNote] = []
+        for p in sorted(self._inbox_dir.glob("*.md")):
+            if p.is_file() and not p.is_symlink():
+                n = self._parse_markdown_note(p)
+                if n is not None:
+                    n.trust_tier = TRUST_TIER_UNTRUSTED
+                    n.pinned = False
+                    items.append(n)
+        items.sort(key=lambda x: (x.updated_at or x.created_at, x.note_id), reverse=True)
+        return items
+
+    def list_inbox(self) -> list[MemoryNote]:
+        if not self._inbox_dir.is_dir():
+            return []
+        with file_lock(self._lock_path, blocking=True):
+            with self._lock:
+                return self._list_inbox_unlocked()
+
+    def save_to_inbox(
+        self,
+        text: str,
+        *,
+        kind: str | None = None,
+        scope: str | None = None,
+        project: str = "",
+        agent: str = "",
+        related_sources: Sequence[str] | None = None,
+        tags: Sequence[str] | None = None,
+        triggers: Sequence[str] | None = None,
+        entities: Sequence[str] | None = None,
+        why: str = "",
+        author: str = "harvester",
+        importance: float | None = None,
+        expires_at: str = "",
+        extra_fm: dict[str, Any] | None = None,
+        rejected_options: Sequence[str] | None = None,
+    ) -> tuple[MemoryNote | None, dict[str, Any]]:
+        clean_text = self._scrub((text or "").strip())
+        if not clean_text:
+            raise ValueError("Inbox memory text must not be empty")
+
+        clean_why = self._scrub((why or "").strip())
+        clean_triggers = _clean_str_list([self._scrub(str(x)) for x in (triggers or ())], limit=20)
+        clean_entities = _clean_str_list([self._scrub(str(x)) for x in (entities or ())], limit=16)
+        clean_tags = _clean_str_list([self._scrub(str(x)) for x in (tags or ())], limit=16, tag_mode=True)
+        clean_rejected = _clean_str_list([self._scrub(str(x)) for x in (rejected_options or ())], limit=10)
+        norm_srcs: list[str] = []
+        for s in (related_sources or ()):
+            s_str = self._scrub(str(s).strip())
+            if s_str:
+                norm_srcs.append(self.cfg.normalize_memory_ref(s_str) if self.cfg is not None else s_str)
+
+        exp_str = (expires_at or "").strip()
+        if exp_str and _parse_iso_utc(exp_str) is None:
+            raise ValueError(f"Invalid ISO-8601 expires_at timestamp: '{expires_at}'")
+
+        default_kind = "insight" if self.flat_layout else "fact"
+        k_norm = (kind or default_kind).strip().lower()
+        if k_norm not in VALID_MEMORY_KINDS:
+            k_norm = default_kind
+
+        if self.flat_layout:
+            sc_norm = "vault"
+            proj_norm = ""
+            agent_norm = ""
+        else:
+            sc_norm = (scope or ("project" if project else "global")).strip().lower()
+            if sc_norm not in VALID_MEMORY_SCOPES or sc_norm == "vault":
+                sc_norm = "project" if project else "global"
+            proj_norm = self._scrub(project.strip()) if sc_norm == "project" else ""
+            if sc_norm == "project" and not proj_norm:
+                sc_norm = "global"
+            agent_norm = self._scrub((agent or author or "").strip()) if sc_norm == "agent" else ""
+
+        eff_imp = _clamp_importance(importance, default=DEFAULT_IMPORTANCE_BY_KIND.get(k_norm, 0.7))
+        eff_extra = {
+            str(k).strip().lower(): v
+            for k, v in (extra_fm or {}).items()
+            if str(k).strip().lower() not in _STANDARD_FRONTMATTER_KEYS
+        }
+        now_utc = _utc_now()
+        now_iso = _iso_utc(now_utc)
+        author_clean = self._scrub((author or "harvester").strip())[:64] or "harvester"
+        fp = self.normalize_fingerprint(clean_text)
+
+        self._inbox_dir.mkdir(parents=True, exist_ok=True)
+        with file_lock(self._lock_path, blocking=True):
+            with self._lock:
+                if self.is_recently_rejected(clean_text, ttl_days=30, now=now_utc):
+                    return None, {"action": "skipped_rejected", "fingerprint": fp}
+
+                for existing in self._list_inbox_unlocked():
+                    if self.normalize_fingerprint(existing.text) == fp:
+                        return existing, {"action": "inbox_duplicate", "fingerprint": fp}
+
+                ts_slug = now_utc.strftime("%Y%m%d-%H%M%S")
+                digest = hashlib.sha256(f"{ts_slug}:{fp}".encode("utf-8")).hexdigest()[:6]
+                cand_id = f"inbox-{ts_slug}-{digest}"
+                out_path = self._inbox_dir / f"{cand_id}.md"
+                while out_path.exists():
+                    digest = hashlib.sha256(f"{cand_id}:{os.urandom(4).hex()}".encode("utf-8")).hexdigest()[:6]
+                    cand_id = f"inbox-{ts_slug}-{digest}"
+                    out_path = self._inbox_dir / f"{cand_id}.md"
+
+                note = MemoryNote(
+                    note_id=cand_id,
+                    kind=k_norm,
+                    status="archived",
+                    author=author_clean,
+                    created_at=now_iso,
+                    related_sources=tuple(norm_srcs),
+                    tags=tuple(clean_tags),
+                    text=clean_text,
+                    file_path=out_path,
+                    tokens=self._note_token_set(
+                        text=clean_text,
+                        why=clean_why,
+                        triggers=tuple(clean_triggers),
+                        entities=tuple(clean_entities),
+                        tags=tuple(clean_tags),
+                        related_sources=tuple(norm_srcs),
+                        rejected_options=tuple(clean_rejected),
+                    ),
+                    scope=sc_norm,
+                    project=proj_norm,
+                    agent=agent_norm,
+                    pinned=False,
+                    importance=eff_imp,
+                    updated_at=now_iso,
+                    valid_from=now_iso,
+                    valid_until="",
+                    expires_at=exp_str,
+                    supersedes="",
+                    superseded_by="",
+                    consolidated_into="",
+                    why=clean_why,
+                    triggers=tuple(clean_triggers),
+                    entities=tuple(clean_entities),
+                    trust_tier=TRUST_TIER_UNTRUSTED,
+                    rejected_options=tuple(clean_rejected),
+                    extra_fm=eff_extra,
+                )
+                self._write_note_file(note)
+                return note, {"action": "queued_inbox", "fingerprint": fp}
+
+    def approve_inbox(self, note_id: str) -> tuple[MemoryNote, dict[str, Any]]:
+        nid = (note_id or "").strip()
+        if not nid:
+            raise ValueError("note_id must not be empty")
+        now_utc = _utc_now()
+        now_iso = _iso_utc(now_utc)
+        self.root_dir.mkdir(parents=True, exist_ok=True)
+        with file_lock(self._lock_path, blocking=True):
+            with self._lock:
+                items = {n.note_id: n for n in self._list_inbox_unlocked()}
+                src_note = items.get(nid)
+                if src_note is None or not src_note.file_path.is_file():
+                    raise ValueError(f"Inbox item not found: {nid}")
+
+                con, notes_map = self._sync_locked()
+                try:
+                    ts_slug = now_utc.strftime("%Y%m%d-%H%M%S")
+                    digest = hashlib.sha256(f"{ts_slug}:{src_note.note_id}:{src_note.text}".encode("utf-8")).hexdigest()[:6]
+                    new_id = f"mem-{ts_slug}-{digest}"
+                    target_dir = self._target_dir_for(src_note.scope, src_note.project, src_note.agent)
+                    out_path = target_dir / f"{new_id}.md"
+                    while out_path.exists():
+                        digest = hashlib.sha256(f"{new_id}:{os.urandom(4).hex()}".encode("utf-8")).hexdigest()[:6]
+                        new_id = f"mem-{ts_slug}-{digest}"
+                        out_path = target_dir / f"{new_id}.md"
+
+                    eff_pinned = (not self.flat_layout) and (src_note.kind in CORE_MEMORY_KINDS)
+                    approved_note = MemoryNote(
+                        note_id=new_id,
+                        kind=src_note.kind,
+                        status="active",
+                        author=src_note.author,
+                        created_at=src_note.created_at or now_iso,
+                        related_sources=src_note.related_sources,
+                        tags=src_note.tags,
+                        text=src_note.text,
+                        file_path=out_path,
+                        tokens=src_note.tokens,
+                        scope=src_note.scope,
+                        project=src_note.project,
+                        agent=src_note.agent,
+                        pinned=eff_pinned,
+                        importance=src_note.importance,
+                        updated_at=now_iso,
+                        valid_from=src_note.valid_from or src_note.created_at or now_iso,
+                        valid_until="",
+                        expires_at=src_note.expires_at,
+                        supersedes="",
+                        superseded_by="",
+                        consolidated_into="",
+                        why=src_note.why,
+                        triggers=src_note.triggers,
+                        entities=src_note.entities,
+                        trust_tier=TRUST_TIER_CONFIRMED,
+                        rejected_options=src_note.rejected_options,
+                        extra_fm=dict(src_note.extra_fm or {}),
+                    )
+                    mtime_ns = self._write_note_file(approved_note)
+                    self._begin_immediate(con)
+                    try:
+                        self._upsert_sql_row(con, approved_note, mtime_ns)
+                        self._commit(con)
+                    except Exception:
+                        self._rollback(con)
+                        raise
+
+                    try:
+                        src_note.file_path.unlink()
+                    except OSError:
+                        pass
+
+                    notes_map[approved_note.note_id] = approved_note
+                    self._notes_by_id = notes_map
+                    self._cached_sig = self._compute_disk_signature()[0]
+                    if not self.flat_layout:
+                        self._write_core_file_locked(list(notes_map.values()))
+                    return approved_note, {"action": "approved", "from_inbox_id": nid}
+                finally:
+                    con.close()
+
+    def reject_inbox(self, note_id: str, *, reason: str = "", ttl_days: int = 30) -> dict[str, Any]:
+        nid = (note_id or "").strip()
+        if not nid:
+            raise ValueError("note_id must not be empty")
+        now_utc = _utc_now()
+        now_iso = _iso_utc(now_utc)
+        exp_iso = _iso_utc(now_utc + dt.timedelta(days=max(1, int(ttl_days))))
+        with file_lock(self._lock_path, blocking=True):
+            with self._lock:
+                items = {n.note_id: n for n in self._list_inbox_unlocked()}
+                target = items.get(nid)
+                if target is None or not target.file_path.is_file():
+                    raise ValueError(f"Inbox item not found: {nid}")
+                fp = self.normalize_fingerprint(target.text)
+                kept = [r for r in self._load_rejected_records_unlocked(now_utc) if r.get("fingerprint") != fp]
+                kept.append({
+                    "fingerprint": fp,
+                    "inbox_id": nid,
+                    "rejected_at": now_iso,
+                    "expires_at": exp_iso,
+                    "reason": self._scrub(reason.strip())[:200],
+                })
+                self._inbox_dir.mkdir(parents=True, exist_ok=True)
+                atomic_write_text(
+                    self._rejected_path,
+                    "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in kept),
+                )
+                try:
+                    target.file_path.unlink()
+                except OSError:
+                    pass
+                return {"rejected": True, "id": nid, "fingerprint": fp, "expires_at": exp_iso}
 
     # -- FTS5 Recall & Multi-Signal Ranking -------------------------------- #
 
@@ -1959,7 +2718,7 @@ class MemoryEngine:
         tags: Sequence[str] | None = None,
         include_history: bool = False,
         limit: int = 12,
-        record_access: bool = True,
+        record_access: bool = False,
     ) -> list[tuple[MemoryNote, float]]:
         """Retrieve or list memories with Core-first ordering and multi-signal FTS5 ranking."""
         notes_map = self._ensure_synced()
@@ -1994,7 +2753,7 @@ class MemoryEngine:
         if not q_clean:
             def bootstrap_key(n: MemoryNote) -> tuple[Any, ...]:
                 is_proj = 1 if (project and n.scope == "project" and n.project == project) else 0
-                is_core = 1 if (n.pinned or n.kind in CORE_MEMORY_KINDS) else 0
+                is_core = 1 if (n.trust_tier >= TRUST_TIER_CONFIRMED and (n.pinned or n.kind in CORE_MEMORY_KINDS)) else 0
                 return (
                     is_core,
                     is_proj,
@@ -2015,7 +2774,10 @@ class MemoryEngine:
 
         if not self._db_path.is_file():
             return []
-        con = self._connect()
+        try:
+            con = self._connect_ro()
+        except sqlite3.Error:
+            return []
         try:
             fts_scores = self._fts_probe_scores(con, q_clean, limit=80)
         finally:
@@ -2071,21 +2833,26 @@ class MemoryEngine:
             return
         now_iso = _iso_utc(now)
         try:
-            with self._lock:
-                con = self._connect()
-                try:
-                    for nid in note_ids:
-                        con.execute(
-                            "UPDATE memories SET access_count = access_count + 1, last_accessed_at = ? WHERE id = ?",
-                            (now_iso, nid),
-                        )
-                        if nid in self._notes_by_id:
-                            self._notes_by_id[nid].access_count += 1
-                            self._notes_by_id[nid].last_accessed_at = now_iso
-                    con.commit()
-                finally:
-                    con.close()
-        except sqlite3.Error:
+            with file_lock(self._lock_path, blocking=True):
+                with self._lock:
+                    con = self._connect()
+                    try:
+                        self._begin_immediate(con)
+                        for nid in note_ids:
+                            con.execute(
+                                "UPDATE memories SET access_count = access_count + 1, last_accessed_at = ? WHERE id = ?",
+                                (now_iso, nid),
+                            )
+                            if nid in self._notes_by_id:
+                                self._notes_by_id[nid].access_count += 1
+                                self._notes_by_id[nid].last_accessed_at = now_iso
+                        self._commit(con)
+                    except Exception:
+                        self._rollback(con)
+                        raise
+                    finally:
+                        con.close()
+        except (sqlite3.Error, OSError):
             pass
 
     # -- Mechanical Lint (zero-LLM) ---------------------------------------- #
@@ -2225,7 +2992,7 @@ class MemoryStore:
 
     def __init__(self, vault: Path | str, *, scrub_fn: Callable[[str], str] | None = None):
         self.cfg = VaultConfig.load(vault)
-        self._scrub = scrub_fn or (lambda s: s)
+        self._scrub = scrub_fn or _default_memory_scrub
         self.engine = MemoryEngine(
             self.cfg.notes_root,
             flat_layout=True,
@@ -2290,6 +3057,7 @@ class MemoryStore:
         note_id: str = "",
         supersedes: str = "",
         auto_merge: bool = True,
+        rejected_options: Sequence[str] | None = None,
     ) -> MemoryNote:
         note, _meta = self.engine.save(
             text,
@@ -2306,6 +3074,7 @@ class MemoryStore:
             note_id=note_id,
             supersedes=supersedes,
             auto_merge=auto_merge,
+            rejected_options=rejected_options,
         )
         return note
 
@@ -2326,6 +3095,7 @@ class MemoryStore:
         note_id: str = "",
         supersedes: str = "",
         auto_merge: bool = True,
+        rejected_options: Sequence[str] | None = None,
     ) -> tuple[MemoryNote, dict[str, Any]]:
         return self.engine.save(
             text,
@@ -2342,6 +3112,7 @@ class MemoryStore:
             note_id=note_id,
             supersedes=supersedes,
             auto_merge=auto_merge,
+            rejected_options=rejected_options,
         )
 
     def recall(
@@ -2354,6 +3125,7 @@ class MemoryStore:
         limit: int = 12,
         policy=None,
         principal=None,
+        record_access: bool = False,
     ) -> list[tuple[MemoryNote, float]]:
         hits = self.engine.recall(
             query,
@@ -2362,6 +3134,7 @@ class MemoryStore:
             tags=tags,
             include_history=include_history,
             limit=limit * 2,
+            record_access=record_access,
         )
         if policy is not None and principal is not None:
             hits = [(n, sc) for n, sc in hits if self.can_access_note(policy, principal, n)]
@@ -2483,8 +3256,6 @@ class MemoryStore:
 
         ranked = sorted(scored_map.values(), key=lambda x: (x[0], x[1].importance, x[1].note_id), reverse=True)
         standalone = [n for _, n in ranked[:max_notes]]
-        if standalone:
-            self.engine._bump_access([n.note_id for n in standalone], _utc_now())
         return errata_by_src, standalone
 
     def import_json_items(self, items: Sequence[dict], *, default_author: str = "imported") -> list[str]:

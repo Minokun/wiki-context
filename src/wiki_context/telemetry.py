@@ -43,8 +43,46 @@ SECRET_PATTERNS = (
         "[REDACTED_WCTX_TOKEN]",
     ),
     (
+        re.compile(r"\bsk-ant-[A-Za-z0-9_-]{16,}\b"),
+        "[REDACTED_ANTHROPIC_KEY]",
+    ),
+    (
         re.compile(r"\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{16,}\b"),
         "[REDACTED_API_KEY]",
+    ),
+    (
+        re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"),
+        "[REDACTED_GITHUB_TOKEN]",
+    ),
+    (
+        re.compile(r"\bgithub_pat_[A-Za-z0-9_]{22,}\b"),
+        "[REDACTED_GITHUB_TOKEN]",
+    ),
+    (
+        re.compile(r"\bAIza[0-9A-Za-z_-]{24,}\b"),
+        "[REDACTED_GOOGLE_KEY]",
+    ),
+    (
+        re.compile(r"\bhf_[A-Za-z0-9]{20,}\b"),
+        "[REDACTED_HF_TOKEN]",
+    ),
+    (
+        re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{16,}\b"),
+        "[REDACTED_SLACK_TOKEN]",
+    ),
+    (
+        re.compile(r"\b(?:npm_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{24,})\b"),
+        "[REDACTED_PKG_TOKEN]",
+    ),
+    (
+        re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
+        "[REDACTED_JWT]",
+    ),
+    (
+        re.compile(
+            r"(?i)\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps)://[^/\s:@]+:[^/\s@]+@[^\s\"'`<>]+"
+        ),
+        "[REDACTED_DSN]",
     ),
     (
         re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
