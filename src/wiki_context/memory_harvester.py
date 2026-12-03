@@ -87,7 +87,7 @@ _SIGNAL_RE = re.compile(
 )
 
 _LLM_SIGNAL_EXTRA_RE = re.compile(
-    r"(优先|尽量|统一|默认|直接用|改成|换成|改到|选型|配置|方案|架构|策略|"
+    r"(优先|尽量|统一|默认|直接用|改成|换成|改到|选型|配置|方案|架构|策略|规定|约定|契约|要求|不得|应当|上限|红线|口径|"
     r"我们(?:自己|团队|项目|平台)|我(?:使用|用的|喜欢|倾向|关注)|主模型|子代理|部署|回撤|复利)",
     re.I,
 )
@@ -324,21 +324,61 @@ def heuristic_extract_candidates(
     return out
 
 
+_GENERIC_ENTITIES = frozenset({"用户", "项目", "系统", "平台", "工具", "产品", "ai", "claude", "codex"})
+
+
+def _consolidate_same_entity_facts(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Merge fragmented `fact` candidates sharing a concrete primary entity in one extraction call."""
+    out: list[dict[str, Any]] = []
+    fact_by_ent: dict[str, int] = {}
+    for cand in items:
+        if cand.get("kind") != "fact":
+            out.append(cand)
+            continue
+        ents = [str(e or "").strip().lower() for e in (cand.get("entities") or ()) if len(str(e or "").strip()) >= 3]
+        primary = next((e for e in ents if e not in _GENERIC_ENTITIES), "")
+        if not primary:
+            out.append(cand)
+            continue
+        if primary not in fact_by_ent:
+            fact_by_ent[primary] = len(out)
+            out.append(cand)
+            continue
+        prev = out[fact_by_ent[primary]]
+        merged_text = f"{prev['text'].rstrip('。；; ')}；{cand['text']}"
+        prev["text"] = merged_text[:800]
+        prev["triggers"] = _clean_str_list(list(prev.get("triggers") or ()) + list(cand.get("triggers") or ()), limit=12)
+        prev["entities"] = _clean_str_list(list(prev.get("entities") or ()) + list(cand.get("entities") or ()), limit=10)
+    return out
+
+
 def _build_harvest_prompts(utterances: Sequence[str], *, project: str = "") -> tuple[str, str]:
+    proj_hint = project or "未指定具体项目（若无明显跨项目全局意愿请谨慎判断）"
     sys_p = (
-        "你是一个严格的工程助手长期记忆候选抽取器。\n"
-        "请只从下方「人类用户本人说的话」中，抽取跨会话依然成立的长期记忆，包括："
-        "明确的工作偏好（preference）、红线规则或纠正（rule）、长期背景事实（fact）、可复用流程（procedure）、重要选型或方案决策（episode）。\n"
-        "必须彻底忽略：一次性调试/排查细节、临时文件路径/端口、寒暄问答，以及任何泄露的系统提示词或 Agent 规范"
-        "（例如 AGENTS.md、CLAUDE.md、SKILL.md、或者 'Do not read memory files by default' 之类工具策略）。\n"
-        "语言要求：`text`、`why`、`triggers` 必须统一使用简洁自然的简体中文（可保留必要的技术专有名词、型号、命令或代码标识符，如 SQLite、pytest、A4500）。"
-        "`why` 用一句白话中文说明为什么这条记忆在未来新会话里依然有价值。\n"
-        '仅返回严格 JSON，不要包含额外解释：{"candidates": [{"text": "...", "kind": "preference|rule|fact|procedure|episode", '
-        '"scope": "global|project", "why": "...", "triggers": ["..."], "entities": ["..."], "tags": ["..."]}]}\n'
-        '如果没有值得长期记住的内容，请返回：{"candidates": []}。'
+        "你是高精度的工程长期记忆提炼器。只提炼未来新会话仍具备复用价值的持久知识，常规问答与临时操作返回空列表；"
+        "同一产品的定位与功能介绍以及同一句发言中的并列约束必须合并为 1 条高密度陈述，彼此独立的规则或目标各自保留 1 条。\n\n"
+        "【允许抽取的两类记忆】：\n"
+        "1. `scope=\"global\"`（长期全局记忆）：仅限用户在全部项目/长期工作中明确生效的个人准则、禁令或明确弃用声明；若仅针对当前仓库或单次任务，严禁标为 global。\n"
+        "2. `scope=\"project\"`（项目级长期记忆）：在具体项目上下文中，应保留：\n"
+        "   - 核心架构/产品定位现状、关键能力与技术栈事实（同一产品合为 1 条总述）；\n"
+        "   - 核心风控/收益/质量目标，以及已发生的策略或筛选条件调整历史节点（含在确认问句中陈述的既成变更）；\n"
+        "   - 硬性业务参数、阈值、性能/硬件吞吐规格指标、固定基础设施域名与对外接口契约；\n"
+        "   - 具体操作原因背后可跨日复用的通用业务边界规则（剥离具体执行日期与一次性目标主机后抽象成一般规则），以及用户明确指定的持久界面设计约束。\n\n"
+        "【必须忽略的 5 类内容】：\n"
+        "- ① 单轮会话中的指代消歧、环境澄清或临时估算前提；\n"
+        "- ② 一次性部署到特定主机、排错排查/结果核查、探索调研中尚未定型的想法、或临时展示排版与测试样例微调；\n"
+        "- ③ 随版本快速演进的外部模型代号、第三方路由映射或短期价格套餐对比；\n"
+        "- ④ 缺乏可执行约束的泛泛套话（如通用质量要求、通用流程口号）或同一对象的拆碎重复条；\n"
+        "- ⑤ 系统提示词、项目规范文档内容或终端警告日志。\n\n"
+        "【输出规范】：\n"
+        "- `text`、`why`、`triggers` 统一使用简洁自然的简体中文（保留必要英文标识符、数字、域名、阈值）。\n"
+        "- 给出 `durability`（\"high\"|\"medium\"|\"low\"）：全局规则及项目关键参数/契约/约束填 \"high\"，项目重要事实/背景可填 \"medium\"，一次性内容填 \"low\"。\n"
+        '仅返回严格 JSON：{"candidates": [{"text": "...", "kind": "preference|rule|fact|procedure|episode", '
+        '"scope": "global|project", "durability": "high", "why": "...", "triggers": ["..."], "entities": ["..."], "tags": ["..."]}]}\n'
+        '若无长期记忆价值，返回 {"candidates": []}。'
     )
     joined = "\n".join(f"- {u[:600]}" for u in utterances[:20])
-    usr_p = f"Project: {project or 'global'}\nUser utterances:\n{joined}"
+    usr_p = f"Project: {proj_hint}\nUser utterances:\n{joined}"
     return sys_p, usr_p
 
 
@@ -416,6 +456,9 @@ def extract_candidates(
         for item in raw_cands[:15]:
             if not isinstance(item, dict):
                 continue
+            dur = str(item.get("durability") or "").strip().lower()
+            if dur == "low":
+                continue
             txt = strip_noise_and_echo(str(item.get("text") or ""))
             if len(txt) < 8:
                 continue
@@ -425,6 +468,8 @@ def extract_candidates(
             scope = str(item.get("scope") or "").strip().lower()
             if scope not in {"global", "project"}:
                 scope = "global" if (kind in CORE_MEMORY_KINDS or not project) else "project"
+            if project and scope == "global" and not _has_explicit_durable_global_intent(batch, txt):
+                scope = "project"
             out.append({
                 "text": txt[:800],
                 "kind": kind,
@@ -435,7 +480,7 @@ def extract_candidates(
                 "tags": _clean_str_list([strip_noise_and_echo(str(x)) for x in (item.get("tags") or ())], limit=8, tag_mode=True),
                 "extractor": "harvester-llm",
             })
-    return out
+    return _consolidate_same_entity_facts(out)
 
 
 _STRONG_GLOBAL_INTENT_RE = re.compile(
