@@ -26,7 +26,13 @@ from .gateway import MultiVaultGateway, TokenRegistry, create_http_server, parse
 from .indexer import check_index, rebuild_index
 from .lint import lint_vault
 from .mcp_server import KBService, run_stdio_server, scrub_secrets, selftest_mcp
-from .memory import MemoryEngine, MemoryStore, VALID_MEMORY_KINDS, resolve_project_key
+from .memory import (
+    MemoryEngine,
+    MemoryStore,
+    VALID_MEMORY_KINDS,
+    resolve_project_key,
+    resolve_project_local_path,
+)
 from .memory_mcp import resolve_config_dir, run_memory_stdio_server, selftest_memory_mcp
 from .ops import install_service, render_service_definition, run_doctor, service_status, uninstall_service
 from .remote_stdio import run_bridge
@@ -206,6 +212,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_m_save.add_argument("--expires-at", default="", help="ISO-8601 expiration timestamp (Asia/Shanghai, +08:00)")
     p_m_save.add_argument("--id", default="", help="Existing ID to update in-place")
     p_m_save.add_argument("--supersedes", default="", help="Existing ID replaced by this memory")
+    p_m_save.add_argument("--no-auto-supersede", action="store_true", help="Do not auto-supersede detected outdated facts")
     p_m_save.add_argument("--author", default="cli", help="Author identifier")
     p_m_save.add_argument("--vault", help="Target a specific vault instead of global memory")
     p_m_save.add_argument("--config-dir", help="Config directory when using global memory")
@@ -218,6 +225,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_m_rec.add_argument("--tag", action="append", default=[])
     p_m_rec.add_argument("--limit", type=int, default=12)
     p_m_rec.add_argument("--include-history", action="store_true")
+    p_m_rec.add_argument("--include-dormant", action="store_true", help="Include auto-dormant (>90d / deleted-dir) projects")
+    p_m_rec.add_argument("--min-score", type=float, default=None, help="Minimum relevance score threshold")
     p_m_rec.add_argument("--vault", help="Query a specific vault instead of global memory")
     p_m_rec.add_argument("--config-dir", help="Config directory when using global memory")
 
@@ -243,8 +252,23 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_m_lint = mem_sub.add_parser("lint", help="Mechanical audit, TTL expiration, SQLite rebuild & CORE.md refresh")
     p_m_lint.add_argument("--no-expire", action="store_true", help="Do not auto-archive expired TTL memories")
+    p_m_lint.add_argument("--dormant-days", type=int, default=90, help="Inactivity days threshold for auto-dormancy (default: 90)")
+    p_m_lint.add_argument("--no-project-lifecycle", action="store_true", help="Do not persist project dormancy transitions")
     p_m_lint.add_argument("--vault", help="Target a specific vault instead of global memory")
     p_m_lint.add_argument("--config-dir", help="Config directory when using global memory")
+
+    p_m_proj = mem_sub.add_parser("projects", help="Inspect, archive, mark dormant, or reactivate project memory scopes")
+    p_m_proj.add_argument(
+        "projects_action",
+        choices=["list", "archive", "dormant", "activate"],
+        nargs="?",
+        default="list",
+    )
+    p_m_proj.add_argument("target_project", nargs="?", default="", help="Project key, path, or display name")
+    p_m_proj.add_argument("--project", default="", help="Project key, path, or display name override")
+    p_m_proj.add_argument("--reason", default="", help="Optional lifecycle transition reason")
+    p_m_proj.add_argument("--dormant-days", type=int, default=90, help="Inactivity days threshold (default: 90)")
+    p_m_proj.add_argument("--config-dir", help="Config directory (default: ~/.wiki-context)")
 
     p_m_imp = mem_sub.add_parser("import", help="Import JSON memories (e.g. magpie-memory export)")
     p_m_imp.add_argument("--file", required=True, help="JSON file path")
@@ -286,9 +310,22 @@ def _build_parser() -> argparse.ArgumentParser:
     p_m_inbox.add_argument("inbox_action", choices=["list", "approve", "reject"], nargs="?", default="list")
     p_m_inbox.add_argument("target_id", nargs="?", default="", help="Candidate inbox ID to approve or reject")
     p_m_inbox.add_argument("--id", default="", help="Candidate inbox ID override")
+    p_m_inbox.add_argument("--supersedes", default="", help="Explicit old memory ID to supersede on approve")
+    p_m_inbox.add_argument("--no-auto-supersede", action="store_true", help="Disable auto-supersede during inbox approval")
     p_m_inbox.add_argument("--reason", default="", help="Optional rejection reason")
     p_m_inbox.add_argument("--vault", help="Target a specific vault instead of global memory")
     p_m_inbox.add_argument("--config-dir", help="Config directory (default: ~/.wiki-context)")
+
+    p_m_cfl = mem_sub.add_parser("conflicts", help="List or resolve write-time memory conflicts")
+    p_m_cfl.add_argument("conflicts_action", choices=["list", "resolve"], nargs="?", default="list")
+    p_m_cfl.add_argument("target_conflict", nargs="?", default="", help="Conflict ID for `resolve`")
+    p_m_cfl.add_argument("--id", default="", help="Conflict ID override")
+    p_m_cfl.add_argument("--decision", choices=["replace", "coexist", "discard_new"], help="Resolution decision")
+    p_m_cfl.add_argument("--status", choices=["open", "resolved", "all"], default="open")
+    p_m_cfl.add_argument("--project", default="", help="Filter by project key or name")
+    p_m_cfl.add_argument("--reason", default="", help="Optional resolution reason")
+    p_m_cfl.add_argument("--vault", help="Target a specific vault instead of global memory")
+    p_m_cfl.add_argument("--config-dir", help="Config directory (default: ~/.wiki-context)")
 
     p_m_rebuild = mem_sub.add_parser("rebuild", help="Rebuild .index/memory.sqlite losslessly from Markdown")
     p_m_rebuild.add_argument("--vault", help="Target a specific vault instead of global memory")
@@ -686,13 +723,16 @@ def main(argv: list[str] | None = None) -> int:
 
             if args.mem_action == "save":
                 proj_key = ""
+                proj_path = ""
                 if not eng.flat_layout:
                     proj_key, _, _ = resolve_project_key(args.project)
+                    proj_path = resolve_project_local_path(args.project)
                 note, meta = eng.save(
                     args.text,
                     kind=args.kind,
                     scope=args.scope,
                     project=proj_key,
+                    project_path=proj_path,
                     related_sources=args.source,
                     tags=args.tag,
                     triggers=args.trigger,
@@ -703,6 +743,7 @@ def main(argv: list[str] | None = None) -> int:
                     expires_at=args.expires_at,
                     note_id=args.id,
                     supersedes=args.supersedes,
+                    auto_supersede=not getattr(args, "no_auto_supersede", False),
                     rejected_options=(args.rejected_option or None),
                 )
                 print(json.dumps({"saved": True, **meta, "memory": note.to_dict()}, ensure_ascii=False, indent=2))
@@ -719,6 +760,8 @@ def main(argv: list[str] | None = None) -> int:
                     kind=args.kind,
                     tags=args.tag,
                     include_history=args.include_history,
+                    include_dormant=getattr(args, "include_dormant", False),
+                    min_score=getattr(args, "min_score", None),
                     limit=args.limit,
                     record_access=False,
                 )
@@ -754,8 +797,34 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
 
             if args.mem_action == "lint":
-                rep = eng.lint_memory(apply_expire=not args.no_expire)
+                rep = eng.lint_memory(
+                    apply_expire=not args.no_expire,
+                    dormant_days=getattr(args, "dormant_days", 90),
+                    apply_project_lifecycle=not getattr(args, "no_project_lifecycle", False),
+                )
                 print(json.dumps(rep, ensure_ascii=False, indent=2))
+                return 0
+
+            if args.mem_action == "projects":
+                pact = args.projects_action
+                if pact == "list":
+                    rows = eng.list_projects(dormant_days=getattr(args, "dormant_days", 90))
+                    print(json.dumps({"count": len(rows), "projects": rows}, ensure_ascii=False, indent=2))
+                    return 0
+                target_proj = (args.project or args.target_project or "").strip()
+                if not target_proj:
+                    raise ValueError(f"target project or --project is required for `wctx memory projects {pact}`")
+                status_map = {
+                    "archive": "archived",
+                    "dormant": "dormant",
+                    "activate": "active",
+                }
+                res = eng.set_project_status(
+                    target_proj,
+                    status_map[pact],
+                    reason=getattr(args, "reason", ""),
+                )
+                print(json.dumps(res, ensure_ascii=False, indent=2))
                 return 0
 
             if args.mem_action == "import":
@@ -817,10 +886,29 @@ def main(argv: list[str] | None = None) -> int:
                 if not cid:
                     raise ValueError(f"--id or target_id is required for `wctx memory inbox {act}`")
                 if act == "approve":
-                    note, meta = eng.approve_inbox(cid)
+                    note, meta = eng.approve_inbox(
+                        cid,
+                        supersedes=getattr(args, "supersedes", ""),
+                        auto_supersede=not getattr(args, "no_auto_supersede", False),
+                    )
                     print(json.dumps({"approved": True, **meta, "memory": note.to_dict()}, ensure_ascii=False, indent=2))
                     return 0
                 res = eng.reject_inbox(cid, reason=args.reason)
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+                return 0
+
+            if args.mem_action == "conflicts":
+                cact = args.conflicts_action
+                if cact == "list":
+                    rows = eng.list_conflicts(status=args.status, project=getattr(args, "project", ""))
+                    print(json.dumps({"count": len(rows), "conflicts": rows}, ensure_ascii=False, indent=2))
+                    return 0
+                cid = (args.id or args.target_conflict or "").strip()
+                if not cid:
+                    raise ValueError("--id or conflict_id is required for `wctx memory conflicts resolve`")
+                if not args.decision:
+                    raise ValueError("--decision (replace|coexist|discard_new) is required for `wctx memory conflicts resolve`")
+                res = eng.resolve_conflict(cid, args.decision, reason=getattr(args, "reason", ""))
                 print(json.dumps(res, ensure_ascii=False, indent=2))
                 return 0
 

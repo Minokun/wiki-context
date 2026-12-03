@@ -3899,6 +3899,37 @@ class ConsoleState:
             "core_markdown": core_md,
         }
 
+    def list_memory_projects(self, *, dormant_days: int = 90) -> dict[str, Any]:
+        eng = self._global_memory_engine()
+        rows = eng.list_projects(dormant_days=dormant_days)
+        return {"count": len(rows), "projects": rows}
+
+    def set_memory_project_status(self, project: str, status: str, *, reason: str = "") -> dict[str, Any]:
+        eng = self._global_memory_engine()
+        return eng.set_project_status(project, status, reason=reason)
+
+    def list_memory_conflicts(
+        self,
+        vault_id: str = "__global__",
+        *,
+        status: str = "open",
+        project: str = "",
+    ) -> dict[str, Any]:
+        eng, _, _ = self._memory_engine_for(vault_id or "__global__")
+        rows = eng.list_conflicts(status=status, project=project)
+        return {"vault_id": vault_id or "__global__", "count": len(rows), "conflicts": rows}
+
+    def resolve_memory_conflict(
+        self,
+        vault_id: str,
+        conflict_id: str,
+        decision: str,
+        *,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        eng, _, _ = self._memory_engine_for(vault_id or "__global__")
+        return eng.resolve_conflict(conflict_id, decision, reason=reason)
+
     def dream_memories(
         self,
         vault_id: str,
@@ -4488,6 +4519,20 @@ def create_console_server(
                     if path == "/api/memory/core":
                         self._send_json(200, state.get_global_memory_core())
                         return
+                    if path == "/api/memory/projects":
+                        dd_raw = (qs.get("dormant_days") or ["90"])[0]
+                        try:
+                            dd = max(1, int(dd_raw))
+                        except ValueError:
+                            dd = 90
+                        self._send_json(200, state.list_memory_projects(dormant_days=dd))
+                        return
+                    if path == "/api/memory/conflicts":
+                        vid = (qs.get("vault_id") or ["__global__"])[0]
+                        st_f = (qs.get("status") or ["open"])[0]
+                        proj_f = (qs.get("project") or [""])[0]
+                        self._send_json(200, state.list_memory_conflicts(vid, status=st_f, project=proj_f))
+                        return
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                     self.close_connection = True
                     return
@@ -4982,6 +5027,25 @@ def create_console_server(
                     res = state.lint_memories(
                         str(body.get("vault_id") or "__global__"),
                         apply_expire=bool(body.get("apply_expire", True)),
+                    )
+                    self._send_json(200, res)
+                    return
+
+                if path == "/api/memory/project-status":
+                    res = state.set_memory_project_status(
+                        str(body.get("project") or ""),
+                        str(body.get("status") or ""),
+                        reason=str(body.get("reason") or ""),
+                    )
+                    self._send_json(200, res)
+                    return
+
+                if path == "/api/memory/conflict-resolve":
+                    res = state.resolve_memory_conflict(
+                        str(body.get("vault_id") or "__global__"),
+                        str(body.get("conflict_id") or ""),
+                        str(body.get("decision") or ""),
+                        reason=str(body.get("reason") or ""),
                     )
                     self._send_json(200, res)
                     return

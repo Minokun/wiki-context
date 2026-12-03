@@ -25,6 +25,7 @@ from .memory import (
     is_project_private,
     is_vault_private,
     resolve_project_key,
+    resolve_project_local_path,
 )
 from .telemetry import apply_secret_scrub
 
@@ -102,7 +103,9 @@ MEMORY_TOOLS_SPEC: list[dict[str, Any]] = [
         "description": (
             "Search or list remembered facts, preferences, rules, procedures, and episodes from earlier sessions "
             "across all AI clients. Call BEFORE asking the user something they may have told you before, and at "
-            "session start. Omit `query` to load Core Memory (profile/preferences/rules) plus current project memories."
+            "session start. Omit `query` to load Core Memory (profile/preferences/rules) plus current project memories. "
+            "Dormant projects (>90 days inactive or deleted local path) and archived projects are filtered out by default "
+            "unless the user directly mentions that project name, passes `include_dormant=true`, or `include_history=true`."
         ),
         "annotations": {
             "title": "Recall Agent Memories",
@@ -143,7 +146,15 @@ MEMORY_TOOLS_SPEC: list[dict[str, Any]] = [
                 },
                 "include_history": {
                     "type": "boolean",
-                    "description": "Include superseded/archived historical memories (default false).",
+                    "description": "Include superseded/archived historical memories and archived projects (default false).",
+                },
+                "include_dormant": {
+                    "type": "boolean",
+                    "description": "Include auto-dormant (>90d inactive or deleted-dir) projects without needing project mention (default false).",
+                },
+                "min_score": {
+                    "type": "number",
+                    "description": "Optional minimum relevance score cutoff.",
                 },
                 "limit": {
                     "type": "integer",
@@ -230,6 +241,10 @@ MEMORY_TOOLS_SPEC: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Existing memory ID replaced by this new memory (marks the old one `superseded`).",
                 },
+                "auto_supersede": {
+                    "type": "boolean",
+                    "description": "Automatically supersede a clearly outdated same-scope memory when update signals or slot value changes are detected (default true; blocked by trust/pinned guards).",
+                },
             },
             "required": ["text"],
         },
@@ -315,14 +330,21 @@ class GlobalMemoryService:
             if uri.startswith("file://"):
                 self._init_root_hint = uri[7:]
 
-    def _resolve_project(self, explicit_project: str | None = None) -> tuple[str, str, str]:
+    def _resolve_project_with_path(self, explicit_project: str | None = None) -> tuple[str, str, str, str]:
         if explicit_project and explicit_project.strip():
-            return resolve_project_key(explicit_project.strip())
+            raw = explicit_project.strip()
+            k, d, s = resolve_project_key(raw)
+            return k, d, s, resolve_project_local_path(raw)
         if self._init_root_hint:
             k, d, s = resolve_project_key(self._init_root_hint)
             if k:
-                return k, d, s
-        return resolve_project_key(None)
+                return k, d, s, resolve_project_local_path(self._init_root_hint)
+        k, d, s = resolve_project_key(None)
+        return k, d, s, resolve_project_local_path(None)
+
+    def _resolve_project(self, explicit_project: str | None = None) -> tuple[str, str, str]:
+        k, d, s, _ = self._resolve_project_with_path(explicit_project)
+        return k, d, s
 
     @staticmethod
     def build_server_instructions() -> str:
@@ -351,16 +373,27 @@ class GlobalMemoryService:
             for v in _load_registered_local_vaults(self.config_dir)
             if not is_vault_private(v["id"], config_dir=self.config_dir, vault_path=v["path"])
         ]
+        proj_rows = self.engine.list_projects()
+        cur_proj_st = None
+        if proj_key:
+            for pr in proj_rows:
+                if pr.get("project") == proj_key:
+                    cur_proj_st = pr.get("status")
+                    break
         return {
             "user": self.user_id,
             "agent": self.client_name,
             "project": proj_key or None,
             "project_name": proj_name or None,
+            "project_status": cur_proj_st,
             "project_source": proj_src,
             "memory_root": str(self.memory_root),
             "core_count": core_cnt,
             "total_active": len(active),
             "inbox_count": len(self.engine.list_inbox()),
+            "open_conflicts_count": len(self.engine.list_conflicts(status="open")),
+            "dormant_projects_count": sum(1 for pr in proj_rows if pr.get("status") == "dormant"),
+            "archived_projects_count": sum(1 for pr in proj_rows if pr.get("status") == "archived"),
             "incognito_active": is_incognito_active(self.memory_root),
             "registered_vaults": [{"id": v["id"], "name": v["name"]} for v in vaults],
         }
@@ -373,6 +406,9 @@ class GlobalMemoryService:
         kind = str(args.get("kind") or "").strip().lower() or None
         tags = [str(x) for x in (args.get("tags") or ()) if str(x).strip()]
         include_history = bool(args.get("include_history"))
+        include_dormant = bool(args.get("include_dormant"))
+        raw_min_score = args.get("min_score")
+        min_score = float(raw_min_score) if raw_min_score is not None else None
         include_vaults = True if args.get("include_vaults") is None else bool(args.get("include_vaults"))
         limit = max(1, min(int(args.get("limit") or 12), 50))
 
@@ -384,10 +420,28 @@ class GlobalMemoryService:
             kind=kind,
             tags=tags,
             include_history=include_history,
+            include_dormant=include_dormant,
+            min_score=min_score,
             limit=limit,
             record_access=False,
         )
-        items = [n.to_dict(score=sc) for n, sc in hits]
+        proj_status_map: dict[str, str] = {}
+        if any(n.scope == "project" and n.project for n, _ in hits):
+            proj_status_map = {
+                str(pr.get("project") or ""): str(pr.get("status") or "active")
+                for pr in self.engine.list_projects()
+            }
+        items = [
+            n.to_dict(
+                score=sc,
+                project_status=(
+                    proj_status_map.get(n.project, "")
+                    if (n.scope == "project" and n.project and proj_status_map.get(n.project) in {"dormant", "archived"})
+                    else ""
+                ),
+            )
+            for n, sc in hits
+        ]
 
         vault_hits: list[dict[str, Any]] = []
         if query and include_vaults and scope in {"auto", "all"}:
@@ -433,7 +487,7 @@ class GlobalMemoryService:
         kind = str(args.get("kind") or "").strip().lower() or None
         scope = str(args.get("scope") or "").strip().lower() or None
         proj_arg = str(args.get("project") or "").strip() or None
-        proj_key, _, _ = self._resolve_project(proj_arg)
+        proj_key, _, _, proj_local_path = self._resolve_project_with_path(proj_arg)
 
         if is_project_private(proj_key or "", config_dir=self.config_dir, project_path=proj_arg or ""):
             return {"saved": False, "skipped": True, "reason": "project marked private in console.json"}
@@ -449,6 +503,7 @@ class GlobalMemoryService:
 
         pinned_arg = args.get("pinned")
         pinned_val = bool(pinned_arg) if isinstance(pinned_arg, bool) else None
+        auto_sup = True if args.get("auto_supersede") is None else bool(args.get("auto_supersede"))
 
         try:
             note, meta = self.engine.save(
@@ -456,6 +511,7 @@ class GlobalMemoryService:
                 kind=kind,
                 scope=scope,
                 project=proj_key,
+                project_path=proj_local_path,
                 agent=self.client_name,
                 tags=tags_list,
                 triggers=triggers_list,
@@ -466,6 +522,7 @@ class GlobalMemoryService:
                 expires_at=str(args.get("expires_at") or ""),
                 note_id=str(args.get("id") or "").strip(),
                 supersedes=str(args.get("supersedes") or "").strip(),
+                auto_supersede=auto_sup,
                 rejected_options=rejected_list,
             )
         except (ValueError, PermissionError) as exc:
@@ -486,10 +543,17 @@ class GlobalMemoryService:
             out["rejected_options"] = list(note.rejected_options)
         if note.text != text:
             out["redacted"] = True
+        if meta.get("auto_superseded_id"):
+            out["auto_superseded_id"] = meta["auto_superseded_id"]
+            out["auto_supersede_reason"] = meta.get("auto_supersede_reason", "")
         if not note.triggers and note.kind != "errata":
             out["hint"] = "Consider adding 3-8 `triggers` (aliases/scenarios) via `id` update for stronger zero-embedding recall."
-        if meta.get("similar_existing"):
+        if meta.get("similar_existing") and not meta.get("auto_superseded_id"):
             out["similar_existing"] = meta["similar_existing"]
+            if meta.get("conflict_ids"):
+                out["conflict_ids"] = meta["conflict_ids"]
+            if meta.get("blocked_reasons"):
+                out["blocked_reasons"] = meta["blocked_reasons"]
             out["conflict_hint"] = "Similar active memory found. If this replaces an older one, call `memory_save(supersedes=old_id)` or `memory_forget(id=old_id)`."
         return out
 

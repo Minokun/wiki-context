@@ -80,6 +80,50 @@ CANONICAL_KIND_MAP: dict[str, str] = {
 VALID_MEMORY_STATUSES = frozenset({"active", "superseded", "consolidated", "archived"})
 VALID_MEMORY_SCOPES = frozenset({"global", "project", "agent", "vault"})
 
+DEFAULT_PROJECT_DORMANT_DAYS = 90
+VALID_PROJECT_STATUSES = frozenset({"active", "dormant", "archived"})
+VALID_CONFLICT_DECISIONS = frozenset({"replace", "coexist", "discard_new"})
+DECAY_FLOOR_DEFAULT = 0.15
+DEFAULT_RECALL_MIN_SCORE = 0.04
+
+_ENV_QUALIFIER_PATTERNS: dict[str, re.Pattern[str]] = {
+    "dev": re.compile(r"(?:开发环境|本地开发|本地环境|\bdev\b|\bdevelopment\b|\blocalhost\b)", re.I),
+    "test": re.compile(r"(?:测试环境|预发(?:环境)?|\btest\b|\bstaging\b|\bqa\b|\buat\b)", re.I),
+    "prod": re.compile(r"(?:生产环境|线上环境|正式环境|\bprod\b|\bproduction\b)", re.I),
+}
+_UPDATE_SIGNAL_RE = re.compile(
+    r"(?:已迁移[到至]|迁移[到至]|已改[为成]|改[为成]|换[成作]|替换为|替换成|改用|不再使用|不再用|"
+    r"已废弃|废弃|已弃用|弃用|已下线|下线|升级[到至为]|切换[到至为]|"
+    r"\bswitched\s+to\b|\bmigrated\s+to\b|\bno\s+longer\s+use\b|\bdeprecated\b|"
+    r"\bmoved\s+from\b|\binstead\s+of\b|\breplaced\s+.{1,30}\s+with\b|\bchanged\s+.{1,30}\s+to\b)",
+    re.I,
+)
+_PORT_SLOT_RE = re.compile(
+    r"(?:(?:端口|port)\s*(?:为|是|改为|设为|监听|=|is|to|:|：)?\s*|(?<=[\da-zA-Z\]])\:)\s*(\d{2,5})\b|"
+    r"\b(\d{2,5})\s*(?:号)?端口",
+    re.I,
+)
+_VERSION_SLOT_RE = re.compile(
+    r"\b(?:v|python\s*|node\s*|postgres(?:ql)?\s*|redis\s*|mysql\s*|react\s*|vue\s*|django\s*|fastapi\s*|go\s*|rust\s*)(\d+(?:\.\d+)*)\b",
+    re.I,
+)
+_IP_SLOT_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_RESTRICT_RULE_RE = re.compile(
+    r"(?:必须|务必|禁止|严禁|不得|不要|不可|强制|启用|开启|\balways\b|\bmust\b|\bnever\b|\bforbid|\bprohibit|\bdo\s+not\b|\bdon't\b|\benable[sd]?\b)",
+    re.I,
+)
+_RELAX_RULE_RE = re.compile(
+    r"(?:可以跳过|允许跳过|允许|无需|不必|不强制|取消|不再强制|禁用|停用|关闭|可选|\boptional\b|\ballow\b|\bdisable[sd]?\b)",
+    re.I,
+)
+
+_GENERIC_PROJECT_NAMES = frozenset({
+    "app", "src", "web", "api", "doc", "docs", "test", "tests", "tmp",
+    "dev", "prod", "main", "home", "work", "code", "repo", "data",
+    "tool", "tools", "project", "projects", "desktop", "workspace",
+})
+_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+
 CORE_MEMORY_KINDS = frozenset({"profile", "preference", "rule"})
 
 DEFAULT_IMPORTANCE_BY_KIND: dict[str, float] = {
@@ -409,6 +453,96 @@ def project_dir_name(project_key: str) -> str:
     return f"{slug}--{digest}"
 
 
+def resolve_project_local_path(path_or_key: str | Path | None = None) -> str:
+    """Resolve an existing local workspace/repo root path, or ``""`` for non-path keys."""
+    home_res = Path.home().expanduser().resolve()
+
+    if path_or_key is not None and not isinstance(path_or_key, Path):
+        raw_s = str(path_or_key).strip()
+        if not raw_s:
+            path_or_key = None
+        else:
+            is_path_like = (
+                raw_s.startswith(("/", "~", "./", "../"))
+                or "\\" in raw_s
+                or (len(raw_s) >= 2 and raw_s[1] == ":")
+                or Path(raw_s).expanduser().exists()
+            )
+            if not is_path_like:
+                return ""
+            try:
+                target_p = Path(raw_s).expanduser().resolve()
+            except OSError:
+                return ""
+            explicit_mode = True
+    else:
+        explicit_mode = path_or_key is not None
+        try:
+            target_p = (
+                Path(path_or_key).expanduser().resolve()
+                if path_or_key is not None
+                else Path.cwd().resolve()
+            )
+        except OSError:
+            return ""
+
+    if path_or_key is None:
+        env_proj = (os.environ.get("WCTX_PROJECT") or "").strip()
+        if env_proj:
+            return resolve_project_local_path(env_proj)
+        try:
+            target_p = Path.cwd().resolve()
+        except OSError:
+            return ""
+
+    target_str = str(target_p)
+    if target_p == home_res or target_p == target_p.parent or target_str in _NON_PROJECT_ABS_PATHS:
+        return ""
+    if not target_p.exists() or not target_p.is_dir():
+        return ""
+
+    cur = target_p
+    while True:
+        if (cur / ".git").exists():
+            return str(cur)
+        if cur == home_res or cur == cur.parent:
+            break
+        cur = cur.parent
+
+    if explicit_mode:
+        return str(target_p)
+    return ""
+
+
+def project_display_name(project_key: str) -> str:
+    """Extract human-readable project name, stripping trailing ``--<8hex>`` hash suffixes."""
+    s = (project_key or "").strip().rstrip("/")
+    if not s:
+        return ""
+    tail = s.rsplit("/", 1)[-1] or s
+    cleaned = re.sub(r"--[0-9a-f]{8}$", "", tail)
+    return cleaned or tail
+
+
+def _query_mentions_project(query: str, project_key: str, display_name: str = "") -> bool:
+    """Return True when the user explicitly names a project in the query."""
+    q_low = (query or "").strip().lower()
+    pk_low = (project_key or "").strip().lower()
+    if not q_low or not pk_low:
+        return False
+    if len(pk_low) >= 4 and pk_low in q_low:
+        return True
+
+    disp = project_display_name(display_name or pk_low).strip().lower()
+    if not disp or disp in _GENERIC_PROJECT_NAMES:
+        return False
+    if _CJK_CHAR_RE.search(disp):
+        return len(disp) >= 2 and disp in q_low
+    if len(disp) < 3:
+        return False
+    return re.search(rf"(?<![a-z0-9_]){re.escape(disp)}(?![a-z0-9_])", q_low) is not None
+
+
 @dataclass
 class MemoryNote:
     note_id: str
@@ -442,7 +576,13 @@ class MemoryNote:
     rejected_options: tuple[str, ...] = ()
     extra_fm: dict[str, Any] = field(default_factory=dict)
 
-    def to_dict(self, *, score: float | None = None, source_vault: str = "") -> dict[str, Any]:
+    def to_dict(
+        self,
+        *,
+        score: float | None = None,
+        source_vault: str = "",
+        project_status: str = "",
+    ) -> dict[str, Any]:
         out: dict[str, Any] = {
             "id": self.note_id,
             "note_id": self.note_id,
@@ -479,6 +619,8 @@ class MemoryNote:
             out["score"] = round(float(score), 4)
         if source_vault:
             out["source_vault"] = source_vault
+        if project_status:
+            out["project_status"] = project_status
         return out
 
 
@@ -727,7 +869,30 @@ def _serialize_note(
     return "\n".join(lines)
 
 
-def _recency_decay(kind: str, ts_iso: str, now: dt.datetime) -> float:
+def _latest_activity_iso(*timestamps: str) -> str:
+    best_ts = ""
+    best_ep = -1.0
+    for ts in timestamps:
+        s = (ts or "").strip()
+        if not s:
+            continue
+        ep = parse_iso_epoch(s)
+        if ep > best_ep:
+            best_ep = ep
+            best_ts = s
+    return best_ts
+
+
+def _recency_decay(
+    kind: str,
+    ts_iso: str,
+    now: dt.datetime,
+    *,
+    pinned: bool = False,
+    floor: float = DECAY_FLOOR_DEFAULT,
+) -> float:
+    if pinned:
+        return 1.0
     hl = HALF_LIFE_DAYS_BY_KIND.get(kind, 365.0)
     if hl <= 0.0:
         return 1.0
@@ -735,11 +900,114 @@ def _recency_decay(kind: str, ts_iso: str, now: dt.datetime) -> float:
     if parsed is None:
         return 1.0
     age_days = max(0.0, (now - parsed).total_seconds() / 86400.0)
-    return max(0.45, 0.5 ** (age_days / hl))
+    return max(float(floor), 0.5 ** (age_days / hl))
 
 
 def _norm_for_dedup(text: str) -> str:
     return re.sub(r"\s+", " ", (text or "").strip().lower())
+
+
+def _extract_env_qualifiers(text: str) -> set[str]:
+    found: set[str] = set()
+    s = text or ""
+    for env_name, pat in _ENV_QUALIFIER_PATTERNS.items():
+        if pat.search(s):
+            found.add(env_name)
+    return found
+
+
+def _extract_typed_slots(text: str) -> dict[str, set[str]]:
+    s = text or ""
+    ports: set[str] = set()
+    for m in _PORT_SLOT_RE.finditer(s):
+        raw_p = (m.group(1) or m.group(2) or "").strip()
+        if raw_p.isdigit():
+            val = int(raw_p)
+            if 1 <= val <= 65535:
+                ports.add(raw_p)
+    versions = {m.group(1).strip() for m in _VERSION_SLOT_RE.finditer(s) if m.group(1).strip()}
+    ips = {m.group(0).strip() for m in _IP_SLOT_RE.finditer(s)}
+    return {"port": ports, "version": versions, "ip": ips}
+
+
+def _classify_memory_relation(
+    *,
+    new_text: str,
+    new_tokens: frozenset[str],
+    new_kind: str,
+    new_entities: Sequence[str],
+    old_note: MemoryNote,
+) -> dict[str, Any]:
+    """Deterministically classify how a new memory relates to an active existing note."""
+    can_new = _canonical_kind(new_kind)
+    can_old = _canonical_kind(old_note.kind)
+    same_can = can_new == can_old
+    inter = len(new_tokens & old_note.tokens)
+    union = len(new_tokens | old_note.tokens)
+    jaccard = (inter / union) if union > 0 else 0.0
+    ent_low = {e.lower() for e in new_entities if e}
+    old_ent_low = {e.lower() for e in old_note.entities if e}
+    shared_ent = bool(ent_low & old_ent_low)
+
+    new_envs = _extract_env_qualifiers(new_text)
+    old_envs = _extract_env_qualifiers(old_note.text)
+    if new_envs and old_envs and not (new_envs & old_envs):
+        return {
+            "relation": "unrelated",
+            "confidence": 0.0,
+            "reason": "env_disjoint",
+            "env_disjoint": True,
+        }
+
+    if same_can and _UPDATE_SIGNAL_RE.search(new_text) and (jaccard >= 0.22 or shared_ent or inter >= 2):
+        conf = 0.90 if (shared_ent or jaccard >= 0.35) else 0.80
+        return {
+            "relation": "supersede",
+            "confidence": conf,
+            "reason": "explicit_update_signal",
+            "env_disjoint": False,
+        }
+
+    if same_can and (jaccard >= 0.45 or (jaccard >= 0.30 and shared_ent)):
+        new_slots = _extract_typed_slots(new_text)
+        old_slots = _extract_typed_slots(old_note.text)
+        for slot_name in ("port", "version", "ip"):
+            if new_slots[slot_name] and old_slots[slot_name] and not (new_slots[slot_name] & old_slots[slot_name]):
+                return {
+                    "relation": "supersede",
+                    "confidence": 0.85,
+                    "reason": f"slot_value_changed:{slot_name}",
+                    "env_disjoint": False,
+                }
+
+    if same_can and can_new in {"rule", "preference"} and jaccard >= 0.35:
+        old_res = bool(_RESTRICT_RULE_RE.search(old_note.text))
+        old_rel = bool(_RELAX_RULE_RE.search(old_note.text))
+        new_res = bool(_RESTRICT_RULE_RE.search(new_text))
+        new_rel = bool(_RELAX_RULE_RE.search(new_text))
+        if (old_res and not old_rel and new_rel and not new_res) or (old_rel and not old_res and new_res and not new_rel):
+            return {
+                "relation": "supersede",
+                "confidence": 0.82,
+                "reason": "rule_polarity_reversed",
+                "env_disjoint": False,
+            }
+
+    if jaccard >= 0.35 or (same_can and shared_ent):
+        conf = round(min(0.70, jaccard + (0.15 if shared_ent else 0.0)), 3)
+        return {
+            "relation": "conflict",
+            "confidence": conf,
+            "reason": "similar_topic_overlap",
+            "env_disjoint": False,
+        }
+
+    return {
+        "relation": "unrelated",
+        "confidence": 0.0,
+        "reason": "",
+        "env_disjoint": False,
+    }
 
 
 def _is_expired(expires_at: str, now: dt.datetime) -> bool:
@@ -776,6 +1044,7 @@ class MemoryEngine:
         self._core_path = self.root_dir / "CORE.md"
         self._inbox_dir = self.root_dir / ".inbox"
         self._rejected_path = self._inbox_dir / "rejected.jsonl"
+        self._conflicts_path = self.root_dir / ".conflicts.jsonl"
         self._cached_sig: str = ""
         self._notes_by_id: dict[str, MemoryNote] = {}
         self._wiki_refs_cache: dict[str, tuple[int, tuple[str, ...]]] = {}
@@ -1413,13 +1682,17 @@ class MemoryEngine:
             pdir.mkdir(parents=True, exist_ok=True)
             meta_p = pdir / "_project.json"
             if not meta_p.is_file():
+                now_iso = _iso_utc()
                 atomic_write_text(
                     meta_p,
                     json.dumps(
                         {
                             "project": project,
-                            "display_name": project.rsplit("/", 1)[-1],
-                            "updated_at": _iso_utc(),
+                            "display_name": project_display_name(project),
+                            "status": "active",
+                            "known_paths": [],
+                            "last_active_at": now_iso,
+                            "updated_at": now_iso,
                         },
                         ensure_ascii=False,
                         indent=2,
@@ -1433,6 +1706,306 @@ class MemoryEngine:
         gdir = self.root_dir / "global"
         gdir.mkdir(parents=True, exist_ok=True)
         return gdir
+
+    # -- Project Lifecycle Management (90d dormancy / manual archive) ------- #
+
+    def _project_meta_path(self, project_key: str) -> Path:
+        return self.root_dir / "projects" / project_dir_name(project_key) / "_project.json"
+
+    def _read_project_meta_raw(self, project_key: str) -> dict[str, Any]:
+        if self.flat_layout or not project_key:
+            return {}
+        pdir = self.root_dir / "projects" / project_dir_name(project_key)
+        for cand in (pdir / "_project.json", pdir / "project.json"):
+            if cand.is_file():
+                try:
+                    loaded = json.loads(cand.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        return loaded
+                except (OSError, ValueError):
+                    return {}
+        return {}
+
+    def _write_project_meta_unlocked(self, project_key: str, data: dict[str, Any]) -> None:
+        if self.flat_layout or not project_key:
+            return
+        meta_p = self._project_meta_path(project_key)
+        meta_p.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(meta_p, json.dumps(data, ensure_ascii=False, indent=2))
+
+    def _touch_project_unlocked(
+        self,
+        project_key: str,
+        *,
+        project_path: str = "",
+        now_iso: str = "",
+        reactivate: bool = True,
+        reactivate_archived: bool = False,
+    ) -> dict[str, Any]:
+        if self.flat_layout or not project_key:
+            return {}
+        ts_iso = to_shanghai_iso(now_iso) if now_iso else _iso_utc()
+        raw = dict(self._read_project_meta_raw(project_key))
+        raw["project"] = project_key
+        raw["display_name"] = project_display_name(project_key)
+
+        known = [str(p).strip() for p in (raw.get("known_paths") or []) if str(p).strip()]
+        if project_path and project_path.strip():
+            try:
+                resolved_p = Path(project_path).expanduser().resolve()
+                if resolved_p.is_dir():
+                    rp_str = str(resolved_p)
+                    known = [rp_str] + [p for p in known if p != rp_str]
+            except OSError:
+                pass
+        raw["known_paths"] = known[:8]
+
+        cur_status = str(raw.get("status") or "active").strip().lower()
+        if cur_status not in VALID_PROJECT_STATUSES:
+            cur_status = "active"
+        if cur_status == "dormant" and reactivate:
+            raw["status"] = "active"
+            raw["status_reason"] = "reactivated_on_activity"
+            raw["status_updated_at"] = ts_iso
+        elif cur_status == "archived" and reactivate_archived:
+            raw["status"] = "active"
+            raw["status_reason"] = "reactivated_on_write"
+            raw["status_updated_at"] = ts_iso
+        else:
+            raw["status"] = cur_status
+
+        if raw["status"] == "active" or not raw.get("last_active_at"):
+            raw["last_active_at"] = ts_iso
+        raw["updated_at"] = ts_iso
+        self._write_project_meta_unlocked(project_key, raw)
+        return raw
+
+    def _evaluate_project_lifecycle(
+        self,
+        project_key: str,
+        *,
+        notes: Sequence[MemoryNote],
+        now: dt.datetime,
+        dormant_days: int = DEFAULT_PROJECT_DORMANT_DAYS,
+    ) -> dict[str, Any]:
+        raw = self._read_project_meta_raw(project_key)
+        disp = project_display_name(str(raw.get("display_name") or project_key))
+        stored_status = str(raw.get("status") or "active").strip().lower()
+        if stored_status not in VALID_PROJECT_STATUSES:
+            stored_status = "active"
+        stored_reason = str(raw.get("status_reason") or "").strip()
+
+        known_paths = [str(p).strip() for p in (raw.get("known_paths") or []) if str(p).strip()]
+        existing_paths = [p for p in known_paths if Path(p).is_dir()]
+        raw_dd = raw.get("dormant_days")
+        eff_dormant_days = max(1, int(raw_dd if raw_dd is not None else (dormant_days or DEFAULT_PROJECT_DORMANT_DAYS)))
+
+        note_latest = _latest_activity_iso(
+            *(_latest_activity_iso(n.last_accessed_at, n.updated_at, n.created_at) for n in notes)
+        )
+        raw_last = str(raw.get("last_active_at") or "").strip()
+        if not raw_last and stored_status == "active":
+            raw_last = str(raw.get("updated_at") or "").strip()
+        last_active_at = _latest_activity_iso(raw_last, note_latest)
+
+        if stored_status == "archived":
+            eff_status = "archived"
+            eff_reason = stored_reason or "manual_archive"
+        elif stored_status == "dormant":
+            eff_status = "dormant"
+            eff_reason = stored_reason or "manual_dormant"
+        else:
+            if known_paths and not existing_paths:
+                eff_status = "dormant"
+                eff_reason = "paths_missing"
+            elif last_active_at:
+                parsed_last = _parse_iso_utc(last_active_at)
+                if parsed_last is not None and (now - parsed_last).total_seconds() / 86400.0 >= eff_dormant_days:
+                    eff_status = "dormant"
+                    eff_reason = f"inactive>{eff_dormant_days}d"
+                else:
+                    eff_status = "active"
+                    eff_reason = ""
+            else:
+                eff_status = "active"
+                eff_reason = ""
+
+        active_cnt = sum(
+            1 for n in notes if n.status == "active" and not _is_expired(n.expires_at, now)
+        )
+        return {
+            "project": project_key,
+            "display_name": disp,
+            "status": eff_status,
+            "stored_status": stored_status,
+            "reason": eff_reason,
+            "known_paths": known_paths,
+            "existing_paths": existing_paths,
+            "last_active_at": to_shanghai_iso(last_active_at),
+            "status_updated_at": to_shanghai_iso(str(raw.get("status_updated_at") or "")),
+            "dormant_days": eff_dormant_days,
+            "active_notes": active_cnt,
+            "total_notes": len(notes),
+        }
+
+    def _collect_project_lifecycles(
+        self,
+        notes_map: dict[str, MemoryNote],
+        *,
+        now: dt.datetime | None = None,
+        dormant_days: int = DEFAULT_PROJECT_DORMANT_DAYS,
+    ) -> dict[str, dict[str, Any]]:
+        if self.flat_layout:
+            return {}
+        now_dt = now or _utc_now()
+        grouped: dict[str, list[MemoryNote]] = {}
+        for n in notes_map.values():
+            if n.scope == "project" and n.project:
+                grouped.setdefault(n.project, []).append(n)
+
+        p_root = self.root_dir / "projects"
+        if p_root.is_dir() and not p_root.is_symlink():
+            for child in sorted(p_root.iterdir()):
+                if not child.is_dir() or child.is_symlink():
+                    continue
+                for cand in (child / "_project.json", child / "project.json"):
+                    if cand.is_file():
+                        try:
+                            loaded = json.loads(cand.read_text(encoding="utf-8"))
+                            pk = str(loaded.get("project") or "").strip() if isinstance(loaded, dict) else ""
+                            if pk and pk not in grouped:
+                                grouped[pk] = []
+                        except (OSError, ValueError):
+                            pass
+                        break
+
+        return {
+            pk: self._evaluate_project_lifecycle(pk, notes=pnotes, now=now_dt, dormant_days=dormant_days)
+            for pk, pnotes in grouped.items()
+        }
+
+    def list_projects(self, *, dormant_days: int = DEFAULT_PROJECT_DORMANT_DAYS) -> list[dict[str, Any]]:
+        """List all tracked projects with their computed lifecycle status."""
+        if self.flat_layout:
+            return []
+        notes_map = self._ensure_synced()
+        lifecycles = self._collect_project_lifecycles(notes_map, now=_utc_now(), dormant_days=dormant_days)
+        order = {"active": 0, "dormant": 1, "archived": 2}
+        rows = list(lifecycles.values())
+        rows.sort(
+            key=lambda p: (
+                order.get(p["status"], 3),
+                -parse_iso_epoch(p.get("last_active_at") or ""),
+                p["project"],
+            )
+        )
+        return rows
+
+    def get_project_status(self, project_key: str, *, dormant_days: int = DEFAULT_PROJECT_DORMANT_DAYS) -> dict[str, Any]:
+        """Return evaluated lifecycle metadata for a single project key."""
+        pk = (project_key or "").strip()
+        if not pk or self.flat_layout:
+            return {}
+        notes_map = self._ensure_synced()
+        pnotes = [n for n in notes_map.values() if n.scope == "project" and n.project == pk]
+        return self._evaluate_project_lifecycle(pk, notes=pnotes, now=_utc_now(), dormant_days=dormant_days)
+
+    def touch_project(
+        self,
+        project_key: str,
+        *,
+        project_path: str = "",
+        reactivate: bool = True,
+    ) -> dict[str, Any]:
+        """Record activity/local workspace path for a project (creates or updates ``_project.json``)."""
+        pk = (project_key or "").strip()
+        if self.flat_layout or not pk:
+            return {}
+        self.root_dir.mkdir(parents=True, exist_ok=True)
+        with file_lock(self._lock_path, blocking=True):
+            with self._lock:
+                return self._touch_project_unlocked(
+                    pk,
+                    project_path=project_path,
+                    now_iso=_iso_utc(),
+                    reactivate=reactivate,
+                    reactivate_archived=False,
+                )
+
+    def resolve_tracked_project_key(self, name_or_key: str) -> str:
+        """Resolve a user-supplied project key, path, or display name to a canonical tracked key."""
+        raw = (name_or_key or "").strip()
+        if not raw:
+            return ""
+        tracked = self.list_projects()
+        tracked_keys = {p["project"] for p in tracked}
+        if raw in tracked_keys:
+            return raw
+        pk, _, src = resolve_project_key(raw)
+        if pk and (pk in tracked_keys or src != "explicit"):
+            return pk
+        low = raw.lower()
+        matches = [p["project"] for p in tracked if (p.get("display_name") or "").lower() == low]
+        if len(matches) == 1:
+            return matches[0]
+        return pk or raw
+
+    def set_project_status(
+        self,
+        project_key: str,
+        status: str,
+        *,
+        reason: str = "",
+        dormant_days: int | None = None,
+    ) -> dict[str, Any]:
+        """Transition a project lifecycle state to ``active``, ``dormant``, or ``archived``."""
+        if self.flat_layout:
+            raise ValueError("Vault-scoped memory does not support project lifecycle transitions")
+        st_norm = (status or "").strip().lower()
+        if st_norm not in VALID_PROJECT_STATUSES:
+            raise ValueError(f"Invalid project status '{status}'; choose from {sorted(VALID_PROJECT_STATUSES)}")
+        pk = self.resolve_tracked_project_key(project_key)
+        if not pk:
+            raise ValueError("Project key must not be empty")
+
+        now_iso = _iso_utc()
+        self.root_dir.mkdir(parents=True, exist_ok=True)
+        with file_lock(self._lock_path, blocking=True):
+            with self._lock:
+                _con, notes_map = self._sync_locked()
+                try:
+                    raw = dict(self._read_project_meta_raw(pk))
+                    raw["project"] = pk
+                    raw["display_name"] = project_display_name(pk)
+                    raw["status"] = st_norm
+                    raw["status_reason"] = self._scrub((reason or "").strip()) or (
+                        "manual_activate" if st_norm == "active" else f"manual_{st_norm}"
+                    )
+                    raw["status_updated_at"] = now_iso
+                    if dormant_days is not None:
+                        raw["dormant_days"] = max(1, int(dormant_days))
+                    if st_norm == "active":
+                        raw["last_active_at"] = now_iso
+                    elif not raw.get("last_active_at"):
+                        pnotes = [n for n in notes_map.values() if n.scope == "project" and n.project == pk]
+                        note_latest = _latest_activity_iso(
+                            *(_latest_activity_iso(n.last_accessed_at, n.updated_at, n.created_at) for n in pnotes)
+                        )
+                        raw["last_active_at"] = to_shanghai_iso(note_latest) or now_iso
+                    raw["updated_at"] = now_iso
+                    self._write_project_meta_unlocked(pk, raw)
+                    self._write_core_file_locked(list(notes_map.values()))
+                finally:
+                    _con.close()
+        return self.get_project_status(pk)
+
+    def archive_project(self, project_key: str, *, reason: str = "") -> dict[str, Any]:
+        """Manually archive an obsolete or deleted project's memories without deleting files."""
+        return self.set_project_status(
+            project_key,
+            "archived",
+            reason=reason or "manual_archive",
+        )
 
     def _write_note_file(self, note: MemoryNote) -> int:
         payload = _serialize_note(
@@ -1471,10 +2044,23 @@ class MemoryEngine:
     def render_core_markdown(self, notes: Sequence[MemoryNote] | None = None) -> str:
         all_notes = list(notes) if notes is not None else self.list_notes(status="active")
         now = _utc_now()
+        proj_lifecycles: dict[str, dict[str, Any]] = {}
+        if not self.flat_layout:
+            proj_lifecycles = self._collect_project_lifecycles(
+                {n.note_id: n for n in all_notes},
+                now=now,
+            )
         active = [
             n
             for n in all_notes
-            if n.status == "active" and not _is_expired(n.expires_at, now)
+            if n.status == "active"
+            and not _is_expired(n.expires_at, now)
+            and not (
+                not self.flat_layout
+                and n.scope == "project"
+                and n.project
+                and (proj_lifecycles.get(n.project) or {}).get("status") in {"dormant", "archived"}
+            )
         ]
         core = [
             n
@@ -1663,7 +2249,7 @@ class MemoryEngine:
 
         best_merge: MemoryNote | None = None
         best_merge_sim = 0.0
-        conflicts: list[tuple[float, MemoryNote]] = []
+        conflicts: list[tuple[int, float, float, MemoryNote, dict[str, Any]]] = []
 
         for n in pool:
             if _norm_for_dedup(n.text) == norm_new and set(n.related_sources) == src_set:
@@ -1674,8 +2260,21 @@ class MemoryEngine:
             jaccard = (inter / union) if union > 0 else 0.0
             same_can = _canonical_kind(n.kind) == can_new
             shared_ent = bool(ent_low & {e.lower() for e in n.entities})
+            rel_info = _classify_memory_relation(
+                new_text=text,
+                new_tokens=tokens,
+                new_kind=kind,
+                new_entities=entities,
+                old_note=n,
+            )
+            rel = str(rel_info.get("relation") or "unrelated")
 
-            if (
+            if rel == "supersede" or rel_info.get("env_disjoint"):
+                if rel == "supersede":
+                    conf = float(rel_info.get("confidence") or 0.0)
+                    tie_score = jaccard + (0.2 if shared_ent else 0.0)
+                    conflicts.append((1, conf, tie_score, n, rel_info))
+            elif (
                 same_can
                 and jaccard >= 0.82
                 and set(n.related_sources) == src_set
@@ -1683,23 +2282,404 @@ class MemoryEngine:
             ):
                 best_merge = n
                 best_merge_sim = jaccard
-            elif jaccard >= 0.35 or (same_can and shared_ent):
-                conflicts.append((jaccard + (0.2 if shared_ent else 0.0), n))
+            elif rel == "conflict":
+                conf = float(rel_info.get("confidence") or 0.0)
+                tie_score = jaccard + (0.2 if shared_ent else 0.0)
+                conflicts.append((0, conf, tie_score, n, rel_info))
 
         if best_merge is not None:
             return best_merge, []
 
-        conflicts.sort(key=lambda x: x[0], reverse=True)
+        conflicts.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
         sim_out = [
             {
                 "id": n.note_id,
                 "kind": n.kind,
                 "text": n.text[:220],
                 "updated_at": to_shanghai_iso(n.updated_at or n.created_at),
+                "relation": rel_info["relation"],
+                "confidence": rel_info["confidence"],
+                "reason": rel_info["reason"],
+                "trust_tier": n.trust_tier,
+                "pinned": n.pinned,
             }
-            for _, n in conflicts[:3]
+            for _, _, _, n, rel_info in conflicts[:3]
         ]
         return None, sim_out
+
+    # -- Conflict Queue & Resolution (.conflicts.jsonl) --------------------- #
+
+    def _load_conflicts_unlocked(self) -> list[dict[str, Any]]:
+        if not self._conflicts_path.is_file():
+            return []
+        records: list[dict[str, Any]] = []
+        try:
+            for line in self._conflicts_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                line_s = line.strip()
+                if not line_s:
+                    continue
+                try:
+                    obj = json.loads(line_s)
+                    if isinstance(obj, dict) and obj.get("conflict_id"):
+                        records.append(obj)
+                except ValueError:
+                    continue
+        except OSError:
+            return []
+        return records
+
+    def _save_conflicts_unlocked(self, records: Sequence[dict[str, Any]]) -> None:
+        self.root_dir.mkdir(parents=True, exist_ok=True)
+        payload = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records)
+        atomic_write_text(self._conflicts_path, payload)
+
+    def _record_conflicts_unlocked(
+        self,
+        *,
+        new_note: MemoryNote,
+        similar_existing: Sequence[dict[str, Any]],
+        now_utc: dt.datetime,
+        blocked_reasons: dict[str, str] | None = None,
+    ) -> list[str]:
+        if not similar_existing:
+            return []
+        records = self._load_conflicts_unlocked()
+        open_pairs = {
+            (str(r.get("new_id") or ""), str(r.get("old_id") or "")): str(r.get("conflict_id") or "")
+            for r in records
+            if r.get("status") == "open"
+        }
+        ts_slug = slug_shanghai(now_utc)
+        now_iso = _iso_utc(now_utc)
+        added_ids: list[str] = []
+        changed = False
+        b_map = blocked_reasons or {}
+
+        for sim in similar_existing:
+            old_id = str(sim.get("id") or "").strip()
+            if not old_id or old_id == new_note.note_id:
+                continue
+            pair = (new_note.note_id, old_id)
+            if pair in open_pairs:
+                added_ids.append(open_pairs[pair])
+                continue
+            dig = hashlib.sha256(f"{ts_slug}:{new_note.note_id}:{old_id}".encode("utf-8")).hexdigest()[:6]
+            cid = f"cfl-{ts_slug}-{dig}"
+            existing_ids = {str(r.get("conflict_id") or "") for r in records}
+            while cid in existing_ids:
+                dig = hashlib.sha256(f"{cid}:{os.urandom(4).hex()}".encode("utf-8")).hexdigest()[:6]
+                cid = f"cfl-{ts_slug}-{dig}"
+            records.append({
+                "conflict_id": cid,
+                "status": "open",
+                "new_id": new_note.note_id,
+                "old_id": old_id,
+                "scope": new_note.scope,
+                "project": new_note.project,
+                "relation": str(sim.get("relation") or "conflict"),
+                "confidence": float(sim.get("confidence") or 0.0),
+                "reason": str(sim.get("reason") or "similar_topic_overlap"),
+                "blocked_reason": str(b_map.get(old_id) or ""),
+                "created_at": now_iso,
+                "resolved_at": "",
+                "decision": "",
+                "resolution_reason": "",
+            })
+            added_ids.append(cid)
+            open_pairs[pair] = cid
+            changed = True
+
+        if changed:
+            self._save_conflicts_unlocked(records)
+        return added_ids
+
+    @staticmethod
+    def _select_auto_supersede_candidate(
+        *,
+        similar_existing: Sequence[dict[str, Any]],
+        notes_map: dict[str, MemoryNote],
+        eff_tier: int,
+        author_clean: str,
+        from_inbox: bool = False,
+    ) -> tuple[MemoryNote | None, dict[str, Any] | None, dict[str, str]]:
+        sup_cands = [
+            s for s in similar_existing
+            if s.get("relation") == "supersede" and float(s.get("confidence") or 0.0) >= 0.75
+        ]
+        if not sup_cands:
+            return None, None, {}
+
+        if len(sup_cands) >= 2:
+            c0 = float(sup_cands[0].get("confidence") or 0.0)
+            c1 = float(sup_cands[1].get("confidence") or 0.0)
+            if (c0 - c1) <= 0.05:
+                return None, None, {
+                    str(s.get("id") or ""): "ambiguous_multiple_candidates"
+                    for s in sup_cands
+                    if s.get("id")
+                }
+
+        top = sup_cands[0]
+        old_id = str(top.get("id") or "").strip()
+        old_note = notes_map.get(old_id)
+        if old_note is None or not old_note.file_path.is_file() or old_note.status != "active":
+            return None, None, {}
+
+        if eff_tier < old_note.trust_tier:
+            return None, None, {old_id: "trust_tier_guard"}
+
+        is_auto_origin = from_inbox or author_clean in {"harvester", "dream"}
+        if is_auto_origin and old_note.pinned and old_note.kind in CORE_MEMORY_KINDS:
+            return None, None, {old_id: "pinned_core_guard"}
+
+        return old_note, dict(top), {}
+
+    def list_conflicts(self, *, status: str = "open", project: str = "") -> list[dict[str, Any]]:
+        """List detected write-time memory conflicts with note summaries."""
+        if not self.root_dir.exists():
+            return []
+        notes_map = self._ensure_synced()
+        records = self._load_conflicts_unlocked()
+        st_filter = (status or "open").strip().lower()
+        proj_filter = (project or "").strip()
+        if proj_filter:
+            proj_filter = self.resolve_tracked_project_key(proj_filter) if not self.flat_layout else proj_filter
+
+        out: list[dict[str, Any]] = []
+        for rec in records:
+            rec_st = str(rec.get("status") or "open").strip().lower()
+            new_n = notes_map.get(str(rec.get("new_id") or ""))
+            old_n = notes_map.get(str(rec.get("old_id") or ""))
+            both_active = bool(new_n and old_n and new_n.status == "active" and old_n.status == "active")
+            if rec_st == "open" and not both_active:
+                eff_st = "stale_closed"
+            else:
+                eff_st = rec_st
+
+            if st_filter != "all":
+                if st_filter == "open" and eff_st != "open":
+                    continue
+                if st_filter == "resolved" and eff_st not in {"resolved", "stale_closed"}:
+                    continue
+
+            rec_proj = str(rec.get("project") or "")
+            if proj_filter and rec_proj != proj_filter:
+                continue
+
+            item = dict(rec)
+            item["effective_status"] = eff_st
+            item["created_at"] = to_shanghai_iso(str(rec.get("created_at") or ""))
+            item["resolved_at"] = to_shanghai_iso(str(rec.get("resolved_at") or ""))
+            if new_n is not None:
+                item["new_note"] = {
+                    "id": new_n.note_id,
+                    "kind": new_n.kind,
+                    "scope": new_n.scope,
+                    "project": new_n.project,
+                    "status": new_n.status,
+                    "pinned": new_n.pinned,
+                    "trust_tier": new_n.trust_tier,
+                    "text": new_n.text[:240],
+                    "updated_at": to_shanghai_iso(new_n.updated_at or new_n.created_at),
+                }
+            if old_n is not None:
+                item["old_note"] = {
+                    "id": old_n.note_id,
+                    "kind": old_n.kind,
+                    "scope": old_n.scope,
+                    "project": old_n.project,
+                    "status": old_n.status,
+                    "pinned": old_n.pinned,
+                    "trust_tier": old_n.trust_tier,
+                    "text": old_n.text[:240],
+                    "updated_at": to_shanghai_iso(old_n.updated_at or old_n.created_at),
+                }
+            out.append(item)
+
+        out.sort(key=lambda x: (x.get("created_at") or "", x.get("conflict_id") or ""), reverse=True)
+        return out
+
+    def resolve_conflict(
+        self,
+        conflict_id: str,
+        decision: str,
+        *,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """Resolve an open memory conflict with ``replace``, ``coexist``, or ``discard_new``."""
+        cid = (conflict_id or "").strip()
+        dec = (decision or "").strip().lower()
+        if not cid:
+            raise ValueError("conflict_id must not be empty")
+        if dec not in VALID_CONFLICT_DECISIONS:
+            raise ValueError(f"Invalid conflict decision '{decision}'; choose from {sorted(VALID_CONFLICT_DECISIONS)}")
+
+        now_iso = _iso_utc()
+        clean_reason = self._scrub((reason or "").strip())
+        self.root_dir.mkdir(parents=True, exist_ok=True)
+        with file_lock(self._lock_path, blocking=True):
+            with self._lock:
+                records = self._load_conflicts_unlocked()
+                idx = next((i for i, r in enumerate(records) if str(r.get("conflict_id") or "") == cid), -1)
+                if idx < 0:
+                    raise ValueError(f"Conflict not found: {cid}")
+                rec = dict(records[idx])
+                new_id = str(rec.get("new_id") or "").strip()
+                old_id = str(rec.get("old_id") or "").strip()
+
+                con, notes_map = self._sync_locked()
+                try:
+                    new_note = notes_map.get(new_id)
+                    old_note = notes_map.get(old_id)
+                    if dec in {"replace", "discard_new"}:
+                        self._begin_immediate(con)
+                        try:
+                            if dec == "replace":
+                                if old_note is None or not old_note.file_path.is_file():
+                                    raise ValueError(f"Old note not found for conflict replace: {old_id}")
+                                if new_note is None or not new_note.file_path.is_file():
+                                    raise ValueError(f"New note not found for conflict replace: {new_id}")
+                                sup_old = MemoryNote(
+                                    note_id=old_note.note_id,
+                                    kind=old_note.kind,
+                                    status="superseded",
+                                    author=old_note.author,
+                                    created_at=old_note.created_at,
+                                    related_sources=old_note.related_sources,
+                                    tags=old_note.tags,
+                                    text=old_note.text,
+                                    file_path=old_note.file_path,
+                                    tokens=old_note.tokens,
+                                    scope=old_note.scope,
+                                    project=old_note.project,
+                                    agent=old_note.agent,
+                                    pinned=False,
+                                    importance=old_note.importance,
+                                    updated_at=now_iso,
+                                    valid_from=old_note.valid_from or old_note.created_at,
+                                    valid_until=now_iso,
+                                    expires_at=old_note.expires_at,
+                                    supersedes=old_note.supersedes,
+                                    superseded_by=new_note.note_id,
+                                    consolidated_into=old_note.consolidated_into,
+                                    why=(
+                                        f"{old_note.why} | superseded: {clean_reason}".strip(" |")
+                                        if clean_reason
+                                        else old_note.why
+                                    ),
+                                    triggers=old_note.triggers,
+                                    entities=old_note.entities,
+                                    access_count=old_note.access_count,
+                                    last_accessed_at=old_note.last_accessed_at,
+                                    trust_tier=old_note.trust_tier,
+                                    rejected_options=old_note.rejected_options,
+                                    extra_fm=old_note.extra_fm,
+                                )
+                                upd_new = MemoryNote(
+                                    note_id=new_note.note_id,
+                                    kind=new_note.kind,
+                                    status="active",
+                                    author=new_note.author,
+                                    created_at=new_note.created_at,
+                                    related_sources=new_note.related_sources,
+                                    tags=new_note.tags,
+                                    text=new_note.text,
+                                    file_path=new_note.file_path,
+                                    tokens=new_note.tokens,
+                                    scope=new_note.scope,
+                                    project=new_note.project,
+                                    agent=new_note.agent,
+                                    pinned=new_note.pinned,
+                                    importance=new_note.importance,
+                                    updated_at=now_iso,
+                                    valid_from=new_note.valid_from or new_note.created_at,
+                                    valid_until=new_note.valid_until,
+                                    expires_at=new_note.expires_at,
+                                    supersedes=old_note.note_id,
+                                    superseded_by=new_note.superseded_by,
+                                    consolidated_into=new_note.consolidated_into,
+                                    why=new_note.why,
+                                    triggers=new_note.triggers,
+                                    entities=new_note.entities,
+                                    access_count=new_note.access_count,
+                                    last_accessed_at=new_note.last_accessed_at,
+                                    trust_tier=max(new_note.trust_tier, TRUST_TIER_CONFIRMED),
+                                    rejected_options=new_note.rejected_options,
+                                    extra_fm=new_note.extra_fm,
+                                )
+                                old_m = self._write_note_file(sup_old)
+                                new_m = self._write_note_file(upd_new)
+                                self._upsert_sql_row(con, sup_old, old_m)
+                                self._upsert_sql_row(con, upd_new, new_m)
+                                notes_map[sup_old.note_id] = sup_old
+                                notes_map[upd_new.note_id] = upd_new
+                            else:  # discard_new
+                                if new_note is None or not new_note.file_path.is_file():
+                                    raise ValueError(f"New note not found for conflict discard_new: {new_id}")
+                                why_arc = (
+                                    f"{new_note.why} | conflict_discarded: {clean_reason or 'manual'}".strip(" |")
+                                )
+                                arc_new = MemoryNote(
+                                    note_id=new_note.note_id,
+                                    kind=new_note.kind,
+                                    status="archived",
+                                    author=new_note.author,
+                                    created_at=new_note.created_at,
+                                    related_sources=new_note.related_sources,
+                                    tags=new_note.tags,
+                                    text=new_note.text,
+                                    file_path=new_note.file_path,
+                                    tokens=new_note.tokens,
+                                    scope=new_note.scope,
+                                    project=new_note.project,
+                                    agent=new_note.agent,
+                                    pinned=False,
+                                    importance=new_note.importance,
+                                    updated_at=now_iso,
+                                    valid_from=new_note.valid_from or new_note.created_at,
+                                    valid_until=now_iso,
+                                    expires_at=new_note.expires_at,
+                                    supersedes=new_note.supersedes,
+                                    superseded_by=new_note.superseded_by,
+                                    consolidated_into=new_note.consolidated_into,
+                                    why=why_arc,
+                                    triggers=new_note.triggers,
+                                    entities=new_note.entities,
+                                    access_count=new_note.access_count,
+                                    last_accessed_at=new_note.last_accessed_at,
+                                    trust_tier=new_note.trust_tier,
+                                    rejected_options=new_note.rejected_options,
+                                    extra_fm=new_note.extra_fm,
+                                )
+                                new_m = self._write_note_file(arc_new)
+                                self._upsert_sql_row(con, arc_new, new_m)
+                                notes_map[arc_new.note_id] = arc_new
+                            self._commit(con)
+                        except Exception:
+                            self._rollback(con)
+                            raise
+
+                        self._notes_by_id = notes_map
+                        self._cached_sig = self._compute_disk_signature()[0]
+                        if not self.flat_layout:
+                            self._write_core_file_locked(list(notes_map.values()))
+
+                    rec["status"] = "resolved"
+                    rec["decision"] = dec
+                    rec["resolved_at"] = now_iso
+                    rec["resolution_reason"] = clean_reason or dec
+                    records[idx] = rec
+                    self._save_conflicts_unlocked(records)
+                    return {
+                        "resolved": True,
+                        "conflict_id": cid,
+                        "decision": dec,
+                        "new_id": new_id,
+                        "old_id": old_id,
+                        "resolved_at": now_iso,
+                    }
+                finally:
+                    con.close()
 
     def save(
         self,
@@ -1708,6 +2688,7 @@ class MemoryEngine:
         kind: str | None = None,
         scope: str | None = None,
         project: str = "",
+        project_path: str = "",
         agent: str = "",
         related_sources: Sequence[str] | None = None,
         tags: Sequence[str] | None = None,
@@ -1721,6 +2702,7 @@ class MemoryEngine:
         note_id: str = "",
         supersedes: str = "",
         auto_merge: bool = True,
+        auto_supersede: bool = False,
         trust_tier: int | None = None,
         extra_fm: dict[str, Any] | None = None,
         rejected_options: Sequence[str] | None = None,
@@ -1870,6 +2852,14 @@ class MemoryEngine:
                         self._notes_by_id = notes_map
                         self._cached_sig = self._compute_disk_signature()[0]
                         if not self.flat_layout:
+                            if updated_note.scope == "project" and updated_note.project:
+                                self._touch_project_unlocked(
+                                    updated_note.project,
+                                    project_path=project_path,
+                                    now_iso=now_iso,
+                                    reactivate=True,
+                                    reactivate_archived=True,
+                                )
                             self._write_core_file_locked(list(notes_map.values()))
                         return updated_note, {"action": "updated", "similar_existing": []}
 
@@ -1894,8 +2884,10 @@ class MemoryEngine:
                         rejected_options=clean_rejected,
                     )
 
-                    # 3. Auto-dedup & conflict detection for brand-new notes
+                    # 3. Auto-dedup, relation classification & conflict detection for brand-new notes
                     similar_existing: list[dict[str, Any]] = []
+                    auto_superseded_meta: dict[str, str] = {}
+                    blocked_reasons: dict[str, str] = {}
                     if old_target is None:
                         merge_target, similar_existing = self._find_dedup_and_conflicts(
                             con=con,
@@ -1971,8 +2963,32 @@ class MemoryEngine:
                             self._notes_by_id = notes_map
                             self._cached_sig = self._compute_disk_signature()[0]
                             if not self.flat_layout:
+                                if merged_note.scope == "project" and merged_note.project:
+                                    self._touch_project_unlocked(
+                                        merged_note.project,
+                                        project_path=project_path,
+                                        now_iso=now_iso,
+                                        reactivate=True,
+                                        reactivate_archived=True,
+                                    )
                                 self._write_core_file_locked(list(notes_map.values()))
                             return merged_note, {"action": "merged", "similar_existing": []}
+
+                        if auto_supersede and similar_existing:
+                            sel_old, sel_info, blocked_reasons = self._select_auto_supersede_candidate(
+                                similar_existing=similar_existing,
+                                notes_map=notes_map,
+                                eff_tier=eff_tier,
+                                author_clean=author_clean,
+                                from_inbox=False,
+                            )
+                            if sel_old is not None:
+                                old_target = sel_old
+                                supersedes = sel_old.note_id
+                                auto_superseded_meta = {
+                                    "auto_superseded_id": sel_old.note_id,
+                                    "auto_supersede_reason": str((sel_info or {}).get("reason") or ""),
+                                }
 
                     # 4. Create new Markdown note
                     ts_slug = slug_shanghai(now_utc)
@@ -2066,9 +3082,35 @@ class MemoryEngine:
 
                     self._notes_by_id = notes_map
                     self._cached_sig = self._compute_disk_signature()[0]
+                    conflict_ids: list[str] = []
+                    if old_target is None and similar_existing:
+                        conflict_ids = self._record_conflicts_unlocked(
+                            new_note=new_note,
+                            similar_existing=similar_existing,
+                            now_utc=now_utc,
+                            blocked_reasons=blocked_reasons,
+                        )
                     if not self.flat_layout:
+                        if new_note.scope == "project" and new_note.project:
+                            self._touch_project_unlocked(
+                                new_note.project,
+                                project_path=project_path,
+                                now_iso=now_iso,
+                                reactivate=True,
+                                reactivate_archived=True,
+                            )
                         self._write_core_file_locked(list(notes_map.values()))
-                    return new_note, {"action": action, "similar_existing": similar_existing}
+                    res_meta: dict[str, Any] = {
+                        "action": action,
+                        "similar_existing": similar_existing,
+                    }
+                    if auto_superseded_meta:
+                        res_meta.update(auto_superseded_meta)
+                    if conflict_ids:
+                        res_meta["conflict_ids"] = conflict_ids
+                    if blocked_reasons:
+                        res_meta["blocked_reasons"] = blocked_reasons
+                    return new_note, res_meta
                 finally:
                     con.close()
 
@@ -2306,6 +3348,13 @@ class MemoryEngine:
                     self._notes_by_id = notes_map
                     self._cached_sig = self._compute_disk_signature()[0]
                     if not self.flat_layout:
+                        if upd.scope == "project" and upd.project and upd.status == "active":
+                            self._touch_project_unlocked(
+                                upd.project,
+                                now_iso=now_iso,
+                                reactivate=True,
+                                reactivate_archived=False,
+                            )
                         self._write_core_file_locked(list(notes_map.values()))
                     return upd
                 finally:
@@ -2420,6 +3469,7 @@ class MemoryEngine:
         kind: str | None = None,
         scope: str | None = None,
         project: str = "",
+        project_path: str = "",
         agent: str = "",
         related_sources: Sequence[str] | None = None,
         tags: Sequence[str] | None = None,
@@ -2478,6 +3528,8 @@ class MemoryEngine:
             for k, v in (extra_fm or {}).items()
             if str(k).strip().lower() not in _STANDARD_FRONTMATTER_KEYS
         }
+        if project_path and project_path.strip():
+            eff_extra["project_path"] = project_path.strip()
         now_utc = _utc_now()
         now_iso = _iso_utc(now_utc)
         author_clean = self._scrub((author or "harvester").strip())[:64] or "harvester"
@@ -2543,7 +3595,14 @@ class MemoryEngine:
                 self._write_note_file(note)
                 return note, {"action": "queued_inbox", "fingerprint": fp}
 
-    def approve_inbox(self, note_id: str) -> tuple[MemoryNote, dict[str, Any]]:
+    def approve_inbox(
+        self,
+        note_id: str,
+        *,
+        supersedes: str = "",
+        auto_merge: bool = True,
+        auto_supersede: bool = True,
+    ) -> tuple[MemoryNote, dict[str, Any]]:
         nid = (note_id or "").strip()
         if not nid:
             raise ValueError("note_id must not be empty")
@@ -2559,6 +3618,125 @@ class MemoryEngine:
 
                 con, notes_map = self._sync_locked()
                 try:
+                    eff_supersedes = (supersedes or "").strip()
+                    old_target: MemoryNote | None = None
+                    similar_existing: list[dict[str, Any]] = []
+                    auto_sup_meta: dict[str, str] = {}
+                    blocked_reasons: dict[str, str] = {}
+
+                    if eff_supersedes:
+                        old_target = notes_map.get(eff_supersedes)
+                        if old_target is None or not old_target.file_path.is_file():
+                            raise ValueError(f"Superseded memory note not found: {eff_supersedes}")
+                    else:
+                        merge_target, similar_existing = self._find_dedup_and_conflicts(
+                            con=con,
+                            notes_map=notes_map,
+                            text=src_note.text,
+                            tokens=src_note.tokens,
+                            kind=src_note.kind,
+                            scope=src_note.scope,
+                            project=src_note.project,
+                            agent=src_note.agent,
+                            entities=src_note.entities,
+                            related_sources=src_note.related_sources,
+                        )
+                        if merge_target is not None and auto_merge:
+                            merged_triggers = tuple(_clean_str_list([*merge_target.triggers, *src_note.triggers], limit=20))
+                            merged_entities = tuple(_clean_str_list([*merge_target.entities, *src_note.entities], limit=16))
+                            merged_tags = tuple(_clean_str_list([*merge_target.tags, *src_note.tags], limit=16, tag_mode=True))
+                            merged_rejected = tuple(_clean_str_list([*merge_target.rejected_options, *src_note.rejected_options], limit=10))
+                            merged_text = src_note.text if len(src_note.text) > len(merge_target.text) else merge_target.text
+                            merged_why = src_note.why or merge_target.why
+                            m_pinned = merge_target.pinned or ((not self.flat_layout) and (src_note.kind in CORE_MEMORY_KINDS))
+                            m_extra = {**(merge_target.extra_fm or {}), **(src_note.extra_fm or {})}
+                            merged_note = MemoryNote(
+                                note_id=merge_target.note_id,
+                                kind=merge_target.kind,
+                                status="active",
+                                author=merge_target.author,
+                                created_at=merge_target.created_at,
+                                related_sources=merge_target.related_sources,
+                                tags=merged_tags,
+                                text=merged_text,
+                                file_path=merge_target.file_path,
+                                tokens=self._note_token_set(
+                                    text=merged_text,
+                                    why=merged_why,
+                                    triggers=merged_triggers,
+                                    entities=merged_entities,
+                                    tags=merged_tags,
+                                    related_sources=merge_target.related_sources,
+                                    rejected_options=merged_rejected,
+                                ),
+                                scope=merge_target.scope,
+                                project=merge_target.project,
+                                agent=merge_target.agent,
+                                pinned=m_pinned,
+                                importance=max(merge_target.importance, src_note.importance),
+                                updated_at=now_iso,
+                                valid_from=merge_target.valid_from or merge_target.created_at,
+                                valid_until="",
+                                expires_at=src_note.expires_at or merge_target.expires_at,
+                                supersedes=merge_target.supersedes,
+                                superseded_by=merge_target.superseded_by,
+                                consolidated_into=merge_target.consolidated_into,
+                                why=merged_why,
+                                triggers=merged_triggers,
+                                entities=merged_entities,
+                                access_count=merge_target.access_count,
+                                last_accessed_at=merge_target.last_accessed_at,
+                                trust_tier=TRUST_TIER_CONFIRMED,
+                                rejected_options=merged_rejected,
+                                extra_fm=m_extra,
+                            )
+                            mtime_ns = self._write_note_file(merged_note)
+                            self._begin_immediate(con)
+                            try:
+                                self._upsert_sql_row(con, merged_note, mtime_ns)
+                                self._commit(con)
+                            except Exception:
+                                self._rollback(con)
+                                raise
+                            try:
+                                src_note.file_path.unlink()
+                            except OSError:
+                                pass
+                            notes_map[merged_note.note_id] = merged_note
+                            self._notes_by_id = notes_map
+                            self._cached_sig = self._compute_disk_signature()[0]
+                            if not self.flat_layout:
+                                if merged_note.scope == "project" and merged_note.project:
+                                    self._touch_project_unlocked(
+                                        merged_note.project,
+                                        project_path=str((merged_note.extra_fm or {}).get("project_path") or ""),
+                                        now_iso=now_iso,
+                                        reactivate=True,
+                                        reactivate_archived=False,
+                                    )
+                                self._write_core_file_locked(list(notes_map.values()))
+                            return merged_note, {
+                                "action": "approved_merged",
+                                "from_inbox_id": nid,
+                                "merged_into": merged_note.note_id,
+                            }
+
+                        if auto_supersede and similar_existing:
+                            sel_old, sel_info, blocked_reasons = self._select_auto_supersede_candidate(
+                                similar_existing=similar_existing,
+                                notes_map=notes_map,
+                                eff_tier=TRUST_TIER_CONFIRMED,
+                                author_clean=src_note.author,
+                                from_inbox=True,
+                            )
+                            if sel_old is not None:
+                                old_target = sel_old
+                                eff_supersedes = sel_old.note_id
+                                auto_sup_meta = {
+                                    "auto_superseded_id": sel_old.note_id,
+                                    "auto_supersede_reason": str((sel_info or {}).get("reason") or ""),
+                                }
+
                     ts_slug = slug_shanghai(now_utc)
                     digest = hashlib.sha256(f"{ts_slug}:{src_note.note_id}:{src_note.text}".encode("utf-8")).hexdigest()[:6]
                     new_id = f"mem-{ts_slug}-{digest}"
@@ -2590,7 +3768,7 @@ class MemoryEngine:
                         valid_from=src_note.valid_from or src_note.created_at or now_iso,
                         valid_until="",
                         expires_at=src_note.expires_at,
-                        supersedes="",
+                        supersedes=eff_supersedes,
                         superseded_by="",
                         consolidated_into="",
                         why=src_note.why,
@@ -2601,9 +3779,48 @@ class MemoryEngine:
                         extra_fm=dict(src_note.extra_fm or {}),
                     )
                     mtime_ns = self._write_note_file(approved_note)
+                    action = "approved"
                     self._begin_immediate(con)
                     try:
                         self._upsert_sql_row(con, approved_note, mtime_ns)
+                        notes_map[approved_note.note_id] = approved_note
+                        if old_target is not None:
+                            sup_old = MemoryNote(
+                                note_id=old_target.note_id,
+                                kind=old_target.kind,
+                                status="superseded",
+                                author=old_target.author,
+                                created_at=old_target.created_at,
+                                related_sources=old_target.related_sources,
+                                tags=old_target.tags,
+                                text=old_target.text,
+                                file_path=old_target.file_path,
+                                tokens=old_target.tokens,
+                                scope=old_target.scope,
+                                project=old_target.project,
+                                agent=old_target.agent,
+                                pinned=False,
+                                importance=old_target.importance,
+                                updated_at=now_iso,
+                                valid_from=old_target.valid_from or old_target.created_at,
+                                valid_until=now_iso,
+                                expires_at=old_target.expires_at,
+                                supersedes=old_target.supersedes,
+                                superseded_by=approved_note.note_id,
+                                consolidated_into=old_target.consolidated_into,
+                                why=old_target.why,
+                                triggers=old_target.triggers,
+                                entities=old_target.entities,
+                                access_count=old_target.access_count,
+                                last_accessed_at=old_target.last_accessed_at,
+                                trust_tier=old_target.trust_tier,
+                                rejected_options=old_target.rejected_options,
+                                extra_fm=old_target.extra_fm,
+                            )
+                            old_m = self._write_note_file(sup_old)
+                            self._upsert_sql_row(con, sup_old, old_m)
+                            notes_map[sup_old.note_id] = sup_old
+                            action = "approved_superseded"
                         self._commit(con)
                     except Exception:
                         self._rollback(con)
@@ -2614,12 +3831,41 @@ class MemoryEngine:
                     except OSError:
                         pass
 
-                    notes_map[approved_note.note_id] = approved_note
                     self._notes_by_id = notes_map
                     self._cached_sig = self._compute_disk_signature()[0]
+                    conflict_ids: list[str] = []
+                    if old_target is None and similar_existing:
+                        conflict_ids = self._record_conflicts_unlocked(
+                            new_note=approved_note,
+                            similar_existing=similar_existing,
+                            now_utc=now_utc,
+                            blocked_reasons=blocked_reasons,
+                        )
                     if not self.flat_layout:
+                        if approved_note.scope == "project" and approved_note.project:
+                            self._touch_project_unlocked(
+                                approved_note.project,
+                                project_path=str((approved_note.extra_fm or {}).get("project_path") or ""),
+                                now_iso=now_iso,
+                                reactivate=True,
+                                reactivate_archived=False,
+                            )
                         self._write_core_file_locked(list(notes_map.values()))
-                    return approved_note, {"action": "approved", "from_inbox_id": nid}
+                    res_meta: dict[str, Any] = {
+                        "action": action,
+                        "from_inbox_id": nid,
+                    }
+                    if auto_sup_meta:
+                        res_meta.update(auto_sup_meta)
+                    elif old_target is not None:
+                        res_meta["superseded_id"] = old_target.note_id
+                    if similar_existing and old_target is None:
+                        res_meta["similar_existing"] = similar_existing
+                    if conflict_ids:
+                        res_meta["conflict_ids"] = conflict_ids
+                    if blocked_reasons:
+                        res_meta["blocked_reasons"] = blocked_reasons
+                    return approved_note, res_meta
                 finally:
                     con.close()
 
@@ -2768,10 +4014,13 @@ class MemoryEngine:
         kind: str | None = None,
         tags: Sequence[str] | None = None,
         include_history: bool = False,
+        include_dormant: bool = False,
+        min_score: float | None = None,
+        dormant_days: int = DEFAULT_PROJECT_DORMANT_DAYS,
         limit: int = 12,
         record_access: bool = False,
     ) -> list[tuple[MemoryNote, float]]:
-        """Retrieve or list memories with Core-first ordering and multi-signal FTS5 ranking."""
+        """Retrieve or list memories with Core-first ordering, project lifecycle filtering, and FTS5 ranking."""
         notes_map = self._ensure_synced()
         if not notes_map:
             return []
@@ -2781,13 +4030,51 @@ class MemoryEngine:
         sc_filter = (scope or "auto").strip().lower()
         req_tags = {t.strip().lower() for t in (tags or ()) if str(t).strip()}
         req_kind = _canonical_kind(kind) if (kind and kind not in {"", "all"}) else ""
+        q_clean = (query or "").strip()
+
+        proj_lifecycles = (
+            self._collect_project_lifecycles(notes_map, now=now, dormant_days=dormant_days)
+            if not self.flat_layout
+            else {}
+        )
+        unlocked_dormant_ids: set[str] = set()
+        mentioned_note_ids: set[str] = set()
 
         def eligible(n: MemoryNote) -> bool:
             if not include_history:
                 if n.status != "active" or _is_expired(n.expires_at, now):
                     return False
-            if not self._matches_scope_filter(n, scope=sc_filter, project=project, agent=agent):
-                return False
+
+            if not self.flat_layout and n.scope == "project" and n.project:
+                pm = proj_lifecycles.get(n.project)
+                p_status = str(pm.get("status") or "active") if pm else "active"
+                p_disp = str(pm.get("display_name") or project_display_name(n.project)) if pm else project_display_name(n.project)
+                mentioned = bool(q_clean and _query_mentions_project(q_clean, n.project, p_disp))
+
+                scope_ok = self._matches_scope_filter(n, scope=sc_filter, project=project, agent=agent)
+                if not scope_ok and sc_filter == "auto" and mentioned and (include_history or p_status in {"active", "dormant"}):
+                    scope_ok = True
+                if not scope_ok:
+                    return False
+
+                if not include_history:
+                    if p_status == "archived":
+                        return False
+                    if p_status == "dormant":
+                        directly_asked = (
+                            bool(include_dormant)
+                            or (sc_filter == "project" and bool(project) and n.project == project)
+                            or mentioned
+                        )
+                        if not directly_asked:
+                            return False
+                        unlocked_dormant_ids.add(n.note_id)
+                if mentioned:
+                    mentioned_note_ids.add(n.note_id)
+            else:
+                if not self._matches_scope_filter(n, scope=sc_filter, project=project, agent=agent):
+                    return False
+
             if req_kind and _canonical_kind(n.kind) != req_kind:
                 return False
             if req_tags:
@@ -2800,7 +4087,6 @@ class MemoryEngine:
         if not pool:
             return []
 
-        q_clean = (query or "").strip()
         if not q_clean:
             def bootstrap_key(n: MemoryNote) -> tuple[Any, ...]:
                 is_proj = 1 if (project and n.scope == "project" and n.project == project) else 0
@@ -2834,6 +4120,25 @@ class MemoryEngine:
         finally:
             con.close()
 
+        def _score_factors(n: MemoryNote) -> tuple[float, float, float, float, float]:
+            imp_factor = (0.7 + 0.6 * n.importance) * (1.15 if n.pinned else 1.0)
+            if (project and n.scope == "project" and n.project == project) or (n.note_id in mentioned_note_ids):
+                scope_aff = 1.25 if (project and n.scope == "project" and n.project == project) else 1.15
+            elif n.scope == "vault":
+                scope_aff = 1.20
+            elif n.scope == "global":
+                scope_aff = 1.0
+            elif agent and n.scope == "agent" and n.agent == agent:
+                scope_aff = 1.05
+            else:
+                scope_aff = 0.65
+            anchor_ts = _latest_activity_iso(n.last_accessed_at, n.updated_at, n.created_at)
+            decay = _recency_decay(n.kind, anchor_ts, now, pinned=n.pinned)
+            reinf = 1.0 + 0.05 * min(n.access_count, 6)
+            p_status = (proj_lifecycles.get(n.project) or {}).get("status", "active") if (not self.flat_layout and n.scope == "project" and n.project) else "active"
+            dormant_mult = 0.75 if p_status == "dormant" else 1.0
+            return imp_factor, scope_aff, decay, reinf, dormant_mult
+
         scored: list[tuple[MemoryNote, float]] = []
         pool_by_id = {n.note_id: n for n in pool}
 
@@ -2846,20 +4151,8 @@ class MemoryEngine:
             hit_groups = sum(1 for g in q_groups if g & n.tokens) if q_groups else 0
             cov_mult = 1.0 + (1.2 * (hit_groups / len(q_groups)) if q_groups else 0.0)
             trigger_bonus = 1.25 if (q_tok_set & trig_toks) else (1.15 if (q_tok_set & ent_toks) else 1.0)
-            imp_factor = (0.7 + 0.6 * n.importance) * (1.15 if n.pinned else 1.0)
-            if project and n.scope == "project" and n.project == project:
-                scope_aff = 1.25
-            elif n.scope == "vault":
-                scope_aff = 1.20
-            elif n.scope == "global":
-                scope_aff = 1.0
-            elif agent and n.scope == "agent" and n.agent == agent:
-                scope_aff = 1.05
-            else:
-                scope_aff = 0.65
-            decay = _recency_decay(n.kind, n.updated_at or n.created_at, now)
-            reinf = 1.0 + 0.05 * min(n.access_count, 6)
-            final_sc = bm25_pos * cov_mult * trigger_bonus * imp_factor * scope_aff * decay * reinf
+            imp_factor, scope_aff, decay, reinf, dormant_mult = _score_factors(n)
+            final_sc = bm25_pos * cov_mult * trigger_bonus * imp_factor * scope_aff * decay * reinf * dormant_mult
             scored.append((n, final_sc))
 
         # Exact substring fallback for short/punctuation tokens missed by FTS
@@ -2870,8 +4163,30 @@ class MemoryEngine:
                     continue
                 hay = f"{n.text} {' '.join(n.triggers)} {' '.join(n.entities)} {' '.join(n.tags)} {n.why}".lower()
                 if q_low in hay:
-                    imp_factor = (0.7 + 0.6 * n.importance) * (1.15 if n.pinned else 1.0)
-                    scored.append((n, 0.5 * imp_factor))
+                    imp_factor, scope_aff, decay, _reinf, dormant_mult = _score_factors(n)
+                    scored.append((n, 0.5 * imp_factor * scope_aff * decay * dormant_mult))
+                    seen_hits.add(n.note_id)
+
+        # If the user directly named a project in query (e.g. "回忆一下 old-crm") and FTS got zero hits
+        # inside that project, surface that project's top memories ranked by importance/activity.
+        if mentioned_note_ids:
+            hit_projects = {n.project for n, _ in scored if n.scope == "project" and n.project}
+            seen_hits = {n.note_id for n, _ in scored}
+            for n in pool:
+                if n.note_id in mentioned_note_ids and n.project not in hit_projects and n.note_id not in seen_hits:
+                    imp_factor, scope_aff, decay, _reinf, dormant_mult = _score_factors(n)
+                    scored.append((n, 0.35 * imp_factor * scope_aff * decay * dormant_mult))
+
+        if min_score is not None:
+            eff_min = max(0.0, float(min_score))
+            if eff_min > 0.0:
+                scored = [(n, sc) for n, sc in scored if sc >= eff_min]
+        elif not include_history:
+            scored = [
+                (n, sc)
+                for n, sc in scored
+                if sc >= (0.012 if n.note_id in unlocked_dormant_ids else DEFAULT_RECALL_MIN_SCORE)
+            ]
 
         scored.sort(key=lambda x: (x[1], x[0].updated_at or x[0].created_at, x[0].note_id), reverse=True)
         picked = scored[:lim]
@@ -2887,6 +4202,7 @@ class MemoryEngine:
             with file_lock(self._lock_path, blocking=True):
                 with self._lock:
                     con = self._connect()
+                    touched_projects: set[str] = set()
                     try:
                         self._begin_immediate(con)
                         for nid in note_ids:
@@ -2894,23 +4210,42 @@ class MemoryEngine:
                                 "UPDATE memories SET access_count = access_count + 1, last_accessed_at = ? WHERE id = ?",
                                 (now_iso, nid),
                             )
-                            if nid in self._notes_by_id:
-                                self._notes_by_id[nid].access_count += 1
-                                self._notes_by_id[nid].last_accessed_at = now_iso
+                            note_obj = self._notes_by_id.get(nid)
+                            if note_obj is not None:
+                                note_obj.access_count += 1
+                                note_obj.last_accessed_at = now_iso
+                                if not self.flat_layout and note_obj.scope == "project" and note_obj.project:
+                                    touched_projects.add(note_obj.project)
                         self._commit(con)
                     except Exception:
                         self._rollback(con)
                         raise
                     finally:
                         con.close()
+                    for pk in touched_projects:
+                        meta = self._read_project_meta_raw(pk)
+                        if str(meta.get("status") or "active").strip().lower() == "active":
+                            self._touch_project_unlocked(
+                                pk,
+                                now_iso=now_iso,
+                                reactivate=False,
+                                reactivate_archived=False,
+                            )
         except (sqlite3.Error, OSError):
             pass
 
     # -- Mechanical Lint (zero-LLM) ---------------------------------------- #
 
-    def lint_memory(self, *, apply_expire: bool = True) -> dict[str, Any]:
-        """Zero-LLM audit & cleanup: expire TTL notes, detect duplicates, thin triggers, dangling refs."""
+    def lint_memory(
+        self,
+        *,
+        apply_expire: bool = True,
+        dormant_days: int = DEFAULT_PROJECT_DORMANT_DAYS,
+        apply_project_lifecycle: bool = True,
+    ) -> dict[str, Any]:
+        """Zero-LLM audit & cleanup: expire TTL notes, evaluate project dormancy, detect duplicates."""
         now = _utc_now()
+        now_iso = _iso_utc(now)
         expired_ids: list[str] = []
 
         if apply_expire and self.root_dir.exists():
@@ -2922,6 +4257,54 @@ class MemoryEngine:
 
         notes_count = self.rebuild_index() if self.root_dir.exists() else 0
         active_notes = self.list_notes(status="active")
+
+        projects_summary: dict[str, Any] = {
+            "dormant_days": max(1, int(dormant_days or DEFAULT_PROJECT_DORMANT_DAYS)),
+            "active_count": 0,
+            "dormant_count": 0,
+            "archived_count": 0,
+            "newly_dormant": [],
+            "dormant_projects": [],
+            "archived_projects": [],
+        }
+        if not self.flat_layout and self.root_dir.exists():
+            proj_rows = self.list_projects(dormant_days=dormant_days)
+            to_persist = [
+                p for p in proj_rows
+                if p.get("stored_status") == "active" and p.get("status") == "dormant"
+            ]
+            if apply_project_lifecycle and to_persist:
+                with file_lock(self._lock_path, blocking=True):
+                    with self._lock:
+                        for p in to_persist:
+                            pk = str(p["project"])
+                            raw = dict(self._read_project_meta_raw(pk))
+                            raw["project"] = pk
+                            raw["display_name"] = project_display_name(pk)
+                            raw["status"] = "dormant"
+                            raw["status_reason"] = str(p.get("reason") or "auto_dormant")
+                            raw["status_updated_at"] = now_iso
+                            if p.get("last_active_at"):
+                                raw["last_active_at"] = p["last_active_at"]
+                            raw["updated_at"] = now_iso
+                            self._write_project_meta_unlocked(pk, raw)
+                        self._write_core_file_locked(list(self._notes_by_id.values()))
+                proj_rows = self.list_projects(dormant_days=dormant_days)
+
+            projects_summary["active_count"] = sum(1 for p in proj_rows if p["status"] == "active")
+            projects_summary["dormant_count"] = sum(1 for p in proj_rows if p["status"] == "dormant")
+            projects_summary["archived_count"] = sum(1 for p in proj_rows if p["status"] == "archived")
+            projects_summary["newly_dormant"] = [p["project"] for p in to_persist]
+            projects_summary["dormant_projects"] = [
+                {"project": p["project"], "reason": p["reason"], "last_active_at": p["last_active_at"], "active_notes": p["active_notes"]}
+                for p in proj_rows
+                if p["status"] == "dormant"
+            ]
+            projects_summary["archived_projects"] = [
+                {"project": p["project"], "reason": p["reason"], "active_notes": p["active_notes"]}
+                for p in proj_rows
+                if p["status"] == "archived"
+            ]
 
         thin_triggers = [
             {"id": n.note_id, "kind": n.kind, "scope": n.scope, "text": n.text[:140]}
@@ -2988,6 +4371,8 @@ class MemoryEngine:
             "duplicate_clusters": dup_clusters,
             "dangling_sources": dangling_sources,
             "stale_episodes": stale_episodes[:30],
+            "open_conflicts_count": len(self.list_conflicts(status="open")),
+            "projects": projects_summary,
             "core_path": str(self._core_path) if not self.flat_layout else "",
         }
 

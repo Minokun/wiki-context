@@ -202,8 +202,24 @@ def dream_memory(
     if engine.flat_layout:
         # Never mutate source-anchored errata pins during automated memory consolidation
         eligible = [n for n in active if n.kind != "errata"]
+        skipped_inactive_projects: list[str] = []
+    elif not proj_filter:
+        inactive_map = {
+            str(p.get("project") or ""): str(p.get("status") or "active")
+            for p in engine.list_projects()
+            if p.get("status") in {"dormant", "archived"}
+        }
+        skipped_set: set[str] = set()
+        eligible = []
+        for n in active:
+            if n.scope == "project" and n.project in inactive_map:
+                skipped_set.add(n.project)
+                continue
+            eligible.append(n)
+        skipped_inactive_projects = sorted(skipped_set)
     else:
         eligible = list(active)
+        skipped_inactive_projects = []
 
     eligible = eligible[: max(1, int(max_notes or 80))]
     if not eligible:
@@ -215,6 +231,7 @@ def dream_memory(
             "merged": [],
             "superseded_ids": [],
             "conflicts": [],
+            "skipped_inactive_projects": skipped_inactive_projects,
             "lint": lint_report,
             "noop": True,
         }
@@ -434,6 +451,7 @@ def dream_memory(
         "merged": merged_out,
         "superseded_ids": superseded_ids,
         "conflicts": conflicts_out,
+        "skipped_inactive_projects": skipped_inactive_projects,
         "errors": errors,
         "lint": lint_report,
         "core_path": str(engine._core_path) if not engine.flat_layout else "",
