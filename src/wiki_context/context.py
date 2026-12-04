@@ -1868,8 +1868,11 @@ class ContextPackEngine:
                 bridge_hints.append(clean_bh)
                 cur_total += add_cost
 
+        raw_gen_at = str((getattr(snap, "summary", None) or {}).get("generated_at") or "")
+        updated_at = to_shanghai_iso(raw_gen_at) if raw_gen_at else ""
         context_md = self._render_markdown(
             generation_id=snap.generation_id or "unknown",
+            updated_at=updated_at,
             plan=plan,
             wiki_blocks=formatted_wiki,
             l2_blocks=formatted_l2,
@@ -3946,17 +3949,41 @@ class ContextPackEngine:
 
         vis_failed = [s for s in failed_srcs if allowed_l2 is None or allowed_l2(s)]
         if vis_failed and len(notes) < 6:
-            notes.append(
-                f"全库另有 {len(vis_failed)} 份史料转换失败未入索引"
-                if is_zh
-                else f"Vault has {len(vis_failed)} failed source extraction(s) excluded from index"
-            )
+            proj_markers = _extract_explicit_project_markers(plan.question, plan.focus_terms)
+            has_proj_scope = bool(proj_markers["codes"] or proj_markers["lines"] or proj_markers["named"] or hit_sources)
+            if has_proj_scope:
+                hit_proj_prefixes: set[str] = set()
+                for hs in hit_sources:
+                    parts = [p for p in str(hs).replace("\\", "/").split("/") if p]
+                    if len(parts) >= 3:
+                        hit_proj_prefixes.add("/".join(parts[:3]) + "/")
+                    elif len(parts) >= 2:
+                        hit_proj_prefixes.add("/".join(parts[:2]) + "/")
+                scoped_failed = [
+                    s
+                    for s in vis_failed
+                    if _blob_matches_project(s, proj_markers)
+                    or any(str(s).replace("\\", "/").startswith(pfx) for pfx in hit_proj_prefixes)
+                ]
+                if scoped_failed:
+                    notes.append(
+                        f"当前相关目录下另有 {len(scoped_failed)} 份史料转换失败未入索引"
+                        if is_zh
+                        else f"Current project scope has {len(scoped_failed)} failed source extraction(s) excluded from index"
+                    )
+            else:
+                notes.append(
+                    f"全库另有 {len(vis_failed)} 份史料转换失败未入索引"
+                    if is_zh
+                    else f"Vault has {len(vis_failed)} failed source extraction(s) excluded from index"
+                )
         return notes[:6]
 
     def _render_markdown(
         self,
         *,
         generation_id: str,
+        updated_at: str = "",
         plan: QueryPlan,
         wiki_blocks: list[dict],
         l2_blocks: list[dict],
@@ -3966,8 +3993,9 @@ class ContextPackEngine:
         bridge_hints: list[str] | None = None,
     ) -> str:
         is_zh = self.cfg.layout == "zh"
+        upd_attr = f' updated_at="{updated_at}"' if updated_at else ""
         lines: list[str] = [
-            f'<wiki_context vault="{self.cfg.name}" route="{plan.route_mode}" generation="{generation_id}">'
+            f'<wiki_context vault="{self.cfg.name}" route="{plan.route_mode}" generation="{generation_id}"{upd_attr}>'
         ]
         if plan.auto_synonyms:
             label = "术语自动对齐" if is_zh else "Auto-aligned synonyms"
