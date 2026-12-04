@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import errno
+import ipaddress
 import itertools
 import json
 import os
@@ -20,6 +21,9 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -413,6 +417,93 @@ _LEGACY_TOOL_ALIASES: dict[str, str] = {
 
 
 MAX_VISUAL_IMAGE_BYTES = 4 * 1024 * 1024
+_MD_EMBED_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\((https?://[^)\s]+)\)")
+
+
+def _extract_markdown_images(lines: list[str]) -> list[dict]:
+    """Extract Markdown-embedded HTTP(S) image links and adjacent figure captions."""
+    out: list[dict] = []
+    seen_urls: set[str] = set()
+    for i, ln in enumerate(lines):
+        for m in _MD_EMBED_IMAGE_RE.finditer(ln):
+            alt = m.group(1).strip()
+            url = m.group(2).strip()
+            if url in seen_urls:
+                continue
+            seen_urls.add(url)
+            caption = ""
+            for j in range(i + 1, min(len(lines), i + 3)):
+                nxt = lines[j].strip()
+                if not nxt:
+                    continue
+                if not nxt.startswith(("!", "#", "<", "---", "|")):
+                    caption = nxt[:160]
+                break
+            out.append({
+                "asset_id": f"img-{len(out) + 1:03d}",
+                "url": url,
+                "alt": alt,
+                "caption": caption or alt,
+                "line": i + 1,
+            })
+    return out
+
+
+def _is_allowed_visual_image_url(url: str) -> bool:
+    """Allow configured visual image hosts or internal image-store paths while blocking metadata/loopback SSRF."""
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except ValueError:
+        return False
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        return False
+    host_l = parsed.hostname.lower()
+    netloc_l = parsed.netloc.lower()
+    if host_l in {"169.254.169.254", "metadata.google.internal", "0.0.0.0"}:
+        return False
+
+    env_hosts = [
+        h.strip().lower()
+        for h in (os.environ.get("WCTX_VISUAL_IMAGE_HOSTS") or "").split(",")
+        if h.strip()
+    ]
+    if env_hosts:
+        return host_l in env_hosts or netloc_l in env_hosts
+
+    if host_l in {"localhost", "127.0.0.1", "::1"}:
+        return False
+    try:
+        ip_obj = ipaddress.ip_address(host_l)
+        if ip_obj.is_link_local or ip_obj.is_loopback or ip_obj.is_multicast:
+            return False
+        if ip_obj.is_private and parsed.path.startswith("/knowledgebase/wiki-image-"):
+            return True
+    except ValueError:
+        pass
+    return False
+
+
+def _fetch_external_visual_image(url: str, *, max_bytes: int = MAX_VISUAL_IMAGE_BYTES) -> tuple[bytes | None, str, str]:
+    """Fetch an allowlisted external visual image with strict Content-Type and size guards."""
+    req = urllib.request.Request(url, headers={"User-Agent": f"wiki-context/{__version__}"})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            ctype = str(resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if not ctype.startswith("image/"):
+                ext = Path(urllib.parse.urlparse(url).path).suffix.lower()
+                ext_map = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif"}
+                if ctype in {"", "application/octet-stream"} and ext in ext_map:
+                    ctype = ext_map[ext]
+                else:
+                    return None, "", f"unexpected content-type '{ctype or 'unknown'}'"
+            data = resp.read(max_bytes + 1)
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+        return None, "", str(exc)
+    if len(data) > max_bytes:
+        return None, "", f"image exceeds {max_bytes} bytes"
+    if not data:
+        return None, "", "empty image payload"
+    return data, ctype, ""
 
 
 @dataclass
@@ -1350,11 +1441,24 @@ class KBService:
             return {"error": f"Access denied (无权访问): {norm_src}"}, True
 
         rel_s = self.cfg.strip_source_prefix(norm_src)
+        alt_src = (
+            norm_src[:-3]
+            if norm_src.endswith(".md")
+            else f"{norm_src}.md"
+        )
+        alt_allowed = (
+            not is_excluded_source(alt_src, self.exclude_patterns)
+            and self.policy.can_access_source(user, alt_src)
+        )
         assets = list(snap.assets_by_source.get(norm_src) or ())
+        if not assets and alt_allowed:
+            assets = list(snap.assets_by_source.get(alt_src) or ())
         req_asset = str(args.get("asset") or "").strip()
 
         # Support direct standalone images AND on-demand PDF page rendering inside primary/mounted sources
         resolved_src = self.cfg.resolve_source_rel(rel_s)
+        if resolved_src is None and norm_src.endswith(".md") and alt_allowed:
+            resolved_src = self.cfg.resolve_source_rel(self.cfg.strip_source_prefix(alt_src))
         raw_file, s_root = resolved_src if resolved_src is not None else (None, None)
         valid_raw = (
             raw_file is not None
@@ -1377,6 +1481,17 @@ class KBService:
                 return self._render_pdf_page_on_demand(snap, norm_src, raw_file, req_asset)
 
         if not assets:
+            mpath = self._resolve_mirror_jailed(snap, norm_src, rel_s)
+            if mpath is None and alt_allowed:
+                mpath = self._resolve_mirror_jailed(snap, alt_src, self.cfg.strip_source_prefix(alt_src))
+            if mpath is not None:
+                try:
+                    m_lines = self._read_all_lines_no_symlink(mpath, self.cfg.max_doc_bytes)
+                except (OSError, ValueError):
+                    m_lines = []
+                ext_imgs = _extract_markdown_images(m_lines)
+                if ext_imgs:
+                    return self._inspect_markdown_external_image(norm_src, ext_imgs, req_asset)
             return {"error": f"No extractable visual assets found for {norm_src}"}, True
 
         chosen = assets[0]
@@ -1424,6 +1539,71 @@ class KBService:
             "mime": mime,
             "bytes": len(img_bytes),
             "available_assets": [a.get("asset_id") for a in assets],
+        }
+        blocks = [
+            {"type": "text", "text": json.dumps(meta_summary, ensure_ascii=False)},
+            {"type": "image", "data": base64.b64encode(img_bytes).decode("ascii"), "mimeType": mime},
+        ]
+        return blocks, False
+
+    def _inspect_markdown_external_image(
+        self,
+        norm_src: str,
+        ext_imgs: list[dict],
+        req_asset: str,
+    ) -> tuple[list[dict] | dict, bool]:
+        chosen = ext_imgs[0]
+        if req_asset:
+            req_l = req_asset.lower()
+            matched = next(
+                (
+                    item
+                    for item in ext_imgs
+                    if item["asset_id"].lower() == req_l
+                    or req_l in (item.get("caption") or "").lower()
+                    or req_l in (item.get("alt") or "").lower()
+                    or req_l in Path(urllib.parse.urlparse(item["url"]).path).name.lower()
+                ),
+                None,
+            )
+            if matched is None:
+                return {
+                    "error": f"Embedded figure '{req_asset}' not found for {norm_src}",
+                    "available_assets": [x["asset_id"] for x in ext_imgs],
+                    "external_images": ext_imgs,
+                }, True
+            chosen = matched
+
+        url = chosen["url"]
+        if not _is_allowed_visual_image_url(url):
+            return {
+                "error": f"Embedded image URL requires host allowlist (WCTX_VISUAL_IMAGE_HOSTS); returning image links for {norm_src}",
+                "source": norm_src,
+                "asset": chosen["asset_id"],
+                "caption": chosen.get("caption") or "",
+                "url": url,
+                "external_images": ext_imgs,
+            }, True
+
+        img_bytes, mime, fetch_err = _fetch_external_visual_image(url)
+        if img_bytes is None:
+            return {
+                "error": f"Embedded image fetch failed ({fetch_err}); returning image links for {norm_src}",
+                "source": norm_src,
+                "asset": chosen["asset_id"],
+                "caption": chosen.get("caption") or "",
+                "url": url,
+                "external_images": ext_imgs,
+            }, True
+
+        meta_summary = {
+            "source": norm_src,
+            "asset": chosen["asset_id"],
+            "caption": chosen.get("caption") or "",
+            "url": url,
+            "mime": mime,
+            "bytes": len(img_bytes),
+            "available_assets": [x["asset_id"] for x in ext_imgs],
         }
         blocks = [
             {"type": "text", "text": json.dumps(meta_summary, ensure_ascii=False)},
