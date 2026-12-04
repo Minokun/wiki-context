@@ -1254,6 +1254,10 @@ class KBService:
         flt = str(args.get("filter") or "").strip().lower()
         sort_by = str(args.get("sort_by") or "path").strip().lower()
         limit = max(1, min(int(args.get("limit") or 50), 200))
+        try:
+            offset = max(0, int(args.get("offset") or 0))
+        except (TypeError, ValueError):
+            offset = 0
         items: list[dict] = []
         for d in snap.docs:
             if d.get("duplicate_of"):
@@ -1281,8 +1285,18 @@ class KBService:
                 ),
                 reverse=True,
             )
-        page = items[:limit]
-        return {"vault": self.cfg.name, "count": len(page), "docs": page}
+        total = len(items)
+        page = items[offset : offset + limit]
+        shown = len(page)
+        return {
+            "vault": self.cfg.name,
+            "count": shown,
+            "shown": shown,
+            "total": total,
+            "offset": offset,
+            "truncated": (offset + shown) < total,
+            "docs": page,
+        }
 
     def tool_status(self, *, principal: Principal | None = None) -> dict:
         snap = self._get_snapshot()
