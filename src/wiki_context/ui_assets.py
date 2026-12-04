@@ -1676,7 +1676,7 @@ async function createToken() {
   try {
     const res = await api("/api/tokens/create", {
       method: "POST",
-      body: { uid, label, groups: groups.length ? groups : ["all"], allowed_vaults: allowed_vaults.length ? allowed_vaults : ["*"] },
+      body: { uid, label, groups: groups.length ? groups : ["reader"], allowed_vaults: allowed_vaults.length ? allowed_vaults : ["*"] },
     });
     document.getElementById("tokUid").value = "";
     document.getElementById("tokLabel").value = "";

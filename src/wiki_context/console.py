@@ -589,7 +589,7 @@ def _mint_token_into_file(
     uid_clean = re.sub(r"[^\w\u4e00-\u9fff.@:-]+", "-", uid.strip()).strip("-")
     if not uid_clean:
         raise ValueError("令牌身份标识 (uid) 不能为空")
-    grp_clean = [str(g).strip() for g in (groups or ["all"]) if str(g).strip()] or ["all"]
+    grp_clean = [str(g).strip() for g in (groups or ["reader"]) if str(g).strip()] or ["reader"]
     av_clean = [str(v).strip() for v in (allowed_vaults or ["*"]) if str(v).strip()] or ["*"]
     exp_norm = normalize_expires_at(expires_at)
 
