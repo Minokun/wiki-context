@@ -10,6 +10,7 @@ Features:
 from __future__ import annotations
 
 import base64
+import difflib
 import errno
 import ipaddress
 import itertools
@@ -1171,6 +1172,48 @@ class KBService:
             )
         return out
 
+    def _suggest_mirror_sources(
+        self,
+        snap: KBSnapshot,
+        user: Principal,
+        norm_src: str,
+        *,
+        limit: int = 5,
+    ) -> list[str]:
+        """Rank accessible non-duplicate sources by basename priority and path similarity."""
+        req_norm = norm_src.replace("\\", "/").strip()
+        req_parts = [p for p in req_norm.split("/") if p]
+        req_base = (req_parts[-1] if req_parts else "").lower()
+        req_stem = req_base[:-3] if req_base.endswith(".md") else req_base
+        req_proj = "/".join(req_parts[:3]).lower() if len(req_parts) >= 3 else ""
+
+        scored: list[tuple[float, str]] = []
+        for d in snap.docs:
+            if d.get("duplicate_of"):
+                continue
+            cand = str(d.get("source") or "")
+            if not cand or not self.policy.can_access_source(user, cand):
+                continue
+            cand_norm = cand.replace("\\", "/")
+            cand_parts = [p for p in cand_norm.split("/") if p]
+            cand_base = (cand_parts[-1] if cand_parts else "").lower()
+            cand_stem = cand_base[:-3] if cand_base.endswith(".md") else cand_base
+            cand_proj = "/".join(cand_parts[:3]).lower() if len(cand_parts) >= 3 else ""
+
+            same_proj = 0.4 if (req_proj and cand_proj == req_proj) else 0.0
+            if req_stem and cand_stem == req_stem:
+                score = 3.0 + same_proj
+            else:
+                base_sim = difflib.SequenceMatcher(None, req_stem, cand_stem).ratio() if (req_stem and cand_stem) else 0.0
+                substr_bonus = 0.25 if (req_stem and cand_stem and (req_stem in cand_stem or cand_stem in req_stem)) else 0.0
+                path_sim = difflib.SequenceMatcher(None, req_norm.lower(), cand_norm.lower()).ratio()
+                score = base_sim * 2.0 + substr_bonus + same_proj + path_sim * 0.5
+            if score >= 0.45:
+                scored.append((score, cand))
+
+        scored.sort(key=lambda item: (-item[0], item[1]))
+        return [cand for _sc, cand in scored[:limit]]
+
     def tool_read(self, args: dict, *, principal: Principal | None = None) -> dict:
         snap = self._get_snapshot()
         user = principal or Principal(uid=self.identity)
@@ -1265,7 +1308,11 @@ class KBService:
                 secs, total_sec = snap.index.get_source_outline(norm_src, limit=200)
                 mpath = self._resolve_mirror_jailed(snap, norm_src, rel_s)
                 if mpath is None and not secs:
-                    return {"error": f"Mirror not found for {norm_src}"}
+                    suggs = self._suggest_mirror_sources(snap, user, norm_src)
+                    err_out: dict = {"error": f"Mirror not found for {norm_src}"}
+                    if suggs:
+                        err_out["suggestions"] = suggs
+                    return err_out
                 total_lines = max((int(s.get("line_end") or 0) for s in secs), default=0)
                 if mpath is not None:
                     try:
@@ -1320,7 +1367,11 @@ class KBService:
 
             mpath = self._resolve_mirror_jailed(snap, norm_src, rel_s)
             if mpath is None:
-                return {"error": f"Mirror not found for {norm_src}"}
+                suggs = self._suggest_mirror_sources(snap, user, norm_src)
+                err_out = {"error": f"Mirror not found for {norm_src}"}
+                if suggs:
+                    err_out["suggestions"] = suggs
+                return err_out
             return self._read_lines_payload(
                 source=norm_src,
                 path=mpath,
