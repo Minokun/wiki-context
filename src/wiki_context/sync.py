@@ -11,6 +11,7 @@ Scans ``<vault>/<sources_dir>/`` read-only, computes SHA-256 digests, extracts:
 from __future__ import annotations
 
 import base64
+import datetime as dt
 import hashlib
 import json
 import os
@@ -26,7 +27,7 @@ from .compiler import LLM_PROVIDER_PRESETS, is_local_llm_url
 from .config import VaultConfig
 from .net import resolve_llm_api_key, ssl_context, validate_llm_base_url
 from .state_lock import atomic_write_text, file_lock, resolve_external_tool
-from .time_utils import iso_shanghai
+from .time_utils import SHANGHAI_TZ, iso_shanghai, to_shanghai_iso
 from .extract import (
     ExtractedDocument,
     _extract_transcript,
@@ -36,6 +37,43 @@ from .extract import (
     supports_native,
 )
 from .policy import AUDIO_VIDEO_EXTS, IMAGE_EXTS, LEGACY_OFFICE_EXTS, source_skip_reason
+
+
+def _extract_upstream_source_meta(source_path: Path) -> tuple[str, str]:
+    """Read optional `source_mtime` and `source_author` from Markdown frontmatter, falling back to file mtime."""
+    src_mtime = ""
+    src_author = ""
+    if source_path.suffix.lower() in {".md", ".markdown"}:
+        try:
+            head = source_path.read_text(encoding="utf-8", errors="replace")[:8192]
+        except OSError:
+            head = ""
+        if head.startswith("---\n") or head.startswith("---\r\n"):
+            lines = head.splitlines()
+            fm_lines: list[str] = []
+            for idx in range(1, len(lines)):
+                if lines[idx].strip() == "---":
+                    fm_lines = lines[1:idx]
+                    break
+            kv: dict[str, str] = {}
+            for ln in fm_lines:
+                if ":" in ln:
+                    k, v = ln.split(":", 1)
+                    val = v.strip().strip('"').strip("'")
+                    if val:
+                        kv[k.strip().lower()] = val
+            raw_mt = kv.get("source_mtime") or kv.get("svn_mtime") or kv.get("modified_at") or kv.get("updated_at") or ""
+            if raw_mt:
+                src_mtime = to_shanghai_iso(raw_mt)
+            src_author = (
+                kv.get("source_author") or kv.get("svn_author") or kv.get("author") or kv.get("uploader") or ""
+            ).strip()
+    if not src_mtime:
+        try:
+            src_mtime = iso_shanghai(dt.datetime.fromtimestamp(source_path.stat().st_mtime, tz=SHANGHAI_TZ))
+        except OSError:
+            src_mtime = ""
+    return src_mtime, src_author
 
 
 class OCRProvider(Protocol):
@@ -639,6 +677,7 @@ def sync_vault(
 
             now_iso = iso_shanghai()
             source_ref = f"{cfg.source_prefix}{rel}"
+            src_mtime, src_author = _extract_upstream_source_meta(p)
             frontmatter = (
                 "---\n"
                 f'source: "{source_ref}"\n'
@@ -663,6 +702,10 @@ def sync_vault(
                 "converter": doc.method,
                 "converted_at": now_iso,
             }
+            if src_mtime:
+                entry["source_mtime"] = src_mtime
+            if src_author:
+                entry["source_author"] = src_author
             if saved_assets:
                 entry["assets_count"] = len(saved_assets)
             if is_explicit:

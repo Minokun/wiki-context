@@ -7,6 +7,7 @@ hot reloads.
 
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 import json
 import os
@@ -31,7 +32,7 @@ from .search import (
     refresh_wiki_fts_sqlite,
 )
 from .state_lock import atomic_write_bytes, atomic_write_text, file_lock, replace_with_retry
-from .time_utils import compact_slug_shanghai, iso_shanghai
+from .time_utils import SHANGHAI_TZ, compact_slug_shanghai, iso_shanghai, to_shanghai_iso
 
 SCHEMA_VERSION = INDEX_SCHEMA_VERSION
 MAX_SECTION_LINES = 400
@@ -915,11 +916,15 @@ def rebuild_index(vault: Path | str, *, force: bool = False) -> dict:
 
             raw = m_path.read_text(encoding="utf-8", errors="replace")
             fm, body = split_frontmatter(raw)
+            inner_fm, _ = split_frontmatter(body.lstrip())
             fm_meta: dict[str, str] = {}
-            for line in fm.splitlines():
-                if ":" in line:
-                    k, v = line.split(":", 1)
-                    fm_meta[k.strip()] = v.strip().strip('"').strip("'")
+            for block in (inner_fm, fm):
+                for line in block.splitlines():
+                    if ":" in line:
+                        k, v = line.split(":", 1)
+                        val = v.strip().strip('"').strip("'")
+                        if val:
+                            fm_meta[k.strip()] = val
 
             source_str = cfg.normalize_source_ref(fm_meta.get("source") or src_ref)
             num_tokens_by_src[source_str] = extract_numeric_tokens(body[:12000])
@@ -933,6 +938,36 @@ def rebuild_index(vault: Path | str, *, force: bool = False) -> dict:
                 or fm_meta.get("converter")
                 or "unknown"
             )
+            raw_conv_at = (
+                (m_entry.get("converted_at") if isinstance(m_entry, dict) else None)
+                or fm_meta.get("converted_at")
+                or ""
+            )
+            converted_at = to_shanghai_iso(str(raw_conv_at)) if raw_conv_at else ""
+            raw_src_mtime = (
+                (m_entry.get("source_mtime") if isinstance(m_entry, dict) else None)
+                or fm_meta.get("source_mtime")
+                or fm_meta.get("svn_mtime")
+                or fm_meta.get("modified_at")
+                or fm_meta.get("updated_at")
+                or ""
+            )
+            source_mtime = to_shanghai_iso(str(raw_src_mtime)) if raw_src_mtime else converted_at
+            if not source_mtime:
+                try:
+                    source_mtime = iso_shanghai(
+                        dt.datetime.fromtimestamp(m_path.stat().st_mtime, tz=SHANGHAI_TZ)
+                    )
+                except OSError:
+                    source_mtime = ""
+            source_author = str(
+                (m_entry.get("source_author") if isinstance(m_entry, dict) else None)
+                or fm_meta.get("source_author")
+                or fm_meta.get("svn_author")
+                or fm_meta.get("author")
+                or fm_meta.get("uploader")
+                or ""
+            ).strip()
 
             visual_pages: list[int] = []
             warnings: list[str] = []
@@ -991,6 +1026,9 @@ def rebuild_index(vault: Path | str, *, force: bool = False) -> dict:
                 "mirror": f"{cfg.mirror_prefix}{mirror_rel}",
                 "source_hash": source_hash,
                 "converter": converter,
+                "converted_at": converted_at,
+                "source_mtime": source_mtime,
+                "source_author": source_author,
                 "chars": len(body),
                 "lines": len(raw.splitlines()),
                 "pages": len(page_rows),

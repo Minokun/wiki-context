@@ -1252,6 +1252,7 @@ class KBService:
         snap = self._get_snapshot()
         user = principal or Principal(uid=self.identity)
         flt = str(args.get("filter") or "").strip().lower()
+        sort_by = str(args.get("sort_by") or "path").strip().lower()
         limit = max(1, min(int(args.get("limit") or 50), 200))
         items: list[dict] = []
         for d in snap.docs:
@@ -1267,10 +1268,21 @@ class KBService:
                 "converter": d.get("converter"),
                 "sections": d.get("sections", 0),
                 "pages": d.get("pages", 0),
+                "source_mtime": d.get("source_mtime") or "",
+                "converted_at": d.get("converted_at") or "",
+                "source_author": d.get("source_author") or "",
             })
-            if len(items) >= limit:
-                break
-        return {"vault": self.cfg.name, "count": len(items), "docs": items}
+        if sort_by == "recent":
+            items.sort(
+                key=lambda item: (
+                    str(item.get("source_mtime") or item.get("converted_at") or ""),
+                    str(item.get("converted_at") or ""),
+                    str(item.get("source") or ""),
+                ),
+                reverse=True,
+            )
+        page = items[:limit]
+        return {"vault": self.cfg.name, "count": len(page), "docs": page}
 
     def tool_status(self, *, principal: Principal | None = None) -> dict:
         snap = self._get_snapshot()
