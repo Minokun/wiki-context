@@ -60,6 +60,55 @@ def _hit_sort_key(item: dict) -> tuple[float, str, int, int, int]:
     )
 
 
+_PROJECT_CODE_RE = re.compile(r"\b([A-Z]{2,4}\d{2}-\d{1,3})\b", re.I)
+_LINE_ENTITY_RE = re.compile(
+    r"([\u4e00-\u9fff]{2,4})(?:市域|轨道交通|地铁|机场)?([A-Za-z]?\d{1,3}号线|S\d{1,2}线?|机场线|市域线)"
+)
+_NAMED_LINE_RE = re.compile(r"(成德线|成眉线|宁象市域线|宁象线)")
+
+
+def _extract_explicit_project_markers(text: str, focus_terms: list[str] | None = None) -> dict[str, set[str]]:
+    """Extract explicit project codes and transit line entities from query + focus_terms."""
+    combined = " ".join([text or "", *(focus_terms or [])])
+    codes = {m.group(1).upper() for m in _PROJECT_CODE_RE.finditer(combined)}
+    lines: set[tuple[str, str]] = set()
+    for m in _LINE_ENTITY_RE.finditer(combined):
+        city = m.group(1)
+        line = m.group(2).upper()
+        # Trim common query verbs accidentally glued before city name
+        for prefix in ("查找", "查看", "查询", "对比", "关于", "针对", "帮我", "请问", "分析", "统计"):
+            if city.startswith(prefix) and len(city) - len(prefix) >= 2:
+                city = city[len(prefix):]
+        lines.add((city, line))
+    named = {m.group(1) for m in _NAMED_LINE_RE.finditer(combined)}
+    return {"codes": codes, "lines": lines, "named": named}
+
+
+def _blob_matches_project(blob: str, markers: dict[str, set]) -> bool:
+    blob_u = blob.upper()
+    if any(code in blob_u for code in markers["codes"]):
+        return True
+    if any((city in blob and line in blob_u) for city, line in markers["lines"]):
+        return True
+    if any(name in blob for name in markers["named"]):
+        return True
+    return False
+
+
+def _blob_has_other_project(blob: str, markers: dict[str, set]) -> bool:
+    blob_u = blob.upper()
+    other_codes = {m.group(1).upper() for m in _PROJECT_CODE_RE.finditer(blob)}
+    if other_codes and not (other_codes & markers["codes"]):
+        # Only treat as another project when target markers didn't match this blob
+        return True
+    for m in _LINE_ENTITY_RE.finditer(blob):
+        city = m.group(1)
+        line = m.group(2).upper()
+        if markers["lines"] and all(city != c and line != l for c, l in markers["lines"]):
+            return True
+    return False
+
+
 def _track2_windowing_enabled() -> bool:
     return os.environ.get("WCTX_ENABLE_TRACK2_WINDOWING", "1").strip().lower() not in {"0", "false", "no"}
 
@@ -1199,6 +1248,24 @@ class ContextPackEngine:
                 elif hd.rstrip().endswith(("?", "？")) or q_line_ratio >= 0.60:
                     h["score"] = round(float(h.get("score") or 0.0) * 0.28, 4)
             l2_candidates.sort(key=_hit_sort_key)
+
+        explicit_proj = _extract_explicit_project_markers(q, plan.focus_terms)
+        if l2_candidates and (explicit_proj["codes"] or explicit_proj["lines"] or explicit_proj["named"]):
+            matched_flags = [
+                _blob_matches_project(
+                    f"{h.get('source') or ''} {h.get('heading') or ''} {str(h.get('text') or '')[:300]}",
+                    explicit_proj,
+                )
+                for h in l2_candidates
+            ]
+            if any(matched_flags):
+                for h, is_match in zip(l2_candidates, matched_flags):
+                    src_hdr = f"{h.get('source') or ''} {h.get('heading') or ''}"
+                    if is_match:
+                        h["score"] = round(float(h.get("score") or 0.0) * 1.35, 4)
+                    elif _blob_has_other_project(src_hdr, explicit_proj):
+                        h["score"] = round(float(h.get("score") or 0.0) * 0.20, 4)
+                l2_candidates.sort(key=_hit_sort_key)
 
         if include_debug and not acl_filter.allow_all:
             # Populate Playground X-Ray Shadow Diff for hits pruned inside SQLite FTS5 `acl_pfx`
