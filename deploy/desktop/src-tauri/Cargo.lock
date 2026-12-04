@@ -4908,7 +4908,7 @@ dependencies = [
 
 [[package]]
 name = "wiki-context-desktop"
-version = "0.5.21"
+version = "0.5.22"
 dependencies = [
  "notify",
  "rand",
