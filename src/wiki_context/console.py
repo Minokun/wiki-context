@@ -18,6 +18,7 @@ import mimetypes
 import os
 import re
 import secrets
+import select
 import shutil
 import signal
 import socket
@@ -35,6 +36,13 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from . import __version__
+from .assistant import (
+    AssistantSessionManager,
+    DEFAULT_PLAIN_READ_TIMEOUT,
+    DEFAULT_STREAM_READ_TIMEOUT,
+    DEFAULT_TOTAL_TIMEOUT,
+    answer as assistant_answer,
+)
 from .clients import (
     CLIENT_BY_ID,
     disconnect_client_mcp_config,
@@ -764,6 +772,10 @@ class ConsoleState:
         self._job_lock = threading.Lock()
         self._hydrating_vaults: set[str] = set()
         self._vault_access_errors: dict[str, str] = {}
+        self._assistant_sessions = AssistantSessionManager()
+        self._assistant_stream_timeout = DEFAULT_STREAM_READ_TIMEOUT
+        self._assistant_plain_timeout = DEFAULT_PLAIN_READ_TIMEOUT
+        self._assistant_total_timeout = DEFAULT_TOTAL_TIMEOUT
 
         self._bootstrap_files(extra_vault_specs or {})
         init_data = self._load_console_data()
@@ -3009,6 +3021,162 @@ class ConsoleState:
             svc.context_engine.synonym_book = SynonymBook(cfg.synonyms_path)
         return {"vault_id": vault_id, "path": str(cfg.synonyms_path), "groups": cleaned, "count": len(cleaned)}
 
+    def _resolve_playground_principal(self, principal_spec: dict[str, Any] | None = None) -> tuple[Principal, str]:
+        target_principal = Principal(uid="playground-admin", groups=("admin",), allowed_vaults=("*",))
+        spec = principal_spec or {}
+        spec_kind = str(spec.get("type") or "admin").strip()
+        if spec_kind == "token" and spec.get("token_id"):
+            tok = next((t for t in self.list_tokens_public() if t["id"] == spec["token_id"]), None)
+            if tok is None:
+                raise ValueError(f"未找到令牌 '{spec['token_id']}'")
+            target_principal = Principal(
+                uid=tok["uid"],
+                groups=tuple(tok["groups"]),
+                allowed_vaults=tuple(tok["allowed_vaults"]),
+            )
+        elif spec_kind == "group":
+            grps = tuple(str(g).strip() for g in (spec.get("groups") or []) if str(g).strip()) or ("reader",)
+            target_principal = Principal(uid="playground-role", groups=grps, allowed_vaults=("*",))
+        return target_principal, spec_kind
+
+    def is_assistant_disabled(self) -> bool:
+        with self._lock:
+            data = self._load_console_data()
+        cfg = data.get("assistant")
+        return bool(isinstance(cfg, dict) and cfg.get("disabled") is True)
+
+    def get_assistant_config(self) -> dict[str, Any]:
+        rt = self._resolve_llm_runtime()
+        cur_base = str(rt.get("base_url") or "").strip().rstrip("/")
+        cur_model = str(rt.get("model") or "").strip()
+        cur_local = is_local_llm_url(cur_base) if cur_base else False
+        llm_ready = bool(rt.get("ready"))
+
+        with self._lock:
+            data = self._load_console_data()
+        asst = data.get("assistant") if isinstance(data.get("assistant"), dict) else {}
+        enabled_vaults = asst.get("enabled_vaults") if isinstance(asst.get("enabled_vaults"), dict) else {}
+
+        vaults_out: dict[str, dict[str, Any]] = {}
+        for item in data.get("vaults") or []:
+            if not isinstance(item, dict) or item.get("kind") == "remote":
+                continue
+            vid = str(item.get("id") or "").strip()
+            raw_p = str(item.get("path") or "").strip()
+            if not vid:
+                continue
+            sensitive = False
+            if raw_p:
+                try:
+                    sensitive = bool(VaultConfig.load(Path(raw_p).expanduser().resolve()).sensitive)
+                except Exception:
+                    sensitive = False
+            auth_rec = enabled_vaults.get(vid) if isinstance(enabled_vaults.get(vid), dict) else None
+            auth_base = str((auth_rec or {}).get("base_url") or "").strip().rstrip("/")
+            auth_model = str((auth_rec or {}).get("model") or "").strip()
+            raw_enabled = bool(auth_rec is not None and (auth_base or auth_model))
+            matches_current = bool(raw_enabled and cur_base and cur_model and auth_base == cur_base and auth_model == cur_model)
+            needs_reconfirm = bool(raw_enabled and not matches_current)
+            blocked_reason = ""
+            if sensitive and cur_base and not cur_local:
+                blocked_reason = "敏感库仅允许本机回环地址的模型（127.0.0.1 / localhost）"
+            elif sensitive and not cur_base:
+                blocked_reason = "敏感库需配置本机回环地址模型后方可启用"
+            vaults_out[vid] = {
+                "enabled": raw_enabled,
+                "authorized": bool(matches_current and not blocked_reason and llm_ready),
+                "needs_reconfirm": needs_reconfirm,
+                "sensitive": sensitive,
+                "blocked_reason": blocked_reason,
+                "authorized_base_url": auth_base,
+                "authorized_model": auth_model,
+            }
+
+        return {
+            "enabled": True,
+            "llm_ready": llm_ready,
+            "provider": str(rt.get("provider") or ""),
+            "protocol": str(rt.get("protocol") or "openai"),
+            "base_url": cur_base,
+            "model": cur_model,
+            "is_local_llm": cur_local,
+            "vaults": vaults_out,
+        }
+
+    def set_assistant_vault_enabled(self, vault_id: str, enabled: bool) -> dict[str, Any]:
+        vid = (vault_id or "").strip()
+        if not vid:
+            raise ValueError("缺少知识库 ID")
+        rec = self.get_vault_record(vid)
+        if rec.get("kind") == "remote":
+            raise ValueError("远端挂载库暂不支持内置问答")
+
+        if enabled:
+            rt = self._resolve_llm_runtime()
+            cur_base = str(rt.get("base_url") or "").strip().rstrip("/")
+            cur_model = str(rt.get("model") or "").strip()
+            if not rt.get("ready") or not cur_base or not cur_model:
+                raise ValueError("尚未配置可用的大模型，请先在设置中完成模型配置")
+            vpath = self.get_vault_path(vid)
+            cfg = VaultConfig.load(vpath)
+            if cfg.sensitive and not is_local_llm_url(cur_base):
+                raise PermissionError("敏感库仅允许本机回环地址的模型（127.0.0.1 / localhost）")
+            with self._lock:
+                data = self._load_console_data()
+                asst = dict(data.get("assistant")) if isinstance(data.get("assistant"), dict) else {}
+                ev = dict(asst.get("enabled_vaults")) if isinstance(asst.get("enabled_vaults"), dict) else {}
+                ev[vid] = {
+                    "base_url": cur_base,
+                    "model": cur_model,
+                    "enabled_at": _now_iso(),
+                }
+                asst["enabled_vaults"] = ev
+                asst.setdefault("disabled", False)
+                data["assistant"] = asst
+                self._save_console_data(data)
+        else:
+            with self._lock:
+                data = self._load_console_data()
+                asst = dict(data.get("assistant")) if isinstance(data.get("assistant"), dict) else {}
+                ev = dict(asst.get("enabled_vaults")) if isinstance(asst.get("enabled_vaults"), dict) else {}
+                if vid in ev:
+                    ev.pop(vid, None)
+                    asst["enabled_vaults"] = ev
+                    data["assistant"] = asst
+                    self._save_console_data(data)
+        return self.get_assistant_config()
+
+    def prepare_assistant_ask(self, vault_id: str) -> tuple[dict[str, Any], VaultConfig, dict[str, Any]]:
+        vid = (vault_id or "").strip()
+        if not vid:
+            raise ValueError("缺少知识库 ID")
+        rec = self.get_vault_record(vid)
+        if rec.get("kind") == "remote":
+            raise ValueError("远端挂载库暂不支持内置问答")
+        rt = self._resolve_llm_runtime()
+        cur_base = str(rt.get("base_url") or "").strip().rstrip("/")
+        cur_model = str(rt.get("model") or "").strip()
+
+        with self._lock:
+            data = self._load_console_data()
+        asst = data.get("assistant") if isinstance(data.get("assistant"), dict) else {}
+        enabled_vaults = asst.get("enabled_vaults") if isinstance(asst.get("enabled_vaults"), dict) else {}
+        auth_rec = enabled_vaults.get(vid)
+        if not isinstance(auth_rec, dict):
+            raise PermissionError("该知识库尚未开启内置问答，请先授权开启")
+        auth_base = str(auth_rec.get("base_url") or "").strip().rstrip("/")
+        auth_model = str(auth_rec.get("model") or "").strip()
+        if not auth_base or not auth_model or auth_base != cur_base or auth_model != cur_model:
+            raise PermissionError("当前模型或接口地址已变更，请重新确认授权后再提问")
+
+        vpath = self.get_vault_path(vid)
+        cfg = VaultConfig.load(vpath)
+        if cfg.sensitive and not is_local_llm_url(cur_base):
+            raise PermissionError("敏感库仅允许本机回环地址的模型（127.0.0.1 / localhost）")
+        if not rt.get("ready"):
+            raise ValueError("尚未配置可用的大模型")
+        return rt, cfg, rec
+
     def inspect_playground(
         self,
         *,
@@ -3018,6 +3186,7 @@ class ConsoleState:
         principal_spec: dict[str, Any] | None = None,
         expanded_terms: list[str] | None = None,
         max_tokens: int | None = None,
+        record_telemetry: bool = True,
     ) -> dict[str, Any]:
         q = (question or "").strip()
         if not q:
@@ -3048,22 +3217,7 @@ class ConsoleState:
         vpath = self.get_vault_path(vault_id)
         svc = self.gateway.services.get(vault_id) or self.gateway.upsert_vault(vault_id, vpath)
 
-        # Resolve target principal for comparison (or admin if none specified)
-        target_principal = Principal(uid="playground-admin", groups=("admin",), allowed_vaults=("*",))
-        spec = principal_spec or {}
-        spec_kind = str(spec.get("type") or "admin").strip()
-        if spec_kind == "token" and spec.get("token_id"):
-            tok = next((t for t in self.list_tokens_public() if t["id"] == spec["token_id"]), None)
-            if tok is None:
-                raise ValueError(f"未找到令牌 '{spec['token_id']}'")
-            target_principal = Principal(
-                uid=tok["uid"],
-                groups=tuple(tok["groups"]),
-                allowed_vaults=tuple(tok["allowed_vaults"]),
-            )
-        elif spec_kind == "group":
-            grps = tuple(str(g).strip() for g in (spec.get("groups") or []) if str(g).strip()) or ("reader",)
-            target_principal = Principal(uid="playground-role", groups=grps, allowed_vaults=("*",))
+        target_principal, spec_kind = self._resolve_playground_principal(principal_spec)
 
         if mode == "wiki_route":
             r_out = route_query(q)
@@ -3139,28 +3293,29 @@ class ConsoleState:
             )
 
         omit_q = bool(svc.cfg.sensitive)
-        self.telemetry.record({
-            "client": "playground",
-            "mode": "playground",
-            "principal_uid": target_principal.uid,
-            "vault_id": vault_id,
-            "tool": "wiki_context",
-            "query": "" if omit_q else q,
-            "omit_query": omit_q,
-            "route": str(target_out.get("route") or ""),
-            "elapsed_ms": float(target_out.get("elapsed_ms") or 0.0),
-            "wiki_count": int(target_out.get("wiki_count") or 0),
-            "primary_count": int(target_out.get("primary_count") or 0),
-            "memory_count": int(target_out.get("memory_count") or 0),
-            "acl_filtered_count": int(target_out.get("acl_filtered_count") or 0),
-            "missing_concepts": target_out.get("missing_concepts") or [],
-            "hit_sources": [
-                str(h.get("source"))
-                for h in (*(target_out.get("wiki_hits") or []), *(target_out.get("primary_hits") or []))
-                if isinstance(h, dict) and h.get("source")
-            ],
-            "is_error": False,
-        })
+        if record_telemetry:
+            self.telemetry.record({
+                "client": "playground",
+                "mode": "playground",
+                "principal_uid": target_principal.uid,
+                "vault_id": vault_id,
+                "tool": "wiki_context",
+                "query": "" if omit_q else q,
+                "omit_query": omit_q,
+                "route": str(target_out.get("route") or ""),
+                "elapsed_ms": float(target_out.get("elapsed_ms") or 0.0),
+                "wiki_count": int(target_out.get("wiki_count") or 0),
+                "primary_count": int(target_out.get("primary_count") or 0),
+                "memory_count": int(target_out.get("memory_count") or 0),
+                "acl_filtered_count": int(target_out.get("acl_filtered_count") or 0),
+                "missing_concepts": target_out.get("missing_concepts") or [],
+                "hit_sources": [
+                    str(h.get("source"))
+                    for h in (*(target_out.get("wiki_hits") or []), *(target_out.get("primary_hits") or []))
+                    if isinstance(h, dict) and h.get("source")
+                ],
+                "is_error": False,
+            })
 
         return {
             "kind": "local",
@@ -4100,6 +4255,7 @@ def create_console_server(
     csrf_token = secrets.token_urlsafe(24)
     eff_admin_token = (admin_token if admin_token is not None else os.environ.get("WCTX_ADMIN_TOKEN") or "").strip()
     stop_evt = shutdown_event or threading.Event()
+    is_loopback_bind = _is_loopback_host(host)
     ui_dist_dir = Path(__file__).resolve().parent / "ui_dist"
     if not ui_dist_dir.is_dir():
         meipass = getattr(sys, "_MEIPASS", None)
@@ -4348,6 +4504,145 @@ def create_console_server(
             except (OSError, BrokenPipeError, ConnectionResetError):
                 return
 
+        def _handle_assistant_ask(
+            self,
+            *,
+            body: dict[str, Any],
+            vault_id: str,
+            question: str,
+            llm_runtime: dict[str, Any],
+            vault_cfg: VaultConfig,
+            principal_spec: dict[str, Any] | None,
+        ) -> None:
+            target_principal, _ = state._resolve_playground_principal(principal_spec)
+            cancel_token = state._assistant_sessions.begin()
+            started = time.monotonic()
+            channel = "none"
+            route_s = ""
+            wiki_cnt = 0
+            prim_cnt = 0
+            mem_cnt = 0
+            acl_flt = 0
+            missing_c: list[str] = []
+            hit_srcs: list[str] = []
+            is_err = False
+            err_txt = ""
+            client_disconnected = False
+
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            for hk, hv in self._cors_headers().items():
+                self.send_header(hk, hv)
+            self.end_headers()
+            self.close_connection = True
+
+            def _write_sse(ev_name: str, payload: Any) -> None:
+                data_s = json.dumps(payload, ensure_ascii=False)
+                raw = f"event: {ev_name}\ndata: {data_s}\n\n".encode("utf-8")
+                self.wfile.write(raw)
+                self.wfile.flush()
+
+            def _is_client_closed() -> bool:
+                try:
+                    r, _, _ = select.select([self.connection], [], [], 0.0)
+                    if r:
+                        peek = self.connection.recv(1, socket.MSG_PEEK)
+                        if peek == b"":
+                            return True
+                except OSError:
+                    return True
+                return False
+
+            try:
+                for ev_name, payload in assistant_answer(
+                    retrieve_fn=lambda q, ext: state.inspect_playground(
+                        vault_id=vault_id,
+                        question=q,
+                        mode="wiki_context",
+                        principal_spec=principal_spec,
+                        expanded_terms=ext,
+                        record_telemetry=False,
+                    ),
+                    question=question,
+                    history=body.get("history") if isinstance(body.get("history"), list) else None,
+                    llm_runtime=llm_runtime,
+                    cancel_token=cancel_token,
+                    check_cancelled=_is_client_closed,
+                    stream_read_timeout=state._assistant_stream_timeout,
+                    plain_read_timeout=state._assistant_plain_timeout,
+                    total_timeout_sec=state._assistant_total_timeout,
+                ):
+                    if ev_name == "evidence":
+                        res_obj = payload.get("result") if isinstance(payload, dict) else {}
+                        if isinstance(res_obj, dict):
+                            route_s = str(res_obj.get("route") or "")
+                            wiki_cnt = int(res_obj.get("wiki_count") or 0)
+                            prim_cnt = int(res_obj.get("primary_count") or 0)
+                            mem_cnt = int(res_obj.get("memory_count") or 0)
+                            acl_flt = int(res_obj.get("acl_filtered_count") or 0)
+                            missing_c = list(res_obj.get("missing_concepts") or [])
+                            hit_srcs = [
+                                str(h.get("source"))
+                                for h in (*(res_obj.get("wiki_hits") or []), *(res_obj.get("primary_hits") or []))
+                                if isinstance(h, dict) and h.get("source")
+                            ]
+                        _write_sse("evidence", payload)
+                    elif ev_name == "thinking":
+                        _write_sse("thinking", {"thinking": bool(payload)})
+                    elif ev_name == "delta":
+                        _write_sse("delta", {"text": str(payload)})
+                    elif ev_name == "ping":
+                        self.wfile.write(b": ping\n\n")
+                        self.wfile.flush()
+                    elif ev_name == "done":
+                        if isinstance(payload, dict):
+                            channel = str(payload.get("channel") or "stream")
+                        _write_sse("done", payload)
+                    elif ev_name == "error":
+                        is_err = True
+                        err_txt = str(payload or "生成失败")
+                        _write_sse("error", {"error": err_txt})
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                client_disconnected = True
+                is_err = True
+                err_txt = "客户端断开连接"
+                cancel_token.cancel()
+            except Exception as exc:
+                is_err = True
+                err_txt = str(exc) or "问答内部异常"
+                cancel_token.cancel()
+                if not client_disconnected:
+                    try:
+                        _write_sse("error", {"error": err_txt})
+                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                        pass
+            finally:
+                cancel_token.cancel()
+                state._assistant_sessions.finish(cancel_token)
+                self.close_connection = True
+                omit_q = bool(vault_cfg.sensitive)
+                state.telemetry.record({
+                    "client": "assistant",
+                    "mode": channel,
+                    "principal_uid": target_principal.uid,
+                    "vault_id": vault_id,
+                    "tool": "assistant_ask",
+                    "query": "" if omit_q else question,
+                    "omit_query": omit_q,
+                    "route": route_s,
+                    "elapsed_ms": round((time.monotonic() - started) * 1000.0, 2),
+                    "wiki_count": wiki_cnt,
+                    "primary_count": prim_cnt,
+                    "memory_count": mem_cnt,
+                    "acl_filtered_count": acl_flt,
+                    "missing_concepts": missing_c,
+                    "hit_sources": hit_srcs,
+                    "is_error": is_err,
+                    "error_text": err_txt[:300],
+                })
+
         def _inspect_clients_enriched(
             self,
             vaults: list[dict[str, Any]] | None = None,
@@ -4470,6 +4765,15 @@ def create_console_server(
                         return
                     if path == "/api/llm/config":
                         self._send_json(200, state.get_llm_compiler_status())
+                        return
+                    if path == "/api/assistant/config":
+                        if state.is_assistant_disabled():
+                            self._send_json(404, {"error": "Assistant feature is disabled"})
+                            return
+                        if not is_loopback_bind:
+                            self._send_json(403, {"error": "Assistant is disabled when console is bound to a non-loopback host"})
+                            return
+                        self._send_json(200, state.get_assistant_config())
                         return
                     if path == "/api/logs/list":
                         lim = int((qs.get("limit") or ["100"])[0])
@@ -4722,6 +5026,54 @@ def create_console_server(
                         max_tokens=body.get("max_tokens"),
                     )
                     self._send_json(200, res)
+                    return
+
+                if path == "/api/assistant/config":
+                    if state.is_assistant_disabled():
+                        self._send_json(404, {"error": "Assistant feature is disabled"})
+                        return
+                    if not is_loopback_bind:
+                        self._send_json(403, {"error": "Assistant is disabled when console is bound to a non-loopback host"})
+                        return
+                    try:
+                        res = state.set_assistant_vault_enabled(
+                            str(body.get("vault_id") or ""),
+                            bool(body.get("enabled")),
+                        )
+                        self._send_json(200, res)
+                    except PermissionError as exc:
+                        self._send_json(403, {"error": str(exc)})
+                    return
+
+                if path == "/api/assistant/ask":
+                    if state.is_assistant_disabled():
+                        self._send_json(404, {"error": "Assistant feature is disabled"})
+                        return
+                    if not is_loopback_bind:
+                        self._send_json(403, {"error": "Assistant is disabled when console is bound to a non-loopback host"})
+                        return
+                    vid = str(body.get("vault_id") or "").strip()
+                    q_str = str(body.get("question") or "").strip()
+                    if not vid or not q_str:
+                        self._send_json(400, {"error": "请提供知识库与问题"})
+                        return
+                    try:
+                        rt, vcfg, _rec = state.prepare_assistant_ask(vid)
+                    except PermissionError as exc:
+                        self._send_json(403, {"error": str(exc)})
+                        return
+                    except ValueError as exc:
+                        self._send_json(400, {"error": str(exc)})
+                        return
+                    p_spec = body.get("principal_spec") if isinstance(body.get("principal_spec"), dict) else None
+                    self._handle_assistant_ask(
+                        body=body,
+                        vault_id=vid,
+                        question=q_str,
+                        llm_runtime=rt,
+                        vault_cfg=vcfg,
+                        principal_spec=p_spec,
+                    )
                     return
 
                 if path == "/api/logs/clear":

@@ -780,19 +780,22 @@ class TelemetryStore:
 
         now_epoch = time.time()
         for ts_ep, cli, mode_s, vid, tool, el_ms, wc, pc, acl_f, m_json, is_err in rows:
+            is_assistant = str(tool or "") == "assistant_ask"
             if is_err:
                 errors += 1
             if int(wc) == 0 and int(pc) == 0 and tool in {"wiki_context", "wiki_search"}:
                 zero_hits += 1
             is_http = str(mode_s or "").lower() in {"http", "gateway", "remote"}
-            if is_http:
-                http_calls += 1
-            else:
-                stdio_calls += 1
+            if not is_assistant:
+                if is_http:
+                    http_calls += 1
+                else:
+                    stdio_calls += 1
             if int(acl_f or 0) > 0:
                 acl_blocked_calls += 1
             f_lat = float(el_ms)
-            latencies.append(f_lat)
+            if not is_assistant:
+                latencies.append(f_lat)
             by_client[cli] = by_client.get(cli, 0) + 1
             if vid:
                 by_vault[vid] = by_vault.get(vid, 0) + 1
@@ -800,13 +803,14 @@ class TelemetryStore:
             hr_idx = int((now_epoch - float(ts_ep)) // 3600)
             if 0 <= hr_idx < hrs:
                 buckets[hr_idx] = buckets.get(hr_idx, 0) + 1
-                if is_http:
-                    buckets_http[hr_idx] = buckets_http.get(hr_idx, 0) + 1
-                else:
-                    buckets_stdio[hr_idx] = buckets_stdio.get(hr_idx, 0) + 1
+                if not is_assistant:
+                    if is_http:
+                        buckets_http[hr_idx] = buckets_http.get(hr_idx, 0) + 1
+                    else:
+                        buckets_stdio[hr_idx] = buckets_stdio.get(hr_idx, 0) + 1
+                    buckets_lat.setdefault(hr_idx, []).append(f_lat)
                 if int(acl_f or 0) > 0:
                     buckets_acl[hr_idx] = buckets_acl.get(hr_idx, 0) + 1
-                buckets_lat.setdefault(hr_idx, []).append(f_lat)
             if m_json and m_json != "[]":
                 try:
                     terms = json.loads(m_json)

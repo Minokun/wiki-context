@@ -283,6 +283,7 @@ Pick the setup that matches your role — you do not need to deploy everything:
   wctx ui                # Binds http://127.0.0.1:8765 and opens your browser
   wctx ui --port 8765 --no-browser
   ```
+- **Optional Built-in Q&A & Retrieval (`wctx ui` / Desktop App)**: Inside the **Q&A & Retrieval** tab, you can switch from deterministic retrieval to grounded Q&A with clickable `[n]` citations and perspective verification. This is strictly an **optional host-layer UI feature** (per-vault explicit opt-in bound to endpoint + model, loopback-only, local-only LLM for sensitive vaults); the core retrieval engine, MCP servers, and `/v1/*` gateway remain **0-LLM and zero-dependency**.
 - **Even if you close the Desktop App or Web UI**: local AI clients wired in direct `stdio` mode (`wctx serve`) continue querying the on-disk SQLite index on demand. Keep the app or `wctx service` running only when you want live folder watching, automatic AI synthesis, or LAN sharing.
 
 > **What is `poppler` and do I need it?**  

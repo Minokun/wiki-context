@@ -1,5 +1,6 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
   Check,
   ChevronDown,
   ChevronRight,
@@ -15,11 +16,15 @@ import {
 } from "lucide-react";
 import { api } from "../api/client";
 import { formatShanghaiDateTime, formatShanghaiTime } from "../utils/time";
+import { AnswerPane } from "../components/AnswerPane";
 import { ClientBadge } from "../components/ClientBadge";
 import { TelemetryScopeDeck } from "../components/TelemetryScopeDeck";
+import { useAssistantAsk } from "../hooks/useAssistantAsk";
 import { copyToClipboard } from "../platform/adapter";
 import type {
   AclRule,
+  AssistantCitation,
+  AssistantConfigResponse,
   LogInvocation,
   LogStatsResponse,
   TokenRecord,
@@ -42,6 +47,12 @@ interface WorkbenchPageProps {
   onToast: (kind: "success" | "error" | "info", msg: string) => void;
 }
 
+interface ErrataPinItem {
+  id?: string;
+  author?: string;
+  text?: string;
+}
+
 interface UnifiedHit {
   key: string;
   layer: 1 | 2 | 3 | 4;
@@ -53,6 +64,7 @@ interface UnifiedHit {
   score: number;
   tokens: number;
   freshness?: string;
+  errataPins?: ErrataPinItem[];
 }
 
 function humanizeBlockReason(code?: string): string {
@@ -79,7 +91,7 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({
   const isRemote = activeVault?.kind === "remote";
 
   const [question, setQuestion] = useState("");
-  const [queryMode, setQueryMode] = useState<"wiki_context" | "wiki_search" | "wiki_route">(
+  const [queryMode, setQueryMode] = useState<"wiki_context" | "wiki_search" | "wiki_route" | "assistant">(
     "wiki_context",
   );
   const [perspective, setPerspective] = useState<string>("admin");
@@ -90,6 +102,11 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({
   const [copiedJson, setCopiedJson] = useState(false);
   const [copiedContent, setCopiedContent] = useState(false);
   const [showDebug, setShowDebug] = useState(false);
+
+  // Assistant config state
+  const [assistantSupported, setAssistantSupported] = useState(true);
+  const [assistantForbiddenReason, setAssistantForbiddenReason] = useState("");
+  const [assistantConfig, setAssistantConfig] = useState<AssistantConfigResponse | null>(null);
 
   // Stream filters
   const [paused, setPaused] = useState(false);
@@ -132,13 +149,8 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({
     return ["核心业务流程与规范"];
   }, [activeVault]);
 
-  const executeInspect = async (overrideQ?: string, overridePersp?: string) => {
-    const vid = activeVault?.id;
-    const qText = (overrideQ !== undefined ? overrideQ : question).trim();
-    if (!vid || !qText) return;
-    setRunning(true);
-    try {
-      const pUse = overridePersp !== undefined ? overridePersp : perspective;
+  const buildPrincipalSpec = useCallback(
+    (pUse: string) => {
       let principal_spec: {
         type: "admin" | "group" | "token";
         groups?: string[];
@@ -151,10 +163,77 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({
           principal_spec = { type: "token", token_id: pUse.slice(6) };
         }
       }
+      return principal_spec;
+    },
+    [isRemote],
+  );
+
+  const refreshAssistantConfig = useCallback(async () => {
+    try {
+      const res = await api.getAssistantConfig();
+      if (!res.supported) {
+        setAssistantSupported(false);
+        setAssistantForbiddenReason("");
+        setAssistantConfig(null);
+        setQueryMode((m) => (m === "assistant" ? "wiki_context" : m));
+        return;
+      }
+      setAssistantSupported(true);
+      if (res.forbidden) {
+        setAssistantForbiddenReason(res.error || "非回环绑定下已禁用问答");
+        setAssistantConfig(null);
+      } else {
+        setAssistantForbiddenReason("");
+        setAssistantConfig(res.config);
+      }
+    } catch {
+      // Keep previous config on transient error
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshAssistantConfig();
+  }, [activeVault?.id, refreshAssistantConfig]);
+
+  useEffect(() => {
+    if (isRemote && queryMode === "assistant") {
+      setQueryMode("wiki_context");
+    }
+  }, [isRemote, queryMode]);
+
+  const handleAssistantEvidence = useCallback((data: Record<string, unknown>) => {
+    setResp(data);
+    setSelectedHitIdx(0);
+    setStageMode("evidence");
+  }, []);
+
+  const {
+    turns: assistantTurns,
+    streaming: assistantStreaming,
+    ask: assistantAsk,
+    stop: assistantStop,
+    reset: assistantReset,
+  } = useAssistantAsk({
+    vaultId: activeVault?.id || "",
+    perspective,
+    onEvidence: handleAssistantEvidence,
+    onFinish: onRefreshStats,
+  });
+
+  const executeInspect = async (overrideQ?: string, overridePersp?: string) => {
+    const vid = activeVault?.id;
+    const qText = (overrideQ !== undefined ? overrideQ : question).trim();
+    if (!vid || !qText) return;
+    setRunning(true);
+    try {
+      const pUse = overridePersp !== undefined ? overridePersp : perspective;
+      const principal_spec = buildPrincipalSpec(pUse);
+      const inspectMode: "wiki_context" | "wiki_search" | "wiki_route" =
+        isRemote || queryMode === "assistant" ? "wiki_context" : queryMode;
       const data = await api.playgroundInspect({
         vault_id: vid,
         question: qText,
-        mode: isRemote ? "wiki_context" : queryMode,
+        mode: inspectMode,
         principal_spec,
       });
       setResp(data);
@@ -166,6 +245,15 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({
     } finally {
       setRunning(false);
     }
+  };
+
+  const executeAsk = async (rawQ: string, isFollowUp: boolean) => {
+    const vid = activeVault?.id;
+    const qText = rawQ.trim();
+    if (!vid || !qText || isRemote || !assistantSupported) return;
+    const principal_spec = buildPrincipalSpec(perspective);
+    setStageMode("evidence");
+    await assistantAsk(qText, principal_spec, { isFollowUp });
   };
 
   // Auto-run external gap query when clicked from Left Rail
@@ -210,26 +298,30 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({
   }[]);
   const missingConcepts = ((resultObj?.missing_concepts || []) as string[]);
 
-  const unifiedHits: UnifiedHit[] = useMemo(() => {
+  const { unifiedHits, layerCounts } = useMemo(() => {
     const out: UnifiedHit[] = [];
-    const mems = (resultObj?.memory_notes || []) as {
+    const mems = (resultObj?.memory_hits || resultObj?.memory_notes || []) as {
+      id?: string;
       note_id?: string;
       kind?: string;
       text?: string;
       related_sources?: string[];
+      errata_pins?: ErrataPinItem[];
     }[];
     mems.forEach((m, i) => {
+      const mid = m.id || m.note_id;
       const txt = String(m.text || "");
       out.push({
-        key: `mem-${m.note_id || i}`,
+        key: `mem-${mid || i}`,
         layer: 4,
         kindLabel: m.kind === "errata" ? "纠错提醒" : "人工补充",
         title: `${m.kind === "errata" ? "纠错" : "补充"}：${txt.slice(0, 34)}`,
-        source: (m.related_sources || [])[0] || `补充/${m.note_id || "note"}.md`,
+        source: (m.related_sources || [])[0] || `补充/${mid || "note"}.md`,
         excerpt: txt,
         fullContent: txt,
         score: 96,
         tokens: Math.max(24, Math.round(txt.length * 0.8)),
+        errataPins: Array.isArray(m.errata_pins) ? m.errata_pins : undefined,
       });
     });
 
@@ -239,6 +331,7 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({
       content?: string;
       score?: number;
       freshness?: string;
+      errata_pins?: ErrataPinItem[];
     }[];
     wikis.forEach((w, i) => {
       const content = String(w.content || "");
@@ -253,6 +346,7 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({
         score: Math.min(95, Math.max(35, Math.round(Math.abs(Number(w.score || 78))))),
         tokens: Math.max(48, Math.round(content.length * 0.65)),
         freshness: w.freshness,
+        errataPins: Array.isArray(w.errata_pins) ? w.errata_pins : undefined,
       });
     });
 
@@ -262,6 +356,7 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({
       content?: string;
       snippet?: string;
       score?: number;
+      errata_pins?: ErrataPinItem[];
     }[];
     prims.forEach((p, i) => {
       const content = String(p.content || p.snippet || "");
@@ -277,11 +372,37 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({
         fullContent: content,
         score: Math.min(92, Math.max(25, Math.round(Math.abs(Number(p.score || 68))))),
         tokens: Math.max(40, Math.round(content.length * 0.65)),
+        errataPins: Array.isArray(p.errata_pins) ? p.errata_pins : undefined,
       });
     });
 
-    return out;
+    return {
+      unifiedHits: out,
+      layerCounts: {
+        memory: mems.length,
+        wiki: wikis.length,
+        primary: prims.length,
+      },
+    };
   }, [resultObj]);
+
+  const handleClickCitation = useCallback(
+    (cit: AssistantCitation) => {
+      let targetIdx = -1;
+      if (cit.layer === "memory") {
+        targetIdx = cit.idx;
+      } else if (cit.layer === "wiki") {
+        targetIdx = layerCounts.memory + cit.idx;
+      } else if (cit.layer === "primary") {
+        targetIdx = layerCounts.memory + layerCounts.wiki + cit.idx;
+      }
+      if (targetIdx >= 0 && targetIdx < unifiedHits.length) {
+        setSelectedHitIdx(targetIdx);
+        setStageMode("evidence");
+      }
+    },
+    [layerCounts, unifiedHits.length],
+  );
 
   const activeHit = unifiedHits[selectedHitIdx] || unifiedHits[0] || null;
 
@@ -368,7 +489,11 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({
             <form
               onSubmit={(e) => {
                 e.preventDefault();
-                void executeInspect();
+                if (!isRemote && assistantSupported && queryMode === "assistant") {
+                  void executeAsk(question, false);
+                } else {
+                  void executeInspect();
+                }
               }}
               className="flex flex-wrap items-center gap-2"
             >
@@ -413,23 +538,35 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({
                 disabled={isRemote}
                 onChange={(e) =>
                   setQueryMode(
-                    e.target.value as "wiki_context" | "wiki_search" | "wiki_route",
+                    e.target.value as "wiki_context" | "wiki_search" | "wiki_route" | "assistant",
                   )
                 }
                 className="h-9 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--ink-secondary)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-60"
               >
                 <option value="wiki_context">智能检索</option>
+                {!isRemote && assistantSupported && <option value="assistant">智能问答</option>}
                 <option value="wiki_search">原文搜索</option>
                 <option value="wiki_route">目录定位</option>
               </select>
 
               <button
                 type="submit"
-                disabled={running || !activeVault || !question.trim()}
+                disabled={
+                  running ||
+                  assistantStreaming ||
+                  !activeVault ||
+                  !question.trim()
+                }
                 className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[var(--accent)] px-4 text-xs font-semibold text-white transition hover:bg-[var(--accent-hover)] disabled:opacity-50"
               >
                 <Play className="h-3.5 w-3.5" />
-                {running ? "搜索中..." : "搜索"}
+                {!isRemote && queryMode === "assistant"
+                  ? assistantStreaming
+                    ? "回答中..."
+                    : "提问"
+                  : running
+                    ? "搜索中..."
+                    : "搜索"}
               </button>
             </form>
 
@@ -549,6 +686,50 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({
           {/* Stage View A: Search Results */}
           {stageMode === "evidence" ? (
             <div className="space-y-3">
+              {!isRemote && !assistantSupported && (
+                <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-3.5 py-2.5 text-xs text-amber-900 dark:border-amber-800 dark:bg-amber-950/35 dark:text-amber-200">
+                  当前后台服务版本较旧，未开放「智能问答」接口；请重启桌面端或 <code className="font-mono">wctx ui</code> 守护进程以启用问答。
+                </div>
+              )}
+
+              {!isRemote && assistantSupported && queryMode === "assistant" && activeVault && (
+                <AnswerPane
+                  vaultId={activeVault.id}
+                  vaultName={activeVault.name || activeVault.id}
+                  perspectiveLabel={perspectiveLabel}
+                  assistantSupported={assistantSupported}
+                  assistantForbiddenReason={assistantForbiddenReason}
+                  assistantConfig={assistantConfig}
+                  vaultAuth={assistantConfig?.vaults?.[activeVault.id] || null}
+                  turns={assistantTurns}
+                  streaming={assistantStreaming}
+                  onEnableVault={async () => {
+                    try {
+                      const nextCfg = await api.setAssistantVault(activeVault.id, true);
+                      setAssistantConfig(nextCfg);
+                      onToast("success", `已为「${activeVault.name}」开启问答`);
+                    } catch (e) {
+                      onToast("error", e instanceof Error ? e.message : String(e));
+                    }
+                  }}
+                  onDisableVault={async () => {
+                    try {
+                      const nextCfg = await api.setAssistantVault(activeVault.id, false);
+                      setAssistantConfig(nextCfg);
+                      assistantReset();
+                      onToast("info", `已关闭「${activeVault.name}」问答`);
+                    } catch (e) {
+                      onToast("error", e instanceof Error ? e.message : String(e));
+                    }
+                  }}
+                  onFollowUp={(fq) => void executeAsk(fq, true)}
+                  onStop={assistantStop}
+                  onReset={assistantReset}
+                  onClickCitation={handleClickCitation}
+                  onToast={onToast}
+                />
+              )}
+
               {/* Summary Strip */}
               <div className="flex flex-wrap items-center justify-between gap-2 px-1">
                 <div className="flex items-center gap-2 text-xs text-[var(--ink-secondary)]">
@@ -639,6 +820,11 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({
                             >
                               {h.kindLabel}
                             </span>
+                            {h.errataPins && h.errataPins.length > 0 && (
+                              <span className="shrink-0 rounded-md bg-amber-100 px-1.5 py-0.5 text-[11px] font-semibold text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
+                                勘误 {h.errataPins.length}
+                              </span>
+                            )}
                             <span className="truncate text-[14px] font-bold text-[var(--ink-primary)]">
                               {h.title}
                             </span>
@@ -694,6 +880,7 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({
                     <option value="workbuddy">WorkBuddy</option>
                     <option value="agy">Antigravity</option>
                     <option value="playground">检索测试</option>
+                    <option value="assistant">内置问答</option>
                   </select>
 
                   <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs font-medium text-[var(--ink-secondary)]">
@@ -843,24 +1030,52 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({
         <div className="flex-1 space-y-3.5 overflow-y-auto px-4 py-3 text-xs">
           {/* Primary: Full Content Preview */}
           {activeHit ? (
-            <div className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-3.5">
-              <div className="mb-2 flex items-center justify-between">
-                <span className="font-semibold text-[var(--ink-secondary)]">正文片段</span>
-                <button
-                  type="button"
-                  onClick={() => void handleCopyContent()}
-                  className="inline-flex items-center gap-1 font-semibold text-[var(--accent)] hover:underline"
-                >
-                  {copiedContent ? (
-                    <Check className="h-3.5 w-3.5 text-emerald-500" />
-                  ) : (
-                    <Copy className="h-3.5 w-3.5" />
-                  )}
-                  {copiedContent ? "已复制" : "复制内容"}
-                </button>
-              </div>
-              <div className="whitespace-pre-wrap break-words text-[13px] leading-relaxed text-[var(--ink-primary)]">
-                {activeHit.fullContent || activeHit.excerpt || "（暂无正文内容）"}
+            <div className="space-y-3">
+              {activeHit.errataPins && activeHit.errataPins.length > 0 && (
+                <div className="rounded-xl border border-amber-300 bg-amber-50/80 p-3 text-xs dark:border-amber-700 dark:bg-amber-950/40">
+                  <div className="mb-1.5 flex items-center gap-1.5 font-bold text-amber-900 dark:text-amber-200">
+                    <AlertTriangle className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
+                    人工勘误提醒（{activeHit.errataPins.length} 条）
+                  </div>
+                  <div className="space-y-1.5">
+                    {activeHit.errataPins.map((pin, pIdx) => (
+                      <div
+                        key={pin.id || pIdx}
+                        className="rounded-lg border border-amber-200/80 bg-[var(--bg-surface)] px-2.5 py-2 text-[var(--ink-primary)] dark:border-amber-800/60"
+                      >
+                        <div className="whitespace-pre-wrap break-words leading-relaxed">
+                          {pin.text}
+                        </div>
+                        {pin.author && (
+                          <div className="mt-1 text-[10px] text-[var(--ink-muted)]">
+                            记录人：{pin.author}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-3.5">
+                <div className="mb-2 flex items-center justify-between">
+                  <span className="font-semibold text-[var(--ink-secondary)]">正文片段</span>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyContent()}
+                    className="inline-flex items-center gap-1 font-semibold text-[var(--accent)] hover:underline"
+                  >
+                    {copiedContent ? (
+                      <Check className="h-3.5 w-3.5 text-emerald-500" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5" />
+                    )}
+                    {copiedContent ? "已复制" : "复制内容"}
+                  </button>
+                </div>
+                <div className="whitespace-pre-wrap break-words text-[13px] leading-relaxed text-[var(--ink-primary)]">
+                  {activeHit.fullContent || activeHit.excerpt || "（暂无正文内容）"}
+                </div>
               </div>
             </div>
           ) : (

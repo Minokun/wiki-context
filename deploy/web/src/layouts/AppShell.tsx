@@ -45,7 +45,7 @@ const SEGMENTS: { id: WorkspaceTab; label: string; shortLabel: string; keyHint: 
   { id: "memory", label: "Agent 记忆", shortLabel: "记忆", keyHint: "2" },
   { id: "network", label: "设备与客户端", shortLabel: "客户端", keyHint: "3" },
   { id: "access", label: "共享权限", shortLabel: "权限", keyHint: "4" },
-  { id: "workbench", label: "检索测试", shortLabel: "检索", keyHint: "5" },
+  { id: "workbench", label: "问答与检索", shortLabel: "问答", keyHint: "5" },
 ];
 
 const THEME_OPTIONS: { id: ThemeMode; title: string; icon: React.FC<{ className?: string }> }[] = [

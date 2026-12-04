@@ -503,3 +503,50 @@ export interface NetworkDiscoveryResponse {
     last_seen_at: string;
   }[];
 }
+
+export interface AssistantVaultAuth {
+  enabled: boolean;
+  authorized: boolean;
+  needs_reconfirm: boolean;
+  sensitive: boolean;
+  blocked_reason: string;
+  authorized_base_url: string;
+  authorized_model: string;
+}
+
+export interface AssistantConfigResponse {
+  enabled: boolean;
+  llm_ready: boolean;
+  provider: string;
+  protocol: string;
+  base_url: string;
+  model: string;
+  is_local_llm: boolean;
+  vaults: Record<string, AssistantVaultAuth>;
+}
+
+export interface AssistantCitation {
+  n: number;
+  layer: "memory" | "wiki" | "primary";
+  idx: number;
+  source: string;
+}
+
+export interface AssistantDoneMeta {
+  elapsed_ms: number;
+  channel: string;
+  chars: number;
+  truncated?: boolean;
+  llm_called?: boolean;
+}
+
+export interface AssistantTurn {
+  id: string;
+  question: string;
+  answer: string;
+  citations: AssistantCitation[];
+  thinking?: boolean;
+  streaming?: boolean;
+  error?: string;
+  meta?: AssistantDoneMeta;
+}

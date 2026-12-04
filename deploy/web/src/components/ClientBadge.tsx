@@ -22,6 +22,7 @@ const CLIENT_LABELS: Record<string, string> = {
   zed: "Zed",
   lmstudio: "LM Studio",
   playground: "检索测试",
+  assistant: "内置问答",
   cli: "CLI",
 };
 

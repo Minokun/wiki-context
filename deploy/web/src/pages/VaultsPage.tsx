@@ -1564,7 +1564,7 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                               onClick={() => onOpenPlayground(v.id)}
                               className="rounded-md bg-[var(--accent-soft)] px-2.5 py-1 font-semibold text-[var(--accent)] hover:opacity-90"
                             >
-                              去检索测试
+                              去问答与检索
                             </button>
                           </div>
 

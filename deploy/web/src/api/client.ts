@@ -1,5 +1,8 @@
 import { getBootstrapConfig } from "../platform/adapter";
 import type {
+  AssistantCitation,
+  AssistantConfigResponse,
+  AssistantDoneMeta,
   AsyncJobRecord,
   DoctorResponse,
   IpAccessPolicy,
@@ -252,6 +255,42 @@ export const api = {
     expanded_terms?: string[];
     max_tokens?: number;
   }) => requestJson<Record<string, unknown>>("/api/playground/inspect", payload),
+
+  getAssistantConfig: async (): Promise<{
+    supported: boolean;
+    forbidden?: boolean;
+    error?: string;
+    config: AssistantConfigResponse | null;
+  }> => {
+    const boot = await getBootstrapConfig();
+    const headers = await authHeaders();
+    const resp = await fetch(`${boot.baseUrl}/api/assistant/config`, { method: "GET", headers });
+    if (resp.status === 404) {
+      return { supported: false, config: null };
+    }
+    const text = await resp.text();
+    let parsed: unknown = {};
+    try {
+      parsed = text ? JSON.parse(text) : {};
+    } catch {
+      parsed = { error: text || `HTTP ${resp.status}` };
+    }
+    if (resp.status === 403) {
+      return {
+        supported: true,
+        forbidden: true,
+        error: (parsed as { error?: string })?.error || "当前控制台绑定方式下禁止问答",
+        config: null,
+      };
+    }
+    if (!resp.ok) {
+      throw new Error((parsed as { error?: string })?.error || `HTTP ${resp.status}`);
+    }
+    return { supported: true, config: parsed as AssistantConfigResponse };
+  },
+
+  setAssistantVault: (vault_id: string, enabled: boolean) =>
+    requestJson<AssistantConfigResponse>("/api/assistant/config", { vault_id, enabled }),
 
   // Logs & Telemetry
   logsList: (params: {
@@ -622,4 +661,110 @@ export function subscribeLogStream(handlers: {
     aborted = true;
     controller?.abort();
   };
+}
+
+/**
+ * Pure SSE line parser + fetch streamer for POST /api/assistant/ask.
+ * Flushes remaining decoder and buffer bytes when stream reaches EOF.
+ */
+export async function streamAssistantAsk(
+  payload: {
+    vault_id: string;
+    question: string;
+    principal_spec?: { type: "admin" | "group" | "token"; groups?: string[]; token_id?: string };
+    history?: { q: string; a: string }[];
+  },
+  handlers: {
+    onEvidence: (resp: Record<string, unknown> & { citations?: AssistantCitation[] }) => void;
+    onThinking: (thinking: boolean) => void;
+    onDelta: (text: string) => void;
+    onDone: (meta: AssistantDoneMeta) => void;
+    onError: (message: string) => void;
+  },
+  signal: AbortSignal,
+): Promise<void> {
+  const boot = await getBootstrapConfig();
+  const headers = await authHeaders({ "Content-Type": "application/json" });
+  const resp = await fetch(`${boot.baseUrl}/api/assistant/ask`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(payload),
+    signal,
+  });
+
+  if (!resp.ok || !resp.body) {
+    const text = await resp.text().catch(() => "");
+    let errMsg = `HTTP ${resp.status}`;
+    try {
+      const parsed = JSON.parse(text) as { error?: string };
+      if (parsed?.error) errMsg = parsed.error;
+    } catch {
+      if (text) errMsg = text;
+    }
+    throw new Error(errMsg);
+  }
+
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+  let curEvent = "message";
+  let curData: string[] = [];
+
+  const dispatch = () => {
+    if (curData.length === 0) {
+      curEvent = "message";
+      return;
+    }
+    const raw = curData.join("\n");
+    curData = [];
+    const ev = curEvent;
+    curEvent = "message";
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (ev === "evidence") {
+        handlers.onEvidence(parsed as Record<string, unknown> & { citations?: AssistantCitation[] });
+      } else if (ev === "thinking") {
+        handlers.onThinking(Boolean(parsed?.thinking));
+      } else if (ev === "delta") {
+        handlers.onDelta(String(parsed?.text || ""));
+      } else if (ev === "done") {
+        handlers.onDone(parsed as unknown as AssistantDoneMeta);
+      } else if (ev === "error") {
+        handlers.onError(String(parsed?.error || "生成失败"));
+      }
+    } catch {
+      if (ev === "error") handlers.onError(raw);
+    }
+  };
+
+  const feedLines = (lines: string[]) => {
+    for (const ln of lines) {
+      if (ln === "") {
+        dispatch();
+      } else if (ln.startsWith(":")) {
+        // keepalive comment
+      } else if (ln.startsWith("event:")) {
+        curEvent = ln.slice(6).trim();
+      } else if (ln.startsWith("data:")) {
+        curData.push(ln.slice(5).trimStart());
+      }
+    }
+  };
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) {
+      buffer += decoder.decode();
+      if (buffer) {
+        feedLines(buffer.split(/\r?\n/));
+        buffer = "";
+      }
+      dispatch();
+      break;
+    }
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split(/\r?\n/);
+    buffer = lines.pop() || "";
+    feedLines(lines);
+  }
 }
