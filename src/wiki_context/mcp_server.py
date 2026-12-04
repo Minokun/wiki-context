@@ -234,7 +234,8 @@ TOOLS_SPEC: list[dict] = [
     {
         "name": "wiki_list",
         "description": (
-            "List indexed documents in the vault (with optional path substring filter). "
+            "List indexed documents in the vault (with optional path substring filter, `sort_by='recent'` "
+            "for newest files by source/conversion timestamp, and `offset` pagination). "
             "For answering domain or factual questions, call `wiki_context` directly instead of listing files first."
         ),
         "annotations": {
@@ -248,6 +249,12 @@ TOOLS_SPEC: list[dict] = [
             "type": "object",
             "properties": {
                 "filter": {"type": "string", "description": "Optional case-insensitive path substring."},
+                "sort_by": {
+                    "type": "string",
+                    "enum": ["path", "recent"],
+                    "description": "Sort order: 'path' (default index order) or 'recent' (newest source_mtime/converted_at first).",
+                },
+                "offset": {"type": "integer", "description": "0-based pagination offset (default 0)."},
                 "limit": {"type": "integer", "description": "Max entries (default 50, max 200)."},
             },
         },
@@ -255,8 +262,9 @@ TOOLS_SPEC: list[dict] = [
     {
         "name": "wiki_inspect_visual",
         "description": (
-            "Return crisp visual diagrams, embedded Office figures, standalone images, or rendered PDF visual pages "
-            "as native MCP multimodal `image` content blocks so VLM agents can visually inspect charts and schematics."
+            "Return crisp visual diagrams, embedded Office figures, Markdown-embedded image URLs/captions, "
+            "standalone images, or rendered PDF visual pages as native MCP multimodal `image` content blocks "
+            "so VLM agents can visually inspect charts and schematics."
         ),
         "annotations": {
             "title": "Inspect Visual Figure or PDF Page",
@@ -960,7 +968,7 @@ class KBService:
             return (
                 f"知识库「{self.cfg.name}」（wiki-context）。{domain_part}\n"
                 f"- 回答问题时首选且单独调用一次 `wiki_context`（已融合同义词对齐、编译综述、一手原文与缺口诊断），不要在首轮并行陪跑 `wiki_search` 或 `wiki_list`；请在 `question` 保留完整原问，并在 `focus_terms` 传入从原问提纯的 2-6 个行业实体/代号/指标（剔除「简要说明、基本情况、最新进展」等提问壳子，严禁脑补原问未提及的词）。\n"
-                f"- 仅当 `wiki_context` 片段标注「继续深读」需补全上下文时调用 `wiki_read`；翻阅长合同/长手册未知结构时，先调 `wiki_read(source=..., mode=\"outline\")` 获取章节目录与起止行号，再精准读取目标行段；需核对扫描件、印章、图表或 PDF 原页版式时调用 `wiki_inspect_visual`（支持 `asset=\"page-001.png\"` 按页渲染 PDF）。{search_note}{mem_note}"
+                f"- 仅当 `wiki_context` 片段标注「继续深读」需补全上下文时调用 `wiki_read`；翻阅长合同/长手册未知结构时，先调 `wiki_read(source=..., mode=\"outline\")` 获取章节目录与起止行号，再精准读取目标行段；需核对扫描件、印章、图表或 PDF 原页版式时调用 `wiki_inspect_visual`（支持 `asset=\"page-001.png\"` 按页渲染 PDF，以及按图注/图号读取 Markdown 内嵌原图）。查询「最新/最近上传」文件时传 `wiki_list(sort_by=\"recent\")`；面向业务用户回复时转译技术术语，勿直接裸露 `docs_with_visual`、`converted_at`、`.md` 后缀等内部实现字段。{search_note}{mem_note}"
             )
         domain_en = f" Domain: {headline}." if headline else ""
         search_en = (
@@ -972,7 +980,7 @@ class KBService:
         return (
             f"Knowledge vault '{self.cfg.name}' (wiki-context).{domain_en}\n"
             f"- Call `wiki_context` first as a single standalone call to answer domain or factual questions; do NOT run `wiki_search` or `wiki_list` in parallel alongside it. Keep the full natural-language query in `question` and supply 2-6 extracted domain terms in `focus_terms` (no invented terms).\n"
-            f"- Follow `wiki_read` hints when an excerpt is truncated, or call `wiki_read(source=..., mode=\"outline\")` first to inspect a long document's headings and line ranges before reading target lines; use `wiki_inspect_visual` to inspect figures, standalone images, or rendered PDF pages (`asset=\"page-001.png\"`). {search_en}{mem_en}"
+            f"- Follow `wiki_read` hints when an excerpt is truncated, or call `wiki_read(source=..., mode=\"outline\")` first to inspect a long document's headings and line ranges before reading target lines; use `wiki_inspect_visual` to inspect figures, Markdown-embedded images, standalone images, or rendered PDF pages (`asset=\"page-001.png\"`). Pass `wiki_list(sort_by=\"recent\")` when asked for the newest files, and translate internal fields (avoid exposing `docs_with_visual`, `converted_at`, or `.md` suffixes) to end users. {search_en}{mem_en}"
         )
 
     def build_tools_spec(self, *, slim_remote: bool = False) -> list[dict]:
@@ -997,7 +1005,8 @@ class KBService:
                     desc = f"{desc} [Vault Profile] {profile_summary}. Extract 2-6 query terms in `focus_terms`; map slang to canonical terms in `expanded_terms`."
             elif name == "wiki_list" and slim_remote:
                 desc = (
-                    "Call ONLY when the user explicitly asks to list files/documents in the vault; "
+                    "Call ONLY when the user explicitly asks to list files/documents in the vault "
+                    "(pass `sort_by='recent'` for newest files and `offset` for pagination); "
                     "for all domain questions, call `wiki_context` directly."
                 )
             item["description"] = f"{vault_tag}{desc}"
