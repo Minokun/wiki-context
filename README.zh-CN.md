@@ -281,9 +281,9 @@ wctx ui
 ### 场景一：个人本机使用（桌面 App 或 Web 端）
 
 - **方式 A：桌面 App（推荐）**  
-  打开 `wiki-context.app`，把本地资料文件夹拖进去（支持 Markdown、PDF、Word、Excel、PPT），在右上角「整理模型设置」填入大模型 API Key 即可后台自动整理摘要、监听文件变动并托盘常驻。进入 **「设备与客户端」** 页会自动扫描本机已安装的 **19 款主流 AI 工具**并保留原有配置，点一下即可完成连接（支持随时查看或单独断开）：
-  - **IDE 编辑器**：**Cursor、VS Code (Copilot)、Windsurf、Trae、Kiro、Cline、Roo Code、Antigravity (AGY)、Zed**
-  - **命令行 CLI**：**Claude Code、Codex CLI、Gemini CLI、Qwen Code、Kimi CLI、OpenCode**
+  打开 `wiki-context.app`，把本地资料文件夹拖进去（支持 Markdown、PDF、Word、Excel、PPT），在右上角「整理模型设置」填入大模型 API Key 即可后台自动整理摘要、监听文件变动并托盘常驻。进入 **「设备与客户端」** 页会自动扫描本机已安装的 **18 款主流 AI 工具**并保留原有配置，点一下即可完成连接（支持随时查看或单独断开）：
+  - **IDE 编辑器**：**Cursor、VS Code (Copilot)、Windsurf、Trae、Kiro、Cline、Roo Code、Antigravity / Gemini、Zed**
+  - **命令行 CLI**：**Claude Code、Codex CLI、Qwen Code、Kimi CLI、OpenCode**
   - **桌面客户端**：**Claude Desktop、WorkBuddy、LM Studio、DeepSeek Harness (DSH)**
 - **方式 B：Web 控制中心（`wctx ui`）**  
   不装桌面端也可以直接跑命令启动内置 Web 管理界面（界面源码已打包在 Python 包内，**无需安装 Node.js 或单独部署前端**）：

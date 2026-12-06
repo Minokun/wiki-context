@@ -58,7 +58,7 @@ interface VaultsPageProps {
   onTrackCompileJob: (vaultId: string, job: AsyncJobRecord) => void;
   openOnboardSignal?: number;
   onOpenAgentConfig: () => void;
-  onRefresh: () => void;
+  onRefresh: () => void | Promise<void>;
   onToast: (kind: "success" | "error" | "info", msg: string) => void;
   onOpenPlayground: (vaultId: string, query?: string) => void;
   onOpenMemoryPage?: () => void;
@@ -105,6 +105,34 @@ const MEMORY_STATUS_LABELS: Record<string, string> = {
   consolidated: "已沉淀",
   archived: "已归档",
 };
+
+function formatRemoteEgressBadge(egress?: VaultInfo["llm_egress"]): {
+  label: string;
+  cls: string;
+} {
+  switch (egress) {
+    case "allow":
+      return {
+        label: "允许远端与云端大模型",
+        cls: "bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300",
+      };
+    case "only_local":
+      return {
+        label: "仅限本地大模型",
+        cls: "bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300",
+      };
+    case "forbid":
+      return {
+        label: "禁止大模型读取",
+        cls: "bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300",
+      };
+    default:
+      return {
+        label: "未声明",
+        cls: "bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300",
+      };
+  }
+}
 
 function formatBytes(bytes?: number): string {
   if (!bytes || bytes <= 0) return "0 B";
@@ -263,6 +291,8 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
   const [remoteShowToken, setRemoteShowToken] = useState(false);
   const [remoteSyncClients, setRemoteSyncClients] = useState(true);
   const [remoteBusy, setRemoteBusy] = useState<"" | "test" | "update">("");
+  const [remoteDescInput, setRemoteDescInput] = useState("");
+  const [remoteDescBusy, setRemoteDescBusy] = useState(false);
 
   useEffect(() => {
     setRemoteGatewayInput(activeVault?.kind === "remote" ? activeVault.gateway_url || "" : "");
@@ -270,6 +300,26 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
     setRemoteShowToken(false);
     setRemoteSyncClients(true);
   }, [activeVault?.id, activeVault?.kind, activeVault?.gateway_url]);
+
+  useEffect(() => {
+    setRemoteDescInput(activeVault?.kind === "remote" ? activeVault.manual_description || "" : "");
+  }, [activeVault?.id, activeVault?.kind, activeVault?.manual_description]);
+
+  const handleSaveRemoteDescription = async () => {
+    if (!activeVault || activeVault.kind !== "remote" || remoteDescBusy) return;
+    setRemoteDescBusy(true);
+    try {
+      const trimmed = remoteDescInput.trim().slice(0, 120);
+      await api.saveRemoteDescription(activeVault.id, trimmed);
+      setRemoteDescInput(trimmed);
+      await onRefresh();
+      onToast("success", trimmed ? "已保存问答路由备注" : "已清空问答路由备注");
+    } catch (e) {
+      onToast("error", e instanceof Error ? e.message : String(e));
+    } finally {
+      setRemoteDescBusy(false);
+    }
+  };
 
   const handleTestRemote = async () => {
     if (!activeVault || activeVault.kind !== "remote" || remoteBusy) return;
@@ -2559,7 +2609,10 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
               )}
 
               {/* Remote Connection & Token Management (for kind === "remote") */}
-              {activeVault.kind === "remote" && (
+              {activeVault.kind === "remote" && (() => {
+                const egressBadge = formatRemoteEgressBadge(activeVault.llm_egress);
+                const descInputId = `remote-desc-${activeVault.id}`;
+                return (
                 <div className="space-y-3 rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-3.5">
                   <div className="flex items-center justify-between gap-2">
                     <span className="flex items-center gap-1.5 font-bold text-[var(--ink-primary)]">
@@ -2574,6 +2627,18 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                       }`}
                     >
                       {activeVault.ready ? "已连接" : "连接异常"}
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                    {activeVault.sensitive && (
+                      <span className="inline-flex items-center gap-1 rounded-md bg-amber-100 px-2 py-0.5 font-semibold text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
+                        <Lock className="h-3 w-3" aria-hidden="true" />
+                        敏感库
+                      </span>
+                    )}
+                    <span className={`rounded-md px-2 py-0.5 font-semibold ${egressBadge.cls}`}>
+                      {egressBadge.label}
                     </span>
                   </div>
 
@@ -2646,6 +2711,47 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                       <Unlink className="h-3.5 w-3.5" />
                       断开连接
                     </button>
+                  </div>
+
+                  <div className="space-y-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <label
+                        htmlFor={descInputId}
+                        className="font-semibold text-[var(--ink-primary)]"
+                      >
+                        问答路由备注（≤120字）
+                      </label>
+                      <span className="font-mono text-[11px] text-[var(--ink-muted)]">
+                        {remoteDescInput.length}/120
+                      </span>
+                    </div>
+                    <textarea
+                      id={descInputId}
+                      rows={2}
+                      maxLength={120}
+                      value={remoteDescInput}
+                      onChange={(e) => setRemoteDescInput(e.target.value)}
+                      placeholder="例如：公司研发规范与网关接口文档（留空保存可清除）"
+                      className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+                    />
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] text-[var(--ink-muted)]">
+                        供问答首页选库路由参考
+                      </span>
+                      <button
+                        type="button"
+                        disabled={remoteDescBusy}
+                        onClick={() => void handleSaveRemoteDescription()}
+                        className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[var(--accent-hover)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] disabled:opacity-50"
+                      >
+                        {remoteDescBusy ? (
+                          <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                        ) : (
+                          <Check className="h-3 w-3" aria-hidden="true" />
+                        )}
+                        {remoteDescBusy ? "保存中..." : "保存备注"}
+                      </button>
+                    </div>
                   </div>
 
                   <details open={!activeVault.ready} className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-2.5">
@@ -2733,7 +2839,8 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                     </form>
                   </details>
                 </div>
-              )}
+                );
+              })()}
 
               {/* Collapsible Technical Details (Collapsed by Default) */}
               <div className="overflow-hidden rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)]">

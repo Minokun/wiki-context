@@ -752,8 +752,8 @@ def _format_outline_text(sections: list[dict], *, total_lines: int, total_sectio
 
 
 def _normalize_line_range(args: dict, *, max_read_lines: int = MAX_READ_LINES) -> tuple[int, int, list[str]]:
-    raw_start = args.get("start")
-    raw_end = args.get("end")
+    raw_start = args.get("start") if args.get("start") is not None else args.get("start_line")
+    raw_end = args.get("end") if args.get("end") is not None else args.get("end_line")
     adjustments: list[str] = []
 
     if raw_start is None:
@@ -1950,10 +1950,11 @@ class KBService:
         is_err: bool,
         is_remote: bool,
         client_ip: str = "",
+        force_omit_query: bool = False,
     ) -> None:
         if self.telemetry is None:
             return
-        omit_q = bool(self.cfg.sensitive)
+        omit_q = bool(self.cfg.sensitive) or bool(args.get("omit_query")) or bool(force_omit_query)
         query_str = "" if omit_q else str(args.get("question") or args.get("query") or args.get("source") or args.get("filter") or "")
         if is_err and not query_str and not omit_q and isinstance(args, dict) and args:
             try:
@@ -1963,7 +1964,7 @@ class KBService:
         raw_focus = [] if omit_q else (args.get("focus_terms") if isinstance(args.get("focus_terms"), list) else [])
         raw_exp = [] if omit_q else (args.get("expanded_terms") if isinstance(args.get("expanded_terms"), list) else [])
         hit_sources: list[str] = []
-        if isinstance(out, dict):
+        if not omit_q and isinstance(out, dict):
             for h in (out.get("wiki_hits") or ()):
                 if isinstance(h, dict) and h.get("source"):
                     hit_sources.append(str(h["source"]))
@@ -1973,6 +1974,7 @@ class KBService:
             if out.get("source"):
                 hit_sources.append(str(out["source"]))
 
+        missing_list = [] if omit_q else ((out.get("missing_concepts") or []) if isinstance(out, dict) else [])
         client_lbl = f"remote:{principal.uid}" if is_remote else self.client_name
         mode_lbl = "http" if is_remote else self.telemetry_mode
         self.telemetry.record({
@@ -1992,24 +1994,34 @@ class KBService:
             "primary_count": int(out.get("primary_count") or len(out.get("hits") or ())) if isinstance(out, dict) else 0,
             "memory_count": int(out.get("memory_count") or 0) if isinstance(out, dict) else 0,
             "acl_filtered_count": int(out.get("acl_filtered_count") or 0) if isinstance(out, dict) else 0,
-            "missing_concepts": (out.get("missing_concepts") or []) if isinstance(out, dict) else [],
+            "missing_concepts": missing_list,
             "hit_sources": list(dict.fromkeys(hit_sources)),
             "is_error": is_err,
             "error_text": str(out.get("error") or "") if (is_err and isinstance(out, dict)) else "",
         })
 
-    def _write_audit(self, uid: str, tool: str, args: dict, out: dict, elapsed_ms: float) -> None:
+    def _write_audit(
+        self,
+        uid: str,
+        tool: str,
+        args: dict,
+        out: dict,
+        elapsed_ms: float,
+        *,
+        omit_query: bool = False,
+    ) -> None:
         if not self._audit_log:
             return
+        omit_q = bool(self.cfg.sensitive) or bool(args.get("omit_query")) or bool(omit_query)
         record = {
             "ts": iso_shanghai(),
             "uid": uid,
             "vault": self.cfg.name,
             "tool": tool,
-            "query": args.get("question") or args.get("query") or args.get("source") or "",
+            "query": "" if omit_q else (args.get("question") or args.get("query") or args.get("source") or ""),
             "elapsed_ms": elapsed_ms,
             "error": out.get("error") if isinstance(out, dict) else None,
-            "missing_concepts": out.get("missing_concepts") if isinstance(out, dict) else None,
+            "missing_concepts": [] if omit_q else (out.get("missing_concepts") if isinstance(out, dict) else None),
         }
         try:
             p = Path(self._audit_log).expanduser()

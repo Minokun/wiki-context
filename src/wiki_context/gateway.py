@@ -31,6 +31,30 @@ if TYPE_CHECKING:
     from .telemetry import TelemetryStore
 
 MAX_HTTP_BODY_BYTES = 1 * 1024 * 1024
+VALID_LLM_EGRESS_POLICIES = frozenset({"allow", "only_local", "forbid"})
+
+
+def normalize_llm_egress_policy(raw: Any) -> str:
+    """Normalize optional provider LLM egress policy; returns '' when undeclared."""
+    s = str(raw or "").strip().lower()
+    return s if s in VALID_LLM_EGRESS_POLICIES else ""
+
+
+def resolve_effective_llm_egress(token_policy: str, *, vault_sensitive: bool) -> str:
+    """Resolve authoritative effective egress value on the gateway.
+
+    Iron law: a ``sensitive=True`` vault paired with an undeclared/legacy/env/allow
+    token MUST NEVER return ``undeclared`` or ``allow``; it resolves to at least
+    ``only_local`` (or ``forbid`` if the token explicitly forbids egress).
+    """
+    norm = normalize_llm_egress_policy(token_policy)
+    if norm == "forbid":
+        return "forbid"
+    if vault_sensitive:
+        return "only_local"
+    if norm in {"allow", "only_local"}:
+        return norm
+    return "undeclared"
 
 
 def _sha256_hex(raw: str) -> str:
@@ -202,6 +226,7 @@ class TokenRegistry:
         self._file_path = Path(token_file).expanduser().resolve() if token_file else None
         self._file_mtime_ns: int | None = None
         self._file_entries: list[tuple[str, Principal, float | None, bool]] = []
+        self._token_meta: dict[str, dict[str, str]] = {}
         self._file_acl: dict[str, dict[str, list[str]]] = {}
         self._file_ip_policy: dict[str, Any] = normalize_ip_policy(None)
         self._allowed_ip_nets: tuple[ipaddress._BaseNetwork, ...] = ()
@@ -242,6 +267,7 @@ class TokenRegistry:
                 return
 
             entries: list[tuple[str, Principal, float | None, bool]] = []
+            token_meta: dict[str, dict[str, str]] = {}
             tokens_list = data.get("tokens") if isinstance(data, dict) else data
             if isinstance(tokens_list, list):
                 for row in tokens_list:
@@ -261,6 +287,7 @@ class TokenRegistry:
                     if not tok_sha and row.get("token"):
                         tok_sha = _sha256_hex(str(row["token"]))
                     exp_epoch = parse_expires_epoch(row.get("expires_at"))
+                    egress_pol = normalize_llm_egress_policy(row.get("llm_egress_policy"))
                     if len(tok_sha) == 64:
                         entries.append((
                             tok_sha,
@@ -268,10 +295,12 @@ class TokenRegistry:
                             exp_epoch,
                             disabled,
                         ))
+                        token_meta.setdefault(tok_sha, {"llm_egress_policy": egress_pol})
 
             acl_cfg = data.get("acl") if isinstance(data, dict) and isinstance(data.get("acl"), dict) else {}
             ip_pol = normalize_ip_policy(data.get("ip_policy") if isinstance(data, dict) else None)
             self._file_entries = entries
+            self._token_meta = token_meta
             self._file_acl = acl_cfg
             self._file_ip_policy = ip_pol
             self._allowed_ip_nets = _parse_rule_networks(ip_pol["allowed_ips"])
@@ -350,6 +379,7 @@ class TokenRegistry:
                 matched_principal = principal
                 matched_exp = exp_epoch
                 matched_disabled = disabled
+                break
         if not found or matched_principal is None:
             return None, "invalid"
         if matched_disabled:
@@ -357,6 +387,22 @@ class TokenRegistry:
         if matched_exp is not None and now_ts >= matched_exp:
             return None, "expired"
         return matched_principal, "ok"
+
+    def get_token_llm_egress_policy(self, auth_header: str) -> str:
+        """Return declared ``llm_egress_policy`` for the Bearer token, or '' if undeclared/env."""
+        if not auth_header or not auth_header.lower().startswith("bearer "):
+            return ""
+        raw_token = auth_header[7:].strip()
+        if not raw_token:
+            return ""
+        self._reload_file_if_needed()
+        cand_hash = _sha256_hex(raw_token)
+        with self._lock:
+            for digest, _, _, _ in self._env_entries:
+                if hmac.compare_digest(cand_hash, digest):
+                    return ""
+            meta = self._token_meta.get(cand_hash)
+            return str(meta.get("llm_egress_policy") or "") if isinstance(meta, dict) else ""
 
     def authenticate(self, auth_header: str) -> Principal | None:
         return self.authenticate_with_reason(auth_header)[0]
@@ -657,12 +703,14 @@ class GatewayRoutesMixin:
             user = self._require_auth(path=path)
             if user is None:
                 return True
+            tok_pol = self.gateway.tokens.get_token_llm_egress_policy(self.headers.get("Authorization") or "")
             self._send_json(
                 200,
                 {
                     "uid": user.uid,
                     "groups": list(user.groups),
                     "allowed_vaults": list(user.allowed_vaults),
+                    "llm_egress_policy": tok_pol or "undeclared",
                 },
             )
             return True
@@ -671,6 +719,7 @@ class GatewayRoutesMixin:
             user = self._require_auth(path=path)
             if user is None:
                 return True
+            tok_pol = self.gateway.tokens.get_token_llm_egress_policy(self.headers.get("Authorization") or "")
             with self.gateway._lock:
                 items = list(self.gateway.services.items())
                 def_vid = self.gateway.default_vault_id
@@ -678,6 +727,10 @@ class GatewayRoutesMixin:
             for vid, svc in items:
                 if user.can_access_vault(vid):
                     st = svc.tool_status()
+                    is_sens = bool(svc.cfg.sensitive)
+                    eff_egress = resolve_effective_llm_egress(tok_pol, vault_sensitive=is_sens)
+                    dp_raw = getattr(svc.cfg, "domain_profile", None)
+                    dp = dict(dp_raw) if isinstance(dp_raw, dict) else {}
                     visible.append({
                         "id": vid,
                         "name": svc.cfg.name,
@@ -687,6 +740,9 @@ class GatewayRoutesMixin:
                         "workspace_bytes": int(st.get("workspace_bytes") or 0),
                         "sections": st["sections"],
                         "generation_id": st["generation_id"],
+                        "sensitive": is_sens,
+                        "llm_egress": eff_egress,
+                        "domain_profile": dp,
                     })
             eff_def = def_vid if (def_vid and user.can_access_vault(def_vid)) else (visible[0]["id"] if visible else "")
             self._send_json(200, {"default": eff_def, "vaults": visible})
@@ -805,6 +861,9 @@ class GatewayRoutesMixin:
         if not user.can_access_vault(vid):
             self._send_json(403, {"error": f"Access denied to vault '{vid}'"})
             return True
+        tok_pol = self.gateway.tokens.get_token_llm_egress_policy(self.headers.get("Authorization") or "")
+        eff_egress = resolve_effective_llm_egress(tok_pol, vault_sensitive=bool(svc.cfg.sensitive))
+        req_omit_q = bool(body.get("omit_query")) or (eff_egress == "only_local")
         out = svc.tool_context(body, principal=user) if path == "/v1/context" else svc.tool_read(body, principal=user)
         status = 400 if "error" in out else 200
         if isinstance(out.get("error"), str) and "Access denied" in out["error"]:
@@ -818,6 +877,7 @@ class GatewayRoutesMixin:
             is_err=("error" in out),
             is_remote=True,
             client_ip=client_ip,
+            force_omit_query=req_omit_q,
         )
         self._send_json(status, out)
         return True

@@ -112,7 +112,7 @@ export function buildTokenAgentPrompt(
     ...installSteps(),
     ...probeSteps,
     `   （只接入部分库时追加：${vaultFlags}）`,
-    "   该命令会登记远程知识库，并自动把 MCP 配置同步到本机已安装的 AI 工具（Claude Code、Codex、Cursor、VS Code、Windsurf、Trae、Gemini CLI 等）。",
+    "   该命令会登记远程知识库，并自动把 MCP 配置同步到本机已安装的 AI 工具（Claude Code、Codex、Cursor、VS Code、Windsurf、Trae、Antigravity / Gemini 等）。",
     ...syncCheckSteps(5),
   ].join("\n");
 }

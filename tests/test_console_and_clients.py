@@ -651,13 +651,12 @@ class TestConsoleAndClients(unittest.TestCase):
             '{\n  // Zed user settings\n  "theme": "One Dark",\n  "context_servers": {\n    "postgres": { "command": "npx", "args": ["pg-mcp"] }\n  }\n}\n',
             encoding="utf-8",
         )
-        # Gemini CLI (`~/.gemini/settings.json` with existing `httpUrl`), Qwen Code, Kimi CLI, Kiro, Claude Desktop, LM Studio
-        (self.fake_home / ".gemini" / "settings.json").write_text(
+        # Qwen Code (`~/.qwen/settings.json`), Kimi CLI, Kiro, Claude Desktop, LM Studio
+        (self.fake_home / ".qwen").mkdir(parents=True, exist_ok=True)
+        (self.fake_home / ".qwen" / "settings.json").write_text(
             json.dumps({"general": {"vim": False}, "mcpServers": {"pencil": {"command": "pencil"}}}),
             encoding="utf-8",
         )
-        (self.fake_home / ".qwen").mkdir(parents=True, exist_ok=True)
-        (self.fake_home / ".qwen" / "settings.json").write_text("{}", encoding="utf-8")
         (self.fake_home / ".kimi-code").mkdir(parents=True, exist_ok=True)
         (self.fake_home / ".kimi-code" / "mcp.json").write_text('{"mcpServers": {}}', encoding="utf-8")
         (self.fake_home / ".kiro" / "settings").mkdir(parents=True, exist_ok=True)
@@ -678,9 +677,10 @@ class TestConsoleAndClients(unittest.TestCase):
         self._api("/api/vaults/onboard", {"path": str(docs_dir), "vault_id": "wiki-core", "name": "核心规范", "layout": "zh"})
 
         scan = self._api("/api/clients/scan")
-        self.assertGreaterEqual(scan["total_supported"], 19)
+        self.assertGreaterEqual(scan["total_supported"], 18)
         by_id = {c["id"]: c for c in scan["clients"]}
-        for expected_installed in ("vscode", "windsurf", "opencode", "zed", "gemini-cli", "qwen-code", "kimi", "kiro", "claude-desktop", "lmstudio"):
+        self.assertNotIn("gemini-cli", by_id)
+        for expected_installed in ("vscode", "windsurf", "opencode", "zed", "qwen-code", "kimi", "kiro", "claude-desktop", "lmstudio"):
             self.assertTrue(by_id[expected_installed]["installed"], f"{expected_installed} should be detected")
         self.assertFalse(by_id["roo-code"]["installed"], "skills-only ~/.roo/skills must not trigger roo-code")
         self.assertFalse(by_id["trae"]["installed"], "skills-only ~/.trae/skills must not trigger trae")
@@ -689,7 +689,7 @@ class TestConsoleAndClients(unittest.TestCase):
         self.assertEqual(by_id["zed"]["other_mcp_count"], 1)
 
         # 3. Sync stdio configs into the diverse schemas & verify lossless preservation
-        sync_targets = ["vscode", "windsurf", "opencode", "zed", "gemini-cli", "kimi", "lmstudio"]
+        sync_targets = ["vscode", "windsurf", "opencode", "zed", "qwen-code", "kimi", "lmstudio"]
         sync_res = self._api("/api/clients/sync", {
             "client_ids": sync_targets,
             "mode": "stdio",
@@ -722,14 +722,14 @@ class TestConsoleAndClients(unittest.TestCase):
         })
         self.assertEqual(json.loads(p_ws["snippet"])["mcpServers"]["wiki-core"]["serverUrl"], "https://kb.example.com/mcp/wiki-core")
 
-        p_gem = self._api("/api/clients/preview", {
-            "client_id": "gemini-cli",
+        p_qwen = self._api("/api/clients/preview", {
+            "client_id": "qwen-code",
             "mode": "http",
             "vault_ids": ["wiki-core"],
             "gateway_url": "https://kb.example.com",
             "token": "wctx_demo_tok",
         })
-        self.assertEqual(json.loads(p_gem["snippet"])["mcpServers"]["wiki-core"]["httpUrl"], "https://kb.example.com/mcp/wiki-core")
+        self.assertEqual(json.loads(p_qwen["snippet"])["mcpServers"]["wiki-core"]["httpUrl"], "https://kb.example.com/mcp/wiki-core")
 
         p_oc = self._api("/api/clients/preview", {
             "client_id": "opencode",
@@ -1228,6 +1228,87 @@ class TestConsoleAndClients(unittest.TestCase):
             srv_b.server_close()
             state_b.close()
             self._api("/api/lan-gateway/stop", {})
+
+    def test_gemini_desktop_detection_and_macos_sandbox_safe_command(self) -> None:
+        import os
+        from unittest.mock import patch
+        from wiki_context.clients import (
+            _is_macos_sandbox_exec_path,
+            _unwrap_posix_wctx_shim,
+            inspect_all_clients,
+            resolve_wctx_command,
+            sync_client_mcp_config,
+        )
+
+        home = self.root / "gemini-desktop-home"
+        (home / "Library" / "Application Support" / "com.google.GeminiMacOS").mkdir(parents=True)
+        (home / ".claude.json").write_text('{"mcpServers": {}}\n', encoding="utf-8")
+
+        real_dir = self.root / "app" / "wiki-context.app" / "Contents" / "Resources" / "resources" / "engine"
+        real_dir.mkdir(parents=True)
+        real_bin = real_dir / "wctx"
+        real_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        real_bin.chmod(0o755)
+
+        shim_dir = self.root / "local-bin"
+        shim_dir.mkdir(parents=True)
+        shim_path = shim_dir / "wctx"
+        shim_path.write_text(f"#!/bin/sh\nexec '{real_bin}' \"$@\"\n", encoding="utf-8")
+        shim_path.chmod(0o755)
+
+        fake_opt = (self.root / "fake-opt").resolve()
+        fake_py = fake_opt / "python3"
+        fake_py.parent.mkdir(parents=True)
+        fake_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_py.chmod(0o755)
+        fake_hb_wctx = fake_opt / "homebrew" / "bin" / "wctx"
+        fake_hb_wctx.parent.mkdir(parents=True)
+        fake_hb_wctx.write_text(f"#!{fake_py}\nprint('ok')\n", encoding="utf-8")
+        fake_hb_wctx.chmod(0o755)
+
+        fake_bad_opt_shim = fake_opt / "usr-local-shim-wctx"
+        fake_bad_opt_shim.write_text(f"#!/bin/sh\nexec '{real_bin}' \"$@\"\n", encoding="utf-8")
+        fake_bad_opt_shim.chmod(0o755)
+
+        if os.name != "nt":
+            self.assertEqual(_unwrap_posix_wctx_shim(shim_path), str(real_bin.resolve()))
+            self.assertIsNone(_unwrap_posix_wctx_shim(real_bin))
+
+        with (
+            patch("wiki_context.clients.sys.platform", "darwin"),
+            patch("wiki_context.clients._MACOS_SANDBOX_EXEC_PREFIXES", (f"{fake_opt}/", "/bin/", "/usr/bin/")),
+            patch("wiki_context.clients._MACOS_SANDBOX_WCTX_CANDIDATES", (str(fake_hb_wctx),)),
+        ):
+            if os.name != "nt":
+                self.assertFalse(_is_macos_sandbox_exec_path(shim_path))
+                self.assertFalse(_is_macos_sandbox_exec_path(fake_bad_opt_shim))
+                self.assertTrue(_is_macos_sandbox_exec_path(fake_hb_wctx))
+
+            by_id = {c["id"]: c for c in inspect_all_clients(home=home)}
+            self.assertTrue(by_id["agy"]["installed"])
+            self.assertIn("client_dir", by_id["agy"]["detected_via"])
+
+            with patch.dict(os.environ, {"WCTX_SHIM_PATH": str(shim_path)}):
+                self.assertEqual(resolve_wctx_command(sandbox_safe=False), (str(shim_path.resolve()), []))
+                if os.name != "nt":
+                    self.assertEqual(resolve_wctx_command(sandbox_safe=True), (str(fake_hb_wctx), []))
+
+                vault_dir = self.root / "gemini-vault"
+                vault_dir.mkdir(parents=True)
+                servers = [{"server_name": "wiki", "mode": "stdio", "vault_path": str(vault_dir)}]
+
+                sync_client_mcp_config("agy", servers, home=home, sync_magpie=False, sync_triggers=False)
+                sync_client_mcp_config("claude", servers, home=home, sync_magpie=False, sync_triggers=False)
+
+                by_id_after = {c["id"]: c for c in inspect_all_clients(home=home)}
+                self.assertTrue(by_id_after["agy"]["command_ok"])
+                self.assertEqual(by_id_after["agy"]["command_issues"], [])
+
+        agy_cfg = json.loads((home / ".gemini" / "config" / "mcp_config.json").read_text(encoding="utf-8"))
+        claude_cfg = json.loads((home / ".claude.json").read_text(encoding="utf-8"))
+        if os.name != "nt":
+            self.assertEqual(agy_cfg["mcpServers"]["wiki"]["command"], str(fake_hb_wctx))
+        self.assertEqual(claude_cfg["mcpServers"]["wiki"]["command"], str(shim_path.resolve()))
 
 
 if __name__ == "__main__":

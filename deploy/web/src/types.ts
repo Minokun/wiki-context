@@ -157,7 +157,12 @@ export interface VaultInfo {
   remote_groups?: string[];
   online_error?: string;
   instance_id?: string;
+  sensitive?: boolean;
+  llm_egress?: LlmEgressPolicy | "undeclared";
+  manual_description?: string;
 }
+
+export type LlmEgressPolicy = "" | "allow" | "only_local" | "forbid";
 
 export interface TokenRecord {
   id: string;
@@ -172,6 +177,7 @@ export interface TokenRecord {
   expired?: boolean;
   /** True when the console still holds this key's raw secret and can copy it in one click. */
   copyable?: boolean;
+  llm_egress_policy?: LlmEgressPolicy;
 }
 
 export interface IpAccessPolicy {
@@ -505,10 +511,19 @@ export interface NetworkDiscoveryResponse {
 }
 
 export interface AssistantVaultAuth {
+  kind?: "local" | "remote";
+  name?: string;
   enabled: boolean;
   authorized: boolean;
   needs_reconfirm: boolean;
   sensitive: boolean;
+  llm_egress?: LlmEgressPolicy | "undeclared";
+  domain_profile?: DomainProfile;
+  manual_description?: string;
+  undeclared_confirmed?: boolean;
+  needs_undeclared_confirm?: boolean;
+  online?: boolean;
+  online_error?: string;
   blocked_reason: string;
   authorized_base_url: string;
   authorized_model: string;
@@ -522,6 +537,7 @@ export interface AssistantConfigResponse {
   base_url: string;
   model: string;
   is_local_llm: boolean;
+  tool_support_degraded?: boolean;
   vaults: Record<string, AssistantVaultAuth>;
 }
 
@@ -549,4 +565,117 @@ export interface AssistantTurn {
   streaming?: boolean;
   error?: string;
   meta?: AssistantDoneMeta;
+}
+
+export interface AgentCitation {
+  n: number;
+  vault_id: string;
+  vault_name: string;
+  layer: "memory" | "wiki" | "primary" | string;
+  source: string;
+  line_start?: number | null;
+  line_end?: number | null;
+  page_num?: number | null;
+  note_id?: string;
+  heading?: string;
+  snippet?: string;
+  errata_pins?: { note_id?: string; text: string }[];
+}
+
+export interface AgentToolStep {
+  round?: number;
+  id?: string;
+  tool?: string;
+  vault?: string;
+  args?: Record<string, unknown>;
+  status: string;
+  hits?: number;
+  note?: string;
+  error?: string;
+  reason?: string;
+}
+
+export interface AgentTurn {
+  id: string;
+  turn_id?: string;
+  question: string;
+  answer: string;
+  citations: AgentCitation[];
+  toolSteps: AgentToolStep[];
+  retrieval_mode?: string;
+  degraded_reason?: string;
+  thinking?: boolean;
+  streaming?: boolean;
+  error?: string;
+  error_code?: string;
+  excluded_vaults?: { id: string; name: string; error: string }[];
+  meta?: AssistantDoneMeta & {
+    retrieval_mode?: string;
+    degraded_reason?: string;
+    rounds?: number;
+    tool_calls?: number;
+    conv_id?: string;
+    turn_id?: string;
+    incognito?: boolean;
+    excluded_vaults?: { id: string; name: string; error: string }[];
+  };
+}
+
+export interface AgentConversationSummary {
+  id: string;
+  title: string;
+  created_at: string;
+  updated_at: string;
+  model_signature: { base_url: string; model: string };
+  vault_ids: string[];
+  turn_count: number;
+  last_status: string;
+}
+
+export interface AgentConversationDetail {
+  id: string;
+  title: string;
+  created_at: string;
+  updated_at: string;
+  model_signature: { base_url: string; model: string };
+  vault_ids: string[];
+  is_sensitive: boolean;
+  turns: {
+    turn_id: string;
+    question: string;
+    answer: string;
+    status: string;
+    retrieval_mode?: string;
+    tool_trace?: AgentToolStep[];
+    citations?: AgentCitation[];
+    error?: string;
+    elapsed_ms?: number;
+  }[];
+}
+
+export interface CitationReadResponse {
+  status: "ok" | "unauthorized" | "blocked" | "offline" | "not_found" | "invalid";
+  vault_id?: string;
+  source?: string;
+  mode?: "lines" | "outline";
+  start_line?: number;
+  end_line?: number;
+  page_num?: number;
+  content?: string;
+  text?: string;
+  truncated?: boolean;
+  next_start?: number | null;
+  sections?: { heading: string; line_start?: number; line_end?: number; page_num?: number }[];
+  errata_pins?: { note_id?: string; text: string }[];
+  error?: string;
+}
+
+export interface WorkbenchJumpPayload {
+  nonce: number;
+  vaultId: string;
+  query: string;
+  source: string;
+  lineStart: number | null;
+  lineEnd: number | null;
+  pageNum: number | null;
 }

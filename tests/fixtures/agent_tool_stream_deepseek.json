@@ -1,0 +1,3531 @@
+{
+  "source": "live capture sanitized (deepseek-v4.1-flash, OpenAI-compatible streaming tool_calls)",
+  "captured_at": "2026-12-06",
+  "round1_chunks": [
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {}
+        }
+      ],
+      "created": 1796530667,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {}
+        }
+      ],
+      "created": 1796530667,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {}
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {}
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "reasoning": "The"
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "reasoning": " user asks about"
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "reasoning": " the contact wire"
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "reasoning": " height"
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "reasoning": " standard (导"
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "reasoning": "高"
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "reasoning": " ="
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "reasoning": " "
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "reasoning": "接触线"
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "reasoning": "高度). Let me search vault"
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "reasoning": "_a."
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {}
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {}
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {}
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "type": "function",
+                "id": "call_00_kqj43bzr2ro638ch7adnqqjn",
+                "function": {
+                  "name": "kb_context",
+                  "arguments": ""
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": ""
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "{\""
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "v"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "ault"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "\": "
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "\""
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "v"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "ault"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "_a"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "\""
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": ", \""
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "question"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "\": "
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "\""
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "接触"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "线"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "导"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "高标准"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "值"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": " "
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "接触"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "网"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "导线"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "高度"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "规定"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "\""
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": ", \""
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "focus"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "_"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "terms"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "\": "
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "[\""
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "导"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "高"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "\","
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": " \""
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "接触"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "线"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "高度"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "\","
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": " \""
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "标准"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "值"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "\","
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": " \""
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "允许"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "偏差"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "\"]"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "}"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "type": "function",
+                "id": "call_01_6y4bojyial0oq7bdni3a98w5",
+                "function": {
+                  "name": "kb_context",
+                  "arguments": ""
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "function": {
+                  "name": null,
+                  "arguments": ""
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "function": {
+                  "name": null,
+                  "arguments": "{\""
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "function": {
+                  "name": null,
+                  "arguments": "v"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "function": {
+                  "name": null,
+                  "arguments": "ault"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "function": {
+                  "name": null,
+                  "arguments": "\": "
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "function": {
+                  "name": null,
+                  "arguments": "\""
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "function": {
+                  "name": null,
+                  "arguments": "v"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "function": {
+                  "name": null,
+                  "arguments": "ault"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "function": {
+                  "name": null,
+                  "arguments": "_a"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "function": {
+                  "name": null,
+                  "arguments": "\""
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "function": {
+                  "name": null,
+                  "arguments": ", \""
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "function": {
+                  "name": null,
+                  "arguments": "question"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "function": {
+                  "name": null,
+                  "arguments": "\": "
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "function": {
+                  "name": null,
+                  "arguments": "\""
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "function": {
+                  "name": null,
+                  "arguments": "接触"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "function": {
+                  "name": null,
+                  "arguments": "网"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "function": {
+                  "name": null,
+                  "arguments": "几何"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "function": {
+                  "name": null,
+                  "arguments": "参数"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "function": {
+                  "name": null,
+                  "arguments": "检测"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "function": {
+                  "name": null,
+                  "arguments": " "
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "function": {
+                  "name": null,
+                  "arguments": "接触"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "function": {
+                  "name": null,
+                  "arguments": "线"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "function": {
+                  "name": null,
+                  "arguments": "高度"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "function": {
+                  "name": null,
+                  "arguments": "测量"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "function": {
+                  "name": null,
+                  "arguments": "与"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "function": {
+                  "name": null,
+                  "arguments": "超标"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "function": {
+                  "name": null,
+                  "arguments": "判定"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "function": {
+                  "name": null,
+                  "arguments": "\""
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "function": {
+                  "name": null,
+                  "arguments": ", \""
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "function": {
+                  "name": null,
+                  "arguments": "focus"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "function": {
+                  "name": null,
+                  "arguments": "_"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "function": {
+                  "name": null,
+                  "arguments": "terms"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "function": {
+                  "name": null,
+                  "arguments": "\": "
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "function": {
+                  "name": null,
+                  "arguments": "[\""
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "function": {
+                  "name": null,
+                  "arguments": "几何"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "function": {
+                  "name": null,
+                  "arguments": "参数"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "function": {
+                  "name": null,
+                  "arguments": "\","
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "function": {
+                  "name": null,
+                  "arguments": " \""
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "function": {
+                  "name": null,
+                  "arguments": "拉"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "function": {
+                  "name": null,
+                  "arguments": "出"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "function": {
+                  "name": null,
+                  "arguments": "值"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "function": {
+                  "name": null,
+                  "arguments": "\","
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "function": {
+                  "name": null,
+                  "arguments": " \""
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "function": {
+                  "name": null,
+                  "arguments": "高"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "function": {
+                  "name": null,
+                  "arguments": "差"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "function": {
+                  "name": null,
+                  "arguments": "\","
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "function": {
+                  "name": null,
+                  "arguments": " \""
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "function": {
+                  "name": null,
+                  "arguments": "限"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "function": {
+                  "name": null,
+                  "arguments": "界"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "function": {
+                  "name": null,
+                  "arguments": "\"]"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "function": {
+                  "name": null,
+                  "arguments": "}"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {}
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {}
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {}
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {}
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "finish_reason": "tool_calls",
+          "delta": {}
+        }
+      ],
+      "created": 1796530667,
+      "object": "chat.completion.chunk",
+      "usage": {
+        "prompt_tokens": 583,
+        "prompt_tokens_details": {
+          "cached_read_tokens": 0,
+          "cached_tokens": 0
+        },
+        "completion_tokens": 218,
+        "completion_tokens_details": {
+          "reasoning_tokens": 24
+        },
+        "total_tokens": 801
+      },
+      "model": "deepseek-v4.1-flash"
+    }
+  ],
+  "round2_chunks": [
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {}
+        }
+      ],
+      "created": 1796530669,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {}
+        }
+      ],
+      "created": 1796530669,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {}
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {}
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "reasoning": "Let"
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "reasoning": " me read"
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "reasoning": " the"
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "reasoning": " source for"
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "reasoning": " more detail."
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {}
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {}
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {}
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "type": "function",
+                "id": "call_00_jponnc2lvugm0zbtlx7hw48p",
+                "function": {
+                  "name": "kb_read",
+                  "arguments": ""
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": ""
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "{\""
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "v"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "ault"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "\": "
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "\""
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "v"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "ault"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "_a"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "\""
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": ", \""
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "source"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "\": "
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "\""
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "spec"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": ".md"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "\""
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": ", \""
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "start"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "\": "
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "1"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": ", \""
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "end"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "\": "
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "40"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "name": null,
+                  "arguments": "}"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {}
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {}
+        }
+      ],
+      "created": 0,
+      "object": "chat.completion.chunk",
+      "usage": null,
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "id": "chatcmpl-fixture",
+      "choices": [
+        {
+          "index": 0,
+          "finish_reason": "tool_calls",
+          "delta": {}
+        }
+      ],
+      "created": 1796530669,
+      "object": "chat.completion.chunk",
+      "usage": {
+        "prompt_tokens": 836,
+        "prompt_tokens_details": {
+          "cached_read_tokens": 512,
+          "cached_tokens": 512
+        },
+        "completion_tokens": 99,
+        "completion_tokens_details": {
+          "reasoning_tokens": 9
+        },
+        "total_tokens": 935
+      },
+      "model": "deepseek-v4.1-flash"
+    }
+  ]
+}

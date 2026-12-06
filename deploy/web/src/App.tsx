@@ -5,6 +5,7 @@ import { ToastHost, type ToastItem } from "./components/ToastHost";
 import { UpdateModal } from "./components/UpdateModal";
 import { AppShell, type WorkspaceTab } from "./layouts/AppShell";
 import { AccessPage } from "./pages/AccessPage";
+import { AskHomePage } from "./pages/AskHomePage";
 import { MemoryPage } from "./pages/MemoryPage";
 import { NetworkPage } from "./pages/NetworkPage";
 import { VaultsPage } from "./pages/VaultsPage";
@@ -16,12 +17,14 @@ import {
   type UpdateProgress,
 } from "./platform/adapter";
 import { ThemeProvider } from "./theme";
+import { shouldDefaultToAskTab } from "./utils/assistantPoolRules";
 import type {
   AsyncJobRecord,
   LogInvocation,
   LogStatsResponse,
   OverviewResponse,
   RuntimeMode,
+  WorkbenchJumpPayload,
 } from "./types";
 
 const AppInner: React.FC = () => {
@@ -41,6 +44,10 @@ const AppInner: React.FC = () => {
   const [externalQuery, setExternalQuery] = useState("");
   const [openOnboardSignal, setOpenOnboardSignal] = useState(0);
   const [focusPairSignal, setFocusPairSignal] = useState(0);
+  const [assistantRefreshSignal, setAssistantRefreshSignal] = useState(0);
+  const [pendingJump, setPendingJump] = useState<WorkbenchJumpPayload | null>(null);
+  const defaultTabAppliedRef = useRef(false);
+  const userNavigatedRef = useRef(false);
   const [compileJobs, setCompileJobs] = useState<Record<string, AsyncJobRecord>>({});
   const [availableUpdate, setAvailableUpdate] = useState<AppUpdateHandle | null>(null);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
@@ -106,6 +113,18 @@ const AppInner: React.FC = () => {
         return changed ? next : prev;
       });
       setBootError("");
+      setAssistantRefreshSignal((n) => n + 1);
+      if (!defaultTabAppliedRef.current) {
+        defaultTabAppliedRef.current = true;
+        void api
+          .getAssistantConfig()
+          .catch(() => null)
+          .then((res) => {
+            if (!userNavigatedRef.current && shouldDefaultToAskTab(res)) {
+              setTab("ask");
+            }
+          });
+      }
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       setBootError(msg);
@@ -292,15 +311,32 @@ const AppInner: React.FC = () => {
     };
   }, [runningCompileKey, pushToast, refresh]);
 
+  const handleTabChange = useCallback((next: WorkspaceTab) => {
+    userNavigatedRef.current = true;
+    setTab(next);
+  }, []);
+
   const handleSelectVault = (vid: string) => {
     setActiveVaultId(vid);
   };
 
   const handleJumpWorkbench = (vid: string, query = "") => {
+    userNavigatedRef.current = true;
     if (vid) setActiveVaultId(vid);
     if (query) setExternalQuery(query);
     setTab("workbench");
   };
+
+  const handleJumpWorkbenchCitation = useCallback((payload: WorkbenchJumpPayload) => {
+    userNavigatedRef.current = true;
+    if (payload.vaultId) setActiveVaultId(payload.vaultId);
+    setPendingJump(payload);
+    setTab("workbench");
+  }, []);
+
+  const handleConsumeJumpPayload = useCallback(() => {
+    setPendingJump(null);
+  }, []);
 
   const handleClearLogs = async () => {
     try {
@@ -352,7 +388,7 @@ const AppInner: React.FC = () => {
         });
         setUpdateModalOpen(true);
       } else {
-        pushToast("info", `当前已是最新版本 (v${overview?.version || "0.5.23"})`);
+        pushToast("info", `当前已是最新版本${overview?.version ? ` (v${overview.version})` : ""}`);
       }
     } catch {
       pushToast("info", "暂未检测到线上新版本（请确认网络或已发布 GitHub Release）");
@@ -398,7 +434,7 @@ const AppInner: React.FC = () => {
     <>
       <AppShell
         activeTab={tab}
-        onTabChange={setTab}
+        onTabChange={handleTabChange}
         overview={overview}
         stats={stats}
         mode={mode}
@@ -407,12 +443,12 @@ const AppInner: React.FC = () => {
         onSelectVault={handleSelectVault}
         onQuickGapQuery={(vid, term) => handleJumpWorkbench(vid, term)}
         onQuickOnboard={() => {
-          setTab("vaults");
+          handleTabChange("vaults");
           setOpenOnboardSignal((n) => n + 1);
         }}
         onOpenAgentConfig={() => setAgentModalOpen(true)}
         onQuickPair={() => {
-          setTab("network");
+          handleTabChange("network");
           setFocusPairSignal((n) => n + 1);
         }}
         compileJobs={compileJobs}
@@ -424,7 +460,19 @@ const AppInner: React.FC = () => {
           setUpdateError("");
           setUpdateModalOpen(true);
         }}
+        hideSourceRail={tab === "ask"}
       >
+        <div className={tab === "ask" ? "flex min-h-0 flex-1 overflow-hidden" : "hidden"}>
+          <AskHomePage
+            visible={tab === "ask"}
+            refreshSignal={assistantRefreshSignal}
+            onOpenAgentConfig={() => setAgentModalOpen(true)}
+            onOpenVaultsPage={() => handleTabChange("vaults")}
+            onJumpWorkbenchCitation={handleJumpWorkbenchCitation}
+            onToast={pushToast}
+          />
+        </div>
+
         {tab === "workbench" && (
           <WorkbenchPage
             vaults={overview?.vaults || []}
@@ -439,6 +487,8 @@ const AppInner: React.FC = () => {
             onClearLogs={handleClearLogs}
             externalQuery={externalQuery}
             onConsumeExternalQuery={() => setExternalQuery("")}
+            jumpPayload={pendingJump}
+            onConsumeJumpPayload={handleConsumeJumpPayload}
             onToast={pushToast}
           />
         )}
@@ -455,10 +505,10 @@ const AppInner: React.FC = () => {
             onTrackCompileJob={handleTrackCompileJob}
             openOnboardSignal={openOnboardSignal}
             onOpenAgentConfig={() => setAgentModalOpen(true)}
-            onRefresh={() => void refresh()}
+            onRefresh={() => refresh()}
             onToast={pushToast}
             onOpenPlayground={(vid, q) => handleJumpWorkbench(vid, q || "")}
-            onOpenMemoryPage={() => setTab("memory")}
+            onOpenMemoryPage={() => handleTabChange("memory")}
           />
         )}
 

@@ -186,6 +186,7 @@ class PairingManager:
         urls: list[str],
         allowed_vaults: list[str],
         groups: list[str],
+        llm_egress_policy: str = "",
         ttl_sec: int = DEFAULT_PAIRING_TTL_SEC,
         allow_loopback: bool = False,
     ) -> dict[str, Any]:
@@ -196,6 +197,9 @@ class PairingManager:
         exp = int(time.time()) + ttl
         allowed_list = list(allowed_vaults) or ["*"]
         groups_list = list(groups) or ["reader"]
+        norm_egress = str(llm_egress_policy or "").strip().lower()
+        if norm_egress not in {"allow", "only_local", "forbid"}:
+            norm_egress = ""
 
         with self._lock:
             if self._storage_path is not None and self._lock_path is not None:
@@ -208,6 +212,7 @@ class PairingManager:
                         "exp": exp,
                         "allowed_vaults": allowed_list,
                         "groups": groups_list,
+                        "llm_egress_policy": norm_egress,
                         "attempts": 0,
                     }
                     self._save_file_tickets_locked(tickets)
@@ -218,6 +223,7 @@ class PairingManager:
                     "exp": exp,
                     "allowed_vaults": allowed_list,
                     "groups": groups_list,
+                    "llm_egress_policy": norm_egress,
                     "attempts": 0,
                 }
 
@@ -267,6 +273,7 @@ class PairingManager:
                 return {
                     "allowed_vaults": list(mem_rec["allowed_vaults"]),
                     "groups": list(mem_rec["groups"]),
+                    "llm_egress_policy": str(mem_rec.get("llm_egress_policy") or ""),
                 }
 
             self._storage_path.parent.mkdir(parents=True, exist_ok=True)
@@ -295,6 +302,7 @@ class PairingManager:
                 return {
                     "allowed_vaults": list(rec.get("allowed_vaults") or ["*"]),
                     "groups": list(rec.get("groups") or ["reader"]),
+                    "llm_egress_policy": str(rec.get("llm_egress_policy") or ""),
                 }
 
 

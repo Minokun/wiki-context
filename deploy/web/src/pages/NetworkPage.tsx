@@ -39,6 +39,7 @@ import type {
   AclRule,
   ClientInfo,
   LanGatewayStatus,
+  LlmEgressPolicy,
   LogStatsResponse,
   NetworkDiscoveryResponse,
   TokenRecord,
@@ -92,6 +93,7 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
   // OTP Pairing generator (Provider side)
   const [pairVaults, setPairVaults] = useState<string[]>([]);
   const [pairGroups, setPairGroups] = useState<string[]>(["reader"]);
+  const [pairLlmEgress, setPairLlmEgress] = useState<LlmEgressPolicy>("only_local");
   const [generatedCode, setGeneratedCode] = useState<{
     code: string;
     expires_at: number;
@@ -400,6 +402,7 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
       const res = await api.createPairingCode({
         allowed_vaults: reqVaults,
         groups: pairGroups.length > 0 ? pairGroups : ["reader"],
+        llm_egress_policy: pairLlmEgress,
         // AI agents need time to install wctx before redeeming; the code stays single-use.
         ttl_sec: forAgent ? 900 : 300,
       });
@@ -1637,6 +1640,32 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
                             </button>
                           );
                         })}
+                      </div>
+                    </div>
+
+                    <div>
+                      <div className="mb-1 font-medium text-[var(--ink-secondary)]">内置问答模型外发开关</div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {(
+                          [
+                            { id: "allow", label: "允许外发" },
+                            { id: "only_local", label: "仅本机模型" },
+                            { id: "forbid", label: "禁止外发" },
+                          ] as { id: LlmEgressPolicy; label: string }[]
+                        ).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => setPairLlmEgress(opt.id)}
+                            className={`rounded-md border px-2.5 py-1 font-medium ${
+                              pairLlmEgress === opt.id
+                                ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                                : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--ink-secondary)]"
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
                       </div>
                     </div>
 

@@ -151,7 +151,6 @@ class TestAgentTriggers(unittest.TestCase):
             json.dumps({"custom-lint": {"enabled": True, "PostToolUse": []}}, indent=2) + "\n",
             encoding="utf-8",
         )
-        (home / ".gemini" / "settings.json").write_text('{"mcpServers": {}}\n', encoding="utf-8")
 
         (home / ".claude").mkdir(parents=True)
         (home / ".claude.json").write_text('{"mcpServers": {}}\n', encoding="utf-8")
@@ -192,7 +191,7 @@ class TestAgentTriggers(unittest.TestCase):
         try:
             st.set_memory_mcp_enabled(True)
             desired = st.build_desired_client_servers()
-            for cid in ("agy", "claude", "codex", "cursor", "gemini-cli"):
+            for cid in ("agy", "claude", "codex", "cursor"):
                 res = sync_client_mcp_config(
                     cid,
                     desired,
@@ -251,10 +250,6 @@ class TestAgentTriggers(unittest.TestCase):
             magpie_lib = json.loads((home / ".config" / "magpie" / "library.json").read_text(encoding="utf-8"))
             for m in magpie_lib["mcp"]:
                 self.assertNotIn("WCTX_CLIENT", m.get("env", {}))
-
-            # Disconnecting gemini-cli while agy is still connected preserves GEMINI.md managed block
-            disconnect_client_mcp_config("gemini-cli", home=home, config_dir=cfg_dir)
-            self.assertIn(MANAGED_BEGIN, (home / ".gemini" / "GEMINI.md").read_text(encoding="utf-8"))
 
             # Disconnecting agy & claude removes managed triggers cleanly while preserving user content
             disconnect_client_mcp_config("agy", home=home, config_dir=cfg_dir)

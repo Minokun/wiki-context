@@ -1,0 +1,323 @@
+/** Pure state-machine logic for cross-sensitive-pool mutex, citations, and retrieval notices. */
+
+export interface VaultPoolEntry {
+  id: string;
+  name: string;
+  kind: "local" | "remote";
+  sensitive: boolean;
+  llm_egress: "allow" | "only_local" | "forbid" | "undeclared" | "";
+  authorized: boolean;
+}
+
+export interface VaultPoolItemStatus {
+  disabled: boolean;
+  disabledReason: string;
+  isSensitivePool: boolean;
+}
+
+export interface VaultPoolSelectionState {
+  perVault: Record<string, VaultPoolItemStatus>;
+  validSelectedIds: string[];
+  isIncognito: boolean;
+}
+
+export interface CitationLocatable {
+  n: number;
+  vault_id: string;
+  vault_name?: string;
+  layer: string;
+  source: string;
+  line_start?: number | null;
+  line_end?: number | null;
+  page_num?: number | null;
+  note_id?: string;
+  heading?: string;
+  snippet?: string;
+  errata_pins?: { note_id?: string; text: string }[];
+}
+
+export interface CitationVaultGroup<T extends CitationLocatable = CitationLocatable> {
+  vaultId: string;
+  vaultName: string;
+  citations: T[];
+}
+
+export interface RetrievalNotice {
+  label: string;
+  suppressCitations: boolean;
+  tone: "neutral" | "amber";
+}
+
+export interface ToolStepLike {
+  round?: number;
+  tool?: string;
+  vault?: string;
+  args?: Record<string, unknown>;
+  status?: string;
+  hits?: number;
+  note?: string;
+  error?: string;
+}
+
+export interface JumpPayloadOut {
+  nonce: number;
+  vaultId: string;
+  query: string;
+  source: string;
+  lineStart: number | null;
+  lineEnd: number | null;
+  pageNum: number | null;
+}
+
+export interface AssistantConfigCheckInput {
+  supported?: boolean;
+  forbidden?: boolean;
+  error?: string;
+  config?: {
+    llm_ready?: boolean;
+    vaults?: Record<string, { authorized?: boolean }>;
+  } | null;
+}
+
+/** True when assistant API is supported, not forbidden, LLM is ready, and at least one vault is authorized. */
+export function shouldDefaultToAskTab(res: AssistantConfigCheckInput | null | undefined): boolean {
+  return Boolean(
+    res?.supported &&
+      !res?.forbidden &&
+      res?.config?.llm_ready &&
+      Object.values(res?.config?.vaults || {}).some((v) => Boolean(v?.authorized)),
+  );
+}
+
+/** Format 0-based jump payload location (pageNum + 1 or Lstart-end), never truthy-checking pageNum=0. */
+export function formatJumpPayloadLocation(
+  payload: Pick<JumpPayloadOut, "pageNum" | "lineStart" | "lineEnd">,
+): string {
+  if (payload.pageNum !== null && payload.pageNum !== undefined && Number.isFinite(Number(payload.pageNum))) {
+    return `第 ${Number(payload.pageNum) + 1} 页`;
+  }
+  const start = payload.lineStart !== null && payload.lineStart !== undefined ? payload.lineStart : "?";
+  const end = payload.lineEnd !== null && payload.lineEnd !== undefined ? payload.lineEnd : start;
+  return `L${start}-${end}`;
+}
+
+/** True when a vault triggers sensitive/incognito isolation (local sensitive or remote sensitive/only_local). */
+export function isVaultSensitivePool(v: VaultPoolEntry): boolean {
+  if (v.sensitive) return true;
+  return v.kind === "remote" && v.llm_egress === "only_local";
+}
+
+/** Compute per-vault enabled/disabled mutex state and incognito status cleanly. */
+export function computeVaultSelectionState(
+  vaults: VaultPoolEntry[],
+  selectedIds: string[],
+  options?: { isPersistedConversation?: boolean },
+): VaultPoolSelectionState {
+  const isPersisted = Boolean(options?.isPersistedConversation);
+  const byId = new Map<string, VaultPoolEntry>();
+  for (const v of vaults) {
+    byId.set(v.id, v);
+  }
+
+  // Keep authorized selected vaults, filtering out invalid/unauthorized ones.
+  // Also ensure the active selection itself stays internally consistent with pool rules.
+  const candidateSelected: VaultPoolEntry[] = [];
+  for (const id of selectedIds) {
+    const v = byId.get(id);
+    if (!v || !v.authorized) continue;
+    if (isPersisted && isVaultSensitivePool(v)) continue;
+    candidateSelected.push(v);
+  }
+
+  const validSelected: VaultPoolEntry[] = [];
+  for (const v of candidateSelected) {
+    const hasLocalSens = validSelected.some((x) => x.kind === "local" && x.sensitive);
+    const hasRemoteSens = validSelected.some(
+      (x) => x.kind === "remote" && (x.sensitive || x.llm_egress === "only_local"),
+    );
+    const hasAnyRemote = validSelected.some((x) => x.kind === "remote");
+
+    if (v.kind === "local" && v.sensitive && (hasAnyRemote || hasRemoteSens)) continue;
+    if (v.kind === "remote" && (hasLocalSens || hasRemoteSens)) continue;
+    if (v.kind === "remote" && (v.sensitive || v.llm_egress === "only_local") && (hasLocalSens || hasAnyRemote)) {
+      continue;
+    }
+    validSelected.push(v);
+  }
+
+  const selLocalSens = validSelected.some((x) => x.kind === "local" && x.sensitive);
+  const selRemoteSens = validSelected.find(
+    (x) => x.kind === "remote" && (x.sensitive || x.llm_egress === "only_local"),
+  );
+  const selOtherRemote = validSelected.some((x) => x.kind === "remote");
+  const isIncognito = validSelected.some((x) => isVaultSensitivePool(x));
+
+  const perVault: Record<string, VaultPoolItemStatus> = {};
+  for (const v of vaults) {
+    const sensPool = isVaultSensitivePool(v);
+    let disabled = false;
+    let disabledReason = "";
+
+    if (!v.authorized) {
+      disabled = true;
+      disabledReason = v.llm_egress === "forbid" ? "提供方禁止外发 (forbid)" : "未授权开启";
+    } else if (isPersisted && sensPool) {
+      disabled = true;
+      disabledReason = "已保存的普通对话不可混入敏感/仅本机库，请新建无痕对话";
+    } else if (selLocalSens && v.kind === "remote") {
+      disabled = true;
+      disabledReason = "含敏感/仅本机库时不可跨池混问";
+    } else if (selRemoteSens) {
+      if (v.id !== selRemoteSens.id && (v.kind === "remote" || (v.kind === "local" && v.sensitive))) {
+        disabled = true;
+        disabledReason = "含敏感/仅本机库时不可跨池混问";
+      }
+    } else if (v.kind === "local" && v.sensitive && selOtherRemote) {
+      disabled = true;
+      disabledReason = "含敏感/仅本机库时不可跨池混问";
+    } else if (v.kind === "remote" && sensPool && selOtherRemote) {
+      disabled = true;
+      disabledReason = "含敏感/仅本机库时不可跨池混问";
+    }
+
+    perVault[v.id] = {
+      disabled,
+      disabledReason,
+      isSensitivePool: sensPool,
+    };
+  }
+
+  return {
+    perVault,
+    validSelectedIds: validSelected.map((x) => x.id),
+    isIncognito,
+  };
+}
+
+/** Pick default selected authorized vaults respecting cross-pool isolation (prefers normal pool when available). */
+export function pickDefaultSelectedVaults(vaults: VaultPoolEntry[]): string[] {
+  const authorized = vaults.filter((v) => v.authorized);
+  if (authorized.length === 0) return [];
+  const normalPool = authorized.filter((v) => !isVaultSensitivePool(v));
+  if (normalPool.length > 0) {
+    return normalPool.map((v) => v.id);
+  }
+  const localSens = authorized.filter((v) => v.kind === "local");
+  if (localSens.length > 0) {
+    return localSens.map((v) => v.id);
+  }
+  return [authorized[0].id];
+}
+
+/** Format 0-based page_num -> 1-based human display, or Lstart-Lend line range cleanly. */
+export function formatCitationLocation(cit: CitationLocatable): string {
+  if (cit.page_num !== null && cit.page_num !== undefined && Number.isFinite(Number(cit.page_num))) {
+    return `第 ${Number(cit.page_num) + 1} 页`;
+  }
+  if (cit.line_start !== null && cit.line_start !== undefined && Number.isFinite(Number(cit.line_start))) {
+    const s = Number(cit.line_start);
+    const e =
+      cit.line_end !== null && cit.line_end !== undefined && Number.isFinite(Number(cit.line_end))
+        ? Number(cit.line_end)
+        : s;
+    return e > s ? `L${s}-L${e}` : `L${s}`;
+  }
+  return "";
+}
+
+/** Group citations by vault_id preserving encounter order. */
+export function groupCitationsByVault<T extends CitationLocatable>(citations: T[]): CitationVaultGroup<T>[] {
+  const groups: CitationVaultGroup<T>[] = [];
+  const byId = new Map<string, CitationVaultGroup<T>>();
+  for (const cit of citations) {
+    const vid = String(cit.vault_id || "default");
+    let g = byId.get(vid);
+    if (!g) {
+      g = {
+        vaultId: vid,
+        vaultName: String(cit.vault_name || vid),
+        citations: [],
+      };
+      byId.set(vid, g);
+      groups.push(g);
+    }
+    g.citations.push(cit);
+  }
+  return groups;
+}
+
+/** Map backend done.retrieval_mode into explicit zero-call / degradation UI notices. */
+export function getRetrievalModeNotice(retrievalMode?: string): RetrievalNotice | null {
+  if (retrievalMode === "no_retrieval_first_turn") {
+    return {
+      label: "未检索知识库",
+      suppressCitations: true,
+      tone: "neutral",
+    };
+  }
+  if (retrievalMode === "no_retrieval_followup") {
+    return {
+      label: "基于本对话上文作答（未新增检索）",
+      suppressCitations: false,
+      tone: "neutral",
+    };
+  }
+  if (retrievalMode === "fallback") {
+    return {
+      label: "当前模型不支持自主检索（已切换全库检索汇总）",
+      suppressCitations: false,
+      tone: "amber",
+    };
+  }
+  return null;
+}
+
+/** Format human-readable process line for a tool step event. */
+export function formatToolStepSummary(step: ToolStepLike, vaultNames?: Record<string, string>): string {
+  if (step.status === "note" && step.note) {
+    return step.note;
+  }
+  const vid = String(step.vault || "");
+  const vName = (vid && vaultNames?.[vid]) || vid || "知识库";
+  const args = step.args || {};
+
+  if (step.tool === "kb_context") {
+    const q = String(args.question || args.query || "").trim();
+    const hits = typeof step.hits === "number" ? `（命中 ${step.hits} 条）` : "";
+    return q ? `检索「${vName}」：${q}${hits}` : `检索「${vName}」${hits}`;
+  }
+  if (step.tool === "kb_read") {
+    const src = String(args.source || "").trim() || "文档";
+    const mode = String(args.mode || "lines");
+    if (mode === "outline") {
+      return `查看「${vName}」提纲：${src}`;
+    }
+    const pn = args.page_num;
+    if (pn !== null && pn !== undefined && Number.isFinite(Number(pn))) {
+      return `阅读「${vName}」${src} 第 ${Number(pn) + 1} 页`;
+    }
+    const st = args.start ?? args.start_line;
+    const en = args.end ?? args.end_line;
+    if (st !== null && st !== undefined) {
+      return `阅读「${vName}」${src} L${st}${en ? `-${en}` : ""}`;
+    }
+    return `阅读「${vName}」${src}`;
+  }
+  if (step.tool) {
+    return `调用工具 ${step.tool}`;
+  }
+  return "检索步骤";
+}
+
+/** Build jump payload preserving 0-based pageNum explicitly. */
+export function buildWorkbenchJumpPayload(cit: CitationLocatable, query: string): JumpPayloadOut {
+  return {
+    nonce: Date.now() + Math.random(),
+    vaultId: String(cit.vault_id || ""),
+    query: String(query || ""),
+    source: String(cit.source || ""),
+    lineStart: cit.line_start !== null && cit.line_start !== undefined ? Number(cit.line_start) : null,
+    lineEnd: cit.line_end !== null && cit.line_end !== undefined ? Number(cit.line_end) : null,
+    pageNum: cit.page_num !== null && cit.page_num !== undefined ? Number(cit.page_num) : null,
+  };
+}

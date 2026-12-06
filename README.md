@@ -273,9 +273,9 @@ Pick the setup that matches your role — you do not need to deploy everything:
 ### Scenario 1: Personal Local Use (Desktop App or Web Console)
 
 - **Desktop App (Recommended)**  
-  Launch `wiki-context.app`, drag your local folders in (Markdown, PDF, DOCX, XLSX, PPTX), configure your LLM API key under **Model Settings** to enable automatic Wiki synthesis, and enable folder watching / tray mode. Open **Devices & Clients** to automatically scan installed tools across **19 mainstream AI agents** and connect/update/disconnect without disturbing existing MCP servers:
-  - **IDE Editors**: **Cursor, VS Code (Copilot), Windsurf, Trae, Kiro, Cline, Roo Code, Antigravity (AGY), Zed**
-  - **Terminal CLIs**: **Claude Code, Codex CLI, Gemini CLI, Qwen Code, Kimi CLI, OpenCode**
+  Launch `wiki-context.app`, drag your local folders in (Markdown, PDF, DOCX, XLSX, PPTX), configure your LLM API key under **Model Settings** to enable automatic Wiki synthesis, and enable folder watching / tray mode. Open **Devices & Clients** to automatically scan installed tools across **18 mainstream AI agents** and connect/update/disconnect without disturbing existing MCP servers:
+  - **IDE Editors**: **Cursor, VS Code (Copilot), Windsurf, Trae, Kiro, Cline, Roo Code, Antigravity / Gemini, Zed**
+  - **Terminal CLIs**: **Claude Code, Codex CLI, Qwen Code, Kimi CLI, OpenCode**
   - **Desktop Apps**: **Claude Desktop, WorkBuddy, LM Studio, DeepSeek Harness (DSH)**
 - **Built-in Web Console (`wctx ui`)**  
   Prefer running without the Desktop wrapper? The exact same Web UI is already bundled inside the Python package (**zero Node.js or separate frontend build needed**):

@@ -1,4 +1,4 @@
-"""AI Client MCP Configuration Manager for 19+ mainstream AI Agents, IDEs, CLIs, and Desktop Apps.
+"""AI Client MCP Configuration Manager for 18+ mainstream AI Agents, IDEs, CLIs, and Desktop Apps.
 
 Supports:
 - Auto-detecting installed AI clients (IDE editors, coding CLIs, and desktop assistants) and
@@ -15,6 +15,7 @@ import getpass
 import json
 import os
 import re
+import shlex
 import shutil
 import sys
 from dataclasses import dataclass
@@ -215,8 +216,6 @@ class ClientSpec:
             if not modern_file.is_file() and legacy_file.is_file():
                 return legacy_file
             return modern_file
-        if self.id == "gemini-cli":
-            return h / ".gemini" / "settings.json"
         if self.id == "qwen-code":
             return h / ".qwen" / "settings.json"
         if self.id == "kimi":
@@ -251,7 +250,11 @@ class ClientSpec:
         if self.id == "cursor":
             return (h / ".cursor").is_dir()
         if self.id == "agy":
-            return (h / ".gemini" / "config").is_dir() or (h / ".gemini" / "antigravity").is_dir()
+            return (
+                (h / ".gemini" / "config").is_dir()
+                or (h / ".gemini" / "antigravity").is_dir()
+                or (app_sup / "com.google.GeminiMacOS").is_dir()
+            )
         if self.id == "claude-desktop":
             return _dir_has_real_footprint(app_sup / "Claude")
         if self.id == "vscode":
@@ -278,9 +281,6 @@ class ClientSpec:
                 (app_sup / "Code" / "User" / "globalStorage" / "rooveterinaryinc.roo-cline").is_dir()
                 or (h / ".roo" / "mcp.json").is_file()
             )
-        if self.id == "gemini-cli":
-            # Only rely on `~/.gemini/settings.json` so Antigravity-only setups are never conflated.
-            return (h / ".gemini" / "settings.json").is_file()
         if self.id == "qwen-code":
             return _dir_has_real_footprint(h / ".qwen")
         if self.id == "kimi":
@@ -343,12 +343,12 @@ CLIENT_SPECS: tuple[ClientSpec, ...] = (
     ),
     ClientSpec(
         id="agy",
-        name="Antigravity (AGY)",
+        name="Antigravity / Gemini",
         vendor="Google",
         category="ide",
         format="agy-json",
-        description="无损合并写入 ~/.gemini/config/mcp_config.json 的 mcpServers 字段",
-        app_bundles=("Antigravity.app", "Antigravity IDE.app"),
+        description="无损合并写入 ~/.gemini/config/mcp_config.json 的 mcpServers 字段（Antigravity 与 Gemini 桌面端共用）",
+        app_bundles=("Antigravity.app", "Antigravity IDE.app", "Gemini.app"),
     ),
     ClientSpec(
         id="workbuddy",
@@ -433,15 +433,6 @@ CLIENT_SPECS: tuple[ClientSpec, ...] = (
         description="无损合并写入 Roo Code 插件的 mcp_settings.json 配置文件",
     ),
     ClientSpec(
-        id="gemini-cli",
-        name="Gemini CLI",
-        vendor="Google",
-        category="cli",
-        format="gemini-json",
-        description="无损合并写入 ~/.gemini/settings.json 的 mcpServers 字段",
-        cli_binaries=("gemini",),
-    ),
-    ClientSpec(
         id="qwen-code",
         name="Qwen Code",
         vendor="Alibaba",
@@ -504,10 +495,115 @@ def _is_relocatable_app_bundle_path(p: str) -> bool:
     return ".app/Contents/" in norm or "/AppData/Local/Temp/_MEI" in norm
 
 
-def resolve_wctx_command() -> tuple[str, list[str]]:
+def _unwrap_posix_wctx_shim(path: Path) -> str | None:
+    """Resolve `#!/bin/sh\\nexec '/path/to/wctx' "$@"` wrapper shims to the direct executable."""
+    if os.name == "nt":
+        return None
+    try:
+        if not path.is_file() or path.stat().st_size > 4096:
+            return None
+        with path.open("rb") as fh:
+            head = fh.read(512)
+        if not head.startswith(b"#!/bin/sh"):
+            return None
+        text = head.decode("utf-8", errors="ignore")
+    except OSError:
+        return None
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        try:
+            tokens = shlex.split(line)
+        except ValueError:
+            continue
+        if len(tokens) >= 2 and tokens[0] == "exec":
+            target = Path(tokens[1]).expanduser()
+            if target.is_file() and os.access(target, os.X_OK):
+                return str(target.resolve())
+            return None
+    return None
+
+
+_MACOS_SANDBOX_EXEC_PREFIXES: tuple[str, ...] = (
+    "/opt/",
+    "/usr/",
+    "/Library/",
+    "/System/",
+    "/bin/",
+    "/sbin/",
+)
+_MACOS_SANDBOX_WCTX_CANDIDATES: tuple[str, ...] = (
+    "/opt/homebrew/bin/wctx",
+    "/usr/local/bin/wctx",
+)
+
+
+def _is_macos_sandbox_exec_path(path: Path) -> bool:
+    """Return True if `path` (and its shebang/shim target) stays within macOS Gemini sandbox exec prefixes."""
+    if os.name == "nt":
+        return False
+    try:
+        if not path.is_file() or not os.access(path, os.X_OK):
+            return False
+        resolved = str(path.resolve())
+    except OSError:
+        return False
+    if not resolved.startswith(_MACOS_SANDBOX_EXEC_PREFIXES):
+        return False
+
+    unwrapped = _unwrap_posix_wctx_shim(path)
+    if unwrapped is not None:
+        return str(Path(unwrapped).resolve()).startswith(_MACOS_SANDBOX_EXEC_PREFIXES)
+
+    try:
+        with path.open("rb") as fh:
+            first_line = fh.read(256).splitlines()[0]
+    except (OSError, IndexError):
+        return True
+
+    if first_line.startswith(b"#!"):
+        shebang = first_line[2:].decode("utf-8", errors="ignore").strip()
+        try:
+            tokens = shlex.split(shebang)
+        except ValueError:
+            tokens = shebang.split()
+        if tokens:
+            interp_tok = tokens[0]
+            if Path(interp_tok).name == "env" and len(tokens) >= 2:
+                interp_tok = tokens[1]
+            interp_path = shutil.which(interp_tok) if "/" not in interp_tok else interp_tok
+            if not interp_path:
+                return False
+            try:
+                if not str(Path(interp_path).resolve()).startswith(_MACOS_SANDBOX_EXEC_PREFIXES):
+                    return False
+            except OSError:
+                return False
+    return True
+
+
+def resolve_wctx_command(*, sandbox_safe: bool = False) -> tuple[str, list[str]]:
     """Return `(command, base_args)` to invoke `wctx` reliably across environments."""
     shim_env = (os.environ.get("WCTX_SHIM_PATH") or "").strip()
     shim_default = str(default_shim_path())
+
+    if sandbox_safe and sys.platform == "darwin":
+        sandbox_candidates: list[str | None] = [
+            shim_env or None,
+            *_MACOS_SANDBOX_WCTX_CANDIDATES,
+            shutil.which("wctx"),
+        ]
+        for cand in sandbox_candidates:
+            if not cand:
+                continue
+            p = Path(cand)
+            if _is_macos_sandbox_exec_path(p):
+                if str(p).startswith(_MACOS_SANDBOX_EXEC_PREFIXES):
+                    return str(p), []
+                return str(p.resolve()), []
+
     candidates: list[str | None] = [
         shim_env or None,
         shim_default,
@@ -707,7 +803,7 @@ def _build_json_server_entry(
             if headers:
                 entry["headers"] = headers
             return entry
-        if eff_fmt == "gemini-json" or client_id in {"gemini-cli", "qwen-code"}:
+        if eff_fmt == "gemini-json" or client_id == "qwen-code":
             entry = {"httpUrl": url}
             if headers:
                 entry["headers"] = headers
@@ -817,7 +913,7 @@ def _patch_json_mcp_file(
                     mcp_map.pop(k, None)
                     removed.append(k)
 
-    cmd, base_args = resolve_wctx_command()
+    cmd, base_args = resolve_wctx_command(sandbox_safe=(client_id == "agy" and sys.platform == "darwin"))
     kb_user = default_kb_user()
     written: list[str] = []
     for s in desired_servers:
@@ -1590,7 +1686,7 @@ def render_client_snippet(
     spec = CLIENT_BY_ID.get(client_id)
     if spec is None:
         raise ValueError(f"Unsupported client '{client_id}'")
-    cmd, base_args = resolve_wctx_command()
+    cmd, base_args = resolve_wctx_command(sandbox_safe=(spec.id == "agy" and sys.platform == "darwin"))
     kb_user = default_kb_user()
 
     if spec.format == "dsh-yaml":

@@ -346,7 +346,9 @@ class TelemetryStore:
         principal_uid = str(event.get("principal_uid") or "local")[:64]
         vault_id = str(event.get("vault_id") or "")[:64]
         tool = str(event.get("tool") or "wiki_context")[:48]
-        if event.get("omit_query") or not is_telemetry_query_logging_enabled():
+        omit_sensitive = bool(event.get("omit_query"))
+        omit_query_text = omit_sensitive or not is_telemetry_query_logging_enabled()
+        if omit_query_text:
             query_redacted = ""
         else:
             query_redacted = scrub_telemetry_text(str(event.get("query") or ""))[:400]
@@ -356,16 +358,20 @@ class TelemetryStore:
         primary_count = int(event.get("primary_count") or 0)
         memory_count = int(event.get("memory_count") or 0)
         acl_filtered_count = int(event.get("acl_filtered_count") or 0)
-        missing = [str(x)[:80] for x in (event.get("missing_concepts") or [])[:16]]
-        hits = [str(x)[:200] for x in (event.get("hit_sources") or [])[:20]]
+        if omit_sensitive:
+            missing = []
+            hits = []
+        else:
+            missing = [str(x)[:80] for x in (event.get("missing_concepts") or [])[:16]]
+            hits = [str(x)[:200] for x in (event.get("hit_sources") or [])[:20]]
         focus_terms = (
             []
-            if (event.get("omit_query") or not is_telemetry_query_logging_enabled())
+            if omit_query_text
             else [scrub_telemetry_text(str(x))[:80] for x in (event.get("focus_terms") or ()) if str(x).strip()][:8]
         )
         expanded_terms = (
             []
-            if (event.get("omit_query") or not is_telemetry_query_logging_enabled())
+            if omit_query_text
             else [scrub_telemetry_text(str(x))[:80] for x in (event.get("expanded_terms") or ()) if str(x).strip()][:8]
         )
         is_error = 1 if event.get("is_error") else 0

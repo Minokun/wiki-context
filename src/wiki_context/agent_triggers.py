@@ -1,7 +1,7 @@
 """Automatic AI client trigger layer: SessionStart hooks, Skills, and managed Rules.
 
-Bridges MCP lazy-loading gaps across AI clients (Antigravity, Claude Code, Codex CLI,
-Cursor, Gemini CLI) by installing:
+Bridges MCP lazy-loading gaps across AI clients (Antigravity / Gemini, Claude Code, Codex CLI,
+Cursor) by installing:
 - Dynamic `SessionStart` hooks (`wctx hook agy` / `wctx hook claude`) that inject
   active Core + project memories and the vault routing table on every new session;
 - Always-visible Skills (`SKILL.md`) for Antigravity and Cursor;
@@ -699,34 +699,9 @@ def _sync_skill_file(skill_path: Path, skill_md: str) -> bool:
     return changed
 
 
-def _json_file_has_wctx_mcp(path: Path) -> bool:
-    if not path.is_file():
-        return False
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-    if not isinstance(data, dict):
-        return False
-    srvs = data.get("mcpServers")
-    if not isinstance(srvs, dict):
-        return False
-    for cfg in srvs.values():
-        if not isinstance(cfg, dict):
-            continue
-        cmd = str(cfg.get("command") or "").lower()
-        args = " ".join(str(x) for x in (cfg.get("args") or ())).lower()
-        url = str(cfg.get("url") or cfg.get("httpUrl") or cfg.get("serverUrl") or "").lower()
-        if any(k in cmd or k in args for k in ("wctx", "wiki-context", "wiki_context")):
-            return True
-        if "/mcp" in url and any(p in url for p in ("8090", "8765", "8421", "wctx")):
-            return True
-    return False
-
-
 # -- Public Sync & Inspect API ---------------------------------------------- #
 
-SUPPORTED_TRIGGER_CLIENTS = frozenset({"agy", "claude", "codex", "cursor", "gemini-cli"})
+SUPPORTED_TRIGGER_CLIENTS = frozenset({"agy", "claude", "codex", "cursor"})
 
 
 def sync_client_triggers(
@@ -768,8 +743,7 @@ def sync_client_triggers(
         hook_cmd = _format_hook_command(cmd, base_args, "agy", config_dir=config_dir) if active else None
         _record("hooks.json", _sync_agy_hooks_json(h / ".gemini" / "config" / "hooks.json", hook_cmd), active)
         _record("skill", _sync_skill_file(h / ".gemini" / "config" / "skills" / "wiki-context" / "SKILL.md", skill_md), active)
-        if active or not _json_file_has_wctx_mcp(h / ".gemini" / "settings.json"):
-            _record("GEMINI.md", _patch_markdown_managed_block(h / ".gemini" / "GEMINI.md", rule_block), active)
+        _record("GEMINI.md", _patch_markdown_managed_block(h / ".gemini" / "GEMINI.md", rule_block), active)
     elif client_id == "claude":
         hook_cmd = _format_hook_command(cmd, base_args, "claude", config_dir=config_dir) if active else None
         harvest_cmd = _format_hook_command(cmd, base_args, "claude-harvest", config_dir=config_dir) if active else None
@@ -783,9 +757,6 @@ def sync_client_triggers(
         _record("AGENTS.md", _patch_markdown_managed_block(h / ".codex" / "AGENTS.md", rule_block), active)
     elif client_id == "cursor":
         _record("skill", _sync_skill_file(h / ".cursor" / "skills" / "wiki-context" / "SKILL.md", skill_md), active)
-    elif client_id == "gemini-cli":
-        if active or not _json_file_has_wctx_mcp(h / ".gemini" / "config" / "mcp_config.json"):
-            _record("GEMINI.md", _patch_markdown_managed_block(h / ".gemini" / "GEMINI.md", rule_block), active)
 
     return {"supported": True, "updated": updated, "removed": removed}
 
@@ -838,8 +809,5 @@ def inspect_client_triggers(client_id: str, *, home: Path | None = None) -> dict
     elif client_id == "cursor":
         if (h / ".cursor" / "skills" / "wiki-context" / "SKILL.md").is_file():
             items.append("skill")
-    elif client_id == "gemini-cli":
-        if _has_managed_rule(h / ".gemini" / "GEMINI.md"):
-            items.append("rule")
 
     return {"supported": True, "configured": len(items) > 0, "items": items}

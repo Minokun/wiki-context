@@ -1,0 +1,108 @@
+{
+  "description": "Synthetic OpenAI-compatible streaming edge fixtures for Ollama/vLLM/proxy fallback tests",
+  "stop_with_tool_calls_and_usage_tail": [
+    {
+      "id": "c1",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "role": "assistant",
+            "tool_calls": [
+              {
+                "index": 0,
+                "id": "call_1",
+                "type": "function",
+                "function": {
+                  "name": "kb_context",
+                  "arguments": ""
+                }
+              }
+            ]
+          },
+          "finish_reason": null
+        }
+      ]
+    },
+    {
+      "id": "c1",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "arguments": "{\"vault\": \"wiki\", \"question\": \"导高\"}"
+                }
+              }
+            ]
+          },
+          "finish_reason": "stop"
+        }
+      ]
+    },
+    {
+      "id": "c1",
+      "choices": [],
+      "usage": {
+        "prompt_tokens": 120,
+        "completion_tokens": 24,
+        "total_tokens": 144
+      }
+    }
+  ],
+  "length_truncated_tool_calls": [
+    {
+      "id": "c2",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "role": "assistant",
+            "content": "我先帮您查一下"
+          },
+          "finish_reason": null
+        }
+      ]
+    },
+    {
+      "id": "c2",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "id": "call_trunc",
+                "type": "function",
+                "function": {
+                  "name": "kb_read",
+                  "arguments": "{\"vault\": \"wiki\", \"source\": \"a.md"
+                }
+              }
+            ]
+          },
+          "finish_reason": "length"
+        }
+      ]
+    }
+  ],
+  "pseudo_tool_call_text_http_200": [
+    {
+      "id": "c3",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "role": "assistant",
+            "content": "<tool_call>{\"name\": \"kb_context\", \"arguments\": {\"vault\": \"wiki\", \"question\": \"test\"}}</tool_call>"
+          },
+          "finish_reason": "stop"
+        }
+      ]
+    }
+  ]
+}

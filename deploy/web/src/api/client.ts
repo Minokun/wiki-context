@@ -1,13 +1,19 @@
 import { getBootstrapConfig } from "../platform/adapter";
 import type {
+  AgentCitation,
+  AgentConversationDetail,
+  AgentConversationSummary,
+  AgentToolStep,
   AssistantCitation,
   AssistantConfigResponse,
   AssistantDoneMeta,
   AsyncJobRecord,
+  CitationReadResponse,
   DoctorResponse,
   IpAccessPolicy,
   IpAccessResponse,
   LlmCompilerStatus,
+  LlmEgressPolicy,
   LogInvocation,
   LogStatsResponse,
   MemoryAutofillResult,
@@ -291,6 +297,55 @@ export const api = {
 
   setAssistantVault: (vault_id: string, enabled: boolean) =>
     requestJson<AssistantConfigResponse>("/api/assistant/config", { vault_id, enabled }),
+  confirmRemoteVault: (vault_id: string, confirmed: boolean, also_enable = false) =>
+    requestJson<AssistantConfigResponse>("/api/assistant/remote-confirm", {
+      vault_id,
+      confirmed,
+      also_enable,
+    }),
+  saveRemoteDescription: (vault_id: string, manual_description: string) =>
+    requestJson<{ vault_id: string; manual_description: string }>("/api/assistant/remote-description", {
+      vault_id,
+      manual_description,
+    }),
+  resetAssistantToolCache: () =>
+    requestJson<{ cleared: boolean }>("/api/assistant/reset-tool-cache", {}),
+  listAssistantHistory: (limit = 200) =>
+    requestJson<{ conversations: AgentConversationSummary[] }>(
+      `/api/assistant/history/list?limit=${limit}`,
+    ),
+  getAssistantHistory: (conv_id: string) =>
+    requestJson<AgentConversationDetail>(
+      `/api/assistant/history/get?conv_id=${encodeURIComponent(conv_id)}`,
+    ),
+  deleteAssistantHistory: (conv_id: string) =>
+    requestJson<{ deleted: boolean; conv_id: string }>("/api/assistant/history/delete", { conv_id }),
+  readAssistantCitation: async (payload: {
+    vault_id: string;
+    source: string;
+    start_line?: number | null;
+    end_line?: number | null;
+    page_num?: number | null;
+    mode?: "lines" | "outline";
+  }): Promise<CitationReadResponse> => {
+    const boot = await getBootstrapConfig();
+    const headers = await authHeaders({ "Content-Type": "application/json" });
+    const resp = await fetch(`${boot.baseUrl}/api/assistant/citation-read`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(payload),
+    });
+    const text = await resp.text().catch(() => "");
+    try {
+      const parsed = text ? (JSON.parse(text) as CitationReadResponse) : { status: "invalid" as const };
+      return parsed;
+    } catch {
+      return {
+        status: resp.status === 403 ? "unauthorized" : "not_found",
+        error: text || `HTTP ${resp.status}`,
+      };
+    }
+  },
 
   // Logs & Telemetry
   logsList: (params: {
@@ -322,7 +377,12 @@ export const api = {
   // Network & OTP Pairing
   networkDiscover: (refresh = false) =>
     requestJson<NetworkDiscoveryResponse>(`/api/network/discover?refresh=${refresh ? "1" : "0"}`),
-  createPairingCode: (payload: { allowed_vaults: string[]; groups: string[]; ttl_sec?: number }) =>
+  createPairingCode: (payload: {
+    allowed_vaults: string[];
+    groups: string[];
+    llm_egress_policy?: LlmEgressPolicy;
+    ttl_sec?: number;
+  }) =>
     requestJson<{
       code: string;
       otp_id: string;
@@ -389,6 +449,7 @@ export const api = {
     groups: string[];
     allowed_vaults: string[];
     expires_at?: string;
+    llm_egress_policy?: LlmEgressPolicy;
   }) => requestJson<{ token: string; record: TokenRecord }>("/api/tokens/create", payload),
   updateToken: (payload: {
     id: string;
@@ -397,6 +458,7 @@ export const api = {
     allowed_vaults?: string[];
     disabled?: boolean;
     expires_at?: string;
+    llm_egress_policy?: LlmEgressPolicy;
   }) => requestJson<{ updated: boolean }>("/api/tokens/update", payload),
   revealToken: (id: string) => requestJson<{ id: string; token: string }>("/api/tokens/reveal", { id }),
   rotateToken: (id: string) => requestJson<{ token: string; record: TokenRecord }>("/api/tokens/rotate", { id }),
@@ -734,6 +796,155 @@ export async function streamAssistantAsk(
       }
     } catch {
       if (ev === "error") handlers.onError(raw);
+    }
+  };
+
+  const feedLines = (lines: string[]) => {
+    for (const ln of lines) {
+      if (ln === "") {
+        dispatch();
+      } else if (ln.startsWith(":")) {
+        // keepalive comment
+      } else if (ln.startsWith("event:")) {
+        curEvent = ln.slice(6).trim();
+      } else if (ln.startsWith("data:")) {
+        curData.push(ln.slice(5).trimStart());
+      }
+    }
+  };
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) {
+      buffer += decoder.decode();
+      if (buffer) {
+        feedLines(buffer.split(/\r?\n/));
+        buffer = "";
+      }
+      dispatch();
+      break;
+    }
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split(/\r?\n/);
+    buffer = lines.pop() || "";
+    feedLines(lines);
+  }
+}
+
+export async function streamAgentAsk(
+  payload: {
+    vault_ids: string[];
+    question: string;
+    conv_id?: string;
+    history?: { q: string; a: string; citations?: AgentCitation[] }[];
+  },
+  handlers: {
+    onMeta?: (meta: {
+      conv_id: string;
+      turn_id: string;
+      incognito: boolean;
+      vault_ids: string[];
+      excluded_vaults: { id: string; name: string; error: string }[];
+    }) => void;
+    onTool?: (step: AgentToolStep) => void;
+    onEvidence?: (resp: { citations?: AgentCitation[] }) => void;
+    onThinking?: (thinking: boolean) => void;
+    onDelta?: (text: string) => void;
+    onDone?: (
+      meta: AssistantDoneMeta & {
+        retrieval_mode?: string;
+        degraded_reason?: string;
+        rounds?: number;
+        tool_calls?: number;
+        conv_id?: string;
+        turn_id?: string;
+        incognito?: boolean;
+        excluded_vaults?: { id: string; name: string; error: string }[];
+      },
+    ) => void;
+    onError?: (errObj: { code?: string; error: string }) => void;
+  },
+  signal: AbortSignal,
+): Promise<void> {
+  const boot = await getBootstrapConfig();
+  const headers = await authHeaders({ "Content-Type": "application/json" });
+  const resp = await fetch(`${boot.baseUrl}/api/assistant/agent-ask`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(payload),
+    signal,
+  });
+
+  if (!resp.ok || !resp.body) {
+    const text = await resp.text().catch(() => "");
+    let errMsg = `HTTP ${resp.status}`;
+    try {
+      const parsed = JSON.parse(text) as { error?: string };
+      if (parsed?.error) errMsg = parsed.error;
+    } catch {
+      if (text) errMsg = text;
+    }
+    const err = new Error(errMsg) as Error & { status?: number };
+    err.status = resp.status;
+    throw err;
+  }
+
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+  let curEvent = "message";
+  let curData: string[] = [];
+
+  const dispatch = () => {
+    if (curData.length === 0) {
+      curEvent = "message";
+      return;
+    }
+    const raw = curData.join("\n");
+    curData = [];
+    const ev = curEvent;
+    curEvent = "message";
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (ev === "meta") {
+        handlers.onMeta?.(
+          parsed as {
+            conv_id: string;
+            turn_id: string;
+            incognito: boolean;
+            vault_ids: string[];
+            excluded_vaults: { id: string; name: string; error: string }[];
+          },
+        );
+      } else if (ev === "tool") {
+        handlers.onTool?.(parsed as unknown as AgentToolStep);
+      } else if (ev === "evidence") {
+        handlers.onEvidence?.(parsed as { citations?: AgentCitation[] });
+      } else if (ev === "thinking") {
+        handlers.onThinking?.(Boolean(parsed?.thinking));
+      } else if (ev === "delta") {
+        handlers.onDelta?.(String(parsed?.text || ""));
+      } else if (ev === "done") {
+        handlers.onDone?.(
+          parsed as unknown as AssistantDoneMeta & {
+            retrieval_mode?: string;
+            degraded_reason?: string;
+            rounds?: number;
+            tool_calls?: number;
+            conv_id?: string;
+            turn_id?: string;
+            incognito?: boolean;
+            excluded_vaults?: { id: string; name: string; error: string }[];
+          },
+        );
+      } else if (ev === "error") {
+        handlers.onError?.({
+          code: typeof parsed?.code === "string" ? parsed.code : undefined,
+          error: String(parsed?.error || "生成失败"),
+        });
+      }
+    } catch {
+      if (ev === "error") handlers.onError?.({ error: raw });
     }
   };
 

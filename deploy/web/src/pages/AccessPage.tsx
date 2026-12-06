@@ -40,6 +40,7 @@ import type {
   AclRule,
   IpAccessResponse,
   LanGatewayStatus,
+  LlmEgressPolicy,
   TokenRecord,
   VaultInfo,
 } from "../types";
@@ -58,7 +59,7 @@ const CLIENT_FORMAT_OPTIONS: { id: McpClientFormat; label: string; targetHint: s
   {
     id: "cursor",
     label: "Cursor / 通用",
-    targetHint: "~/.cursor/mcp.json（亦兼容 Windsurf / Trae / Kiro / Cline / Kimi / LM Studio / Antigravity）",
+    targetHint: "~/.cursor/mcp.json（亦兼容 Windsurf / Trae / Kiro / Cline / Kimi / LM Studio / Antigravity / Gemini）",
   },
   { id: "claude", label: "Claude Code", targetHint: "~/.claude.json（或直接在终端执行上方命令）" },
   { id: "vscode", label: "VS Code", targetHint: "项目 .vscode/mcp.json 或 VS Code 用户 mcp.json" },
@@ -98,6 +99,39 @@ function formatExpiryLabel(t: TokenRecord): { text: string; tone: "ok" | "warn" 
   if (hoursLeft < 24) return { text: `${Math.max(1, hoursLeft)} 小时后过期`, tone: "warn" };
   const daysLeft = Math.ceil(msLeft / 86400000);
   return { text: `${daysLeft} 天后过期`, tone: daysLeft <= 3 ? "warn" : "ok" };
+}
+
+function formatLlmEgressLabel(policy?: LlmEgressPolicy): {
+  text: string;
+  tone: "ok" | "warn" | "bad" | "muted";
+  title: string;
+} {
+  if (policy === "allow") {
+    return {
+      text: "允许模型外发",
+      tone: "ok",
+      title: "允许内置问答使用云端或本机模型（敏感库仍强制仅本机模型）",
+    };
+  }
+  if (policy === "only_local") {
+    return {
+      text: "仅本机模型",
+      tone: "warn",
+      title: "仅允许使用本机回环地址模型进行内置问答",
+    };
+  }
+  if (policy === "forbid") {
+    return {
+      text: "禁止模型外发",
+      tone: "bad",
+      title: "禁止在客户端内置问答中将该令牌内容发送给模型",
+    };
+  }
+  return {
+    text: "外发未声明",
+    tone: "muted",
+    title: "旧版令牌未声明外发意愿（敏感库将强制限制为仅本机模型）",
+  };
 }
 
 function buildTeammateMcpSnippet(
@@ -210,6 +244,7 @@ export const AccessPage: React.FC<AccessPageProps> = ({
   const [selectedVaults, setSelectedVaults] = useState<string[]>(["*"]);
   const [createExpiryPreset, setCreateExpiryPreset] = useState<ExpiryPreset>("never");
   const [createExpiryCustom, setCreateExpiryCustom] = useState("");
+  const [createLlmEgress, setCreateLlmEgress] = useState<LlmEgressPolicy>("only_local");
   const [shareConfig, setShareConfig] = useState<ShareConfigState | null>(null);
   const [shareFormat, setShareFormat] = useState<McpClientFormat>("cursor");
   const [shareBaseUrl, setShareBaseUrl] = useState<string>(() =>
@@ -248,6 +283,7 @@ export const AccessPage: React.FC<AccessPageProps> = ({
     disabled: boolean;
     expiryPreset: ExpiryPreset;
     expiryCustom: string;
+    llmEgressPolicy: LlmEgressPolicy;
   } | null>(null);
   const [editSaving, setEditSaving] = useState(false);
 
@@ -348,6 +384,7 @@ export const AccessPage: React.FC<AccessPageProps> = ({
         groups: selectedGroups.length > 0 ? selectedGroups : ["reader"],
         allowed_vaults: reqVaults,
         expires_at: expiresAt,
+        llm_egress_policy: createLlmEgress,
       });
       setShareConfig({
         token: res.token,
@@ -360,6 +397,7 @@ export const AccessPage: React.FC<AccessPageProps> = ({
       setLabel("");
       setCreateExpiryPreset("never");
       setCreateExpiryCustom("");
+      setCreateLlmEgress("only_local");
       onToast("success", "访问密钥已生成，可直接复制配置发给同事");
       onRefresh();
     } catch (e) {
@@ -456,6 +494,7 @@ export const AccessPage: React.FC<AccessPageProps> = ({
         allowed_vaults: editTarget.allowedVaults,
         disabled: editTarget.disabled,
         expires_at: expiresAt,
+        llm_egress_policy: editTarget.llmEgressPolicy,
       });
       if (!res.updated) throw new Error("未找到该密钥，可能已被撤销");
       onToast("success", "已保存，新的角色、有效期与权限立即生效");
@@ -1231,6 +1270,15 @@ export const AccessPage: React.FC<AccessPageProps> = ({
                             : expMeta.tone === "ok"
                               ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300"
                               : "bg-[var(--bg-muted)] text-[var(--ink-muted)]";
+                      const egressMeta = formatLlmEgressLabel(t.llm_egress_policy);
+                      const egressBadgeCls =
+                        egressMeta.tone === "bad"
+                          ? "bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300"
+                          : egressMeta.tone === "warn"
+                            ? "bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300"
+                            : egressMeta.tone === "ok"
+                              ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300"
+                              : "bg-[var(--bg-muted)] text-[var(--ink-muted)]";
                       return (
                       <tr key={t.id} className="hover:bg-[var(--bg-subtle)]">
                         <td className="px-3.5 py-2.5">
@@ -1255,12 +1303,20 @@ export const AccessPage: React.FC<AccessPageProps> = ({
                           {(t.allowed_vaults || []).join(", ")}
                         </td>
                         <td className="px-3.5 py-2.5">
-                          <span
-                            title={t.expires_at ? `过期时间：${formatShanghaiDateTime(t.expires_at)}（上海时间）` : "永久有效"}
-                            className={`inline-block rounded px-2 py-0.5 font-medium ${expBadgeCls}`}
-                          >
-                            {expMeta.text}
-                          </span>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span
+                              title={t.expires_at ? `过期时间：${formatShanghaiDateTime(t.expires_at)}（上海时间）` : "永久有效"}
+                              className={`inline-block rounded px-2 py-0.5 font-medium ${expBadgeCls}`}
+                            >
+                              {expMeta.text}
+                            </span>
+                            <span
+                              title={egressMeta.title}
+                              className={`inline-block rounded px-2 py-0.5 font-medium ${egressBadgeCls}`}
+                            >
+                              {egressMeta.text}
+                            </span>
+                          </div>
                         </td>
                         <td className="px-3.5 py-2.5 font-mono text-[var(--ink-muted)]">
                           {t.token_preview}
@@ -1294,6 +1350,7 @@ export const AccessPage: React.FC<AccessPageProps> = ({
                                   disabled: Boolean(t.disabled),
                                   expiryPreset: t.expires_at ? "custom" : "never",
                                   expiryCustom: isoToLocalDatetimeInput(t.expires_at),
+                                  llmEgressPolicy: t.llm_egress_policy || "",
                                 })
                               }
                               className="inline-flex items-center gap-1 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-1 font-medium text-[var(--ink-secondary)] hover:bg-[var(--bg-muted)]"
@@ -1701,6 +1758,33 @@ export const AccessPage: React.FC<AccessPageProps> = ({
                 />
               )}
             </div>
+            <div>
+              <label className="mb-1.5 block font-medium text-[var(--ink-secondary)]">
+                内置问答模型外发开关
+              </label>
+              <div className="flex flex-wrap gap-1.5">
+                {(
+                  [
+                    { id: "allow", label: "允许外发" },
+                    { id: "only_local", label: "仅本机模型" },
+                    { id: "forbid", label: "禁止外发" },
+                  ] as { id: LlmEgressPolicy; label: string }[]
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setCreateLlmEgress(opt.id)}
+                    className={`rounded-md border px-2 py-0.5 font-medium ${
+                      createLlmEgress === opt.id
+                        ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                        : "border-[var(--border-default)] bg-[var(--bg-subtle)] text-[var(--ink-secondary)]"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
             <button
               type="button"
               disabled={!uid.trim()}
@@ -1957,6 +2041,37 @@ export const AccessPage: React.FC<AccessPageProps> = ({
                     className="mt-2 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-subtle)] px-2.5 py-1.5 font-mono text-xs text-[var(--ink-primary)] focus:border-[var(--accent)] focus:outline-none"
                   />
                 )}
+              </div>
+
+              <div>
+                <label className="mb-1.5 block font-medium text-[var(--ink-secondary)]">
+                  内置问答模型外发开关
+                </label>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {(
+                    [
+                      { id: "allow", label: "允许外发" },
+                      { id: "only_local", label: "仅本机模型" },
+                      { id: "forbid", label: "禁止外发" },
+                    ] as { id: LlmEgressPolicy; label: string }[]
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setEditTarget({ ...editTarget, llmEgressPolicy: opt.id })}
+                      className={`rounded-md border px-2 py-0.5 font-medium ${
+                        editTarget.llmEgressPolicy === opt.id
+                          ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                          : "border-[var(--border-default)] bg-[var(--bg-subtle)] text-[var(--ink-secondary)]"
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                  {!editTarget.llmEgressPolicy && (
+                    <span className="text-[11px] text-[var(--ink-muted)]">（当前未声明）</span>
+                  )}
+                </div>
               </div>
 
               <label className="flex cursor-pointer items-center gap-2 pt-1 font-medium text-[var(--ink-secondary)]">

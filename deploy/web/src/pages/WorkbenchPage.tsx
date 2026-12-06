@@ -6,6 +6,7 @@ import {
   ChevronRight,
   Copy,
   Eye,
+  Loader2,
   Pause,
   Play,
   Radio,
@@ -13,9 +14,11 @@ import {
   ShieldAlert,
   Sparkles,
   Trash2,
+  X,
 } from "lucide-react";
 import { api } from "../api/client";
 import { formatShanghaiDateTime, formatShanghaiTime } from "../utils/time";
+import { formatJumpPayloadLocation } from "../utils/assistantPoolRules";
 import { AnswerPane } from "../components/AnswerPane";
 import { ClientBadge } from "../components/ClientBadge";
 import { TelemetryScopeDeck } from "../components/TelemetryScopeDeck";
@@ -25,10 +28,12 @@ import type {
   AclRule,
   AssistantCitation,
   AssistantConfigResponse,
+  CitationReadResponse,
   LogInvocation,
   LogStatsResponse,
   TokenRecord,
   VaultInfo,
+  WorkbenchJumpPayload,
 } from "../types";
 
 interface WorkbenchPageProps {
@@ -44,6 +49,8 @@ interface WorkbenchPageProps {
   onClearLogs: () => Promise<void>;
   externalQuery?: string;
   onConsumeExternalQuery?: () => void;
+  jumpPayload?: WorkbenchJumpPayload | null;
+  onConsumeJumpPayload?: () => void;
   onToast: (kind: "success" | "error" | "info", msg: string) => void;
 }
 
@@ -85,6 +92,8 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({
   onClearLogs,
   externalQuery,
   onConsumeExternalQuery,
+  jumpPayload,
+  onConsumeJumpPayload,
   onToast,
 }) => {
   const activeVault = vaults.find((v) => v.id === activeVaultId) || vaults[0];
@@ -101,7 +110,15 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({
   const [selectedHitIdx, setSelectedHitIdx] = useState(0);
   const [copiedJson, setCopiedJson] = useState(false);
   const [copiedContent, setCopiedContent] = useState(false);
+  const [copiedCitation, setCopiedCitation] = useState(false);
   const [showDebug, setShowDebug] = useState(false);
+  const [citationPreview, setCitationPreview] = useState<{
+    loading: boolean;
+    payload: WorkbenchJumpPayload;
+    response?: CitationReadResponse;
+    error?: string;
+  } | null>(null);
+  const citationReqRef = useRef(0);
 
   // Assistant config state
   const [assistantSupported, setAssistantSupported] = useState(true);
@@ -265,8 +282,58 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({
     }
   }, [externalQuery]);
 
-  // Auto-seed initial query when vault becomes ready so stage is immediately alive
   const autoSeededVaultRef = useRef<string>("");
+
+  // Load citation preview when jumped from Ask Home Page (placed BEFORE autoSeededVaultRef effect)
+  useEffect(() => {
+    if (!jumpPayload) return;
+    if (jumpPayload.vaultId) {
+      autoSeededVaultRef.current = jumpPayload.vaultId;
+    }
+    if (jumpPayload.query?.trim()) {
+      setQuestion(jumpPayload.query.trim());
+    }
+    setStageMode("evidence");
+    const reqId = ++citationReqRef.current;
+    setCitationPreview({ loading: true, payload: jumpPayload });
+    onConsumeJumpPayload?.();
+
+    void api
+      .readAssistantCitation({
+        vault_id: jumpPayload.vaultId,
+        source: jumpPayload.source,
+        start_line: jumpPayload.lineStart,
+        end_line: jumpPayload.lineEnd,
+        page_num: jumpPayload.pageNum,
+        mode: "lines",
+      })
+      .then((response) => {
+        if (reqId !== citationReqRef.current) return;
+        setCitationPreview({ loading: false, payload: jumpPayload, response });
+      })
+      .catch((e) => {
+        if (reqId !== citationReqRef.current) return;
+        setCitationPreview({
+          loading: false,
+          payload: jumpPayload,
+          error: e instanceof Error ? e.message : String(e),
+        });
+      });
+  }, [jumpPayload?.nonce]);
+
+  // Clear citation preview when user switches to a different vault
+  useEffect(() => {
+    setCitationPreview((prev) => {
+      if (!prev) return null;
+      if (activeVault?.id && activeVault.id !== prev.payload.vaultId) {
+        citationReqRef.current += 1;
+        return null;
+      }
+      return prev;
+    });
+  }, [activeVault?.id]);
+
+  // Auto-seed initial query when vault becomes ready so stage is immediately alive
   useEffect(() => {
     if (
       activeVault?.ready &&
@@ -878,7 +945,7 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({
                     <option value="cursor">Cursor</option>
                     <option value="codex">Codex CLI</option>
                     <option value="workbuddy">WorkBuddy</option>
-                    <option value="agy">Antigravity</option>
+                    <option value="agy">Antigravity / Gemini</option>
                     <option value="playground">检索测试</option>
                     <option value="assistant">内置问答</option>
                   </select>
@@ -1028,6 +1095,125 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({
         </div>
 
         <div className="flex-1 space-y-3.5 overflow-y-auto px-4 py-3 text-xs">
+          {/* Highlighted Citation Locator Preview (from Ask Home Page) */}
+          {citationPreview && (
+            <section
+              aria-label="来自问答首页的引用定位"
+              className="space-y-2.5 rounded-xl border border-[var(--accent)] bg-[var(--bg-surface)] p-3 shadow-sm"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-xs font-bold text-[var(--accent)]">
+                  <Sparkles className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  来自问答首页的引用定位
+                </span>
+                <button
+                  type="button"
+                  aria-label="关闭引用定位预览"
+                  onClick={() => {
+                    citationReqRef.current += 1;
+                    setCitationPreview(null);
+                  }}
+                  className="rounded-md p-1 text-[var(--ink-muted)] hover:bg-[var(--bg-muted)] hover:text-[var(--ink-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+                >
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                <span
+                  className="min-w-0 flex-1 truncate font-mono font-semibold text-[var(--ink-primary)]"
+                  title={citationPreview.payload.source}
+                >
+                  {citationPreview.payload.source}
+                </span>
+                <span className="shrink-0 rounded-md bg-[var(--accent-soft)] px-2 py-0.5 font-mono font-semibold text-[var(--accent)]">
+                  {formatJumpPayloadLocation(citationPreview.payload)}
+                </span>
+              </div>
+
+              {citationPreview.loading ? (
+                <div className="flex items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-4 text-xs text-[var(--ink-muted)]">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" aria-hidden="true" />
+                  <span>正在定位并读取原文片段...</span>
+                </div>
+              ) : citationPreview.error ||
+                !citationPreview.response ||
+                citationPreview.response.status !== "ok" ? (
+                <div
+                  role="alert"
+                  className="rounded-lg border border-rose-200 bg-rose-50/80 px-3 py-2.5 text-xs leading-relaxed text-rose-700 dark:border-rose-800 dark:bg-rose-950/35 dark:text-rose-300"
+                >
+                  {citationPreview.response?.error ||
+                    citationPreview.error ||
+                    "当前权限或网络状态不允许读取该引用原文"}
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {citationPreview.response.errata_pins &&
+                    citationPreview.response.errata_pins.length > 0 && (
+                      <div className="space-y-1 rounded-lg border border-amber-300 bg-amber-50/80 p-2 text-[11px] dark:border-amber-700 dark:bg-amber-950/40">
+                        <div className="flex items-center gap-1 font-bold text-amber-900 dark:text-amber-200">
+                          <AlertTriangle
+                            className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400"
+                            aria-hidden="true"
+                          />
+                          人工勘误提醒（{citationPreview.response.errata_pins.length} 条）
+                        </div>
+                        {citationPreview.response.errata_pins.map((pin, idx) => (
+                          <div
+                            key={pin.note_id || idx}
+                            className="rounded border border-amber-200/80 bg-[var(--bg-surface)] px-2 py-1.5 text-[var(--ink-primary)] dark:border-amber-800/60"
+                          >
+                            <div className="whitespace-pre-wrap break-words leading-relaxed">
+                              {pin.text}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                  <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-2.5">
+                    <div className="mb-1.5 flex items-center justify-between">
+                      <span className="text-[11px] font-semibold text-[var(--ink-secondary)]">
+                        定位原文片段
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const txt =
+                            citationPreview.response?.content ||
+                            citationPreview.response?.text ||
+                            "";
+                          if (!txt) return;
+                          void copyToClipboard(txt).then((ok) => {
+                            if (ok) {
+                              setCopiedCitation(true);
+                              setTimeout(() => setCopiedCitation(false), 1800);
+                              onToast("info", "已复制引用定位片段");
+                            }
+                          });
+                        }}
+                        className="inline-flex items-center gap-1 text-[11px] font-semibold text-[var(--accent)] hover:underline focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+                      >
+                        {copiedCitation ? (
+                          <Check className="h-3 w-3 text-emerald-500" aria-hidden="true" />
+                        ) : (
+                          <Copy className="h-3 w-3" aria-hidden="true" />
+                        )}
+                        {copiedCitation ? "已复制" : "复制片段"}
+                      </button>
+                    </div>
+                    <div className="max-h-72 overflow-y-auto whitespace-pre-wrap break-words font-mono text-[12px] leading-relaxed text-[var(--ink-primary)]">
+                      {citationPreview.response.content ||
+                        citationPreview.response.text ||
+                        "（空白片段）"}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </section>
+          )}
+
           {/* Primary: Full Content Preview */}
           {activeHit ? (
             <div className="space-y-3">
@@ -1078,11 +1264,11 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({
                 </div>
               </div>
             </div>
-          ) : (
+          ) : !citationPreview ? (
             <div className="rounded-xl border border-dashed border-[var(--border-strong)] bg-[var(--bg-surface)] p-6 text-center text-[var(--ink-muted)]">
               在左侧发起搜索或点击任意一条结果，即可在此阅读完整内容。
             </div>
-          )}
+          ) : null}
 
           {/* Friendly Permission Hidden Summary (only when restricted viewer hides items) */}
           {shadowBlocked.length > 0 && (

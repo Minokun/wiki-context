@@ -16,7 +16,7 @@ import { BrandGlyph, WctxMark } from "../components/BrandIcons";
 import { useTheme, type ThemeMode } from "../theme";
 import type { AsyncJobRecord, LogStatsResponse, OverviewResponse, RuntimeMode } from "../types";
 
-export type WorkspaceTab = "workbench" | "vaults" | "memory" | "access" | "network";
+export type WorkspaceTab = "ask" | "vaults" | "memory" | "network" | "access" | "workbench";
 
 interface AppShellProps {
   activeTab: WorkspaceTab;
@@ -37,15 +37,17 @@ interface AppShellProps {
   checkingUpdate?: boolean;
   onCheckUpdate?: () => void;
   onOpenUpdateModal?: () => void;
+  hideSourceRail?: boolean;
   children: React.ReactNode;
 }
 
 const SEGMENTS: { id: WorkspaceTab; label: string; shortLabel: string; keyHint: string }[] = [
-  { id: "vaults", label: "知识库", shortLabel: "知识库", keyHint: "1" },
-  { id: "memory", label: "Agent 记忆", shortLabel: "记忆", keyHint: "2" },
-  { id: "network", label: "设备与客户端", shortLabel: "客户端", keyHint: "3" },
-  { id: "access", label: "共享权限", shortLabel: "权限", keyHint: "4" },
-  { id: "workbench", label: "问答与检索", shortLabel: "问答", keyHint: "5" },
+  { id: "ask", label: "问答", shortLabel: "问答", keyHint: "1" },
+  { id: "vaults", label: "知识库", shortLabel: "知识库", keyHint: "2" },
+  { id: "memory", label: "Agent 记忆", shortLabel: "记忆", keyHint: "3" },
+  { id: "network", label: "设备与客户端", shortLabel: "客户端", keyHint: "4" },
+  { id: "access", label: "共享权限", shortLabel: "权限", keyHint: "5" },
+  { id: "workbench", label: "检索调试", shortLabel: "调试", keyHint: "6" },
 ];
 
 const THEME_OPTIONS: { id: ThemeMode; title: string; icon: React.FC<{ className?: string }> }[] = [
@@ -73,6 +75,7 @@ export const AppShell: React.FC<AppShellProps> = ({
   checkingUpdate,
   onCheckUpdate,
   onOpenUpdateModal,
+  hideSourceRail = false,
   children,
 }) => {
   const [showMoreInstalled, setShowMoreInstalled] = useState(false);
@@ -100,17 +103,20 @@ export const AppShell: React.FC<AppShellProps> = ({
       if (!(ev.metaKey || ev.ctrlKey)) return;
       if (ev.key === "1") {
         ev.preventDefault();
-        onTabChange("vaults");
+        onTabChange("ask");
       } else if (ev.key === "2") {
         ev.preventDefault();
-        onTabChange("memory");
+        onTabChange("vaults");
       } else if (ev.key === "3") {
         ev.preventDefault();
-        onTabChange("network");
+        onTabChange("memory");
       } else if (ev.key === "4") {
         ev.preventDefault();
-        onTabChange("access");
+        onTabChange("network");
       } else if (ev.key === "5") {
+        ev.preventDefault();
+        onTabChange("access");
+      } else if (ev.key === "6") {
         ev.preventDefault();
         onTabChange("workbench");
       }
@@ -137,11 +143,11 @@ export const AppShell: React.FC<AppShellProps> = ({
               title={checkingUpdate ? "正在检查更新..." : "点击检查在线更新"}
               className="hidden rounded px-1 py-0.5 font-mono text-xs text-[var(--ink-muted)] hover:bg-[var(--bg-muted)] hover:text-[var(--ink-primary)] disabled:opacity-60 xl:inline"
             >
-              {checkingUpdate ? "检查中..." : `v${overview?.version || "0.5.23"}`}
+              {checkingUpdate ? "检查中..." : `v${overview?.version || "0.5.24"}`}
             </button>
           ) : (
             <span className="hidden font-mono text-xs text-[var(--ink-muted)] xl:inline">
-              v{overview?.version || "0.5.23"}
+              v{overview?.version || "0.5.24"}
             </span>
           )}
           {mode === "desktop" && availableUpdateVersion && onOpenUpdateModal && (
@@ -286,7 +292,8 @@ export const AppShell: React.FC<AppShellProps> = ({
       {/* Body: Left Source Rail + Main Stage/Inspector */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {/* Left Source Rail (236px) */}
-        <aside className="hidden w-[236px] shrink-0 flex-col border-r border-[var(--border-default)] bg-[var(--bg-sidebar)] md:flex">
+        {!hideSourceRail && (
+          <aside className="hidden w-[236px] shrink-0 flex-col border-r border-[var(--border-default)] bg-[var(--bg-sidebar)] md:flex">
           {/* Active Vault Summary Banner */}
           <div className="border-b border-[var(--border-default)] px-3.5 py-3">
             <div className="flex items-center gap-2">
@@ -587,6 +594,7 @@ export const AppShell: React.FC<AppShellProps> = ({
             </div>
           </div>
         </aside>
+        )}
 
         {/* Main Workspace Container (Center Stage + Right Inspector) */}
         <div className="flex min-w-0 flex-1 overflow-hidden bg-[var(--bg-surface)]">{children}</div>

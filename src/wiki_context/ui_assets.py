@@ -675,7 +675,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     <div class="section-head">
       <div>
         <h2>AI 客户端 MCP 插件一键配置中心</h2>
-        <p>自动检测本机 <strong>DeepSeek Harness (DSH)</strong>、<strong>Codex CLI</strong>、<strong>Claude Code</strong>、<strong>WorkBuddy</strong>、<strong>Cursor</strong> 与 <strong>Antigravity (AGY)</strong>，无损合并写入并保留备份。</p>
+        <p>自动检测本机 <strong>DeepSeek Harness (DSH)</strong>、<strong>Codex CLI</strong>、<strong>Claude Code</strong>、<strong>WorkBuddy</strong>、<strong>Cursor</strong> 与 <strong>Antigravity / Gemini</strong>，无损合并写入并保留备份。</p>
       </div>
     </div>
 
