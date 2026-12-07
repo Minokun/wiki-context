@@ -135,6 +135,8 @@ export interface VaultInfo {
   wiki_sections?: number;
   uncompiled_count?: number;
   stale_count?: number;
+  unsynced_count?: number;
+  unsynced_sample?: string[];
   cluster_count?: number;
   compile_job?: AsyncJobRecord;
   active_memory_notes: number;

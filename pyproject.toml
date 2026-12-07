@@ -5,7 +5,7 @@ backend-path = ["."]
 
 [project]
 name = "wiki-context"
-version = "0.5.26"
+version = "0.5.27"
 description = "Deterministic Context Engine for AI Agents — Compiled Wiki + Table-Aware SQLite FTS5 + Zero-Hallucination MCP Gateway"
 readme = "README.md"
 license = "Elastic-2.0"

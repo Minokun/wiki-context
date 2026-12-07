@@ -25,7 +25,7 @@ class VaultWatcherManager:
         *,
         on_change: Callable[[str], None],
         poll_interval_sec: float | None = None,
-        debounce_sec: float = 2.0,
+        debounce_sec: float = 5.0,
     ):
         self.on_change = on_change
         if poll_interval_sec is None:

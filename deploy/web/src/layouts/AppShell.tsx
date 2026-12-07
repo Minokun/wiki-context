@@ -15,6 +15,7 @@ import {
 import { BrandGlyph, WctxMark } from "../components/BrandIcons";
 import { useTheme, type ThemeMode } from "../theme";
 import type { AsyncJobRecord, LogStatsResponse, OverviewResponse, RuntimeMode } from "../types";
+import { getVaultSidebarStatus } from "../utils/vaultStatus";
 
 export type WorkspaceTab = "ask" | "vaults" | "memory" | "network" | "access" | "workbench";
 
@@ -312,13 +313,23 @@ export const AppShell: React.FC<AppShellProps> = ({
                 {selectedVault?.name || "尚未添加知识库"}
               </span>
             </div>
-            <div className="mt-0.5 truncate text-xs text-[var(--ink-muted)]">
+            <div
+              className={`mt-0.5 truncate text-xs ${
+                selectedVault &&
+                selectedVault.kind !== "remote" &&
+                (selectedVault.unsynced_count || 0) > 0
+                  ? "font-medium text-amber-700 dark:text-amber-400"
+                  : "text-[var(--ink-muted)]"
+              }`}
+            >
               {selectedVault
                 ? selectedVault.kind === "remote"
                   ? selectedVault.ready
                     ? `${selectedVault.remote_uid ? `共享 · ${selectedVault.remote_uid} · ` : "共享 · "}${selectedVault.docs} 篇文档`
                     : "远程连接异常（点击检查或更新密钥）"
-                  : `${selectedVault.docs} 篇文档 · ${selectedVault.wiki_docs} 篇已整理`
+                  : (selectedVault.unsynced_count || 0) > 0
+                    ? `${selectedVault.docs} 篇文档 · 待同步 ${selectedVault.unsynced_count} 项`
+                    : `${selectedVault.docs} 篇文档 · ${selectedVault.wiki_docs} 篇已整理`
                 : "点击下方按钮添加本地文件夹"}
             </div>
           </div>
@@ -336,27 +347,12 @@ export const AppShell: React.FC<AppShellProps> = ({
                   const isRemote = v.kind === "remote";
                   const activeJob = compileJobs?.[v.id] || v.compile_job;
                   const isCompiling = activeJob?.status === "running";
-                  const pendingCount = (v.uncompiled_count || 0) + (v.stale_count || 0);
-                  const subtitle = isRemote
-                    ? v.ready
-                      ? v.remote_uid
-                        ? `共享 · ${v.remote_uid}`
-                        : "共享 · 已连接"
-                      : "连接异常 / 已离线"
-                    : v.source_available === false
-                      ? "源目录离线"
-                      : pendingCount > 0
-                        ? `待整理 ${pendingCount} 篇`
-                        : `已整理 ${v.wiki_docs} 篇`;
-                  const itemTitle =
-                    isRemote && !v.ready
-                      ? v.online_error || `无法连接 ${v.gateway_url || v.id}`
-                      : v.sources_path || v.path || v.gateway_url || v.id;
+                  const status = getVaultSidebarStatus(v);
                   return (
                     <button
                       key={v.id}
                       type="button"
-                      title={itemTitle}
+                      title={status.title}
                       onClick={() => onSelectVault(v.id)}
                       className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left ${
                         selected
@@ -381,10 +377,12 @@ export const AppShell: React.FC<AppShellProps> = ({
                             className={`truncate text-xs ${
                               isRemote && !v.ready
                                 ? "text-rose-600 dark:text-rose-400"
-                                : "text-[var(--ink-muted)]"
+                                : status.hasUnsynced
+                                  ? "font-medium text-amber-700 dark:text-amber-400"
+                                  : "text-[var(--ink-muted)]"
                             }`}
                           >
-                            {subtitle}
+                            {status.subtitle}
                           </div>
                         </div>
                       </div>
@@ -413,6 +411,14 @@ export const AppShell: React.FC<AppShellProps> = ({
                       ) : v.hydrating ? (
                         <span className="shrink-0 rounded bg-amber-100 px-1.5 py-0.5 text-xs font-medium text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
                           授权中
+                        </span>
+                      ) : status.hasUnsynced ? (
+                        <span
+                          title={status.unsyncedTooltip}
+                          className="inline-flex shrink-0 items-center gap-1 rounded bg-amber-100 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-amber-800 dark:bg-amber-950/60 dark:text-amber-300"
+                        >
+                          <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+                          +{status.unsyncedCount}
                         </span>
                       ) : (
                         <span className="shrink-0 font-mono text-xs text-[var(--ink-muted)]">

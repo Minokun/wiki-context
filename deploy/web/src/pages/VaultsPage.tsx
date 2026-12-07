@@ -28,6 +28,7 @@ import {
 } from "lucide-react";
 import { api } from "../api/client";
 import { formatShanghaiDateTime } from "../utils/time";
+import { formatUnsyncedTooltip, getVaultSummaryStatusText } from "../utils/vaultStatus";
 import { BrandGlyph } from "../components/BrandIcons";
 import { FolderPickerModal } from "../components/FolderPickerModal";
 import {
@@ -393,6 +394,12 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
   const activePendingCount = activeVault
     ? (activeVault.uncompiled_count || 0) + (activeVault.stale_count || 0)
     : 0;
+  const activeUnsyncedCount =
+    activeVault && activeVault.kind === "local" ? activeVault.unsynced_count || 0 : 0;
+  const activeUnsyncedTooltip = activeVault
+    ? formatUnsyncedTooltip(activeVault.unsynced_sample, activeUnsyncedCount)
+    : undefined;
+  const activeSummaryStatus = activeVault ? getVaultSummaryStatusText(activeVault) : null;
 
   // Load pending compilation file list for active local vault when pending > 0
   useEffect(() => {
@@ -1104,15 +1111,40 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                       资料总大小 {formatBytes(activeVault.source_bytes)}
                     </span>
                   )}
+                  {activeVault.kind === "local" && activeUnsyncedCount > 0 && (
+                    <span
+                      title={activeUnsyncedTooltip}
+                      className="inline-flex items-center gap-1 rounded-md border border-amber-300/80 bg-amber-100 px-2 py-0.5 font-semibold text-amber-900 dark:border-amber-700/70 dark:bg-amber-950/60 dark:text-amber-300"
+                    >
+                      <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+                      发现 {activeUnsyncedCount} 项未同步变更
+                    </span>
+                  )}
                   {activeVault.kind === "local" && activePendingCount > 0 && !activeCompileJob && (
                     <span className="rounded-md bg-amber-100 px-2 py-0.5 font-semibold text-amber-900 dark:bg-amber-950/60 dark:text-amber-300">
                       {activePendingCount} 篇待整理
                     </span>
                   )}
                 </div>
-                <span className="text-[var(--ink-secondary)]">
-                  近 24 小时被 AI 查询 {activeVaultCalls} 次
-                </span>
+                <div className="flex items-center gap-2">
+                  {activeVault.capabilities.can_sync && activeUnsyncedCount > 0 && (
+                    <button
+                      type="button"
+                      disabled={Boolean(syncingJobs[activeVault.id])}
+                      title={activeUnsyncedTooltip}
+                      onClick={() => void handleAsyncSync(activeVault.id, false)}
+                      className="inline-flex items-center gap-1 rounded-md border border-amber-400 bg-amber-500 px-2.5 py-0.5 text-[11px] font-semibold text-white shadow-xs hover:bg-amber-600 disabled:opacity-50 dark:border-amber-500 dark:bg-amber-600 dark:hover:bg-amber-500"
+                    >
+                      <RefreshCw
+                        className={`h-3 w-3 ${syncingJobs[activeVault.id] ? "animate-spin" : ""}`}
+                      />
+                      {syncingJobs[activeVault.id] ? "同步中" : `同步 (${activeUnsyncedCount})`}
+                    </button>
+                  )}
+                  <span className="text-[var(--ink-secondary)]">
+                    近 24 小时被 AI 查询 {activeVaultCalls} 次
+                  </span>
+                </div>
               </div>
 
               {/* Live AI Compiler Progress Banner */}
@@ -1199,6 +1231,15 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                     {activeVault.sources_dir || "原文档"} 文件夹
                     {(activeVault.source_bytes ?? 0) > 0 ? ` · 共 ${formatBytes(activeVault.source_bytes)}` : ""}
                   </div>
+                  {activeVault.kind === "local" && activeUnsyncedCount > 0 && (
+                    <div
+                      title={activeUnsyncedTooltip}
+                      className="mt-1.5 inline-flex max-w-full items-center gap-1 truncate rounded-md border border-amber-300/80 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-900 dark:border-amber-700/70 dark:bg-amber-950/60 dark:text-amber-300"
+                    >
+                      <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500" />
+                      <span className="truncate">发现 {activeUnsyncedCount} 项未同步变更</span>
+                    </div>
+                  )}
                 </div>
 
                 <div className="p-3.5">
@@ -1206,13 +1247,15 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                   <div className="mt-1 font-disp text-2xl font-extrabold text-[var(--ink-primary)]">
                     {activeVault.wiki_docs}
                   </div>
-                  <div className="mt-0.5 truncate text-xs text-[var(--ink-muted)]">
-                    {activeVault.uncompiled_count
-                      ? (activeVault.cluster_count ?? 0) > 0 &&
-                        (activeVault.cluster_count ?? 0) < activeVault.uncompiled_count
-                        ? `${activeVault.uncompiled_count} 份待整理 → 归并 ${activeVault.cluster_count} 篇`
-                        : `${activeVault.uncompiled_count} 篇待整理`
-                      : "已全部同步"}
+                  <div
+                    title={activeSummaryStatus?.tone === "amber" ? activeUnsyncedTooltip : undefined}
+                    className={`mt-0.5 truncate text-xs ${
+                      activeSummaryStatus?.tone === "amber"
+                        ? "font-medium text-amber-700 dark:text-amber-400"
+                        : "text-[var(--ink-muted)]"
+                    }`}
+                  >
+                    {activeSummaryStatus?.text || "已全部同步"}
                   </div>
                 </div>
 
@@ -1507,6 +1550,11 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                     const vCompileJob = compileJobs[v.id] || v.compile_job;
                     const isCompiling = vCompileJob?.status === "running";
                     const pendingCnt = (v.uncompiled_count || 0) + (v.stale_count || 0);
+                    const unsyncedCnt = v.kind === "local" ? v.unsynced_count || 0 : 0;
+                    const unsyncedTip =
+                      unsyncedCnt > 0
+                        ? formatUnsyncedTooltip(v.unsynced_sample, unsyncedCnt)
+                        : undefined;
                     const selected = v.id === activeVault?.id;
                     return (
                       <div
@@ -1532,6 +1580,15 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                               {v.kind === "local" && v.source_available === false && (
                                 <span className="shrink-0 whitespace-nowrap rounded bg-rose-100 px-1.5 py-0.5 text-[11px] font-semibold text-rose-700 dark:bg-rose-950/60 dark:text-rose-300">
                                   源目录离线
+                                </span>
+                              )}
+                              {unsyncedCnt > 0 && (
+                                <span
+                                  title={unsyncedTip}
+                                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded bg-amber-100 px-1.5 py-0.5 font-mono text-xs font-semibold text-amber-800 ring-1 ring-amber-300/70 dark:bg-amber-950/60 dark:text-amber-300 dark:ring-amber-700/60"
+                                >
+                                  <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+                                  待同步 {unsyncedCnt} 项
                                 </span>
                               )}
                               {isCompiling ? (
@@ -1586,13 +1643,24 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                               <button
                                 type="button"
                                 disabled={isSyncing}
+                                title={unsyncedTip}
                                 onClick={() => void handleAsyncSync(v.id, false)}
-                                className="inline-flex items-center gap-1 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 py-1 font-medium text-[var(--ink-secondary)] hover:bg-[var(--bg-muted)] disabled:opacity-50"
+                                className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 disabled:opacity-50 ${
+                                  unsyncedCnt > 0
+                                    ? "border-amber-400 bg-amber-500 font-semibold text-white shadow-xs hover:bg-amber-600 dark:border-amber-500 dark:bg-amber-600 dark:hover:bg-amber-500"
+                                    : "border-[var(--border-default)] bg-[var(--bg-surface)] font-medium text-[var(--ink-secondary)] hover:bg-[var(--bg-muted)]"
+                                }`}
                               >
                                 <RefreshCw
-                                  className={`h-3 w-3 ${isSyncing ? "animate-spin text-[var(--accent)]" : ""}`}
+                                  className={`h-3 w-3 ${
+                                    isSyncing
+                                      ? unsyncedCnt > 0
+                                        ? "animate-spin text-white"
+                                        : "animate-spin text-[var(--accent)]"
+                                      : ""
+                                  }`}
                                 />
-                                {isSyncing ? "更新中" : "更新索引"}
+                                {isSyncing ? "同步中" : unsyncedCnt > 0 ? `同步 (${unsyncedCnt})` : "更新索引"}
                               </button>
                             )}
                             {v.capabilities.can_watch && (
@@ -2363,6 +2431,23 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                       {llmCompiler?.ready ? `模型：${llmCompiler.model}` : "配置整理模型"}
                     </button>
                   </div>
+
+                  {activeUnsyncedCount > 0 && (
+                    <button
+                      type="button"
+                      disabled={Boolean(syncingJobs[activeVault.id])}
+                      title={activeUnsyncedTooltip}
+                      onClick={() => void handleAsyncSync(activeVault.id, false)}
+                      className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-amber-400 bg-amber-500 py-2 font-semibold text-white shadow-xs hover:bg-amber-600 disabled:opacity-50 dark:border-amber-500 dark:bg-amber-600 dark:hover:bg-amber-500"
+                    >
+                      <RefreshCw
+                        className={`h-3.5 w-3.5 ${syncingJobs[activeVault.id] ? "animate-spin" : ""}`}
+                      />
+                      {syncingJobs[activeVault.id]
+                        ? "正在同步变更..."
+                        : `同步 ${activeUnsyncedCount} 项未同步变更`}
+                    </button>
+                  )}
 
                   <button
                     type="button"

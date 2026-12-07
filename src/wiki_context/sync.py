@@ -21,13 +21,14 @@ import subprocess
 import tempfile
 import urllib.request
 from pathlib import Path, PurePosixPath
-from typing import Protocol
+from typing import Any, Protocol
 
 from .compiler import LLM_PROVIDER_PRESETS, is_local_llm_url
 from .config import VaultConfig
 from .net import resolve_llm_api_key, ssl_context, validate_llm_base_url
+from .search import is_excluded_source, load_exclude_patterns
 from .state_lock import atomic_write_text, file_lock, resolve_external_tool
-from .time_utils import SHANGHAI_TZ, iso_shanghai, to_shanghai_iso
+from .time_utils import SHANGHAI_TZ, iso_shanghai, parse_iso_epoch, to_shanghai_iso
 from .extract import (
     ExtractedDocument,
     _extract_transcript,
@@ -36,7 +37,13 @@ from .extract import (
     extract_document,
     supports_native,
 )
-from .policy import AUDIO_VIDEO_EXTS, IMAGE_EXTS, LEGACY_OFFICE_EXTS, source_skip_reason
+from .policy import (
+    AUDIO_VIDEO_EXTS,
+    IMAGE_EXTS,
+    LEGACY_OFFICE_EXTS,
+    SKIP_DIR_NAMES,
+    source_skip_reason,
+)
 
 
 def _extract_upstream_source_meta(source_path: Path) -> tuple[str, str]:
@@ -510,6 +517,12 @@ def sync_vault(
                 and prev.get("hash") == digest
                 and has_mirror
             ):
+                try:
+                    p_stat = p.stat()
+                    prev["source_size"] = int(p_stat.st_size)
+                    prev["source_mtime_ns"] = int(p_stat.st_mtime_ns)
+                except OSError:
+                    pass
                 up_to_date += 1
                 continue
             pending.append((p, rel, digest, is_explicit))
@@ -696,12 +709,20 @@ def sync_vault(
             })
             _atomic_write(sidecar_file, json.dumps(sidecar, ensure_ascii=False, indent=2) + "\n")
 
+            try:
+                p_stat = p.stat()
+            except OSError:
+                p_stat = None
+
             entry: dict = {
                 "hash": post_hash,
                 "mirror": mirror_rel,
                 "converter": doc.method,
                 "converted_at": now_iso,
             }
+            if p_stat is not None:
+                entry["source_size"] = int(p_stat.st_size)
+                entry["source_mtime_ns"] = int(p_stat.st_mtime_ns)
             if src_mtime:
                 entry["source_mtime"] = src_mtime
             if src_author:
@@ -761,3 +782,115 @@ def sync_vault(
                 "(possible unmounted volume); existing mirrors and index were preserved."
             )
         return out
+
+
+def detect_unsynced_sources(vault: Path | str, *, max_sample: int = 10) -> dict[str, Any]:
+    """Lightweight read-only scanner comparing raw sources against ``mirrors/.manifest.json``."""
+    cfg = VaultConfig.load(vault)
+    manifest_path = cfg.mirrors_root / ".manifest.json"
+    manifest: dict[str, Any] = {}
+    if manifest_path.is_file():
+        try:
+            loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                manifest = loaded
+        except (OSError, ValueError):
+            manifest = {}
+
+    exclude_pats = load_exclude_patterns(cfg.root)
+    online_roots: set[str] = set()
+    candidates: list[tuple[Path, str]] = []
+
+    for mount_name, sroot in cfg.iter_source_roots():
+        if not sroot.is_dir():
+            continue
+        online_roots.add(mount_name)
+        try:
+            for dirpath, dirnames, filenames in os.walk(sroot, followlinks=False):
+                dirnames[:] = sorted(
+                    d for d in dirnames
+                    if not (d.startswith(".") or d in SKIP_DIR_NAMES or d.endswith(".assets"))
+                )
+                dp = Path(dirpath)
+                for fname in sorted(filenames):
+                    p = dp / fname
+                    if p.is_symlink() or not p.is_file():
+                        continue
+                    sub_rel = p.relative_to(sroot).as_posix()
+                    rel = f"{mount_name}/{sub_rel}" if mount_name else sub_rel
+                    if exclude_pats and is_excluded_source(f"{cfg.source_prefix}{rel}", exclude_pats):
+                        continue
+                    if source_skip_reason(p, rel, cfg=cfg, explicit=False) is not None:
+                        continue
+                    candidates.append((p, rel))
+        except OSError:
+            continue
+
+    candidates.sort(key=lambda item: item[1])
+    new_paths: list[str] = []
+    modified_paths: list[str] = []
+
+    for p, rel in candidates:
+        entry = manifest.get(rel)
+        if not isinstance(entry, dict):
+            new_paths.append(rel)
+            continue
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+
+        m_ns = entry.get("source_mtime_ns")
+        m_sz = entry.get("source_size")
+        matched_stat = False
+        if m_ns is not None and m_sz is not None:
+            try:
+                if int(m_ns) == int(st.st_mtime_ns) and int(m_sz) == int(st.st_size):
+                    matched_stat = True
+            except (TypeError, ValueError):
+                matched_stat = False
+            if matched_stat:
+                continue
+        else:
+            ts_candidates = [
+                parse_iso_epoch(str(entry.get("source_mtime") or "")),
+                parse_iso_epoch(str(entry.get("converted_at") or "")),
+            ]
+            parsed_ts = max(ts_candidates)
+            if parsed_ts > 0.0 and st.st_mtime <= parsed_ts + 1.5:
+                continue
+
+        try:
+            digest = sha256_file(p)
+        except OSError:
+            continue
+        if digest != entry.get("hash"):
+            modified_paths.append(rel)
+
+    mount_names = [mname for mname, _ in cfg.source_mounts]
+    deleted_paths: list[str] = []
+    for rel in sorted(manifest.keys()):
+        if not isinstance(manifest.get(rel), dict):
+            continue
+        if exclude_pats and is_excluded_source(f"{cfg.source_prefix}{rel}", exclude_pats):
+            continue
+        owner_mount = ""
+        for mname in mount_names:
+            if rel.startswith(f"{mname}/"):
+                owner_mount = mname
+                break
+        if owner_mount not in online_roots:
+            continue
+        resolved = cfg.resolve_source_rel(rel)
+        if resolved is None or not resolved[0].is_file():
+            deleted_paths.append(rel)
+
+    limit = max(0, int(max_sample))
+    sample_paths = (modified_paths + new_paths + deleted_paths)[:limit]
+    return {
+        "unsynced_count": len(new_paths) + len(modified_paths) + len(deleted_paths),
+        "new_count": len(new_paths),
+        "modified_count": len(modified_paths),
+        "deleted_count": len(deleted_paths),
+        "sample_paths": sample_paths,
+    }

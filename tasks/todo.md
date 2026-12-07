@@ -1,3 +1,10 @@
+# Completed (`v0.5.27`): Zero-Drop Watcher Resync & Raw-Source Unsynced Detection
+- [x] **Zero-drop watcher resync**: [deploy/desktop/src-tauri/src/watcher.rs](deploy/desktop/src-tauri/src/watcher.rs) + [src/wiki_context/watcher.py](src/wiki_context/watcher.py) + [src/wiki_context/console.py](src/wiki_context/console.py) — tagged source vs wiki watch events (`changed_scope`), raised debounce to `5s`, queued follow-up resyncs during active sync/compile/8s cooldown instead of dropping, ignored `wiki` compile-echo events, and cancelled pending timers on `close()`.
+- [x] **Raw-source unsynced detection & UI**: [src/wiki_context/sync.py](src/wiki_context/sync.py) + [src/wiki_context/console.py](src/wiki_context/console.py) + [deploy/web/src/layouts/AppShell.tsx](deploy/web/src/layouts/AppShell.tsx) + [deploy/web/src/pages/VaultsPage.tsx](deploy/web/src/pages/VaultsPage.tsx) — persisted `source_size`/`source_mtime_ns` in `.manifest.json`, added `detect_unsynced_sources()` (`unsynced_count`/`unsynced_sample`) + 3s TTL cache in `list_vaults_detailed()`, and surfaced amber unsynced indicators & sync button highlights in the UI.
+- [x] **Verification & Release `v0.5.27`**: Python **273/273** OK, Rust **2/2** OK, Web typecheck + **18/18** TS tests OK; built & installed desktop app, synced `wiki-personal`.
+
+---
+
 # Completed: Memory Broker Delivery「连接即订阅」(`post-v0.5.25`)
 
 > Root cause of the 2026-12-07 "EVA S31 会话记忆完全未触发" test: DSH had no `wiki-memory` endpoint (client sync ran with `memory_mcp_enabled=false`), delivery was pull-only (agent never called any MCP tool in 59 tool calls), and vault `wiki_context` never consulted the global memory store. Design: [docs/memory-architecture.md §5](docs/memory-architecture.md) | Incident report & backlog: [docs/memory-delivery-incident-report-20261207.md](docs/memory-delivery-incident-report-20261207.md)

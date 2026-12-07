@@ -129,7 +129,7 @@ from .state_lock import (
     probe_live_daemon,
     write_daemon_info,
 )
-from .sync import HttpVLMProvider, sync_vault
+from .sync import HttpVLMProvider, detect_unsynced_sources, sync_vault
 from .telemetry import TelemetryStore, is_telemetry_enabled
 from .time_utils import iso_shanghai, slug_shanghai, to_shanghai_iso
 from .ui_assets import render_console_html
@@ -966,12 +966,17 @@ class ConsoleState:
         self._remote_probe_cache: dict[tuple[str, str], tuple[float, dict[str, Any] | None, str]] = {}
         self._jobs: dict[str, dict[str, Any]] = {}
         self._active_compile_jobs: dict[str, str] = {}
+        self._active_sync_jobs: dict[str, str] = {}
+        self._pending_watcher_resync: set[str] = set()
+        self._cooldown_timers: dict[str, threading.Timer] = {}
         self._job_cancel_events: dict[str, threading.Event] = {}
         self._compile_finished_ts: dict[str, float] = {}
         self._compile_plan_cache: dict[str, tuple[tuple[str, int, bool, bool], dict[str, int]]] = {}
         self._storage_bytes_cache: dict[str, tuple[str, float, dict[str, int]]] = {}
+        self._unsynced_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self._profile_gen_inflight: set[str] = set()
         self._job_lock = threading.Lock()
+        self._closed = False
         self._hydrating_vaults: set[str] = set()
         self._vault_access_errors: dict[str, str] = {}
         self._assistant_sessions = AssistantSessionManager()
@@ -1079,6 +1084,16 @@ class ConsoleState:
 
     def close(self) -> None:
         self._watcher.stop()
+        with self._job_lock:
+            self._closed = True
+            timers = list(self._cooldown_timers.values())
+            self._cooldown_timers.clear()
+            self._pending_watcher_resync.clear()
+        for t in timers:
+            try:
+                t.cancel()
+            except Exception:
+                pass
         self._shutdown_lan_server()
         self.gateway.close()
         self.telemetry.close()
@@ -2251,6 +2266,26 @@ class ConsoleState:
                 if c_jid and c_jid in self._jobs:
                     entry["compile_job"] = dict(self._jobs[c_jid])
 
+            if entry.get("source_available") is not False:
+                try:
+                    now_u = time.monotonic()
+                    with self._lock:
+                        cached_u = self._unsynced_cache.get(vid)
+                    if cached_u is not None and (now_u - cached_u[0]) < 3.0:
+                        uinfo = cached_u[1]
+                    else:
+                        uinfo = detect_unsynced_sources(vpath)
+                        with self._lock:
+                            self._unsynced_cache[vid] = (time.monotonic(), uinfo)
+                    entry["unsynced_count"] = int(uinfo.get("unsynced_count") or 0)
+                    entry["unsynced_sample"] = list(uinfo.get("sample_paths") or [])
+                except Exception:
+                    entry.setdefault("unsynced_count", 0)
+                    entry.setdefault("unsynced_sample", [])
+            else:
+                entry["unsynced_count"] = 0
+                entry["unsynced_sample"] = []
+
             out.append(entry)
         return out
 
@@ -2516,7 +2551,9 @@ class ConsoleState:
         vpath = self.get_vault_path(vault_id)
         rep = sync_vault(vpath, force=force, config_dir=self.config_dir, rebuild=True)
         self.gateway.upsert_vault(vault_id, vpath)
-        self._compile_plan_cache.pop(vault_id, None)
+        with self._lock:
+            self._compile_plan_cache.pop(vault_id, None)
+            self._unsynced_cache.pop(vault_id, None)
         return {"vault_id": vault_id, **rep}
 
     def lint_registered_vault(self, vault_id: str) -> dict[str, Any]:
@@ -3244,69 +3281,161 @@ class ConsoleState:
                     on_progress=_on_progress,
                     cancel_event=cancel_ev,
                 )
-                self._compile_finished_ts[vault_id] = time.monotonic()
                 self.gateway.upsert_vault(vault_id, vpath)
                 self._compile_plan_cache.pop(vault_id, None)
                 with self._job_lock:
                     job_rec["status"] = "cancelled" if res.get("cancelled") else "done"
                     job_rec["result"] = res
                     job_rec["finished_at"] = _now_iso()
-                    if self._active_compile_jobs.get(vault_id) == job_id:
-                        self._active_compile_jobs.pop(vault_id, None)
-                    self._job_cancel_events.pop(job_id, None)
             except Exception as exc:
-                self._compile_finished_ts[vault_id] = time.monotonic()
                 with self._job_lock:
                     job_rec["status"] = "failed"
                     job_rec["error"] = str(exc)
                     job_rec["finished_at"] = _now_iso()
+            finally:
+                with self._job_lock:
+                    self._compile_finished_ts[vault_id] = time.monotonic()
                     if self._active_compile_jobs.get(vault_id) == job_id:
                         self._active_compile_jobs.pop(vault_id, None)
                     self._job_cancel_events.pop(job_id, None)
+                    if not self._closed and vault_id in self._pending_watcher_resync:
+                        self._schedule_resync_timer_locked(vault_id, 1.5)
 
         threading.Thread(target=_worker, name=f"wctx-compile-{vault_id}", daemon=True).start()
         return dict(job_rec)
 
-    def start_sync_job(self, vault_id: str, *, force: bool = False, trigger: str = "manual") -> dict[str, Any]:
+    def _schedule_resync_timer_locked(self, vault_id: str, delay_sec: float) -> None:
+        if self._closed:
+            return
+        old = self._cooldown_timers.pop(vault_id, None)
+        if old is not None:
+            try:
+                old.cancel()
+            except Exception:
+                pass
+        timer_ref: list[threading.Timer | None] = [None]
+
+        def _fire() -> None:
+            self._flush_pending_resync(vault_id, expected_timer=timer_ref[0])
+
+        timer = threading.Timer(max(0.05, float(delay_sec)), _fire)
+        timer.daemon = True
+        timer_ref[0] = timer
+        self._cooldown_timers[vault_id] = timer
+        timer.start()
+
+    def _flush_pending_resync(
+        self,
+        vault_id: str,
+        *,
+        expected_timer: threading.Timer | None = None,
+    ) -> None:
+        with self._job_lock:
+            if expected_timer is not None:
+                if self._cooldown_timers.get(vault_id) is not expected_timer:
+                    return
+                self._cooldown_timers.pop(vault_id, None)
+            else:
+                self._cooldown_timers.pop(vault_id, None)
+            if self._closed:
+                self._pending_watcher_resync.discard(vault_id)
+                return
+            if vault_id not in self._pending_watcher_resync:
+                return
+            if vault_id in self._active_compile_jobs or vault_id in self._active_sync_jobs:
+                return
+            self._pending_watcher_resync.discard(vault_id)
+        try:
+            self.start_sync_job(
+                vault_id,
+                force=False,
+                trigger="watcher",
+                changed_scope="source",
+                _bypass_cooldown=True,
+            )
+        except Exception:
+            pass
+
+    def start_sync_job(
+        self,
+        vault_id: str,
+        *,
+        force: bool = False,
+        trigger: str = "manual",
+        changed_scope: str = "all",
+        _bypass_cooldown: bool = False,
+    ) -> dict[str, Any]:
         self.get_vault_path(vault_id)
-        if trigger == "watcher":
-            with self._job_lock:
-                if vault_id in self._active_compile_jobs:
+        scope = (changed_scope or "all").strip().lower() or "all"
+        with self._job_lock:
+            if trigger == "watcher":
+                is_compiling = vault_id in self._active_compile_jobs
+                last_compile = self._compile_finished_ts.get(vault_id)
+                elapsed = (time.monotonic() - last_compile) if last_compile is not None else None
+                in_cooldown = (elapsed is not None) and (elapsed < 8.0)
+
+                if scope == "wiki" and (is_compiling or in_cooldown):
+                    return {
+                        "job_id": "",
+                        "kind": "sync",
+                        "vault_id": vault_id,
+                        "status": "skipped",
+                        "reason": "wiki_echo",
+                    }
+                if vault_id in self._active_sync_jobs:
+                    self._pending_watcher_resync.add(vault_id)
+                    return {
+                        "job_id": self._active_sync_jobs[vault_id],
+                        "kind": "sync",
+                        "vault_id": vault_id,
+                        "status": "queued_resync",
+                        "reason": "sync_in_progress",
+                    }
+                if is_compiling:
+                    self._pending_watcher_resync.add(vault_id)
                     return {
                         "job_id": self._active_compile_jobs[vault_id],
                         "kind": "sync",
                         "vault_id": vault_id,
-                        "status": "skipped",
+                        "status": "queued_resync",
                         "reason": "compile_in_progress",
                     }
-            if (time.monotonic() - self._compile_finished_ts.get(vault_id, 0.0)) < 8.0:
-                return {
-                    "job_id": "",
-                    "kind": "sync",
-                    "vault_id": vault_id,
-                    "status": "skipped",
-                    "reason": "compile_cooldown",
-                }
+                if in_cooldown and not _bypass_cooldown:
+                    assert elapsed is not None
+                    self._pending_watcher_resync.add(vault_id)
+                    remaining = max(0.0, 8.0 - elapsed)
+                    self._schedule_resync_timer_locked(vault_id, remaining + 0.25)
+                    return {
+                        "job_id": "",
+                        "kind": "sync",
+                        "vault_id": vault_id,
+                        "status": "queued_resync",
+                        "reason": "compile_cooldown",
+                    }
+            else:
+                existing_jid = self._active_sync_jobs.get(vault_id)
+                if existing_jid and existing_jid in self._jobs and self._jobs[existing_jid].get("status") == "running":
+                    return dict(self._jobs[existing_jid])
 
-        job_id = f"job_{secrets.token_hex(5)}"
-        job_rec: dict[str, Any] = {
-            "job_id": job_id,
-            "kind": "sync",
-            "vault_id": vault_id,
-            "trigger": trigger,
-            "status": "running",
-            "started_at": _now_iso(),
-            "finished_at": "",
-            "result": None,
-            "error": "",
-        }
-        with self._job_lock:
+            job_id = f"job_{secrets.token_hex(5)}"
+            job_rec: dict[str, Any] = {
+                "job_id": job_id,
+                "kind": "sync",
+                "vault_id": vault_id,
+                "trigger": trigger,
+                "status": "running",
+                "started_at": _now_iso(),
+                "finished_at": "",
+                "result": None,
+                "error": "",
+            }
             if len(self._jobs) > 100:
                 oldest = list(self._jobs.keys())[:20]
                 for k in oldest:
                     if self._jobs[k]["status"] != "running":
                         self._jobs.pop(k, None)
             self._jobs[job_id] = job_rec
+            self._active_sync_jobs[vault_id] = job_id
 
         def _worker() -> None:
             try:
@@ -3314,9 +3443,32 @@ class ConsoleState:
                 rt = self._resolve_llm_runtime()
                 cjob: dict[str, Any] | None = None
                 if rt["ready"] and rt["auto_compile_on_sync"]:
-                    cjob = self.start_compile_job(vault_id, trigger=f"sync:{trigger}")
-                    if cjob.get("job_id"):
-                        res["compile_job"] = cjob
+                    should_compile = True
+                    if trigger == "watcher":
+                        idx_res = res.get("index")
+                        idx_rebuilt = (
+                            isinstance(idx_res, dict)
+                            and not bool(idx_res.get("noop"))
+                            and not bool(idx_res.get("wiki_only_refresh"))
+                        )
+                        has_sync_changes = bool(
+                            int(res.get("converted") or 0) > 0
+                            or int(res.get("purged_mirrors") or 0) > 0
+                            or bool(res.get("rebuilt"))
+                            or idx_rebuilt
+                        )
+                        if not has_sync_changes:
+                            vpath = self.get_vault_path(vault_id)
+                            cfg = VaultConfig.load(vpath)
+                            eff_skip_csv, eff_rollup = self._effective_compile_flags(cfg, rt)
+                            plan = plan_compilation(vpath, skip_csv=eff_skip_csv, project_rollup=eff_rollup)
+                            should_compile = bool(
+                                plan.get("uncompiled_sources") or plan.get("stale_pages")
+                            )
+                    if should_compile:
+                        cjob = self.start_compile_job(vault_id, trigger=f"sync:{trigger}")
+                        if cjob.get("job_id"):
+                            res["compile_job"] = cjob
                 if rt["ready"] and (not cjob or cjob.get("status") != "running"):
                     self.maybe_auto_generate_domain_profile_async(vault_id, reason=f"sync:{trigger}")
                 with self._job_lock:
@@ -3328,6 +3480,29 @@ class ConsoleState:
                     job_rec["status"] = "failed"
                     job_rec["error"] = str(exc)
                     job_rec["finished_at"] = _now_iso()
+            finally:
+                should_resync = False
+                with self._job_lock:
+                    if self._active_sync_jobs.get(vault_id) == job_id:
+                        self._active_sync_jobs.pop(vault_id, None)
+                    if (
+                        not self._closed
+                        and vault_id in self._pending_watcher_resync
+                        and vault_id not in self._active_compile_jobs
+                    ):
+                        self._pending_watcher_resync.discard(vault_id)
+                        should_resync = True
+                if should_resync:
+                    try:
+                        self.start_sync_job(
+                            vault_id,
+                            force=False,
+                            trigger="watcher",
+                            changed_scope="source",
+                            _bypass_cooldown=True,
+                        )
+                    except Exception:
+                        pass
 
         threading.Thread(target=_worker, name=f"wctx-sync-{vault_id}", daemon=True).start()
         return dict(job_rec)
@@ -6513,8 +6688,14 @@ def create_console_server(
                     vid = str(body.get("vault_id") or "")
                     force_flag = bool(body.get("force", False))
                     trig = str(body.get("trigger") or "manual")
+                    changed_scope = str(body.get("changed_scope") or "all").strip().lower() or "all"
                     if bool(body.get("async", False)):
-                        job = state.start_sync_job(vid, force=force_flag, trigger=trig)
+                        job = state.start_sync_job(
+                            vid,
+                            force=force_flag,
+                            trigger=trig,
+                            changed_scope=changed_scope,
+                        )
                         self._send_json(202, job)
                     else:
                         res = state.sync_registered_vault(vid, force=force_flag)
