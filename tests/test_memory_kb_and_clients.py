@@ -131,7 +131,12 @@ class TestMemoryKBAndClients(unittest.TestCase):
             enable_watcher=False,
         )
         try:
-            # Default: memory_mcp_enabled is False
+            # Default: memory_mcp_enabled is True
+            self.assertTrue(st.get_memory_mcp_enabled())
+            d_default = st.build_desired_client_servers()
+            self.assertEqual([s["server_name"] for s in d_default], ["v1", "wiki-memory"])
+
+            st.set_memory_mcp_enabled(False)
             self.assertFalse(st.get_memory_mcp_enabled())
             d_off = st.build_desired_client_servers()
             self.assertEqual([s["server_name"] for s in d_off], ["v1"])

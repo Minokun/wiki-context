@@ -1236,10 +1236,13 @@ def _render_dsh_managed_block(
     cmd: str,
     base_args: list[str],
     kb_user: str,
+    dsh_plugin_file: Path | None = None,
 ) -> str:
     if not desired_servers:
         return ""
     lines = [_DSH_BEGIN_MARKER, "- insert:"]
+    mem_cfg_dir = ""
+    has_memory = False
     for s in desired_servers:
         sname = str(s["server_name"]).strip()
         if not sname:
@@ -1254,9 +1257,11 @@ def _render_dsh_managed_block(
             token = str(s.get("token") or "")
             s_args = [*base_args, "bridge", "--url", url]
         elif mode == "memory":
+            has_memory = True
             s_args = [*base_args, "memory", "serve"]
             cfg_dir = str(s.get("config_dir") or "").strip()
             if cfg_dir:
+                mem_cfg_dir = cfg_dir
                 s_args.extend(["--config-dir", cfg_dir])
         else:
             vault_path = str(Path(s["vault_path"]).expanduser().resolve())
@@ -1285,6 +1290,21 @@ def _render_dsh_managed_block(
             f"          WCTX_MCP_VERSION: '{next_ver}' # Auto-bumped by wiki-context console for hot reload",
             "        failOnStartupError: false",
         ])
+    if has_memory and dsh_plugin_file is not None:
+        plugin_ver = max((int(v.get("version") or 0) for v in existing.values()), default=0) + 1
+        hook_args = [*base_args, "hook", "dsh"]
+        if mem_cfg_dir:
+            hook_args.extend(["--config-dir", mem_cfg_dir])
+        lines.extend([
+            "    - id: 'wctx-memory-bootstrap'",
+            f"      name: {_yaml_single_quote(f'{dsh_plugin_file.as_uri()}?v={plugin_ver}')}",
+            "      config:",
+            f"        command: {_yaml_single_quote(cmd)}",
+            "        args:",
+        ])
+        for arg in hook_args:
+            lines.append(f"          - {_yaml_single_quote(arg)}")
+        lines.append("        timeoutMs: 2000")
     lines.append(_DSH_END_MARKER)
     return "\n".join(lines)
 
@@ -1294,6 +1314,7 @@ def _patch_dsh_yaml(
     desired_servers: list[dict[str, Any]],
     *,
     remove_unlisted_wctx: bool = True,
+    dsh_plugin_file: Path | None = None,
 ) -> dict[str, Any]:
     existing = _read_dsh_wctx_servers(path)
     desired_names = {str(s["server_name"]).strip() for s in desired_servers if str(s.get("server_name") or "").strip()}
@@ -1318,7 +1339,12 @@ def _patch_dsh_yaml(
     cmd, base_args = resolve_wctx_command()
     kb_user = default_kb_user()
     managed_block = _render_dsh_managed_block(
-        merged_list, existing=existing, cmd=cmd, base_args=base_args, kb_user=kb_user
+        merged_list,
+        existing=existing,
+        cmd=cmd,
+        base_args=base_args,
+        kb_user=kb_user,
+        dsh_plugin_file=dsh_plugin_file,
     )
 
     if _DSH_BEGIN_MARKER in raw_text and _DSH_END_MARKER in raw_text:
@@ -1587,27 +1613,7 @@ def sync_client_mcp_config(
     if spec is None:
         raise ValueError(f"Unsupported client '{client_id}'; choose from {list(CLIENT_BY_ID)}")
     cpath = spec.config_path(home)
-    if spec.format == "dsh-yaml":
-        res = _patch_dsh_yaml(cpath, desired_servers, remove_unlisted_wctx=remove_unlisted_wctx)
-        h = (home or Path.home()).expanduser().resolve()
-        web_cpath = h / ".dsh" / "profiles" / "web" / "cordis.patch.yml"
-        if web_cpath != cpath and web_cpath.is_file():
-            _patch_dsh_yaml(web_cpath, desired_servers, remove_unlisted_wctx=remove_unlisted_wctx)
-            res["mirrored_web_path"] = str(web_cpath)
-    elif spec.format == "codex-toml":
-        res = _patch_codex_toml(cpath, desired_servers, remove_unlisted_wctx=remove_unlisted_wctx)
-    else:
-        res = _patch_json_mcp_file(
-            spec.id,
-            cpath,
-            desired_servers,
-            remove_unlisted_wctx=remove_unlisted_wctx,
-            fmt=spec.format,
-        )
-    if sync_magpie and desired_servers and _sync_magpie_library_if_present(
-        home, desired_servers, remove_unlisted_wctx=remove_unlisted_wctx
-    ):
-        res["magpie_library_synced"] = True
+    trig_res: dict[str, Any] | None = None
     if sync_triggers:
         from .agent_triggers import sync_client_triggers
 
@@ -1632,6 +1638,41 @@ def sync_client_mcp_config(
                 home=home,
                 config_dir=config_dir,
             )
+    if spec.format == "dsh-yaml":
+        from .agent_triggers import dsh_plugin_path
+
+        plugin_file = dsh_plugin_path(config_dir)
+        res = _patch_dsh_yaml(
+            cpath,
+            desired_servers,
+            remove_unlisted_wctx=remove_unlisted_wctx,
+            dsh_plugin_file=plugin_file,
+        )
+        h = (home or Path.home()).expanduser().resolve()
+        web_cpath = h / ".dsh" / "profiles" / "web" / "cordis.patch.yml"
+        if web_cpath != cpath and web_cpath.is_file():
+            _patch_dsh_yaml(
+                web_cpath,
+                desired_servers,
+                remove_unlisted_wctx=remove_unlisted_wctx,
+                dsh_plugin_file=plugin_file,
+            )
+            res["mirrored_web_path"] = str(web_cpath)
+    elif spec.format == "codex-toml":
+        res = _patch_codex_toml(cpath, desired_servers, remove_unlisted_wctx=remove_unlisted_wctx)
+    else:
+        res = _patch_json_mcp_file(
+            spec.id,
+            cpath,
+            desired_servers,
+            remove_unlisted_wctx=remove_unlisted_wctx,
+            fmt=spec.format,
+        )
+    if sync_magpie and desired_servers and _sync_magpie_library_if_present(
+        home, desired_servers, remove_unlisted_wctx=remove_unlisted_wctx
+    ):
+        res["magpie_library_synced"] = True
+    if trig_res is not None:
         res["triggers"] = trig_res
     return {"client_id": spec.id, "client_name": spec.name, **res}
 
@@ -1690,8 +1731,15 @@ def render_client_snippet(
     kb_user = default_kb_user()
 
     if spec.format == "dsh-yaml":
+        from .agent_triggers import dsh_plugin_path
+
         return _render_dsh_managed_block(
-            desired_servers, existing={}, cmd=cmd, base_args=base_args, kb_user=kb_user
+            desired_servers,
+            existing={},
+            cmd=cmd,
+            base_args=base_args,
+            kb_user=kb_user,
+            dsh_plugin_file=dsh_plugin_path(),
         )
     if spec.format == "codex-toml":
         return "\n\n".join(

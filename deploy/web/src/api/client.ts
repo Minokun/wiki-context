@@ -16,6 +16,7 @@ import type {
   LlmEgressPolicy,
   LogInvocation,
   LogStatsResponse,
+  McpEngineStatus,
   MemoryAutofillResult,
   MemoryConflictRecord,
   MemoryCoreInfo,
@@ -518,6 +519,12 @@ export const api = {
       "/api/clients/disconnect",
       { client_ids },
     ),
+  reloadStaleClients: () =>
+    requestJson<{
+      reloaded: string[];
+      results: { client_id: string; client_name: string; path: string; written: string[] }[];
+      mcp_engine_status: McpEngineStatus;
+    }>("/api/clients/reload-stale", {}),
 
   // Memory
   listMemory: (vault_id: string, status = "all", kind = "all", q = "", scope = "all", sort = "default") =>

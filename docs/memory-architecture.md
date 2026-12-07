@@ -84,3 +84,42 @@ Self-contained memory body.
   - `wctx memory lint`: zero-LLM TTL expiration, SQLite sync, duplicate clusters, thin-trigger check, and `CORE.md` rebuild.
   - `wctx memory dream`: optional LLM sleep-time consolidation (`--dry-run` supported) that enriches `triggers`/`entities`, merges duplicate fragments (`status="superseded"`, preserving `.md` audit trail), distills old `episode` notes, and surfaces conflicts.
   - `wctx compile` Step 2.5: partitions vault notes by ACL provenance bucket and merges into topic-aligned Wiki pages without truncation or cross-ACL leakage.
+
+---
+
+## 5. Memory Broker Delivery ("Connect = Subscribe")
+
+The memory store is a **broker**: any connected agent publishes (`memory_save`, harvester) and every
+wiki-context MCP endpoint delivers to whichever AI client connects — reading needs no per-agent hook.
+
+| Message-bus concept | wiki-context realization |
+| :-- | :-- |
+| Broker / topics | `~/.wiki-context/memory/` · scopes `global`, `project/<key>`, `agent/<client>` |
+| Publish | `wiki-memory.memory_save`, `wctx memory save`, harvester (`.inbox/` → approve) |
+| Retained message (delivered on subscribe) | Core Memory digest embedded in `wctx memory serve` `initialize` → `instructions` |
+| Content-filtered subscription | `wiki_context` / `wiki_memory_recall` on local `wctx serve` fuse question-relevant memories |
+| Pull by key | `memory_recall(query, scope="all", project=<workspace>)` |
+
+1. **Retained digest on connect** ([`memory_broker.py`](../src/wiki_context/memory_broker.py), [`memory_mcp.py`](../src/wiki_context/memory_mcp.py)):
+   `initialize` instructions = static usage rules + confirmed-tier (`trust_tier >= 2`) Core Memory (global rules /
+   preferences / pinned) and, when the workspace is known (`roots[0]`, `WCTX_PROJECT`, or git `cwd`), the current project's
+   pinned + recent memories (with reserved budget so global rules do not crowd out project memories).
+   Budget: `WCTX_MCP_MEMORY_INJECT` (default `2400` chars, `0` disables, max `8000`).
+   The digest is a connect-time snapshot. Long-lived shared servers (DeepSeek Harness starts MCP processes app-wide,
+   outside the workspace) therefore resolve no project and rely on the session-start
+   `memory_recall(project=<workspace>)` bootstrap for freshness.
+2. **Query-time fusion** ([`mcp_server.py`](../src/wiki_context/mcp_server.py), [`context.py`](../src/wiki_context/context.py)):
+   a local stdio vault server attaches a broker when `memory_mcp_enabled` is enabled (the default unless explicitly set to `false` in `console.json`) **and** the vault is registered in that
+   console (`WCTX_FEDERATE_MEMORY=1|0` overrides both ways; unregistered / test vaults and the multi-user gateway never
+   federate). `wiki_context` renders clearly relevant memories under `## 附加B、 跨项目记忆` as `[M#]`; the gap
+   diagnosis keeps reporting missing **vault** documents and points at the covering `[M#]`. `wiki_memory_recall` returns
+   broker hits under `global_memories` (`include_global=false` opts out). Both tools accept `project=<workspace path>`.
+3. **Passive-delivery guardrails**: only `trust_tier >= 2`; dominance gate (`top >= 12`, kept hits `>= 60%` of top,
+   max 3) so generic lexical overlap (scores ~4–10) is never injected; other agents' `agent`-scoped notes,
+   `private_projects` and incognito mode are excluded. Explicit `memory_recall` is unchanged and unrestricted.
+4. **Trigger clients & DSH hard bootstrap**: [`agent_triggers.py`](../src/wiki_context/agent_triggers.py) also manages DeepSeek Harness
+   (`~/.dsh/AGENTS.md` managed routing rule + Cordis ESM plugin `wiki-context-memory.mjs` invoking `wctx hook dsh` once per session to hard-inject confirmed Core + current-project memory into `<system-reminder>`).
+5. **Resource subscriptions & upgrade reload**: `wiki-memory` exposes `wiki-memory://digest` and `wiki-memory://core` via MCP `resources/list`, `resources/read`, and `resources/subscribe` (`notifications/resources/updated` on writes and background disk-signature changes). Console startup runs `auto_reload_after_upgrade()` to bump hot-reloadable clients (DSH) and flags stale long-lived MCP processes in `wctx doctor` and the UI.
+6. **DSH session harvesting**: [`memory_harvester.py`](../src/wiki_context/memory_harvester.py) incrementally parses `~/.dsh/sessions/**/session.v*.jsonl.zstd`, extracting only direct human utterances (`source.kind == "user"`, `delegationDepth == 0`) into `.inbox/`.
+
+Tests: [`tests/test_memory_broker_delivery.py`](../tests/test_memory_broker_delivery.py).

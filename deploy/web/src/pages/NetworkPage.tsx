@@ -41,6 +41,7 @@ import type {
   LanGatewayStatus,
   LlmEgressPolicy,
   LogStatsResponse,
+  McpEngineStatus,
   NetworkDiscoveryResponse,
   TokenRecord,
   VaultInfo,
@@ -55,6 +56,7 @@ interface NetworkPageProps {
   gatewayBaseUrl?: string;
   stats: LogStatsResponse | null;
   memoryMcpEnabled?: boolean;
+  mcpEngineStatus?: McpEngineStatus | null;
   focusPairSignal?: number;
   onRefresh: () => void;
   onToast: (kind: "success" | "error" | "info", msg: string) => void;
@@ -69,6 +71,7 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
   gatewayBaseUrl = "",
   stats,
   memoryMcpEnabled = false,
+  mcpEngineStatus = null,
   focusPairSignal = 0,
   onRefresh,
   onToast,
@@ -142,6 +145,7 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
   } | null>(null);
   const [copiedSnippet, setCopiedSnippet] = useState(false);
   const [syncingClients, setSyncingClients] = useState(false);
+  const [reloadingStale, setReloadingStale] = useState(false);
   const [showToolDetail, setShowToolDetail] = useState(false);
   const didInitSelection = useRef(false);
 
@@ -800,6 +804,45 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
                 </button>
               </div>
             </div>
+
+            {/* Upgrade / Stale MCP Process Banner */}
+            {mcpEngineStatus && (mcpEngineStatus.needs_client_reload || mcpEngineStatus.stale_process_count > 0) && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50/90 px-3.5 py-2.5 text-xs dark:border-amber-800 dark:bg-amber-950/35">
+                <div className="flex items-center gap-2 text-amber-950 dark:text-amber-200">
+                  <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                  <span>
+                    {mcpEngineStatus.stale_process_count > 0
+                      ? `检测到 ${mcpEngineStatus.stale_process_count} 个在旧版引擎下启动的常驻 MCP 进程（当前引擎 v${mcpEngineStatus.engine_version}）。`
+                      : `当前引擎已更新至 v${mcpEngineStatus.engine_version}，建议重新同步已连接客户端以启用最新 MCP 能力。`}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  disabled={reloadingStale}
+                  onClick={async () => {
+                    setReloadingStale(true);
+                    try {
+                      const res = await api.reloadStaleClients();
+                      onToast(
+                        "success",
+                        res.reloaded.length > 0
+                          ? `已重载 ${res.reloaded.length} 个客户端配置（支持热重载的客户端将自动重启新进程）`
+                          : "已记录最新版本状态；非热重载客户端请重启应用使进程生效",
+                      );
+                      onRefresh();
+                    } catch (e) {
+                      onToast("error", e instanceof Error ? e.message : String(e));
+                    } finally {
+                      setReloadingStale(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1 font-semibold text-white hover:bg-amber-700 disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${reloadingStale ? "animate-spin" : ""}`} />
+                  {reloadingStale ? "重载中..." : "一键重载客户端 MCP"}
+                </button>
+              </div>
+            )}
 
             {/* Vault Selection Pills & Quick Select */}
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">

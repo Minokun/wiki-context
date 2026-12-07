@@ -547,6 +547,7 @@ const AppInner: React.FC = () => {
             gatewayBaseUrl={overview?.gateway_base_url || ""}
             stats={stats}
             memoryMcpEnabled={Boolean(overview?.memory_mcp_enabled)}
+            mcpEngineStatus={overview?.mcp_engine_status || null}
             focusPairSignal={focusPairSignal}
             onRefresh={() => void refresh()}
             onToast={pushToast}

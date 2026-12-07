@@ -730,6 +730,89 @@ class MemoryHarvesterTests(unittest.TestCase):
         self.assertEqual(len(c_injected), 2)
         self.assertEqual(c_injected, c_http)
 
+    def test_harvest_dsh_zstd_sessions_incremental_and_filters_noise(self) -> None:
+        from compression import zstd
+        from wiki_context.memory_harvester import harvest_dsh_sessions, parse_dsh_session_utterances
+
+        cfg_dir = self.root / "wctx_dsh_harv"
+        dsh_dir = self.root / "dsh_sessions" / "--repo--" / "session-1"
+        dsh_dir.mkdir(parents=True)
+        repo = self.root / "dsh_repo"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        subprocess.run(["git", "remote", "add", "origin", "https://github.com/wxk/dsh-demo.git"], cwd=repo, check=True)
+
+        records = [
+            {"type": "session", "version": 4, "id": "session-1", "cwd": str(repo), "delegationDepth": 0},
+            {"type": "system/message", "data": {"message": {"role": "system", "content": [{"type": "text", "text": "记住：系统提示不能采集"}]}}},
+            {
+                "type": "user/message",
+                "data": {
+                    "role": "user",
+                    "source": {"kind": "time-context"},
+                    "content": [{"type": "text", "text": "记住：time-context 注入不能采集"}],
+                },
+            },
+            {
+                "type": "user/message",
+                "data": {
+                    "role": "user",
+                    "source": {"kind": "wiki-context-memory"},
+                    "content": [{"type": "text", "text": "<system-reminder>记住：回声记忆不能采集</system-reminder>"}],
+                },
+            },
+            {
+                "type": "user/message",
+                "data": {
+                    "role": "user",
+                    "source": {"kind": "user"},
+                    "content": [{"type": "text", "text": "记住：DSH 会话默认跑全量回归再打包。"}],
+                },
+            },
+            {"type": "assistant/message", "data": {"message": {"role": "assistant", "content": [{"type": "text", "text": "记住：助手输出不能采集"}]}}},
+        ]
+        sess_file = dsh_dir / "session.v4.jsonl.zstd"
+        sess_file.write_bytes(zstd.compress("\n".join(json.dumps(r, ensure_ascii=False) for r in records).encode("utf-8")))
+
+        utts, line_cnt, meta = parse_dsh_session_utterances(sess_file)
+        self.assertEqual(line_cnt, 6)
+        self.assertEqual(meta["cwd"], str(repo))
+        self.assertEqual(utts, ["记住：DSH 会话默认跑全量回归再打包。"])
+
+        # Subagent session (delegationDepth > 0) must be skipped
+        sub_dir = self.root / "dsh_sessions" / "--repo--" / "session-sub"
+        sub_dir.mkdir(parents=True)
+        sub_file = sub_dir / "session.v4.jsonl.zstd"
+        sub_records = [
+            {"type": "session", "version": 4, "id": "session-sub", "cwd": str(repo), "delegationDepth": 1},
+            {"type": "user/message", "data": {"role": "user", "source": {"kind": "user"}, "content": [{"type": "text", "text": "记住：子代理消息不要采集"}]}},
+        ]
+        sub_file.write_bytes(zstd.compress("\n".join(json.dumps(r, ensure_ascii=False) for r in sub_records).encode("utf-8")))
+
+        res1 = harvest_dsh_sessions(self.root / "dsh_sessions", config_dir=cfg_dir, use_llm=False)
+        self.assertEqual(res1["channel"], "dsh")
+        self.assertEqual(res1["utterances_scanned"], 1)
+        self.assertEqual(res1["queued_inbox"], 1)
+
+        # Second run with unchanged mtime/size skips immediately
+        res2 = harvest_dsh_sessions(self.root / "dsh_sessions", config_dir=cfg_dir, use_llm=False)
+        self.assertEqual(res2["utterances_scanned"], 0)
+        self.assertEqual(res2["queued_inbox"], 0)
+
+        # Appending a new human utterance advances incrementally
+        records.append({
+            "type": "user/message",
+            "data": {
+                "role": "user",
+                "source": {"kind": "user"},
+                "content": [{"type": "text", "text": "以后 DSH 新功能改用显式开关控制。"}],
+            },
+        })
+        sess_file.write_bytes(zstd.compress("\n".join(json.dumps(r, ensure_ascii=False) for r in records).encode("utf-8")))
+        res3 = harvest_dsh_sessions(self.root / "dsh_sessions", config_dir=cfg_dir, use_llm=False)
+        self.assertEqual(res3["utterances_scanned"], 1)
+        self.assertEqual(res3["queued_inbox"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

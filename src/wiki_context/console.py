@@ -110,7 +110,7 @@ from .mcp_server import scrub_secrets
 from .net import describe_trust_store, resolve_llm_api_key
 from .memory import MemoryEngine, MemoryNote, MemoryStore, resolve_project_key, resolve_project_local_path
 from .memory_dream import draft_memory_fields, dream_memory, enrich_memory_note
-from .ops import run_doctor
+from .ops import detect_stale_mcp_processes, run_doctor
 from .scaffold import (
     create_managed_vault,
     import_external_folder,
@@ -2802,7 +2802,9 @@ class ConsoleState:
 
     def get_memory_mcp_enabled(self) -> bool:
         data = self._load_console_data()
-        return bool(data.get("memory_mcp_enabled") is True)
+        if "memory_mcp_enabled" not in data:
+            return True
+        return bool(data.get("memory_mcp_enabled"))
 
     def set_memory_mcp_enabled(self, enabled: bool) -> dict[str, Any]:
         def _mut(tx: _StateTx) -> None:
@@ -2810,6 +2812,75 @@ class ConsoleState:
 
         self._mutate_state(_mut)
         return {"memory_mcp_enabled": bool(enabled)}
+
+    def record_clients_synced(self) -> None:
+        def _mut(tx: _StateTx) -> None:
+            tx.console["last_synced_engine_version"] = __version__
+
+        self._mutate_state(_mut)
+
+    def auto_reload_after_upgrade(self, *, force: bool = False) -> dict[str, Any]:
+        """Auto-reload hot-reloadable configured clients (DSH) once after an engine version change."""
+        if os.environ.get("WCTX_DISABLE_AUTO_UPGRADE_SYNC", "").strip().lower() in {"1", "true", "yes", "on"}:
+            return {"skipped": True, "reason": "disabled", "reloaded": [], "engine_version": __version__}
+        data = self._load_console_data()
+        prev_ver = str(data.get("last_synced_engine_version") or "").strip()
+        if not force and prev_ver == __version__:
+            return {"reloaded": [], "engine_version": __version__, "previous_version": prev_ver, "changed": False}
+
+        clients = inspect_all_clients(home=self.client_home)
+        target_cids = [
+            c["id"]
+            for c in clients
+            if c.get("installed") and c.get("configured_servers") and c["id"] == "dsh"
+        ]
+        reloaded: list[str] = []
+        if target_cids:
+            desired = self.build_desired_client_servers(mode="stdio")
+            for cid in target_cids:
+                try:
+                    sync_client_mcp_config(
+                        cid,
+                        desired,
+                        remove_unlisted_wctx=True,
+                        home=self.client_home,
+                        config_dir=self.config_dir,
+                    )
+                    reloaded.append(cid)
+                except Exception:
+                    pass
+
+        def _mut(tx: _StateTx) -> None:
+            tx.console["last_synced_engine_version"] = __version__
+            tx.console["last_auto_reload_at"] = _now_iso()
+            tx.console["last_auto_reload_clients"] = reloaded
+
+        self._mutate_state(_mut)
+        return {
+            "reloaded": reloaded,
+            "engine_version": __version__,
+            "previous_version": prev_ver,
+            "changed": bool(reloaded),
+        }
+
+    def get_mcp_engine_status(self) -> dict[str, Any]:
+        data = self._load_console_data()
+        last_ver = str(data.get("last_synced_engine_version") or "").strip()
+        auto_reloaded = [str(x) for x in (data.get("last_auto_reload_clients") or []) if str(x).strip()]
+        stale = detect_stale_mcp_processes()
+        has_configured = any(
+            c.get("installed") and c.get("configured_servers")
+            for c in inspect_all_clients(home=self.client_home)
+        )
+        needs_reload = bool(stale) or (has_configured and bool(last_ver) and last_ver != __version__)
+        return {
+            "engine_version": __version__,
+            "last_synced_engine_version": last_ver,
+            "needs_client_reload": needs_reload,
+            "stale_process_count": len(stale),
+            "stale_processes": stale[:10],
+            "auto_reloaded_clients": auto_reloaded,
+        }
 
     def _global_memory_engine(self) -> MemoryEngine:
         return MemoryEngine(self.config_dir / "memory", flat_layout=False, scrub_fn=scrub_secrets)
@@ -6160,6 +6231,7 @@ def create_console_server(
                 "lan_gateway": state.get_lan_gateway_status(),
                 "llm_compiler": state.get_llm_compiler_status(),
                 "memory_mcp_enabled": state.get_memory_mcp_enabled(),
+                "mcp_engine_status": state.get_mcp_engine_status(),
                 "wctx_command": " ".join([cmd, *base_args]),
                 "vaults": vaults,
                 "tokens": state.list_tokens_public(),
@@ -6822,7 +6894,37 @@ def create_console_server(
                         )
                         for cid in client_ids
                     ]
+                    if synced_results:
+                        state.record_clients_synced()
                     self._send_json(200, {"results": synced_results})
+                    return
+
+                if path == "/api/clients/reload-stale":
+                    target_cids = [
+                        c["id"]
+                        for c in inspect_all_clients(home=state.client_home)
+                        if c.get("installed") and c.get("configured_servers")
+                    ]
+                    desired = state.build_desired_client_servers(mode="stdio")
+                    reload_results = [
+                        sync_client_mcp_config(
+                            cid,
+                            desired,
+                            remove_unlisted_wctx=True,
+                            home=state.client_home,
+                            config_dir=state.config_dir,
+                        )
+                        for cid in target_cids
+                    ]
+                    state.record_clients_synced()
+                    self._send_json(
+                        200,
+                        {
+                            "reloaded": target_cids,
+                            "results": reload_results,
+                            "mcp_engine_status": state.get_mcp_engine_status(),
+                        },
+                    )
                     return
 
                 if path == "/api/memory/create":
@@ -6902,6 +7004,8 @@ def create_console_server(
                             )
                             for cid in cids
                         ]
+                        if sync_results:
+                            state.record_clients_synced()
                     self._send_json(200, {**res_s, "sync_results": sync_results})
                     return
 
@@ -7035,6 +7139,11 @@ def run_console(
             gateway_port=gw_port,
             instance_id=state.instance_id,
         )
+        threading.Thread(
+            target=state.auto_reload_after_upgrade,
+            name="wctx-upgrade-reload",
+            daemon=True,
+        ).start()
 
         def _trigger_shutdown(*_args) -> None:
             if not shutdown_event.is_set():

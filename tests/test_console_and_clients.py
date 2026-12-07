@@ -299,7 +299,7 @@ class TestConsoleAndClients(unittest.TestCase):
         magpie_names = [m["name"] for m in magpie_obj["mcp"]]
         self.assertIn("wiki-rd", magpie_names)
         self.assertNotIn("kb", magpie_names)
-        self.assertEqual(magpie_obj["applied"]["agy"]["mcp"], ["wiki-rd", "magpie-memory"])
+        self.assertEqual(magpie_obj["applied"]["agy"]["mcp"], ["wiki-rd", "wiki-memory", "magpie-memory"])
         self.assertEqual(magpie_obj["applied"]["dsh"]["mcp"], ["magpie-memory"])
 
         # Verify Codex preserved `[projects.*]` and `magpie`
@@ -1309,6 +1309,38 @@ class TestConsoleAndClients(unittest.TestCase):
         if os.name != "nt":
             self.assertEqual(agy_cfg["mcpServers"]["wiki"]["command"], str(fake_hb_wctx))
         self.assertEqual(claude_cfg["mcpServers"]["wiki"]["command"], str(shim_path.resolve()))
+
+    def test_auto_reload_after_upgrade_and_reload_stale_endpoint(self) -> None:
+        # Sync DSH once, then simulate an older `last_synced_engine_version` in console.json
+        vault = self.root / "reload-vault"
+        vault.mkdir(parents=True)
+        self._api("/api/vaults/onboard", {"path": str(vault), "vault_id": "wiki-reload", "layout": "en"})
+        self._api("/api/clients/sync", {"client_ids": ["dsh"], "mode": "stdio", "vault_ids": ["wiki-reload"]})
+        dsh_yml = self.fake_home / ".dsh" / "profiles" / "desktop" / "cordis.patch.yml"
+        self.assertIn("WCTX_MCP_VERSION: '1'", dsh_yml.read_text(encoding="utf-8"))
+
+        cfile = self.cfg_dir / "console.json"
+        cdata = json.loads(cfile.read_text(encoding="utf-8"))
+        self.assertEqual(cdata.get("last_synced_engine_version"), __version__)
+        cdata["last_synced_engine_version"] = "0.5.0"
+        cfile.write_text(json.dumps(cdata, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        ov_before = self._api("/api/overview")
+        self.assertTrue(ov_before["mcp_engine_status"]["needs_client_reload"])
+
+        # Auto-reload bumps DSH WCTX_MCP_VERSION and updates last_synced_engine_version
+        rel = self.state.auto_reload_after_upgrade()
+        self.assertEqual(rel["reloaded"], ["dsh"])
+        self.assertIn("WCTX_MCP_VERSION: '2'", dsh_yml.read_text(encoding="utf-8"))
+        # Second call is a no-op
+        rel2 = self.state.auto_reload_after_upgrade()
+        self.assertEqual(rel2["reloaded"], [])
+        self.assertIn("WCTX_MCP_VERSION: '2'", dsh_yml.read_text(encoding="utf-8"))
+
+        # Explicit reload-stale API bumps again for configured clients
+        api_rel = self._api("/api/clients/reload-stale", {})
+        self.assertIn("dsh", api_rel["reloaded"])
+        self.assertIn("WCTX_MCP_VERSION: '3'", dsh_yml.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

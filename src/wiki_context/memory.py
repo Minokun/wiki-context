@@ -945,9 +945,18 @@ def _classify_memory_relation(
     inter = len(new_tokens & old_note.tokens)
     union = len(new_tokens | old_note.tokens)
     jaccard = (inter / union) if union > 0 else 0.0
+    proj_ignore: set[str] = set()
+    if old_note.project:
+        for base in (old_note.project.lower(), project_display_name(old_note.project).lower()):
+            if base:
+                proj_ignore.add(base)
+                proj_ignore.add(base.replace("-", "_"))
+                proj_ignore.add(base.replace("_", "-"))
+                proj_ignore.add(base.replace("-", "").replace("_", ""))
     ent_low = {e.lower() for e in new_entities if e}
     old_ent_low = {e.lower() for e in old_note.entities if e}
-    shared_ent = bool(ent_low & old_ent_low)
+    shared_ent = bool((ent_low & old_ent_low) - proj_ignore)
+    overlap = (inter / min(len(new_tokens), len(old_note.tokens))) if (new_tokens and old_note.tokens) else 0.0
 
     new_envs = _extract_env_qualifiers(new_text)
     old_envs = _extract_env_qualifiers(old_note.text)
@@ -959,14 +968,20 @@ def _classify_memory_relation(
             "env_disjoint": True,
         }
 
-    if same_can and _UPDATE_SIGNAL_RE.search(new_text) and (jaccard >= 0.22 or shared_ent or inter >= 2):
-        conf = 0.90 if (shared_ent or jaccard >= 0.35) else 0.80
-        return {
-            "relation": "supersede",
-            "confidence": conf,
-            "reason": "explicit_update_signal",
-            "env_disjoint": False,
-        }
+    if same_can and _UPDATE_SIGNAL_RE.search(new_text):
+        strong_align = jaccard >= 0.22 or (shared_ent and (jaccard >= 0.10 or overlap >= 0.20))
+        short_align = jaccard >= 0.10 and overlap >= 0.20 and inter >= 3
+        if strong_align or short_align:
+            if strong_align:
+                conf = 0.90 if ((shared_ent and overlap >= 0.25) or jaccard >= 0.35) else 0.80
+            else:
+                conf = 0.76
+            return {
+                "relation": "supersede",
+                "confidence": conf,
+                "reason": "explicit_update_signal",
+                "env_disjoint": False,
+            }
 
     if same_can and (jaccard >= 0.45 or (jaccard >= 0.30 and shared_ent)):
         new_slots = _extract_typed_slots(new_text)
@@ -993,7 +1008,7 @@ def _classify_memory_relation(
                 "env_disjoint": False,
             }
 
-    if jaccard >= 0.35 or (same_can and shared_ent):
+    if jaccard >= 0.35 or (same_can and shared_ent and (jaccard >= 0.10 or overlap >= 0.20)):
         conf = round(min(0.70, jaccard + (0.15 if shared_ent else 0.0)), 3)
         return {
             "relation": "conflict",

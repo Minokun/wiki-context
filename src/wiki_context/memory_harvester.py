@@ -19,6 +19,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -241,6 +242,92 @@ def parse_jsonl_utterances(
                 utterances.append(clean)
 
     return utterances, new_offset
+
+
+def _decompress_zstd_bytes(path: Path) -> bytes:
+    """Read raw session bytes, transparently decompressing `.zstd`/`.zst` files."""
+    if path.suffix.lower() not in {".zstd", ".zst"}:
+        return path.read_bytes()
+    raw = path.read_bytes()
+    try:
+        from compression import zstd as _stdlib_zstd  # Python 3.14+
+
+        return _stdlib_zstd.decompress(raw)
+    except ImportError:
+        pass
+    try:
+        import zstandard as _zstd  # type: ignore[import-not-found]
+
+        dctx = _zstd.ZstdDecompressor()
+        with dctx.stream_reader(raw) as reader:
+            return reader.read()
+    except ImportError:
+        pass
+    zstd_bin = shutil.which("zstd")
+    if not zstd_bin:
+        raise RuntimeError(f"Cannot decompress zstd session log without zstd support: {path}")
+    proc = subprocess.run([zstd_bin, "-d", "-c", str(path)], capture_output=True, timeout=10, check=True)
+    return proc.stdout
+
+
+def parse_dsh_session_utterances(
+    session_path: Path,
+    *,
+    start_line: int = 0,
+    max_utterances: int = 200,
+) -> tuple[list[str], int, dict[str, Any]]:
+    """Decompress and extract clean human utterances from a DSH `session.v*.jsonl.zstd` log."""
+    p = Path(session_path)
+    meta: dict[str, Any] = {"cwd": "", "session_id": "", "delegation_depth": 0}
+    if not p.is_file():
+        return [], start_line, meta
+    try:
+        raw_bytes = _decompress_zstd_bytes(p)
+    except Exception:
+        return [], start_line, meta
+
+    lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
+    if lines:
+        try:
+            hdr = json.loads(lines[0])
+            if isinstance(hdr, dict) and hdr.get("type") == "session":
+                meta["cwd"] = str(hdr.get("cwd") or "").strip()
+                meta["session_id"] = str(hdr.get("id") or "").strip()
+                try:
+                    meta["delegation_depth"] = int(hdr.get("delegationDepth") or 0)
+                except (TypeError, ValueError):
+                    meta["delegation_depth"] = 0
+        except ValueError:
+            pass
+
+    if int(meta.get("delegation_depth") or 0) > 0:
+        return [], len(lines), meta
+
+    eff_start = 0 if start_line < 0 or start_line > len(lines) else start_line
+    utterances: list[str] = []
+    for raw_ln in lines[eff_start:]:
+        s = raw_ln.strip()
+        if not s:
+            continue
+        try:
+            rec = json.loads(s)
+        except ValueError:
+            continue
+        if not isinstance(rec, dict) or rec.get("type") != "user/message":
+            continue
+        data = rec.get("data")
+        if not isinstance(data, dict):
+            continue
+        src = data.get("source")
+        if not isinstance(src, dict) or str(src.get("kind") or "").strip().lower() != "user":
+            continue
+        clean = _extract_clean_text_from_content(data.get("content"))
+        if not clean or clean.startswith("Current runtime context."):
+            continue
+        utterances.append(clean)
+
+    cap = max(1, int(max_utterances))
+    return utterances[-cap:], len(lines), meta
 
 
 def is_subagent_jsonl(jsonl_path: Path | str) -> bool:
@@ -559,12 +646,13 @@ def _load_harvest_state(state_path: Path) -> dict[str, Any]:
         loaded = json.loads(state_path.read_text(encoding="utf-8"))
         if isinstance(loaded, dict):
             loaded.setdefault("files", {})
+            loaded.setdefault("dsh_files", {})
             loaded.setdefault("git", {})
             loaded.setdefault("pending_global", {})
             return loaded
     except (OSError, ValueError):
         pass
-    return {"files": {}, "git": {}, "pending_global": {}}
+    return {"files": {}, "dsh_files": {}, "git": {}, "pending_global": {}}
 
 
 def _save_harvest_state(state_path: Path, state: dict[str, Any]) -> None:
@@ -874,6 +962,143 @@ def harvest_codex_sessions(
                 "queued_inbox": total_queued,
                 "saved_direct": total_direct,
                 "skipped_rejected": total_rej,
+                "duplicates": total_dup,
+                "dry_run": dry_run,
+                "previews": all_previews,
+            }
+    except (BlockingIOError, RuntimeError) as exc:
+        if isinstance(exc, RuntimeError) and "lock" not in str(exc).lower() and not isinstance(exc.__cause__, BlockingIOError):
+            raise
+        return {"skipped": True, "reason": "harvest_locked"}
+
+
+def harvest_dsh_sessions(
+    dsh_dir: Path | str | None = None,
+    *,
+    config_dir: Path | str | None = None,
+    project: str = "",
+    max_files: int = 20,
+    llm_fn: LLMCallable | None = None,
+    use_llm: bool = True,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Incrementally harvest human utterances from DeepSeek Harness `session.v*.jsonl.zstd` logs."""
+    if not is_harvest_enabled():
+        return {"skipped": True, "reason": "harvest disabled (WCTX_MEMORY_HARVEST=0)"}
+
+    cfg_dir = resolve_config_dir(config_dir)
+    mem_root = cfg_dir / "memory"
+    if is_incognito_active(mem_root):
+        return {"skipped": True, "reason": "incognito mode active"}
+
+    explicit_proj = ""
+    if project:
+        pk, _, _ = resolve_project_key(project)
+        explicit_proj = pk or project
+        if is_project_private(explicit_proj, config_dir=cfg_dir, project_path=project):
+            return {"skipped": True, "reason": "project marked private in console.json"}
+
+    root = Path(dsh_dir).expanduser().resolve() if dsh_dir else (Path.home() / ".dsh" / "sessions")
+    if not root.is_dir():
+        return {"channel": "dsh", "scanned_files": 0, "candidates": 0, "queued_inbox": 0}
+
+    candidates_files: list[Path] = []
+    for pat in ("session.v*.jsonl.zstd", "session.v*.jsonl"):
+        for p in root.rglob(pat):
+            if p.is_file() and not p.is_symlink():
+                candidates_files.append(p)
+    files = sorted(
+        candidates_files,
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )[: max(1, int(max_files))]
+
+    mem_root.mkdir(parents=True, exist_ok=True)
+    lock_path = mem_root / ".harvest.lock"
+    try:
+        with file_lock(lock_path, blocking=False):
+            state_path = mem_root / ".harvest_state.json"
+            state = _load_harvest_state(state_path)
+            dsh_state = state.setdefault("dsh_files", {})
+            eng = MemoryEngine(mem_root, flat_layout=False, scrub_fn=apply_secret_scrub)
+
+            total_utt = 0
+            total_cands = 0
+            total_queued = 0
+            total_direct = 0
+            total_rej = 0
+            total_dup = 0
+            skipped_private = 0
+            all_previews: list[dict[str, Any]] = []
+            state_changed = False
+
+            for fp in files:
+                fkey = str(fp.resolve())
+                try:
+                    st = fp.stat()
+                except OSError:
+                    continue
+                prev = dsh_state.get(fkey) if isinstance(dsh_state.get(fkey), dict) else {}
+                if prev and int(prev.get("mtime_ns") or 0) == st.st_mtime_ns and int(prev.get("size") or -1) == st.st_size:
+                    continue
+                prev_line = int(prev.get("line_count") or 0) if prev else 0
+                utterances, new_line, meta = parse_dsh_session_utterances(fp, start_line=prev_line)
+                sess_cwd = str(meta.get("cwd") or "").strip()
+                sess_proj = explicit_proj
+                if not sess_proj and sess_cwd:
+                    pk, _, _ = resolve_project_key(sess_cwd)
+                    sess_proj = pk
+                if is_project_private(sess_proj, config_dir=cfg_dir, project_path=sess_cwd):
+                    skipped_private += 1
+                    continue
+
+                total_utt += len(utterances)
+                if utterances:
+                    cands = extract_candidates(
+                        utterances,
+                        project=sess_proj,
+                        llm_fn=llm_fn,
+                        config_dir=cfg_dir,
+                        use_llm=use_llm,
+                    )
+                    res = _persist_candidates(
+                        eng,
+                        cands,
+                        project_key=sess_proj,
+                        agent_name="dsh",
+                        dry_run=dry_run,
+                        harvest_state=state,
+                        session_id=f"dsh:{meta.get('session_id') or fkey}",
+                        source_utterances=utterances,
+                    )
+                    total_cands += res["candidates"]
+                    total_queued += res["queued_inbox"]
+                    total_direct += res["saved_direct"]
+                    total_rej += res["skipped_rejected"]
+                    total_dup += res["duplicates"]
+                    all_previews.extend(res["previews"])
+                    if not dry_run and res.get("state_mutated"):
+                        state_changed = True
+                if not dry_run:
+                    dsh_state[fkey] = {
+                        "mtime_ns": st.st_mtime_ns,
+                        "size": st.st_size,
+                        "line_count": new_line,
+                    }
+                    state_changed = True
+
+            if state_changed:
+                _save_harvest_state(state_path, state)
+
+            return {
+                "channel": "dsh",
+                "scanned_files": len(files),
+                "utterances_scanned": total_utt,
+                "candidates": total_cands,
+                "queued_inbox": total_queued,
+                "saved_direct": total_direct,
+                "skipped_rejected": total_rej,
+                "skipped_private": skipped_private,
                 "duplicates": total_dup,
                 "dry_run": dry_run,
                 "previews": all_previews,

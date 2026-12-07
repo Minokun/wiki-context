@@ -108,6 +108,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ctx.add_argument("-q", "--question", required=True, help="Natural-language question")
     p_ctx.add_argument("--expand", nargs="*", help="Optional expanded canonical terms")
     p_ctx.add_argument("--max-tokens", type=int, help="Token budget override (1000-8000)")
+    p_ctx.add_argument("--project", default="", help="Current workspace path or project key (enables project-scoped cross-project memory fusion)")
     p_ctx.add_argument("--json", action="store_true", help="Output structured JSON instead of Markdown")
 
     # lint
@@ -333,12 +334,14 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_m_harv = mem_sub.add_parser(
         "harvest",
-        help="Incrementally harvest memory candidates from Claude/Codex/Git into .inbox/",
+        help="Incrementally harvest memory candidates from Claude/Codex/DSH/Git into .inbox/",
     )
     p_m_harv.add_argument("--claude-transcript", default="", help="Path to a Claude Code JSONL transcript")
     p_m_harv.add_argument("--codex-dir", default="", help="Path to Codex sessions directory (default: ~/.codex/sessions)")
+    p_m_harv.add_argument("--dsh-dir", default="", help="Path to DeepSeek Harness sessions directory (default: ~/.dsh/sessions)")
     p_m_harv.add_argument("--git-repo", default="", help="Path to a Git repository to scan commit history")
     p_m_harv.add_argument("--project", default="", help="Optional workspace path or canonical project key")
+    p_m_harv.add_argument("--max-files", type=int, default=20, help="Max recent session files to scan per channel (default: 20)")
     p_m_harv.add_argument("--no-llm", action="store_true", help="Disable LLM extraction and use zero-LLM heuristic fallback")
     p_m_harv.add_argument("--dry-run", action="store_true", help="Preview extracted candidates without writing or advancing cursor")
     p_m_harv.add_argument("--config-dir", help="Config directory (default: ~/.wiki-context)")
@@ -417,8 +420,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_remote.add_argument("--config-dir", help="Console & token storage directory (default: ~/.wiki-context)")
 
     # hook (SessionStart & lifecycle hook runner for AI clients)
-    p_hook = sub.add_parser("hook", help="Run lifecycle hook for AI clients (agy, claude, claude-harvest, print)")
-    p_hook.add_argument("target", choices=["agy", "claude", "claude-harvest", "print"], help="Hook output format")
+    p_hook = sub.add_parser("hook", help="Run lifecycle hook for AI clients (agy, claude, claude-harvest, dsh, print)")
+    p_hook.add_argument("target", choices=["agy", "claude", "claude-harvest", "dsh", "print"], help="Hook output format")
     p_hook.add_argument("--config-dir", help="Console & memory config directory (default: ~/.wiki-context)")
     p_hook.add_argument("--project", help="Explicit workspace path or project key override")
 
@@ -538,12 +541,13 @@ def main(argv: list[str] | None = None) -> int:
                 idx.close()
 
         if args.cmd == "context":
-            svc = KBService(args.vault)
+            svc = KBService(args.vault, local_memory=True)
             try:
                 out = svc.tool_context({
                     "question": args.question,
                     "expanded_terms": args.expand,
                     "max_tokens": args.max_tokens,
+                    "project": getattr(args, "project", "") or "",
                 })
                 if args.json or "error" in out:
                     print(json.dumps(out, ensure_ascii=False, indent=2))
@@ -709,6 +713,8 @@ def main(argv: list[str] | None = None) -> int:
                         )
                         for cid in target_cids
                     ]
+                    if results:
+                        st.record_clients_synced()
                     print(json.dumps({"memory_mcp_enabled": enabled, "results": results}, ensure_ascii=False, indent=2))
                     return 0
                 finally:
@@ -921,11 +927,13 @@ def main(argv: list[str] | None = None) -> int:
                 from .memory_harvester import (
                     harvest_claude_transcript,
                     harvest_codex_sessions,
+                    harvest_dsh_sessions,
                     harvest_git_commits,
                 )
 
                 results: list[dict[str, object]] = []
                 use_llm = not bool(args.no_llm)
+                max_files = max(1, int(getattr(args, "max_files", 20) or 20))
                 if args.claude_transcript:
                     results.append(
                         harvest_claude_transcript(
@@ -945,12 +953,26 @@ def main(argv: list[str] | None = None) -> int:
                             dry_run=args.dry_run,
                         )
                     )
-                if args.codex_dir or (not args.claude_transcript and not args.git_repo):
+                has_explicit_source = bool(args.claude_transcript or args.git_repo or args.codex_dir or args.dsh_dir)
+                if args.codex_dir or not has_explicit_source:
                     results.append(
                         harvest_codex_sessions(
                             args.codex_dir or None,
                             config_dir=args.config_dir,
                             project=args.project,
+                            max_files=max_files,
+                            use_llm=use_llm,
+                            dry_run=args.dry_run,
+                        )
+                    )
+                default_dsh_dir = Path.home() / ".dsh" / "sessions"
+                if args.dsh_dir or (not has_explicit_source and default_dsh_dir.is_dir()):
+                    results.append(
+                        harvest_dsh_sessions(
+                            args.dsh_dir or None,
+                            config_dir=args.config_dir,
+                            project=args.project,
+                            max_files=max_files,
                             use_llm=use_llm,
                             dry_run=args.dry_run,
                         )

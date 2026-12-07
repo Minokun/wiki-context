@@ -10,9 +10,11 @@ Zero-dependency operational utilities for first-time setup and production deploy
 
 from __future__ import annotations
 
+import datetime as dt
 import ipaddress
 import json
 import os
+import re
 import shlex
 import shutil
 import socket
@@ -37,6 +39,83 @@ def _is_loopback_host(host: str) -> bool:
         return ipaddress.ip_address(h).is_loopback
     except ValueError:
         return False
+
+
+def _resolve_installed_engine_binary(engine_path: Path | str | None = None) -> Path | None:
+    if engine_path is not None:
+        p = Path(engine_path).expanduser()
+        return p.resolve() if p.is_file() else None
+    cmd, _ = resolve_wctx_command()
+    cand = Path(cmd).expanduser()
+    if not cand.is_file():
+        return None
+    try:
+        resolved = cand.resolve()
+        # Follow POSIX shell shim (`exec '/Applications/wiki-context.app/.../wctx' "$@"`)
+        if resolved.stat().st_size < 4096:
+            head = resolved.read_text(encoding="utf-8", errors="ignore")
+            m = re.search(r"""exec\s+['"]([^'"]+wctx)['"]""", head)
+            if m:
+                target = Path(m.group(1)).expanduser()
+                if target.is_file():
+                    return target.resolve()
+        return resolved
+    except OSError:
+        return None
+
+
+def detect_stale_mcp_processes(engine_path: Path | str | None = None) -> list[dict[str, Any]]:
+    """Detect long-lived `wctx serve` / `wctx memory serve` processes older than the current engine binary."""
+    if sys.platform == "win32":
+        return []
+    bin_path = _resolve_installed_engine_binary(engine_path)
+    if bin_path is None:
+        return []
+    try:
+        bin_mtime = float(bin_path.stat().st_mtime)
+    except OSError:
+        return []
+    try:
+        res = subprocess.run(
+            ["ps", "-eo", "pid=,lstart=,command="],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if res.returncode != 0:
+        return []
+
+    me = os.getpid()
+    stale: list[dict[str, Any]] = []
+    for raw_ln in res.stdout.splitlines():
+        parts = raw_ln.strip().split(None, 6)
+        if len(parts) < 7:
+            continue
+        try:
+            pid = int(parts[0])
+        except ValueError:
+            continue
+        if pid == me:
+            continue
+        cmd_str = parts[6]
+        if not (("wctx" in cmd_str or "wiki_context" in cmd_str) and (" serve" in cmd_str or " memory serve" in cmd_str)):
+            continue
+        lstart_str = " ".join(parts[1:6])
+        try:
+            started_dt = dt.datetime.strptime(lstart_str, "%a %b %d %H:%M:%S %Y")
+            started_ts = started_dt.timestamp()
+        except ValueError:
+            continue
+        if started_ts < (bin_mtime - 5.0):
+            stale.append({
+                "pid": pid,
+                "started_at": started_dt.strftime("%Y-%m-%d %H:%M:%S"),
+                "command": cmd_str[:180],
+            })
+    return stale
 
 
 def _probe_tcp(host: str, port: int, timeout: float = 0.25) -> bool:
@@ -427,6 +506,7 @@ def run_doctor(
     clients = inspect_all_clients(home=client_home)
     installed_clients = [c for c in clients if c.get("installed")]
     configured_clients = [c for c in installed_clients if c.get("configured_servers")]
+    stale_mcp = detect_stale_mcp_processes()
 
     min_py = (3, 11)
     min_py_str = f"{min_py[0]}.{min_py[1]}"
@@ -492,6 +572,18 @@ def run_doctor(
                 else "未检测到 DSH / Codex / Claude Code / WorkBuddy / Cursor / Antigravity"
             ),
             "fix": "" if configured_clients or not installed_clients else "在 wctx ui ->「MCP 客户端配置」点击一键同步",
+        },
+        {
+            "id": "mcp_processes",
+            "label": "常驻 MCP 进程版本状态",
+            "ok": not stale_mcp,
+            "level": "ok" if not stale_mcp else "warn",
+            "detail": (
+                f"检测到 {len(stale_mcp)} 个升级前启动的常驻 MCP 进程仍在运行旧版引擎"
+                if stale_mcp
+                else "未发现运行旧版引擎的常驻 MCP 进程"
+            ),
+            "fix": "" if not stale_mcp else "在控制中心「网络与客户端」点击「一键重载客户端 MCP」，或执行 wctx memory sync-clients",
         },
     ]
 

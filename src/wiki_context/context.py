@@ -1142,7 +1142,15 @@ class ContextPackEngine:
         exclude_patterns: tuple[str, ...] = (),
         include_debug: bool = False,
         expand_hops: int = 0,
+        federated_memory_fn: Callable[[str, int, str], list[dict]] | None = None,
+        project: str = "",
     ) -> dict:
+        """Build the context pack.
+
+        ``federated_memory_fn(question, max_notes, project)`` lets the MCP host blend
+        question-relevant global/project Agent Memory (the ``wiki-memory`` broker) into the
+        pack; it returns ``[]`` when the broker is off or nothing is clearly relevant.
+        """
         t0 = time.perf_counter()
         eff_expand_hops = 1 if int(expand_hops or 0) >= 1 else 0
         q = (question or "").strip()
@@ -1806,6 +1814,30 @@ class ContextPackEngine:
                 "text": n.text,
             })
 
+        # Cross-project Agent Memory (wiki-memory broker): dominance-gated passive fusion.
+        # Kept out of `combined_text` on purpose — the vault gap diagnosis below stays about
+        # vault documents; memory coverage is reported separately so the agent cites [M#].
+        federated_blocks: list[dict] = []
+        if federated_memory_fn is not None:
+            fed_budget = max(600, int(plan.char_budget * 0.12)) - used_mem_chars
+            fed_used = 0
+            try:
+                fed_notes = federated_memory_fn(q, 3, project or "") or []
+            except Exception:  # noqa: BLE001 - memory fusion must never break retrieval
+                fed_notes = []
+            emitted = 0
+            for fb in fed_notes:
+                fb_text = self._scrub(str(fb.get("text") or ""))
+                if not fb_text:
+                    continue
+                fb_why = self._scrub(str(fb.get("why") or ""))
+                item_chars = len(fb_text) + len(fb_why) + 60
+                if federated_blocks and (fed_used + item_chars) > max(fed_budget, 0):
+                    continue
+                fed_used += item_chars
+                emitted += 1
+                federated_blocks.append({**fb, "text": fb_text, "why": fb_why, "label": f"M{emitted}"})
+
         # Step 5: Anti-hallucination missing-concept & unmirrored boundary check (zero global vocab oracle when restricted)
         combined_text, top_l2_sc = _compose_combined_text(
             formatted_wiki, formatted_l2, pinned_errata_texts, memory_blocks
@@ -1852,6 +1884,14 @@ class ContextPackEngine:
             docs_by_src=docs_by_src,
         )
 
+        memory_covered: list[str] = []
+        if missing_concepts and federated_blocks:
+            fed_blob = " ".join(
+                f"{b.get('text') or ''} {b.get('why') or ''} {' '.join(b.get('triggers') or ())}".lower()
+                for b in federated_blocks
+            )
+            memory_covered = [mc for mc in missing_concepts if str(mc).lower() in fed_blob]
+
         bridge_hints: list[str] = []
         if plan.route_mode == "complex" and plan.token_budget > 1800 and formatted_l2:
             raw_bridges = self._extract_bridge_entities(formatted_l2, plan, max_entities=3)
@@ -1880,6 +1920,8 @@ class ContextPackEngine:
             missing_concepts=missing_concepts,
             boundary_notes=boundary_notes,
             bridge_hints=bridge_hints,
+            federated_blocks=federated_blocks,
+            memory_covered=memory_covered,
         )
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
@@ -1895,15 +1937,17 @@ class ContextPackEngine:
             "auto_synonyms": plan.auto_synonyms,
             "bridge_hints": bridge_hints,
             "missing_concepts": missing_concepts,
+            "memory_covered_concepts": memory_covered,
             "boundary_notes": boundary_notes,
             "wiki_count": len(formatted_wiki),
             "primary_count": len(formatted_l2),
-            "memory_count": len(memory_blocks) + len(pinned_errata_texts),
+            "memory_count": len(memory_blocks) + len(pinned_errata_texts) + len(federated_blocks),
             "acl_filtered_count": acl_filtered_count,
             "elapsed_ms": elapsed_ms,
             "wiki_hits": formatted_wiki,
             "primary_hits": formatted_l2,
             "memory_hits": memory_blocks,
+            "federated_memory_hits": federated_blocks,
             "context_markdown": context_md,
         }
         if include_debug:
@@ -3991,6 +4035,8 @@ class ContextPackEngine:
         missing_concepts: list[str],
         boundary_notes: list[str],
         bridge_hints: list[str] | None = None,
+        federated_blocks: list[dict] | None = None,
+        memory_covered: list[str] | None = None,
     ) -> str:
         is_zh = self.cfg.layout == "zh"
         upd_attr = f' updated_at="{updated_at}"' if updated_at else ""
@@ -4109,6 +4155,28 @@ class ContextPackEngine:
                 lines.append(f"- **[{m['id']} | {m['kind']} by {m['author']}]**{refs_s}: {m['text']}{why_s}")
             lines.append("")
 
+        if federated_blocks:
+            lines.append(
+                "## 附加B、 跨项目记忆（wiki-memory：全局/项目历史记忆，按问题相关性自动融合；是历史决策而非本库文档）"
+                if is_zh
+                else "## Cross-Project Memory (wiki-memory broker: global/project Agent Memory fused by relevance; past decisions, not vault documents)"
+            )
+            for m in federated_blocks:
+                scope_s = str(m.get("scope") or "")
+                if scope_s == "project" and m.get("project_name"):
+                    scope_s = f"project:{m['project_name']}"
+                when_s = f" | {m.get('updated_at') or m.get('created_at') or ''}".rstrip()
+                lines.append(
+                    f"- **[{m.get('label', 'M?')} | {m.get('id')} | {m.get('kind')} | {scope_s}{when_s}]**: {m['text']}"
+                )
+            lines.append(
+                "- 以上记忆由其它会话或其它 Agent 写入全局记忆库（非本库文档），可直接引用并标注 [M#]；"
+                "如与用户当前说法冲突，以用户为准，并用 `memory_save(supersedes=<id>)` 更新。"
+                if is_zh
+                else "- These memories were saved to the shared Agent Memory store by other sessions/agents (not vault documents): cite them as [M#]; if they conflict with what the user says now, follow the user and update via `memory_save(supersedes=<id>)`."
+            )
+            lines.append("")
+
         lines.append(
             "## 三、 缺口诊断与作答硬约束（必读）"
             if is_zh
@@ -4126,6 +4194,19 @@ class ContextPackEngine:
                 lines.append(
                     f"- ⚠️ Missing-Concept Alert: Key query concept(s) {quoted} had 0 hits across all retrieved chunks! "
                     "This likely indicates a knowledge gap in the vault — do NOT hallucinate figures or clauses from pretraining."
+                )
+        if memory_covered:
+            if is_zh:
+                quoted_m = "、".join(f"「{c}」" for c in memory_covered)
+                lines.append(
+                    f"- 💡 其中 {quoted_m} 虽无库内文档记载，但已被上方跨项目记忆 [M#] 覆盖："
+                    "属于历史决策/偏好，可据此作答并标注对应记忆编号，不要误报为「无法确认」。"
+                )
+            else:
+                quoted_m = ", ".join(f"'{c}'" for c in memory_covered)
+                lines.append(
+                    f"- 💡 {quoted_m} have no vault documents but ARE covered by cross-project memory [M#] above: "
+                    "answer from those past decisions/preferences and cite the memory label instead of reporting 'insufficient evidence'."
                 )
         for bn in boundary_notes:
             if is_zh:

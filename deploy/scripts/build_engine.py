@@ -124,6 +124,10 @@ def main() -> int:
                 "system CA bundles at runtime (WCTX_CA_BUNDLE / platform bundles)",
                 flush=True,
             )
+        for mod in ("compression.zstd", "_zstd"):
+            chk_mod = subprocess.run([py, "-c", f"import {mod}"], capture_output=True, check=False)
+            if chk_mod.returncode == 0:
+                cmd.extend(["--hidden-import", mod])
         ui_dist = SRC_DIR / "wiki_context" / "ui_dist"
         if (ui_dist / "index.html").is_file():
             cmd.extend(["--add-data", f"{ui_dist}{os.pathsep}wiki_context/ui_dist"])

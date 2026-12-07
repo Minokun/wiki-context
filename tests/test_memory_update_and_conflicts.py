@@ -290,6 +290,62 @@ class TestMemoryUpdateAndConflicts(unittest.TestCase):
         self.assertEqual(ctx["open_conflicts_count"], 0)
         self.assertGreaterEqual(len([n_amb]), 1)
 
+    def test_unrelated_long_memories_with_update_signals_or_project_entity_do_not_false_trigger(self) -> None:
+        eng = MemoryEngine(self.root / "mem_no_fp", flat_layout=False)
+        proj = "github.com/Minokun/wiki-context"
+
+        # 1. Unrelated non-pinned same-project fact (PYTHONHASHSEED) must NOT be auto-superseded or conflicted
+        f_hash, _ = eng.save(
+            "wiki-context 的 wiki_context 输出受 PYTHONHASHSEED 影响：同一索引、同一问题，不同进程里少数内容块"
+            "（实测约 2/755 个「库×问题」）选中的来源或行号范围会不同。做修复前后的对比回归时，两边都要固定 "
+            "PYTHONHASHSEED（如 0）并确认 index generation_id 相同，否则差异不可归因；网关重启后重跑基准也可能出现少量漂移。",
+            kind="fact",
+            scope="project",
+            project=proj,
+            entities=["wiki-context"],
+            pinned=False,
+        )
+        f_incident, m_inc = eng.save(
+            "【待优化项 · 记忆在 DSH 会话不触发】2026-12-07 在 DSH 的 EVA 项目新会话里测试 wiki-context 记忆功能，"
+            "59 次工具调用 0 次 MCP，记忆库里已有的 EVA S31 已验收方案完全没被读到。已修复并生效：全局记忆开关打开、"
+            "记忆服务注册进 DSH、全局规则改为「会话开始必须先 memory_recall」（复测新会话首个调用即记忆召回）。"
+            "产品定位已升级为问答首页，旧方案已废弃。",
+            kind="fact",
+            scope="project",
+            project=proj,
+            entities=["wiki-context", "DSH"],
+            auto_supersede=True,
+        )
+        self.assertEqual(m_inc["action"], "created")
+        self.assertEqual(eng.get_note(f_hash.note_id).status, "active")
+        self.assertEqual(m_inc["similar_existing"], [])
+        self.assertEqual(eng.list_conflicts(status="open"), [])
+
+        # 2. Two unrelated episodes sharing only project-self entity ["wiki-context"] must NOT open a conflict
+        e1, _ = eng.save(
+            "wiki-context 产品定位决定：把大模型问答做成客户端首页主入口，一次提问可检索本客户端连接的全部知识库，"
+            "借鉴交互但不对标全网搜索与播客功能。",
+            kind="episode",
+            scope="project",
+            project=proj,
+            entities=["wiki-context"],
+        )
+        e2, m_e2 = eng.save(
+            "wiki-context 架构裁决：不引入传统知识图谱或 Neo4j，采用句界扩展与轻量化显式结构边双轨正交路线，"
+            "严格保持只读并发与前缀权限隔离。",
+            kind="episode",
+            scope="project",
+            project=proj,
+            entities=["wiki-context"],
+            auto_supersede=True,
+        )
+        self.assertEqual(m_e2["action"], "created")
+        self.assertEqual(eng.get_note(e1.note_id).status, "active")
+        self.assertEqual(eng.get_note(e2.note_id).status, "active")
+        self.assertEqual(m_e2["similar_existing"], [])
+        self.assertEqual(eng.list_conflicts(status="open"), [])
+        self.assertIsNotNone(f_incident)
+
 
 if __name__ == "__main__":
     unittest.main()

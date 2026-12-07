@@ -274,6 +274,15 @@ export interface LanGatewayStatus {
   fp?: string;
 }
 
+export interface McpEngineStatus {
+  engine_version: string;
+  last_synced_engine_version: string;
+  needs_client_reload: boolean;
+  stale_process_count: number;
+  stale_processes?: { pid: number; started_at: string; command: string }[];
+  auto_reloaded_clients?: string[];
+}
+
 export interface OverviewResponse {
   version: string;
   config_dir: string;
@@ -283,6 +292,7 @@ export interface OverviewResponse {
   lan_gateway: LanGatewayStatus;
   llm_compiler?: LlmCompilerStatus;
   memory_mcp_enabled?: boolean;
+  mcp_engine_status?: McpEngineStatus;
   wctx_command: string;
   vaults: VaultInfo[];
   tokens: TokenRecord[];
