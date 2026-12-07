@@ -940,6 +940,17 @@ def has_pseudo_tool_call(text: str) -> bool:
     return bool(_PSEUDO_TOOL_JSON_RE.search(s))
 
 
+def _might_be_pseudo_tool_call_prefix(text: str) -> bool:
+    """Return True when buffered round-1 text looks like a pseudo tool-call prefix."""
+    s = (text or "").lstrip()
+    if not s:
+        return False
+    low = s.lower()
+    if s.startswith(("{", "<")):
+        return True
+    return any(pat in low for pat in ("<tool", "<function", "```tool", '"name":', "action:"))
+
+
 def sanitize_prompt_text(text: Any, max_len: int) -> str:
     """Strip control chars and angle brackets, truncate, and scrub secrets."""
     raw = str(text or "")
@@ -1012,12 +1023,15 @@ def build_agent_system_prompt(vault_catalog: list[dict[str, Any]]) -> str:
         desc_parts: list[str] = []
         if domain:
             desc_parts.append(domain)
-        elif manual_desc:
-            desc_parts.append(manual_desc)
         if hints:
             desc_parts.append(f"关键词: {'、'.join(hints)}")
         if tips:
             desc_parts.append(f"检索提示: {tips}")
+        if manual_desc:
+            if desc_parts:
+                desc_parts.append(f"补充说明: {manual_desc}")
+            else:
+                desc_parts.append(manual_desc)
         detail = "；".join(desc_parts) if desc_parts else "通用知识库"
         catalog_lines.append(f"- `{vid}`（{name}{docs_str}）：{detail}")
 
@@ -1129,6 +1143,9 @@ def _call_openai_tool_step(
     stream_read_timeout: float,
     plain_read_timeout: float,
     emit: Callable[[str, Any], None],
+    stream_content: bool = False,
+    stream_hold_chars: int = 32,
+    check_pseudo_tool_prefix: bool = False,
 ) -> dict[str, Any]:
     """Execute one OpenAI-compatible turn with tools (streaming + non-streaming fallback)."""
     endpoint = f"{base_url}/chat/completions"
@@ -1159,6 +1176,10 @@ def _call_openai_tool_step(
         raw_tool_calls: list[dict[str, Any]] = []
         finish_reason = ""
         saw_thinking = False
+        hold_buf: list[str] = []
+        hold_len = 0
+        emitted_any = False
+        suppressed_delta = False
 
         try:
             with opener.open(req, timeout=timeout) as resp:
@@ -1260,8 +1281,30 @@ def _call_openai_tool_step(
                         c_delta = delta.get("content")
                         if isinstance(c_delta, str) and c_delta:
                             content_parts.append(c_delta)
+                            if stream_content and not suppressed_delta:
+                                hold_buf.append(c_delta)
+                                hold_len += len(c_delta)
+                                should_hold_pseudo = check_pseudo_tool_prefix and _might_be_pseudo_tool_call_prefix(
+                                    "".join(content_parts)
+                                )
+                                if not should_hold_pseudo and (
+                                    emitted_any or (hold_len >= stream_hold_chars and "".join(hold_buf).strip())
+                                ):
+                                    chunk_txt = apply_secret_scrub("".join(hold_buf))
+                                    hold_buf.clear()
+                                    hold_len = 0
+                                    if chunk_txt:
+                                        emit("delta", chunk_txt)
+                                        emitted_any = True
                         tc_list = delta.get("tool_calls")
-                        if isinstance(tc_list, list):
+                        if isinstance(tc_list, list) and tc_list:
+                            if stream_content and not suppressed_delta:
+                                suppressed_delta = True
+                                hold_buf.clear()
+                                hold_len = 0
+                                if emitted_any:
+                                    emit("reset_delta", None)
+                                    emitted_any = False
                             for pos, tc in enumerate(tc_list):
                                 if not isinstance(tc, dict):
                                     continue
@@ -1290,6 +1333,22 @@ def _call_openai_tool_step(
                         if not entry["id"]:
                             entry["id"] = f"call_{pos}"
                         raw_tool_calls.append(entry)
+                    if stream_content:
+                        full_text = "".join(content_parts)
+                        is_pseudo = check_pseudo_tool_prefix and has_pseudo_tool_call(full_text)
+                        if raw_tool_calls or is_pseudo:
+                            hold_buf.clear()
+                            hold_len = 0
+                            if emitted_any:
+                                emit("reset_delta", None)
+                                emitted_any = False
+                        elif hold_buf:
+                            rem_txt = apply_secret_scrub("".join(hold_buf))
+                            hold_buf.clear()
+                            hold_len = 0
+                            if rem_txt and (emitted_any or rem_txt.strip()):
+                                emit("delta", rem_txt)
+                                emitted_any = True
         except AssistantCancelled:
             raise
         except urllib.error.HTTPError:
@@ -1309,6 +1368,7 @@ def _call_openai_tool_step(
             "finish_reason": finish_reason,
             "saw_thinking": saw_thinking,
             "truncated": finish_reason == "length",
+            "streamed_delta": emitted_any,
         }
 
     use_stream = True
@@ -1390,6 +1450,7 @@ def _call_openai_tool_step(
             "saw_thinking": res["saw_thinking"],
             "truncated": res["truncated"],
             "truncated_tool_calls": False,
+            "streamed_delta": bool(res.get("streamed_delta")),
         }
 
     return {
@@ -1402,6 +1463,7 @@ def _call_openai_tool_step(
         "saw_thinking": res["saw_thinking"],
         "truncated": res["truncated"],
         "truncated_tool_calls": False,
+        "streamed_delta": bool(res.get("streamed_delta")),
     }
 
 
@@ -1721,6 +1783,9 @@ def agent_answer(
                         stream_read_timeout=stream_read_timeout,
                         plain_read_timeout=plain_read_timeout,
                         emit=_emit,
+                        stream_content=True,
+                        stream_hold_chars=48 if round_idx == 1 else 32,
+                        check_pseudo_tool_prefix=(round_idx == 1),
                     )
                 except ToolsUnsupportedError as exc:
                     if round_idx == 1:
@@ -1746,7 +1811,8 @@ def agent_answer(
                             raise RuntimeError(_THINKING_HINT_ERROR)
                         raise RuntimeError("大模型返回了空正文，请检查模型配置或稍后重试")
 
-                    _emit("delta", content)
+                    if not step.get("streamed_delta"):
+                        _emit("delta", apply_secret_scrub(content))
                     if total_tool_calls > 0:
                         rmode = "agent"
                     elif has_prior_success:
@@ -1925,6 +1991,9 @@ def agent_answer(
         if kind == "delta":
             total_chars += len(str(val))
             yield ("delta", val)
+        elif kind == "reset_delta":
+            total_chars = 0
+            yield ("reset_delta", None)
         elif kind in {"thinking", "tool", "evidence"}:
             yield (kind, val)
         elif kind == "_finish":

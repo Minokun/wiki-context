@@ -5376,11 +5376,16 @@ def create_console_server(
 
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Cache-Control", "no-cache, no-transform")
+            self.send_header("X-Accel-Buffering", "no")
             self.send_header("Connection", "close")
             for hk, hv in self._cors_headers().items():
                 self.send_header(hk, hv)
             self.end_headers()
+            try:
+                self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
             self.close_connection = True
 
             def _write_sse(ev_name: str, payload: Any) -> None:
@@ -5606,11 +5611,16 @@ def create_console_server(
             def _send_sse_headers() -> None:
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Cache-Control", "no-cache, no-transform")
+                self.send_header("X-Accel-Buffering", "no")
                 self.send_header("Connection", "close")
                 for hk, hv in self._cors_headers().items():
                     self.send_header(hk, hv)
                 self.end_headers()
+                try:
+                    self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
                 self.close_connection = True
 
             def _write_sse(ev_name: str, payload: Any) -> None:
@@ -6013,6 +6023,9 @@ def create_console_server(
                         s_delta = str(payload)
                         delta_buf.append(s_delta)
                         _write_sse("delta", {"text": s_delta})
+                    elif ev_name == "reset_delta":
+                        delta_buf.clear()
+                        _write_sse("reset_delta", {})
                     elif ev_name == "ping":
                         self.wfile.write(b": ping\n\n")
                         self.wfile.flush()

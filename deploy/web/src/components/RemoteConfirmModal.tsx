@@ -1,5 +1,6 @@
 import React, { useEffect, useId, useRef, useState } from "react";
 import { AlertTriangle, FileText, X } from "lucide-react";
+import type { DomainProfile } from "../types";
 
 interface RemoteConfirmModalProps {
   open: boolean;
@@ -8,6 +9,7 @@ interface RemoteConfirmModalProps {
   vaultName: string;
   gatewayModelBase?: string;
   gatewayModelName?: string;
+  domainProfile?: Partial<DomainProfile> | null;
   initialDescription?: string;
   onClose: () => void;
   onConfirmAndEnable?: (vaultId: string, description: string) => Promise<void>;
@@ -21,6 +23,7 @@ export const RemoteConfirmModal: React.FC<RemoteConfirmModalProps> = ({
   vaultName,
   gatewayModelBase = "",
   gatewayModelName = "",
+  domainProfile,
   initialDescription = "",
   onClose,
   onConfirmAndEnable,
@@ -135,6 +138,45 @@ export const RemoteConfirmModal: React.FC<RemoteConfirmModalProps> = ({
             </div>
           )}
 
+          <div className="space-y-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3 text-[11px]">
+            <div className="font-semibold text-[var(--ink-secondary)]">远端自带领域画像</div>
+            {domainProfile?.domain ||
+            (domainProfile?.entity_hints || []).length > 0 ||
+            domainProfile?.query_tips ? (
+              <div className="space-y-1 leading-relaxed text-[var(--ink-secondary)]">
+                {domainProfile?.domain && (
+                  <div>
+                    <span className="text-[var(--ink-muted)]">领域：</span>
+                    <span>{domainProfile.domain}</span>
+                  </div>
+                )}
+                {(domainProfile?.entity_hints || []).length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1">
+                    <span className="text-[var(--ink-muted)]">关键词：</span>
+                    {(domainProfile?.entity_hints || []).map((hint) => (
+                      <span
+                        key={hint}
+                        className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] text-[var(--ink-primary)] ring-1 ring-[var(--border-subtle)]"
+                      >
+                        {hint}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                {domainProfile?.query_tips && (
+                  <div>
+                    <span className="text-[var(--ink-muted)]">检索提示：</span>
+                    <span>{domainProfile.query_tips}</span>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="text-[var(--ink-muted)]">
+                远端网关暂未返回领域画像，建议在下方填写补充描述帮助模型准确选库。
+              </div>
+            )}
+          </div>
+
           <div>
             <label className="mb-1.5 flex items-center justify-between font-semibold text-[var(--ink-secondary)]">
               <span>补充领域描述（供大模型路由选库参考）</span>
@@ -149,7 +191,7 @@ export const RemoteConfirmModal: React.FC<RemoteConfirmModalProps> = ({
               className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-subtle)] px-3 py-2 text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:border-[var(--accent)] focus:outline-none"
             />
             <p className="mt-1 text-[11px] text-[var(--ink-muted)]">
-              当远端网关未自带领域画像时，该描述会注入提问上下文帮助模型准确选库。
+              保存后会与远端领域画像一并注入提问上下文（以「补充说明」形式追加），帮助模型更准确地判断选库边界。
             </p>
           </div>
         </div>

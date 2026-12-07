@@ -2713,6 +2713,47 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                     </button>
                   </div>
 
+                  <div className="space-y-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-2.5 text-[11px]">
+                    <div className="font-semibold text-[var(--ink-primary)]">
+                      远端自带领域画像（AI 路由用）
+                    </div>
+                    {activeVault.domain_profile?.domain ||
+                    (activeVault.domain_profile?.entity_hints || []).length > 0 ||
+                    activeVault.domain_profile?.query_tips ? (
+                      <div className="space-y-1 leading-relaxed text-[var(--ink-secondary)]">
+                        {activeVault.domain_profile?.domain && (
+                          <div>
+                            <span className="text-[var(--ink-muted)]">领域：</span>
+                            <span>{activeVault.domain_profile.domain}</span>
+                          </div>
+                        )}
+                        {(activeVault.domain_profile?.entity_hints || []).length > 0 && (
+                          <div className="flex flex-wrap items-center gap-1">
+                            <span className="text-[var(--ink-muted)]">关键词：</span>
+                            {(activeVault.domain_profile?.entity_hints || []).map((hint) => (
+                              <span
+                                key={hint}
+                                className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] text-[var(--ink-primary)] ring-1 ring-[var(--border-subtle)]"
+                              >
+                                {hint}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                        {activeVault.domain_profile?.query_tips && (
+                          <div>
+                            <span className="text-[var(--ink-muted)]">检索提示：</span>
+                            <span>{activeVault.domain_profile.query_tips}</span>
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="text-[var(--ink-muted)]">
+                        远端网关暂未提供领域画像，可在下方填写备注兜底。
+                      </div>
+                    )}
+                  </div>
+
                   <div className="space-y-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-2.5">
                     <div className="flex items-center justify-between gap-2">
                       <label
@@ -2736,7 +2777,7 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                     />
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-[11px] text-[var(--ink-muted)]">
-                        供问答首页选库路由参考
+                        与远端领域画像一并生效（追加为补充说明），供问答选库路由参考
                       </span>
                       <button
                         type="button"

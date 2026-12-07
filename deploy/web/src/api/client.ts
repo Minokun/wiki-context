@@ -850,6 +850,7 @@ export async function streamAgentAsk(
     onEvidence?: (resp: { citations?: AgentCitation[] }) => void;
     onThinking?: (thinking: boolean) => void;
     onDelta?: (text: string) => void;
+    onResetDelta?: () => void;
     onDone?: (
       meta: AssistantDoneMeta & {
         retrieval_mode?: string;
@@ -924,6 +925,8 @@ export async function streamAgentAsk(
         handlers.onThinking?.(Boolean(parsed?.thinking));
       } else if (ev === "delta") {
         handlers.onDelta?.(String(parsed?.text || ""));
+      } else if (ev === "reset_delta") {
+        handlers.onResetDelta?.();
       } else if (ev === "done") {
         handlers.onDone?.(
           parsed as unknown as AssistantDoneMeta & {

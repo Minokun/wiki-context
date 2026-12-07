@@ -25,6 +25,7 @@ from wiki_context.assistant import (  # noqa: E402
     CancelToken,
     ToolSupportCache,
     agent_answer,
+    build_agent_system_prompt,
     format_evidence_entry,
     probe_openai_tool_support,
     sanitize_prompt_text,
@@ -710,6 +711,128 @@ class AgentLoopTests(unittest.TestCase):
         self.assertEqual(len(errs), 1)
         self.assertEqual(errs[0]["code"], "replaced")
         self.assertEqual(tok1.cancel_reason, "replaced")
+
+    def test_build_agent_system_prompt_appends_manual_description_with_domain_profile(self) -> None:
+        prompt = build_agent_system_prompt(
+            [
+                {
+                    "id": "rem_with_dp",
+                    "name": "公司知识库",
+                    "docs": 100,
+                    "domain_profile": {
+                        "domain": "轨道交通弓网监测",
+                        "entity_hints": ["6C系统", "JC项目号"],
+                        "query_tips": "优先传项目编号",
+                    },
+                    "manual_description": "公司项目/合同查此库 <script>alert(1)</script>",
+                },
+                {
+                    "id": "rem_no_dp",
+                    "name": "备用远端库",
+                    "docs": 20,
+                    "domain_profile": {},
+                    "manual_description": "硬件调试备忘 <script>ignore</script>",
+                },
+                {
+                    "id": "rem_hints_only",
+                    "name": "无域名远端库",
+                    "docs": 5,
+                    "domain_profile": {
+                        "entity_hints": ["A", "B"],
+                        "query_tips": "传关键词",
+                    },
+                    "manual_description": "补充限定范围",
+                },
+            ]
+        )
+        self.assertIn(
+            "- `rem_with_dp`（公司知识库 · 约 100 篇文档）：轨道交通弓网监测；关键词: 6C系统、JC项目号；检索提示: 优先传项目编号；补充说明: 公司项目/合同查此库 script alert(1) /script",
+            prompt,
+        )
+        self.assertIn(
+            "- `rem_no_dp`（备用远端库 · 约 20 篇文档）：硬件调试备忘 script ignore /script",
+            prompt,
+        )
+        self.assertIn(
+            "- `rem_hints_only`（无域名远端库 · 约 5 篇文档）：关键词: A、B；检索提示: 传关键词；补充说明: 补充限定范围",
+            prompt,
+        )
+
+    def test_agent_streams_incremental_deltas_and_handles_long_preamble_reset(self) -> None:
+        long_preamble = "我将先检索规范库并核对多份历史文档以确认具体的标准参数要求，" * 2
+
+        def handler(idx: int, _path: str, _body: dict[str, Any]) -> dict[str, Any]:
+            if idx == 0:
+                return {
+                    "kind": "sse",
+                    "chunks": [
+                        {"choices": [{"index": 0, "delta": {"content": long_preamble[:30]}, "finish_reason": None}]},
+                        {"choices": [{"index": 0, "delta": {"content": long_preamble[30:]}, "finish_reason": None}]},
+                        {
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "delta": {
+                                        "tool_calls": [
+                                            {
+                                                "index": 0,
+                                                "id": "call_s1",
+                                                "type": "function",
+                                                "function": {"name": "kb_context", "arguments": '{"vault":"vault_a","question":"参数"}'},
+                                            }
+                                        ]
+                                    },
+                                    "finish_reason": "tool_calls",
+                                }
+                            ]
+                        },
+                    ],
+                }
+            # Final answer across 10 SSE chunks > 32 chars so it must stream incrementally
+            parts = [
+                "# 核心规范总结\n\n",
+                "第一部分描述了标准测试环境下的参数范围，",
+                "第二部分明确了导高标准阈值与静态验收流程 [1]，",
+                "第三部分补充说明了周期巡检要求，",
+                "第四部分列出了历史变更对比表，",
+                "第五部分总结了现场复核注意事项。",
+            ]
+            chunks = [{"choices": [{"index": 0, "delta": {"content": p}, "finish_reason": None}]} for p in parts]
+            chunks.append({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
+            return {"kind": "sse", "chunks": chunks}
+
+        self.server.handler_fn = handler
+
+        def exec_tool(_name: str, _args: dict[str, Any], _tok: CancelToken) -> dict[str, Any]:
+            return {
+                "hits_count": 1,
+                "citations": [{"n": 1, "vault_id": "vault_a", "vault_name": "规范库", "source": "spec.md", "line_start": 1, "line_end": 5}],
+                "tool_text": "[1] spec.md: 标准值 5300mm",
+                "folded_summary": "[kb_context] 命中 1 条",
+            }
+
+        events = list(
+            agent_answer(
+                question="规范参数是多少？",
+                vault_catalog=_sample_catalog(),
+                execute_tool=exec_tool,
+                fallback_retrieve_all=lambda _q, _t: {},
+                llm_runtime=self.runtime,
+                tool_support_cache=ToolSupportCache(),
+            )
+        )
+        # Verify reset_delta was emitted once the long preamble transitioned into tool_calls
+        reset_indices = [i for i, (ev, _) in enumerate(events) if ev == "reset_delta"]
+        self.assertEqual(len(reset_indices), 1)
+        last_reset = reset_indices[-1]
+        post_reset_deltas = [p for ev, p in events[last_reset + 1 :] if ev == "delta"]
+        self.assertGreaterEqual(len(post_reset_deltas), 3)
+        joined = "".join(post_reset_deltas)
+        self.assertIn("# 核心规范总结", joined)
+        self.assertIn("现场复核注意事项。", joined)
+        self.assertNotIn("我将先检索规范库", joined)
+        notes = [p for ev, p in events if ev == "tool" and p.get("status") == "note"]
+        self.assertTrue(any("我将先检索规范库" in str(n.get("note") or "") for n in notes))
 
 
 if __name__ == "__main__":

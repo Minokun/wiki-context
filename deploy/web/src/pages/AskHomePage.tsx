@@ -27,12 +27,13 @@ import {
 import { RemoteConfirmModal } from "../components/RemoteConfirmModal";
 import { SafeMarkdownView } from "../components/SafeMarkdownView";
 import { makeCitationKey, useAgentChat } from "../hooks/useAgentChat";
-import { copyToClipboard } from "../platform/adapter";
+import { copyToClipboard, openCitationViewerWindow } from "../platform/adapter";
 import type { AgentCitation, AgentTurn, WorkbenchJumpPayload } from "../types";
 import {
   buildWorkbenchJumpPayload,
   formatCitationLocation,
   formatToolStepSummary,
+  formatVaultRoutingTooltip,
   getRetrievalModeNotice,
   groupCitationsByVault,
   isVaultSensitivePool,
@@ -239,6 +240,7 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
   }
 
   const llmReady = Boolean(assistantConfig?.llm_ready);
+  const activeModalVault = modalState.vaultId ? assistantConfig?.vaults?.[modalState.vaultId] : undefined;
 
   return (
     <div className="flex min-h-0 flex-1 overflow-hidden bg-[var(--bg-surface)]">
@@ -605,6 +607,7 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
                           text={turn.answer}
                           citations={turn.citations}
                           suppressCitations={suppress}
+                          streaming={turn.streaming}
                           onClickCitation={(cit) => handleClickInlineCitation(turn.id, cit)}
                         />
                       )}
@@ -683,7 +686,7 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
                         key={id}
                         type="button"
                         disabled={disabled}
-                        title={disabled ? pState?.disabledReason : info.name || id}
+                        title={disabled ? pState?.disabledReason : formatVaultRoutingTooltip({ id, ...info })}
                         onClick={() => toggleVault(id)}
                         className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors ${
                           selected
@@ -700,7 +703,7 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
                           <span
                             role="button"
                             tabIndex={0}
-                            title="编辑补充描述"
+                            title="查看远端画像 / 编辑补充描述"
                             onClick={(e) => {
                               e.stopPropagation();
                               setModalState({
@@ -963,7 +966,26 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
                             <button
                               type="button"
                               disabled={liveRead?.loading}
-                              onClick={() => void readCitation(cit)}
+                              title="在新窗口中打开并渲染原文"
+                              onClick={() => {
+                                setActiveCitationKey(key);
+                                void openCitationViewerWindow({
+                                  vault_id: cit.vault_id,
+                                  vault_name: cit.vault_name,
+                                  source: cit.source,
+                                  heading: cit.heading,
+                                  line_start: cit.line_start,
+                                  line_end: cit.line_end,
+                                  page_num: cit.page_num,
+                                  n: cit.n,
+                                  errata: (cit.errata_pins || []).map((ep) => ep.text).filter(Boolean),
+                                }).then((opened) => {
+                                  if (!opened) {
+                                    onToast("info", "浏览器拦截了弹窗，已改在当前卡片内展开原文");
+                                    void readCitation(cit);
+                                  }
+                                });
+                              }}
                               className="inline-flex items-center gap-1 font-medium text-[var(--ink-secondary)] hover:text-[var(--accent)] disabled:opacity-50"
                             >
                               <Eye className="h-3 w-3" />
@@ -1001,6 +1023,7 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
         vaultName={modalState.vaultName}
         gatewayModelBase={assistantConfig?.base_url}
         gatewayModelName={assistantConfig?.model}
+        domainProfile={activeModalVault?.domain_profile}
         initialDescription={modalState.initialDesc}
         onClose={() => setModalState((prev) => ({ ...prev, open: false }))}
         onConfirmAndEnable={async (vid) => {

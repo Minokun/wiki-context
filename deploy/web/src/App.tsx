@@ -6,6 +6,7 @@ import { UpdateModal } from "./components/UpdateModal";
 import { AppShell, type WorkspaceTab } from "./layouts/AppShell";
 import { AccessPage } from "./pages/AccessPage";
 import { AskHomePage } from "./pages/AskHomePage";
+import { CitationViewerPage } from "./pages/CitationViewerPage";
 import { MemoryPage } from "./pages/MemoryPage";
 import { NetworkPage } from "./pages/NetworkPage";
 import { VaultsPage } from "./pages/VaultsPage";
@@ -579,10 +580,16 @@ const AppInner: React.FC = () => {
   );
 };
 
-export const App: React.FC = () => (
-  <ThemeProvider>
-    <AppInner />
-  </ThemeProvider>
-);
+export const App: React.FC = () => {
+  const isCitationView =
+    typeof window !== "undefined" &&
+    new URLSearchParams(window.location.search).get("view") === "citation";
+
+  return (
+    <ThemeProvider>
+      {isCitationView ? <CitationViewerPage /> : <AppInner />}
+    </ThemeProvider>
+  );
+};
 
 export default App;

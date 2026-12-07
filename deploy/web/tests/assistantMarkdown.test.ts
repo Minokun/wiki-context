@@ -55,4 +55,53 @@ describe("assistantMarkdown parser", () => {
     const suppressed = parseInlineTokens("幻觉引用 [1] [2]", new Set());
     assert.equal(suppressed.some((t) => t.kind === "citation_group"), false);
   });
+
+  it("parses GFM tables, horizontal rules, links, strikethrough, __bold__, and indented lists", () => {
+    const md = [
+      "段落一",
+      "",
+      "---",
+      "",
+      "| 项目 | 指标 | 备注 |",
+      "| :--- | :---: | ---: |",
+      "| A\\|B | 100 | [1] 达标 |",
+      "| C | 200 | **重点** |",
+      "",
+      "- 一级",
+      "  - 二级缩进",
+    ].join("\n");
+
+    const blocks = parseMarkdownBlocks(md);
+    assert.deepEqual(blocks[0], { kind: "paragraph", text: "段落一" });
+    assert.deepEqual(blocks[1], { kind: "hr" });
+    assert.deepEqual(blocks[2], {
+      kind: "table",
+      headers: ["项目", "指标", "备注"],
+      alignments: ["left", "center", "right"],
+      rows: [
+        ["A|B", "100", "[1] 达标"],
+        ["C", "200", "**重点**"],
+      ],
+    });
+    assert.deepEqual(blocks[3], {
+      kind: "ul",
+      items: ["一级", "二级缩进"],
+      indents: [0, 1],
+    });
+
+    const inline = parseInlineTokens(
+      "访问 [官网](https://example.com/docs) 与 ~~旧值~~ __新值__ 忽略 [xss](javascript:alert(1)) [1]",
+      new Set([1]),
+    );
+    assert.deepEqual(inline, [
+      { kind: "text", text: "访问 " },
+      { kind: "link", label: "官网", href: "https://example.com/docs" },
+      { kind: "text", text: " 与 " },
+      { kind: "strike", text: "旧值" },
+      { kind: "text", text: " " },
+      { kind: "bold", text: "新值" },
+      { kind: "text", text: " 忽略 [xss](javascript:alert(1)) " },
+      { kind: "citation_group", nums: [1] },
+    ]);
+  });
 });

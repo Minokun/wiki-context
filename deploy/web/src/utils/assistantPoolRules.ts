@@ -321,3 +321,38 @@ export function buildWorkbenchJumpPayload(cit: CitationLocatable, query: string)
     pageNum: cit.page_num !== null && cit.page_num !== undefined ? Number(cit.page_num) : null,
   };
 }
+
+export interface VaultRoutingTooltipInput {
+  id?: string;
+  name?: string;
+  domain_profile?: {
+    domain?: string;
+    entity_hints?: string[];
+    query_tips?: string;
+  } | null;
+  manual_description?: string;
+}
+
+/** Build multi-line tooltip summarizing the vault routing context sent to the LLM. */
+export function formatVaultRoutingTooltip(info: VaultRoutingTooltipInput): string {
+  const title = (info.name || info.id || "").trim();
+  const dp = info.domain_profile || {};
+  const lines: string[] = [];
+  if (title) lines.push(title);
+
+  const domain = String(dp.domain || "").trim();
+  if (domain) lines.push(`领域：${domain}`);
+
+  const hints = Array.isArray(dp.entity_hints)
+    ? dp.entity_hints.map((h) => String(h || "").trim()).filter(Boolean).slice(0, 6)
+    : [];
+  if (hints.length > 0) lines.push(`关键词：${hints.join("、")}`);
+
+  const tips = String(dp.query_tips || "").trim();
+  if (tips) lines.push(`检索提示：${tips}`);
+
+  const manual = String(info.manual_description || "").trim();
+  if (manual) lines.push(`补充说明：${manual}`);
+
+  return lines.join("\n");
+}

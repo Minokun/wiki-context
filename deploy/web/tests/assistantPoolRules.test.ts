@@ -6,6 +6,7 @@ import {
   formatCitationLocation,
   formatJumpPayloadLocation,
   formatToolStepSummary,
+  formatVaultRoutingTooltip,
   getRetrievalModeNotice,
   groupCitationsByVault,
   pickDefaultSelectedVaults,
@@ -201,6 +202,50 @@ describe("assistantPoolRules state machine", () => {
     assert.equal(
       formatJumpPayloadLocation({ pageNum: null, lineStart: null, lineEnd: null }),
       "L?-?",
+    );
+  });
+
+  it("formats vault routing tooltip combining domain_profile and manual_description", () => {
+    assert.equal(
+      formatVaultRoutingTooltip({
+        id: "wiki-remote",
+        name: "公司知识库",
+        domain_profile: {
+          domain: "轨道交通工程",
+          entity_hints: ["6C系统", "JC项目号"],
+          query_tips: "提取项目编号",
+        },
+        manual_description: "公司文档查此库",
+      }),
+      "公司知识库\n领域：轨道交通工程\n关键词：6C系统、JC项目号\n检索提示：提取项目编号\n补充说明：公司文档查此库",
+    );
+
+    assert.equal(
+      formatVaultRoutingTooltip({
+        id: "wiki-remote",
+        name: "公司知识库",
+        domain_profile: {},
+        manual_description: "仅手填描述",
+      }),
+      "公司知识库\n补充说明：仅手填描述",
+    );
+
+    assert.equal(
+      formatVaultRoutingTooltip({
+        id: "wiki-remote",
+        name: "公司知识库",
+        domain_profile: { domain: "仅有画像", entity_hints: [], query_tips: "" },
+      }),
+      "公司知识库\n领域：仅有画像",
+    );
+
+    assert.equal(
+      formatVaultRoutingTooltip({
+        id: "wiki-empty",
+        domain_profile: null,
+        manual_description: "",
+      }),
+      "wiki-empty",
     );
   });
 });

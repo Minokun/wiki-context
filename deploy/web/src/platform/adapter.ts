@@ -248,3 +248,81 @@ export async function checkForAppUpdate(): Promise<AppUpdateHandle | null> {
     },
   };
 }
+
+export interface CitationWindowParams {
+  vault_id: string;
+  vault_name?: string;
+  source: string;
+  heading?: string;
+  line_start?: number | null;
+  line_end?: number | null;
+  page_num?: number | null;
+  n?: number;
+  errata?: string[];
+}
+
+function stableCitationWindowLabel(params: CitationWindowParams): string {
+  const seed = `${params.vault_id}|${params.source}|${params.page_num ?? ""}|${params.line_start ?? ""}|${params.line_end ?? ""}`;
+  let h = 2166136261;
+  for (let i = 0; i < seed.length; i += 1) {
+    h ^= seed.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return `citation-${(h >>> 0).toString(36)}`;
+}
+
+export async function openCitationViewerWindow(params: CitationWindowParams): Promise<boolean> {
+  const qs = new URLSearchParams();
+  qs.set("view", "citation");
+  qs.set("vault_id", params.vault_id);
+  if (params.vault_name) qs.set("vault_name", params.vault_name);
+  qs.set("source", params.source);
+  if (params.heading) qs.set("heading", params.heading);
+  if (params.line_start !== null && params.line_start !== undefined) {
+    qs.set("line_start", String(params.line_start));
+  }
+  if (params.line_end !== null && params.line_end !== undefined) {
+    qs.set("line_end", String(params.line_end));
+  }
+  if (params.page_num !== null && params.page_num !== undefined) {
+    qs.set("page_num", String(params.page_num));
+  }
+  if (params.n !== undefined && Number.isInteger(params.n)) {
+    qs.set("n", String(params.n));
+  }
+  if (params.errata && params.errata.length > 0) {
+    qs.set("errata", JSON.stringify(params.errata.slice(0, 10)));
+  }
+
+  const label = stableCitationWindowLabel(params);
+  const srcName = params.source.split("/").pop() || params.source;
+  const loc =
+    params.page_num !== null && params.page_num !== undefined
+      ? `第 ${Number(params.page_num) + 1} 页`
+      : params.line_start !== null && params.line_start !== undefined
+        ? `L${params.line_start}${params.line_end ? `-${params.line_end}` : ""}`
+        : "";
+  const title = `${params.n ? `[${params.n}] ` : ""}${srcName}${loc ? ` (${loc})` : ""} · 原文查看`;
+
+  if (isTauriRuntime()) {
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      await invoke("open_citation_window", {
+        label,
+        title,
+        url: `index.html?${qs.toString()}`,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  if (typeof window === "undefined") return false;
+  const win = window.open(
+    `?${qs.toString()}`,
+    label,
+    "width=960,height=760,resizable=yes,scrollbars=yes",
+  );
+  return Boolean(win);
+}

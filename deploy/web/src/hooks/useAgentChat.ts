@@ -482,6 +482,12 @@ export function useAgentChat(options: {
                 ),
               );
             },
+            onResetDelta: () => {
+              if (seqRef.current !== mySeq) return;
+              setTurns((prev) =>
+                prev.map((t) => (t.id === localTurnId ? { ...t, answer: "" } : t)),
+              );
+            },
             onDone: (meta) => {
               if (seqRef.current !== mySeq) return;
               receivedDoneOrError = true;

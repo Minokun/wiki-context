@@ -4,7 +4,7 @@ mod watcher;
 
 use sidecar::{spawn_watchdog, BootstrapConfig, SidecarState};
 use std::sync::Arc;
-use tauri::WindowEvent;
+use tauri::{Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_autostart::MacosLauncher;
 
 #[tauri::command]
@@ -15,6 +15,52 @@ fn get_bootstrap_config(state: tauri::State<'_, Arc<SidecarState>>) -> Result<Bo
 #[tauri::command]
 fn prepare_for_update(state: tauri::State<'_, Arc<SidecarState>>) {
     state.shutdown();
+}
+
+#[tauri::command]
+fn open_citation_window(
+    app: tauri::AppHandle,
+    label: String,
+    title: String,
+    url: String,
+) -> Result<(), String> {
+    let clean_label = label.trim();
+    if !clean_label.starts_with("citation-")
+        || clean_label.len() > 64
+        || !clean_label
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err("无效的原文窗口标识".to_string());
+    }
+    let clean_url = url.trim();
+    if !clean_url.starts_with("index.html?view=citation")
+        || clean_url.contains("..")
+        || clean_url.contains('\n')
+        || clean_url.contains('\r')
+    {
+        return Err("无效的原文窗口路径".to_string());
+    }
+    if let Some(existing) = app.get_webview_window(clean_label) {
+        let _ = existing.show();
+        let _ = existing.unminimize();
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+    let safe_title = if title.trim().is_empty() {
+        "原文查看".to_string()
+    } else {
+        title.trim().chars().take(100).collect()
+    };
+    WebviewWindowBuilder::new(&app, clean_label, WebviewUrl::App(clean_url.into()))
+        .title(&safe_title)
+        .inner_size(960.0, 760.0)
+        .min_inner_size(640.0, 480.0)
+        .center()
+        .resizable(true)
+        .build()
+        .map(|_| ())
+        .map_err(|e| format!("无法打开原文窗口: {e}"))
 }
 
 #[tauri::command]
@@ -57,6 +103,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_bootstrap_config,
             prepare_for_update,
+            open_citation_window,
             open_directory
         ])
         .setup(move |app| {
@@ -76,9 +123,11 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
-                // Hide to system tray instead of killing the background gateway & watcher
-                api.prevent_close();
-                let _ = window.hide();
+                if window.label() == "main" {
+                    // Hide main window to system tray instead of killing background gateway & watcher
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
             }
         })
         .build(tauri::generate_context!())
