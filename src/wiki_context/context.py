@@ -789,6 +789,10 @@ def build_query_plan(
     focus_tok_set: set[str] = set()
     focus_groups: list[set[str]] = []
     seen_group_keys: set[tuple[str, ...]] = set()
+    grounded_focus: list[str] = []
+    grounded_focus_groups: list[set[str]] = []
+    seen_grounded_keys: set[tuple[str, ...]] = set()
+    focus_grounded_map: dict[str, bool] = {}
     focus_surface_toks: set[str] = set()
     for ft in sanitized_focus:
         ft_toks, ft_grps = tokenize_query(ft)
@@ -798,10 +802,18 @@ def build_query_plan(
         grp_union: set[str] = set(ft_toks)
         for g in ft_grps:
             grp_union.update(g)
+        is_grounded = bool(set(ft_toks) & core_token_set) or (ft.lower() in q.lower())
+        focus_grounded_map[ft] = is_grounded
+        if is_grounded:
+            grounded_focus.append(ft)
         gkey = tuple(sorted(grp_union))
         if grp_union and gkey not in seen_group_keys:
             seen_group_keys.add(gkey)
             focus_groups.append(grp_union)
+        if is_grounded and grp_union and gkey not in seen_grounded_keys:
+            seen_grounded_keys.add(gkey)
+            grounded_focus_groups.append(grp_union)
+    has_grounded_focus = bool(grounded_focus_groups)
 
     primary_surface_toks = {m.group(0) for m in LATIN_NUM_RE.finditer(q.lower())} | focus_surface_toks
     q_code_toks: set[str] = set()
@@ -837,8 +849,12 @@ def build_query_plan(
 
     for ft in sanitized_focus:
         ft_toks, ft_grps = tokenize_query(ft)
+        is_grounded = (not has_grounded_focus) or focus_grounded_map.get(ft, False)
         for tok in ft_toks:
-            base_fw = 1.45 if (_TECH_CODE_RE.match(tok) or LATIN_NUM_RE.fullmatch(tok)) else 1.15
+            if is_grounded:
+                base_fw = 1.45 if (_TECH_CODE_RE.match(tok) or LATIN_NUM_RE.fullmatch(tok)) else 1.15
+            else:
+                base_fw = 0.85 if (_TECH_CODE_RE.match(tok) or LATIN_NUM_RE.fullmatch(tok)) else 0.60
             is_derived_ft = (
                 bool(re.search(r"[a-z0-9]", tok))
                 and tok not in primary_surface_toks
@@ -846,9 +862,14 @@ def build_query_plan(
             )
             fw = base_fw * 0.48 if is_derived_ft else base_fw
             weights[tok] = max(weights.get(tok, 0.0), fw)
-            core_weights[tok] = max(core_weights.get(tok, 0.0), fw)
+            if is_grounded:
+                core_weights[tok] = max(core_weights.get(tok, 0.0), fw)
 
-    groups: list[set[str]] = list(focus_groups) if sanitized_focus else list(raw_groups)
+    groups: list[set[str]] = (
+        (list(grounded_focus_groups) if has_grounded_focus else list(focus_groups))
+        if sanitized_focus
+        else list(raw_groups)
+    )
     if sanitized_focus:
         for m in LATIN_NUM_RE.finditer(core_text_clean):
             mtoks, _ = tokenize_query(m.group(0))
@@ -916,7 +937,8 @@ def build_query_plan(
     if sanitized_focus:
         core_concepts: list[tuple[str, set[str]]] = []
         seen_c_low: set[str] = set()
-        for ft in sanitized_focus:
+        concept_focus_src = grounded_focus if has_grounded_focus else sanitized_focus
+        for ft in concept_focus_src:
             ext_sub = _extract_concepts_from(ft)
             if ext_sub:
                 for sl, st in ext_sub:

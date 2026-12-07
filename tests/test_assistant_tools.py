@@ -451,6 +451,51 @@ class AssistantToolsTests(unittest.TestCase):
         finally:
             llm.close()
 
+    def test_evidence_pool_orders_wiki_and_primary_by_score_when_scored(self) -> None:
+        # 1. Primary score > wiki score -> primary gets [1]
+        pool1 = EvidencePool()
+        pool1.add_context_result(
+            "v1",
+            "个人库",
+            {
+                "wiki_hits": [{"source": "知识库/救援函.md", "heading": "概述", "line_start": 1, "line_end": 5, "score": 7.74, "content": "WIKI"}],
+                "primary_hits": [
+                    {"source": "史料/个人账号.md", "heading": "账号", "line_start": 10, "line_end": 20, "score": 22.65, "content": "PRIMARY_HIGH"},
+                    {"source": "史料/保单.pdf", "heading": "第1页", "line_start": 5, "line_end": 8, "score": 8.52, "content": "PRIMARY_MED"},
+                ],
+            },
+        )
+        cits1, _ = pool1.snapshot()
+        self.assertEqual([c["source"] for c in cits1], ["史料/个人账号.md", "史料/保单.pdf", "知识库/救援函.md"])
+        self.assertEqual([c["n"] for c in cits1], [1, 2, 3])
+
+        # 2. Wiki score > primary score -> wiki gets [1]
+        pool2 = EvidencePool()
+        pool2.add_context_result(
+            "v2",
+            "公司库",
+            {
+                "wiki_hits": [{"source": "知识库/OKR.md", "heading": "概览", "line_start": 1, "line_end": 10, "score": 69.0, "content": "WIKI_HIGH"}],
+                "primary_hits": [{"source": "史料/方案.md", "heading": "背景", "line_start": 1, "line_end": 5, "score": 21.7, "content": "PRIMARY_LOW"}],
+            },
+        )
+        cits2, _ = pool2.snapshot()
+        self.assertEqual([c["source"] for c in cits2], ["知识库/OKR.md", "史料/方案.md"])
+        self.assertEqual([c["n"] for c in cits2], [1, 2])
+
+        # 3. Missing score on any item preserves legacy wiki -> primary order
+        pool3 = EvidencePool()
+        pool3.add_context_result(
+            "v3",
+            "兜底库",
+            {
+                "wiki_hits": [{"source": "知识库/w.md", "heading": "W", "line_start": 1, "line_end": 2, "content": "W"}],
+                "primary_hits": [{"source": "史料/p.md", "heading": "P", "line_start": 1, "line_end": 2, "content": "P"}],
+            },
+        )
+        cits3, _ = pool3.snapshot()
+        self.assertEqual([c["source"] for c in cits3], ["知识库/w.md", "史料/p.md"])
+
 
 if __name__ == "__main__":
     unittest.main()

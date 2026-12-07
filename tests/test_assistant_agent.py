@@ -834,6 +834,37 @@ class AgentLoopTests(unittest.TestCase):
         notes = [p for ev, p in events if ev == "tool" and p.get("status") == "note"]
         self.assertTrue(any("我将先检索规范库" in str(n.get("note") or "") for n in notes))
 
+    def test_citation_anti_renumber_prompts_and_evidence_bundle_score_order(self) -> None:
+        from wiki_context.assistant import build_evidence_bundle, build_messages
+
+        agent_sys = build_agent_system_prompt(_sample_catalog())
+        self.assertIn("严禁按行文顺序重新从 `[1]` 编号", agent_sys)
+        self.assertIn("例如事实来自 `[4]` 必须写 `[4]` 而不能写成 `[1]`", agent_sys)
+
+        plain_sys, _ = build_messages(question="测试", evidence_text="[4] 出处: doc.md\n正文")
+        self.assertIn("严禁按行文顺序重新从 [1] 编号", plain_sys)
+        self.assertIn("例如事实来自 [4] 必须写 [4] 而不能写成 [1]", plain_sys)
+
+        res_obj = {
+            "memory_hits": [{"id": "m1", "kind": "note", "text": "记忆置顶", "related_sources": ["mem.md"]}],
+            "wiki_hits": [{"source": "wiki/a.md", "heading": "H", "score": 7.5, "content": "WIKI_LOW"}],
+            "primary_hits": [
+                {"source": "src/top.md", "heading": "T", "score": 22.1, "content": "PRIM_HIGH"},
+                {"source": "src/low.md", "heading": "L", "score": 5.0, "content": "PRIM_LOW"},
+            ],
+        }
+        cits, bundle_txt = build_evidence_bundle(res_obj)
+        self.assertEqual([c["source"] for c in cits], ["mem.md", "src/top.md", "wiki/a.md", "src/low.md"])
+        self.assertEqual([c["n"] for c in cits], [1, 2, 3, 4])
+        # Original per-layer indices remain intact
+        self.assertEqual(cits[1]["layer"], "primary")
+        self.assertEqual(cits[1]["idx"], 0)
+        self.assertEqual(cits[2]["layer"], "wiki")
+        self.assertEqual(cits[2]["idx"], 0)
+        self.assertEqual(cits[3]["layer"], "primary")
+        self.assertEqual(cits[3]["idx"], 1)
+        self.assertIn("[2] 出处: src/top.md", bundle_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

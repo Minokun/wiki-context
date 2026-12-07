@@ -20,6 +20,7 @@ from .assistant import (
     estimate_tokens,
     format_evidence_entry,
     memory_hit_source,
+    order_wiki_and_primary_hits,
 )
 from .telemetry import apply_secret_scrub
 
@@ -486,39 +487,22 @@ class EvidencePool:
                 )
                 added.append((entry, merged))
 
-            for w in result_obj.get("wiki_hits") or []:
-                if not isinstance(w, dict):
-                    continue
+            for layer, _orig_idx, item in order_wiki_and_primary_hits(
+                result_obj.get("wiki_hits"),
+                result_obj.get("primary_hits"),
+            ):
                 entry, merged = self._add_or_merge_unlocked(
                     vault_id=vault_id,
                     vault_name=vault_name,
-                    layer="wiki",
-                    source=str(w.get("source") or ""),
-                    line_start=w.get("line_start"),
-                    line_end=w.get("line_end"),
-                    page_num=w.get("page_num"),
+                    layer=layer,
+                    source=str(item.get("source") or ""),
+                    line_start=item.get("line_start"),
+                    line_end=item.get("line_end"),
+                    page_num=item.get("page_num"),
                     note_id="",
-                    heading=str(w.get("heading") or ""),
-                    snippet=str(w.get("content") or w.get("snippet") or ""),
-                    errata_pins=w.get("errata_pins") if isinstance(w.get("errata_pins"), list) else [],
-                )
-                added.append((entry, merged))
-
-            for p in result_obj.get("primary_hits") or []:
-                if not isinstance(p, dict):
-                    continue
-                entry, merged = self._add_or_merge_unlocked(
-                    vault_id=vault_id,
-                    vault_name=vault_name,
-                    layer="primary",
-                    source=str(p.get("source") or ""),
-                    line_start=p.get("line_start"),
-                    line_end=p.get("line_end"),
-                    page_num=p.get("page_num"),
-                    note_id="",
-                    heading=str(p.get("heading") or ""),
-                    snippet=str(p.get("content") or p.get("snippet") or ""),
-                    errata_pins=p.get("errata_pins") if isinstance(p.get("errata_pins"), list) else [],
+                    heading=str(item.get("heading") or ""),
+                    snippet=str(item.get("content") or item.get("snippet") or ""),
+                    errata_pins=item.get("errata_pins") if isinstance(item.get("errata_pins"), list) else [],
                 )
                 added.append((entry, merged))
         return added

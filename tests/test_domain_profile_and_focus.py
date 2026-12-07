@@ -346,6 +346,55 @@ class TestDomainProfileAndFocus(unittest.TestCase):
             finally:
                 state.close()
 
+    def test_grounded_vs_off_question_focus_terms_ranking_and_cross_lingual_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            v = Path(td) / "focus_rank_vault"
+            init_vault(v, name="FocusRankKB", layout="zh")
+            (v / "史料" / "accounts.md").write_text(
+                "# 个人账号\n\n- 某平台账号\n- 丸子身份证：510100199901015154\n",
+                encoding="utf-8",
+            )
+            (v / "史料" / "policy_a.md").write_text(
+                "# 驾驶人意外险\n\n被保险人 证件类型 身份证 证件号码 123456\n"
+                "投保人 证件类型 身份证 证件号码 123456\n",
+                encoding="utf-8",
+            )
+            (v / "史料" / "policy_b.md").write_text(
+                "# 道路救援保障函\n\n证件号码（身份证号）123456 证件类型 身份证 证件核验\n",
+                encoding="utf-8",
+            )
+            (v / "史料" / "contact_wire_en.md").write_text(
+                "# Overhead Contact System\n\nStandard contact wire height is 5300mm.\n",
+                encoding="utf-8",
+            )
+            sync_vault(v)
+
+            svc = KBService(v)
+            try:
+                # 1. Off-question hypernym "证件" must NOT dilute rare grounded entity "丸子"
+                res = svc.tool_context({
+                    "question": "丸子 身份证",
+                    "focus_terms": ["丸子", "身份证", "证件"],
+                    "max_tokens": 1000,
+                })
+                hits = res.get("primary_hits") or []
+                self.assertTrue(hits)
+                self.assertEqual(hits[0]["source"], "史料/accounts.md")
+                self.assertEqual(res["focus_terms"], ["丸子", "身份证", "证件"])
+
+                # 2. Cross-lingual fallback: when NO focus_terms are grounded in `question`,
+                #    all focus_terms remain active at full weight so English docs still retrieve.
+                res_cl = svc.tool_context({
+                    "question": "接触线标准高度是多少",
+                    "focus_terms": ["contact wire", "height"],
+                    "max_tokens": 1000,
+                })
+                cl_hits = res_cl.get("primary_hits") or []
+                self.assertTrue(cl_hits)
+                self.assertEqual(cl_hits[0]["source"], "史料/contact_wire_en.md")
+            finally:
+                svc.close()
+
 
 if __name__ == "__main__":
     unittest.main()
