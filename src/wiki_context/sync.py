@@ -391,6 +391,74 @@ def _atomic_write(path: Path, content: str) -> None:
     atomic_write_text(path, content)
 
 
+def _owner_mount_for_rel(rel: str, mount_names: list[str]) -> str:
+    for mname in mount_names:
+        if rel.startswith(f"{mname}/"):
+            return mname
+    return ""
+
+
+def _guarded_empty_roots(
+    cfg: VaultConfig,
+    online_roots: set[str],
+    root_candidate_counts: dict[str, int],
+    root_manifest_counts: dict[str, int],
+) -> set[str]:
+    guarded: set[str] = set()
+    for owner_mount in online_roots:
+        is_external = (owner_mount != "") or (cfg.sources_path is not None)
+        if not is_external:
+            continue
+        if root_candidate_counts.get(owner_mount, 0) == 0 and root_manifest_counts.get(owner_mount, 0) >= 5:
+            guarded.add(owner_mount)
+    return guarded
+
+
+def _resolve_mirror_candidate(cfg: VaultConfig, raw_path: Any) -> Path | None:
+    if not isinstance(raw_path, str):
+        return None
+    clean = raw_path.replace("\\", "/").strip().lstrip("/")
+    if not clean:
+        return None
+    prefix = f"{cfg.mirrors_dir}/"
+    if clean.startswith(prefix):
+        clean = clean[len(prefix):].lstrip("/")
+    if not clean:
+        return None
+    mirrors_root_resolved = cfg.mirrors_root.resolve()
+    try:
+        candidate = (cfg.mirrors_root / clean).resolve()
+    except OSError:
+        return None
+    if mirrors_root_resolved not in candidate.parents:
+        return None
+    return candidate
+
+
+def _matches_recorded_failure(p: Path, st: os.stat_result, f_entry: Any) -> bool:
+    if not isinstance(f_entry, dict):
+        return False
+    m_ns = f_entry.get("source_mtime_ns")
+    m_sz = f_entry.get("source_size")
+    if m_ns is not None and m_sz is not None:
+        try:
+            if int(m_ns) == int(st.st_mtime_ns) and int(m_sz) == int(st.st_size):
+                return True
+        except (TypeError, ValueError):
+            pass
+    f_hash = f_entry.get("hash")
+    if isinstance(f_hash, str) and f_hash:
+        try:
+            return sha256_file(p) == f_hash
+        except OSError:
+            return False
+    if m_ns is None and m_sz is None:
+        parsed_at = parse_iso_epoch(str(f_entry.get("at") or ""))
+        if parsed_at > 0.0 and st.st_mtime <= parsed_at + 1.5:
+            return True
+    return False
+
+
 def sync_vault(
     vault: Path | str,
     *,
@@ -458,6 +526,8 @@ def sync_vault(
         candidates: list[tuple[Path, str, bool]] = []
         offline_mounts: list[dict[str, str]] = []
         skipped_image_dirs: dict[str, int] = {}
+        online_roots: set[str] = set()
+        root_candidate_counts: dict[str, int] = {}
         if source:
             rel = cfg.strip_source_prefix(source)
             resolved = cfg.resolve_source_rel(rel)
@@ -478,6 +548,7 @@ def sync_vault(
                     if mount_name:
                         offline_mounts.append({"name": mount_name, "path": str(sroot)})
                     continue
+                online_roots.add(mount_name)
                 for p in sorted(sroot.rglob("*")):
                     if p.is_symlink() or not p.is_file():
                         continue
@@ -497,6 +568,7 @@ def sync_vault(
                             skipped_image_dirs[src_dir] = skipped_image_dirs.get(src_dir, 0) + 1
                         continue
                     candidates.append((p, rel, False))
+                    root_candidate_counts[mount_name] = root_candidate_counts.get(mount_name, 0) + 1
 
         pending: list[tuple[Path, str, str, bool]] = []
         up_to_date = 0
@@ -674,10 +746,18 @@ def sync_vault(
                     continue
                 failed_now += 1
                 err_msg = "; ".join(doc.warnings) if (doc and doc.warnings) else "Extraction returned empty/unusable output"
-                failed_map[rel] = {
+                fail_entry: dict[str, Any] = {
                     "error": err_msg,
                     "at": iso_shanghai(),
+                    "hash": post_hash,
                 }
+                try:
+                    p_stat = p.stat()
+                    fail_entry["source_size"] = int(p_stat.st_size)
+                    fail_entry["source_mtime_ns"] = int(p_stat.st_mtime_ns)
+                except OSError:
+                    pass
+                failed_map[rel] = fail_entry
                 continue
 
             if saved_assets:
@@ -735,6 +815,99 @@ def sync_vault(
             failed_map.pop(rel, None)
             converted += 1
 
+        pruned = 0
+        if source is None:
+            mount_names = [mname for mname, _ in cfg.source_mounts]
+            root_manifest_counts: dict[str, int] = {}
+            for mrel, mentry in manifest.items():
+                if not isinstance(mentry, dict):
+                    continue
+                om = _owner_mount_for_rel(mrel, mount_names)
+                root_manifest_counts[om] = root_manifest_counts.get(om, 0) + 1
+            guarded_roots = _guarded_empty_roots(cfg, online_roots, root_candidate_counts, root_manifest_counts)
+
+            pruned_rels: list[str] = []
+            for rel in sorted(manifest.keys()):
+                if not isinstance(manifest.get(rel), dict):
+                    continue
+                owner_mount = _owner_mount_for_rel(rel, mount_names)
+                if owner_mount not in online_roots or owner_mount in guarded_roots:
+                    continue
+                resolved = cfg.resolve_source_rel(rel)
+                if resolved is None or not resolved[0].is_file():
+                    pruned_rels.append(rel)
+
+            pruned_entries = [(rel, manifest.pop(rel, None)) for rel in pruned_rels]
+            for rel, _ in pruned_entries:
+                failed_map.pop(rel, None)
+
+            remaining_stems = {
+                Path(k).with_suffix("").as_posix()
+                for k in manifest
+                if isinstance(manifest.get(k), dict)
+                and Path(k).suffix.lower() in {".txt", ".md", ".markdown", ".rst"}
+            }
+            mirrors_root_resolved = cfg.mirrors_root.resolve()
+            assets_root_resolved = (cfg.mirrors_root / ".assets").resolve()
+
+            for rel, entry in pruned_entries:
+                md_candidates: list[Path] = []
+                primary_md = _resolve_mirror_candidate(cfg, f"{rel}.md")
+                if primary_md is not None:
+                    md_candidates.append(primary_md)
+                if isinstance(entry, dict):
+                    for key in ("mirror", "output"):
+                        cand = _resolve_mirror_candidate(cfg, entry.get(key))
+                        if cand is not None and cand not in md_candidates:
+                            md_candidates.append(cand)
+                if Path(rel).suffix.lower() in {".txt", ".md", ".markdown", ".rst"}:
+                    stem_rel = Path(rel).with_suffix("").as_posix()
+                    if stem_rel not in remaining_stems:
+                        stem_cand = _resolve_mirror_candidate(cfg, f"{stem_rel}.md")
+                        if stem_cand is not None and stem_cand not in md_candidates:
+                            md_candidates.append(stem_cand)
+
+                json_candidates: list[Path] = []
+                primary_json = _resolve_mirror_candidate(cfg, f"{rel}.json")
+                if primary_json is not None:
+                    json_candidates.append(primary_json)
+                if isinstance(entry, dict):
+                    cand_j = _resolve_mirror_candidate(cfg, entry.get("json"))
+                    if cand_j is not None and cand_j not in json_candidates:
+                        json_candidates.append(cand_j)
+
+                for cand_md in md_candidates:
+                    if cand_md.is_file():
+                        backup = cfg.mirrors_root / ".previous" / f"{rel}.md"
+                        backup.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(cand_md, backup)
+                        break
+
+                for target_f in md_candidates + json_candidates:
+                    try:
+                        resolved_target = target_f.resolve()
+                    except OSError:
+                        continue
+                    if mirrors_root_resolved in resolved_target.parents and resolved_target.is_file():
+                        resolved_target.unlink(missing_ok=True)
+
+                try:
+                    asset_dir = (cfg.mirrors_root / ".assets" / rel).resolve()
+                except OSError:
+                    asset_dir = None
+                if asset_dir is not None and assets_root_resolved in asset_dir.parents and asset_dir.is_dir():
+                    shutil.rmtree(asset_dir, ignore_errors=True)
+
+                pruned += 1
+
+            for frel in list(failed_map.keys()):
+                owner_mount = _owner_mount_for_rel(frel, mount_names)
+                if owner_mount not in online_roots or owner_mount in guarded_roots:
+                    continue
+                resolved = cfg.resolve_source_rel(frel)
+                if resolved is None or not resolved[0].is_file():
+                    failed_map.pop(frel, None)
+
         _atomic_write(manifest_path, json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
         if failed_map:
             _atomic_write(failed_path, json.dumps(failed_map, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
@@ -771,6 +944,7 @@ def sync_vault(
             "up_to_date": up_to_date,
             "converted": converted,
             "preserved": preserved,
+            "pruned": pruned,
             "failed": failed_now,
             "total_failed_recorded": len(failed_map),
             "offline_mounts": offline_mounts,
@@ -797,8 +971,19 @@ def detect_unsynced_sources(vault: Path | str, *, max_sample: int = 10) -> dict[
         except (OSError, ValueError):
             manifest = {}
 
+    failed_path = cfg.mirrors_root / ".failed.json"
+    failed_map: dict[str, Any] = {}
+    if failed_path.is_file():
+        try:
+            loaded_f = json.loads(failed_path.read_text(encoding="utf-8"))
+            if isinstance(loaded_f, dict):
+                failed_map = loaded_f
+        except (OSError, ValueError):
+            failed_map = {}
+
     exclude_pats = load_exclude_patterns(cfg.root)
     online_roots: set[str] = set()
+    root_candidate_counts: dict[str, int] = {}
     candidates: list[tuple[Path, str]] = []
 
     for mount_name, sroot in cfg.iter_source_roots():
@@ -823,6 +1008,7 @@ def detect_unsynced_sources(vault: Path | str, *, max_sample: int = 10) -> dict[
                     if source_skip_reason(p, rel, cfg=cfg, explicit=False) is not None:
                         continue
                     candidates.append((p, rel))
+                    root_candidate_counts[mount_name] = root_candidate_counts.get(mount_name, 0) + 1
         except OSError:
             continue
 
@@ -831,13 +1017,15 @@ def detect_unsynced_sources(vault: Path | str, *, max_sample: int = 10) -> dict[
     modified_paths: list[str] = []
 
     for p, rel in candidates:
-        entry = manifest.get(rel)
-        if not isinstance(entry, dict):
-            new_paths.append(rel)
-            continue
         try:
             st = p.stat()
         except OSError:
+            continue
+        entry = manifest.get(rel)
+        if not isinstance(entry, dict):
+            if _matches_recorded_failure(p, st, failed_map.get(rel)):
+                continue
+            new_paths.append(rel)
             continue
 
         m_ns = entry.get("source_mtime_ns")
@@ -865,21 +1053,27 @@ def detect_unsynced_sources(vault: Path | str, *, max_sample: int = 10) -> dict[
         except OSError:
             continue
         if digest != entry.get("hash"):
+            if _matches_recorded_failure(p, st, failed_map.get(rel)):
+                continue
             modified_paths.append(rel)
 
     mount_names = [mname for mname, _ in cfg.source_mounts]
+    root_manifest_counts: dict[str, int] = {}
+    for mrel, mentry in manifest.items():
+        if not isinstance(mentry, dict):
+            continue
+        om = _owner_mount_for_rel(mrel, mount_names)
+        root_manifest_counts[om] = root_manifest_counts.get(om, 0) + 1
+    guarded_roots = _guarded_empty_roots(cfg, online_roots, root_candidate_counts, root_manifest_counts)
+
     deleted_paths: list[str] = []
     for rel in sorted(manifest.keys()):
         if not isinstance(manifest.get(rel), dict):
             continue
         if exclude_pats and is_excluded_source(f"{cfg.source_prefix}{rel}", exclude_pats):
             continue
-        owner_mount = ""
-        for mname in mount_names:
-            if rel.startswith(f"{mname}/"):
-                owner_mount = mname
-                break
-        if owner_mount not in online_roots:
+        owner_mount = _owner_mount_for_rel(rel, mount_names)
+        if owner_mount not in online_roots or owner_mount in guarded_roots:
             continue
         resolved = cfg.resolve_source_rel(rel)
         if resolved is None or not resolved[0].is_file():

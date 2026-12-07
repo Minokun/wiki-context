@@ -80,6 +80,15 @@ class TestDetectUnsyncedSources(unittest.TestCase):
         self.assertEqual(res2["unsynced_count"], 3)
         self.assertEqual(res2["sample_paths"], ["doc1.md", "doc3.md", "doc2.md"])
 
+        # Syncing prunes the deleted doc2.md (backing it up to .previous) and clears unsynced_count
+        rep = sync_vault(self.vault)
+        self.assertEqual(rep["pruned"], 1)
+        self.assertEqual(detect_unsynced_sources(self.vault)["unsynced_count"], 0)
+        manifest_after = json.loads((self.vault / "mirrors" / ".manifest.json").read_text(encoding="utf-8"))
+        self.assertNotIn("doc2.md", manifest_after)
+        self.assertFalse((self.vault / "mirrors" / "doc2.md.md").exists())
+        self.assertTrue((self.vault / "mirrors" / ".previous" / "doc2.md.md").is_file())
+
     def test_legacy_manifest_without_mtime_ns(self) -> None:
         src_dir = self.vault / "sources"
         doc = src_dir / "legacy.md"
@@ -128,6 +137,97 @@ class TestDetectUnsyncedSources(unittest.TestCase):
         res = detect_unsynced_sources(self.vault)
         self.assertEqual(res["deleted_count"], 0)
         self.assertEqual(res["unsynced_count"], 0)
+
+    def test_empty_external_root_guard_preserves_mirrors_on_sync_and_detect(self) -> None:
+        ext_src = self.root / "ext-sources"
+        ext_src.mkdir()
+        for i in range(5):
+            (ext_src / f"note{i}.md").write_text(f"# Note {i}\nBody {i}.\n", encoding="utf-8")
+
+        ext_vault = self.root / "ext-vault"
+        init_vault(ext_vault, layout="en", name="ext-empty-guard")
+        evjson = ext_vault / "vault.json"
+        ecfg = json.loads(evjson.read_text(encoding="utf-8"))
+        ecfg["sources_path"] = str(ext_src)
+        evjson.write_text(json.dumps(ecfg, indent=2), encoding="utf-8")
+        sync_vault(ext_vault)
+        self.assertEqual(detect_unsynced_sources(ext_vault)["unsynced_count"], 0)
+
+        # Delete all files in external sources_path -> mounted empty directory with >= 5 manifest entries
+        for p in list(ext_src.iterdir()):
+            p.unlink()
+
+        res = detect_unsynced_sources(ext_vault)
+        self.assertEqual(res["deleted_count"], 0)
+        self.assertEqual(res["unsynced_count"], 0)
+
+        rep = sync_vault(ext_vault)
+        self.assertEqual(rep["pruned"], 0)
+        self.assertIn("warning", rep)
+        manifest = json.loads((ext_vault / "mirrors" / ".manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(manifest), 5)
+        for i in range(5):
+            self.assertTrue((ext_vault / "mirrors" / f"note{i}.md.md").is_file())
+
+    def test_failed_extraction_does_not_loop_unsynced_until_modified(self) -> None:
+        src_dir = self.vault / "sources"
+        blank = src_dir / "blank.md"
+        blank.write_text("   \n  \n", encoding="utf-8")
+
+        rep1 = sync_vault(self.vault)
+        self.assertEqual(rep1["failed"], 1)
+        failed_doc = json.loads((self.vault / "mirrors" / ".failed.json").read_text(encoding="utf-8"))
+        self.assertIn("blank.md", failed_doc)
+        self.assertIn("source_size", failed_doc["blank.md"])
+        self.assertIn("source_mtime_ns", failed_doc["blank.md"])
+        self.assertIn("hash", failed_doc["blank.md"])
+
+        # Unchanged failed file must not endlessly trigger unsynced badge
+        self.assertEqual(detect_unsynced_sources(self.vault)["unsynced_count"], 0)
+
+        # Editing the file with real content triggers unsynced detection and clears .failed.json after sync
+        blank.write_text("# Filled\nNow usable content.\n", encoding="utf-8")
+        res = detect_unsynced_sources(self.vault)
+        self.assertEqual(res["unsynced_count"], 1)
+        self.assertEqual(res["sample_paths"], ["blank.md"])
+
+        rep2 = sync_vault(self.vault)
+        self.assertEqual(rep2["converted"], 1)
+        self.assertEqual(rep2["failed"], 0)
+        self.assertFalse((self.vault / "mirrors" / ".failed.json").exists())
+        self.assertEqual(detect_unsynced_sources(self.vault)["unsynced_count"], 0)
+
+    def test_existing_policy_skipped_manifest_entry_not_pruned(self) -> None:
+        src_dir = self.vault / "sources"
+        doc_path = src_dir / "legacy_report.doc"
+        doc_path.write_bytes(b"\xd0\xcf\x11\xe0legacy-doc-bytes")
+        pic_path = src_dir / "diagram.png"
+        pic_path.write_bytes(b"\x89PNG\r\n\x1a\nfake-png")
+
+        # Simulate previously extracted .doc (e.g. external OCR) and explicit image in manifest
+        sync_vault(self.vault, source="sources/diagram.png")
+        from wiki_context.sync import sha256_file
+
+        doc_mirror = self.vault / "mirrors" / "legacy_report.doc.md"
+        doc_mirror.write_text("# Legacy Report\nConverted via OXR.\n", encoding="utf-8")
+        manifest_p = self.vault / "mirrors" / ".manifest.json"
+        manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
+        manifest["legacy_report.doc"] = {
+            "hash": sha256_file(doc_path),
+            "converter": "MinerU 3.4.4",
+            "converted_at": iso_shanghai(),
+        }
+        manifest_p.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+        rep = sync_vault(self.vault)
+        self.assertEqual(rep["pruned"], 0)
+        self.assertEqual(rep["failed"], 0)
+        manifest_after = json.loads(manifest_p.read_text(encoding="utf-8"))
+        self.assertIn("legacy_report.doc", manifest_after)
+        self.assertIn("diagram.png", manifest_after)
+        self.assertTrue(doc_mirror.is_file())
+        self.assertTrue((self.vault / "mirrors" / "diagram.png.md").is_file())
+        self.assertEqual(detect_unsynced_sources(self.vault)["unsynced_count"], 0)
 
 
 class TestWatcherResyncAndConsoleCache(unittest.TestCase):

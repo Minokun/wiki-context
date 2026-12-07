@@ -3453,6 +3453,7 @@ class ConsoleState:
                         )
                         has_sync_changes = bool(
                             int(res.get("converted") or 0) > 0
+                            or int(res.get("pruned") or 0) > 0
                             or int(res.get("purged_mirrors") or 0) > 0
                             or bool(res.get("rebuilt"))
                             or idx_rebuilt
