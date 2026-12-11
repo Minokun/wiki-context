@@ -876,17 +876,17 @@ class TestAssistantConsoleService(unittest.TestCase):
         ctx_mix.exception.close()
         self.assertEqual(ctx_mix.exception.code, 403)
 
-        # 4. Changing model makes old conversation read-only -> 403
+        # 4. Policy A (Phase 2): non-sensitive vault stays authorized across model switch & persisted conversation continues seamlessly
         self._api("/api/llm/config", {"model": "mock-agent-v2"})
-        self._api("/api/assistant/config", {"vault_id": "local-ok", "enabled": True})
-        with self.assertRaises(urllib.error.HTTPError) as ctx_mod:
-            self._agent_ask_sse({"conv_id": conv_id, "vault_ids": ["local-ok"], "question": "换模型续问"})
-        ctx_mod.exception.close()
-        self.assertEqual(ctx_mod.exception.code, 403)
+        cfg_after_switch = self._api("/api/assistant/config")
+        self.assertTrue(cfg_after_switch["vaults"]["local-ok"]["authorized"])
+        evs_cont = self._agent_ask_sse({"conv_id": conv_id, "vault_ids": ["local-ok"], "question": "换模型续问"})
+        self.assertEqual(evs_cont[-1][0], "done")
+        conv_after = self._api(f"/api/assistant/history/get?conv_id={conv_id}")
+        self.assertEqual(conv_after["model_signature"]["model"], "mock-agent-v2")
 
         # Switch back to mock-agent for anti-resurrection test
         self._api("/api/llm/config", {"model": "mock-agent"})
-        self._api("/api/assistant/config", {"vault_id": "local-ok", "enabled": True})
 
         # 5. Anti-resurrection: delete while Turn 2 is actively streaming -> cancelled & never re-written!
         self.llm.reset(mode="slow_hang", target_vault="local-ok")
@@ -941,6 +941,69 @@ class TestAssistantConsoleService(unittest.TestCase):
             self.assertIn("LINE_128", res["content"])
             self.assertIn("LINE_138", res["content"])
             self.assertNotIn("LINE_001", res["content"])
+
+    def test_phase2_dedicated_llm_auth_decoupling_and_history_ops(self) -> None:
+        self._connect_remote_as("rem-allow", "rem_pub", "tok_allow")
+        self._connect_remote_as("rem-undec", "rem_pub", "tok_legacy")
+        self._api("/api/assistant/config", {"vault_id": "local-ok", "enabled": True})
+        self._api("/api/assistant/config", {"vault_id": "local-sens", "enabled": True})
+        self._api("/api/assistant/config", {"vault_id": "rem-allow", "enabled": True})
+        self._api("/api/assistant/remote-confirm", {"vault_id": "rem-undec", "confirmed": True, "also_enable": True})
+
+        # 1. Dedicated assistant.llm (custom) with separate assistant_api_key; saving /api/llm/config must NOT wipe assistant_api_key
+        cfg_custom = self._api("/api/assistant/llm", {
+            "mode": "custom",
+            "protocol": "openai",
+            "base_url": self.llm.base_url,
+            "model": "qa-dedicated-model",
+            "api_key": "qa-secret-token",
+        })
+        self.assertEqual(cfg_custom["llm_mode"], "custom")
+        self.assertEqual(cfg_custom["model"], "qa-dedicated-model")
+        self.assertTrue(cfg_custom["has_dedicated_api_key"])
+        # Non-sensitive local & remote allow stay authorized; undeclared requires reconfirm on model change
+        self.assertTrue(cfg_custom["vaults"]["local-ok"]["authorized"])
+        self.assertTrue(cfg_custom["vaults"]["rem-allow"]["authorized"])
+        self.assertTrue(cfg_custom["vaults"]["rem-undec"]["needs_undeclared_confirm"])
+        self.assertFalse(cfg_custom["vaults"]["rem-undec"]["authorized"])
+
+        # Updating compiler LLM must preserve assistant_api_key
+        self._api("/api/llm/config", {"model": "compiler-other", "api_key": "compiler-new-key"})
+        cfg_still = self._api("/api/assistant/config")
+        self.assertEqual(cfg_still["llm_mode"], "custom")
+        self.assertEqual(cfg_still["model"], "qa-dedicated-model")
+        self.assertTrue(cfg_still["has_dedicated_api_key"])
+
+        # Switching dedicated QA model to non-loopback dynamically blocks sensitive vault
+        cfg_cloud = self._api("/api/assistant/llm", {
+            "mode": "custom",
+            "protocol": "openai",
+            "base_url": "https://api.example.com/v1",
+            "model": "cloud-qa",
+        })
+        self.assertFalse(cfg_cloud["vaults"]["local-sens"]["authorized"])
+        self.assertTrue(cfg_cloud["vaults"]["local-ok"]["authorized"])
+
+        # Switch back to inherit (local loopback mock)
+        self._api("/api/llm/config", {"model": "mock-agent", "base_url": self.llm.base_url})
+        cfg_inh = self._api("/api/assistant/llm", {"mode": "inherit"})
+        self.assertEqual(cfg_inh["llm_mode"], "inherit")
+        self.assertEqual(cfg_inh["model"], "mock-agent")
+        self.assertTrue(cfg_inh["vaults"]["local-sens"]["authorized"])
+
+        # 2. History rename (preserves updated_at) and keyword search (?q=)
+        self.llm.reset(mode="tool_loop", target_vault="local-ok")
+        evs = self._agent_ask_sse({"vault_ids": ["local-ok"], "question": "查询限流默认阈值"})
+        conv_id = next(p["conv_id"] for n, p in evs if n == "meta")
+        before_doc = self._api(f"/api/assistant/history/get?conv_id={conv_id}")
+        ren = self._api("/api/assistant/history/rename", {"conv_id": conv_id, "title": "限流策略专题讨论"})
+        self.assertEqual(ren["conversation"]["title"], "限流策略专题讨论")
+        self.assertEqual(ren["conversation"]["updated_at"], before_doc["updated_at"])
+
+        q_hit = self._api("/api/assistant/history/list?q=%E4%B8%93%E9%A2%98")
+        self.assertEqual([c["id"] for c in q_hit["conversations"]], [conv_id])
+        q_miss = self._api("/api/assistant/history/list?q=nonexistent_xyz_999")
+        self.assertEqual(q_miss["conversations"], [])
 
 
 if __name__ == "__main__":

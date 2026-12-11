@@ -496,6 +496,75 @@ class AssistantToolsTests(unittest.TestCase):
         cits3, _ = pool3.snapshot()
         self.assertEqual([c["source"] for c in cits3], ["知识库/w.md", "史料/p.md"])
 
+    def test_kb_search_local_remote_404_fallback_and_two_phase_parallel_order(self) -> None:
+        import time
+        import urllib.error
+        from concurrent.futures import ThreadPoolExecutor
+
+        pool = EvidencePool()
+
+        def local_search(vid: str, q: str, k: int, kind: str | None = None) -> dict[str, Any]:
+            if q == "slow":
+                time.sleep(0.08)
+            return {
+                "hits": [
+                    {
+                        "source": f"{q}.md",
+                        "heading": "H1",
+                        "line_start": 1,
+                        "line_end": 12,
+                        "score": 15.0,
+                        "snippet": f"命中内容 {q}",
+                    }
+                ],
+                "wiki_hits": [],
+            }
+
+        def remote_search(vid: str, q: str, k: int, kind: str | None, omit_q: bool, _tok: CancelToken) -> dict[str, Any]:
+            if vid == "rem_legacy":
+                raise urllib.error.HTTPError("http://legacy/v1/search", 404, "Not Found", {}, None)
+            return {
+                "hits": [
+                    {"source": "rem_doc.md", "heading": "R1", "line_start": 5, "line_end": 10, "snippet": "远端搜索片段"}
+                ],
+                "wiki_hits": [],
+            }
+
+        executor = AgentToolExecutor(
+            pool=pool,
+            vault_meta={
+                "v_loc": {"id": "v_loc", "name": "本地库", "kind": "local", "sensitive": False},
+                "rem_ok": {"id": "rem_ok", "name": "新版远端", "kind": "remote", "sensitive": False},
+                "rem_legacy": {"id": "rem_legacy", "name": "旧版远端", "kind": "remote", "sensitive": False},
+            },
+            local_search_fn=local_search,
+            remote_search_fn=remote_search,
+            local_errata_fn=lambda vid, src: [{"id": "e1", "text": f"勘误:{src}"}],
+        )
+        tok = CancelToken()
+
+        # 1. Parallel prepare_call (idx 0 slower than idx 1), then deterministic commit_call in original index order
+        calls = [
+            ("kb_search", {"vault": "v_loc", "query": "slow", "k": 5}),
+            ("kb_search", {"vault": "rem_ok", "query": "fast", "k": 5}),
+        ]
+        with ThreadPoolExecutor(max_workers=2) as tp:
+            futs = [tp.submit(executor.prepare_call, name, args, tok) for name, args in calls]
+            prepared = [f.result() for f in futs]
+
+        res0 = executor.commit_call(prepared[0])
+        res1 = executor.commit_call(prepared[1])
+        self.assertEqual(res0["citations"][0]["n"], 1)
+        self.assertEqual(res0["citations"][0]["source"], "slow.md")
+        self.assertIn("勘误:slow.md", res0["tool_text"])
+        self.assertEqual(res1["citations"][0]["n"], 2)
+        self.assertEqual(res1["citations"][0]["source"], "rem_doc.md")
+
+        # 2. Legacy gateway 404 gracefully suggests kb_context without raising
+        res_404 = executor.execute("kb_search", {"vault": "rem_legacy", "query": "test"}, tok)
+        self.assertIn("kb_context", res_404["tool_text"])
+        self.assertEqual(res_404["hits_count"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

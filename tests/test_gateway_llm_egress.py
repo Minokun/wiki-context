@@ -169,13 +169,15 @@ class GatewayLlmEgressTest(unittest.TestCase):
                     st_v, vresp = _http_json(f"{base}/v1/vaults", token=token)
                     self.assertEqual(st_v, 200)
                     by_id = {item["id"]: item for item in vresp["vaults"]}
+                    self.assertTrue(by_id["pub"].get("supports_search"))
+                    self.assertTrue(by_id["priv"].get("supports_search"))
                     self.assertFalse(by_id["pub"]["sensitive"])
                     self.assertEqual(by_id["pub"]["llm_egress"], expected_pub)
                     self.assertEqual(by_id["pub"]["domain_profile"].get("domain"), "Public specs")
                     self.assertTrue(by_id["priv"]["sensitive"])
                     self.assertEqual(by_id["priv"]["llm_egress"], expected_priv)
 
-                # 2. /v1/context & /v1/read omit_query + only_local telemetry redaction
+                # 2. /v1/context, /v1/search & /v1/read omit_query + only_local telemetry redaction
                 st_ctx1, ctx1 = _http_json(
                     f"{base}/v1/context",
                     token="tok_allow",
@@ -189,6 +191,20 @@ class GatewayLlmEgressTest(unittest.TestCase):
                 )
                 self.assertEqual(st_ctx1, 200)
                 self.assertGreaterEqual(ctx1["primary_count"], 1)
+
+                st_srch, srch = _http_json(
+                    f"{base}/v1/search",
+                    token="tok_allow",
+                    method="POST",
+                    payload={
+                        "vault": "pub",
+                        "query": "keepalive",
+                        "k": 5,
+                        "omit_query": True,
+                    },
+                )
+                self.assertEqual(st_srch, 200)
+                self.assertGreaterEqual(len(srch.get("hits") or []), 1)
 
                 st_ctx2, _ = _http_json(
                     f"{base}/v1/context",
@@ -216,7 +232,8 @@ class GatewayLlmEgressTest(unittest.TestCase):
                         "SELECT vault_id, tool, query_redacted, focus_terms_json, missing_concepts_json, hit_sources_json, primary_count "
                         "FROM mcp_invocations ORDER BY id ASC"
                     ).fetchall()
-                self.assertGreaterEqual(len(rows), 3)
+                self.assertGreaterEqual(len(rows), 4)
+                self.assertTrue(any(r[1] == "wiki_search" for r in rows))
                 for vault_id, tool, q_red, f_json, m_json, h_json, p_cnt in rows:
                     self.assertEqual(vault_id, "pub")
                     self.assertEqual(q_red, "")

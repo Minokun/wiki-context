@@ -27,6 +27,7 @@ from wiki_context.assistant import (  # noqa: E402
     agent_answer,
     build_agent_system_prompt,
     format_evidence_entry,
+    probe_anthropic_tool_support,
     probe_openai_tool_support,
     sanitize_prompt_text,
 )
@@ -116,6 +117,17 @@ class _AgentFakeLLMServer:
                         line = f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode("utf-8")
                         self.wfile.write(line)
                     self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                    return
+
+                if kind == "anthropic_sse":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    for ev_name, payload in action["events"]:
+                        line = f"event: {ev_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
+                        self.wfile.write(line)
                     self.wfile.flush()
                     return
 
@@ -644,13 +656,19 @@ class AgentLoopTests(unittest.TestCase):
         self.assertIn("伪标签降级后正常回答 [1]", deltas_p)
         self.assertEqual([p for e, p in ev_pseudo if e == "done"][0]["retrieval_mode"], "degraded")
 
-        # (d) Anthropic directly degrades
-        def handler_anth(_i: int, path: str, _b: dict[str, Any]) -> dict[str, Any]:
+        # (d) Anthropic HTTP 400 on tools degrades & caches; probe_anthropic_tool_support does not mutate cache
+        def handler_anth_400(_i: int, path: str, body: dict[str, Any]) -> dict[str, Any]:
             self.assertTrue(path.endswith("/messages"))
+            if "tools" in body:
+                return {"kind": "http_error", "status": 400, "payload": {"error": {"message": "tools not supported"}}}
             return {"kind": "json", "payload": {"content": [{"type": "text", "text": "Anthropic 降级回答 [1]。"}], "stop_reason": "end_turn"}}
 
-        self.server.handler_fn = handler_anth
-        anth_runtime = dict(self.runtime, protocol="anthropic")
+        self.server.handler_fn = handler_anth_400
+        anth_runtime = dict(self.runtime, protocol="anthropic", model="claude-legacy")
+        anth_cache = ToolSupportCache()
+        probe_a = probe_anthropic_tool_support(base_url=self.server.base_url, api_key="k", model="claude-legacy")
+        self.assertFalse(probe_a["supported"])
+        self.assertEqual(anth_cache.snapshot(), {})
         ev_anth = list(
             agent_answer(
                 question="Anthropic 问题",
@@ -658,9 +676,10 @@ class AgentLoopTests(unittest.TestCase):
                 execute_tool=lambda _n, _a, _t: {},
                 fallback_retrieve_all=fb,
                 llm_runtime=anth_runtime,
-                tool_support_cache=ToolSupportCache(),
+                tool_support_cache=anth_cache,
             )
         )
+        self.assertTrue(anth_cache.is_unsupported(self.server.base_url, "claude-legacy"))
         self.assertEqual([p for e, p in ev_anth if e == "done"][0]["retrieval_mode"], "degraded")
 
         # (e) Zero-call Turn 1 label
@@ -864,6 +883,83 @@ class AgentLoopTests(unittest.TestCase):
         self.assertEqual(cits[3]["layer"], "primary")
         self.assertEqual(cits[3]["idx"], 1)
         self.assertIn("[2] 出处: src/top.md", bundle_txt)
+
+    def test_anthropic_native_tool_loop_thinking_signature_and_parallel_execution(self) -> None:
+        def handler(idx: int, path: str, body: dict[str, Any]) -> dict[str, Any]:
+            self.assertTrue(path.endswith("/messages"))
+            if idx == 0:
+                self.assertIn("tools", body)
+                return {
+                    "kind": "anthropic_sse",
+                    "events": [
+                        ("content_block_start", {"index": 0, "content_block": {"type": "thinking", "thinking": ""}}),
+                        ("content_block_delta", {"index": 0, "delta": {"type": "thinking_delta", "thinking": "先并行检索两个库"}}),
+                        ("content_block_delta", {"index": 0, "delta": {"type": "signature_delta", "signature": "sig_abc_123"}}),
+                        ("content_block_stop", {"index": 0}),
+                        ("content_block_start", {"index": 1, "content_block": {"type": "tool_use", "id": "toolu_1", "name": "kb_search", "input": {}}}),
+                        ("content_block_delta", {"index": 1, "delta": {"type": "input_json_delta", "partial_json": '{"vault":"vault_a","query":"slow_q"}'}}),
+                        ("content_block_stop", {"index": 1}),
+                        ("content_block_start", {"index": 2, "content_block": {"type": "tool_use", "id": "toolu_2", "name": "kb_context", "input": {}}}),
+                        ("content_block_delta", {"index": 2, "delta": {"type": "input_json_delta", "partial_json": '{"vault":"vault_b","question":"fast_q"}'}}),
+                        ("content_block_stop", {"index": 2}),
+                        ("message_delta", {"delta": {"stop_reason": "tool_use"}}),
+                    ],
+                }
+            return {
+                "kind": "anthropic_sse",
+                "events": [
+                    ("content_block_start", {"index": 0, "content_block": {"type": "text", "text": ""}}),
+                    ("content_block_delta", {"index": 0, "delta": {"type": "text_delta", "text": "Anthropic 并行检索结果 [1][2]。"}}),
+                    ("content_block_stop", {"index": 0}),
+                    ("message_delta", {"delta": {"stop_reason": "end_turn"}}),
+                ],
+            }
+
+        self.server.handler_fn = handler
+        barrier = threading.Barrier(2, timeout=3.0)
+        commit_order: list[str] = []
+        pool_cits: list[dict[str, Any]] = []
+
+        def prepare_tool(name: str, args: dict[str, Any], _tok: CancelToken) -> dict[str, Any]:
+            barrier.wait()
+            if name == "kb_search":
+                time.sleep(0.06)
+            return {"name": name, "args": args}
+
+        def commit_tool(prepared: dict[str, Any]) -> dict[str, Any]:
+            commit_order.append(prepared["name"])
+            n = len(commit_order)
+            cit = {"n": n, "vault_id": prepared["args"]["vault"], "source": f"{prepared['name']}.md"}
+            pool_cits.append(cit)
+            return {"tool_text": f"[{n}] {prepared['name']} ok", "folded_summary": f"[{n}]", "hits_count": 1, "citations": [cit]}
+
+        anth_runtime = dict(self.runtime, protocol="anthropic", model="claude-sonnet-4-5")
+        events = list(
+            agent_answer(
+                question="对比两个库",
+                vault_catalog=_sample_catalog(),
+                execute_tool=lambda n, a, t: commit_tool(prepare_tool(n, a, t)),
+                prepare_tool=prepare_tool,
+                commit_tool=commit_tool,
+                fallback_retrieve_all=lambda _q, _t: {},
+                get_evidence_snapshot=lambda: (list(pool_cits), "snap"),
+                llm_runtime=anth_runtime,
+                tool_support_cache=ToolSupportCache(),
+            )
+        )
+        self.assertEqual(commit_order, ["kb_search", "kb_context"])
+        self.assertEqual(len(self.server.requests), 2)
+        r2_msgs = self.server.requests[1]["body"]["messages"]
+        asst_blocks = next(m["content"] for m in r2_msgs if m["role"] == "assistant")
+        thinking_blk = next(b for b in asst_blocks if b.get("type") == "thinking")
+        self.assertEqual(thinking_blk.get("signature"), "sig_abc_123")
+        tool_res_msg = r2_msgs[-1]
+        self.assertEqual(tool_res_msg["role"], "user")
+        self.assertEqual([b["tool_use_id"] for b in tool_res_msg["content"]], ["toolu_1", "toolu_2"])
+        done = [p for e, p in events if e == "done"][0]
+        self.assertEqual(done["retrieval_mode"], "agent")
+        self.assertEqual(done["tool_calls"], 2)
+        self.assertIn("Anthropic 并行检索结果 [1][2]。", "".join(p for e, p in events if e == "delta"))
 
 
 if __name__ == "__main__":

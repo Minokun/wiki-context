@@ -454,7 +454,7 @@ class TestAssistant(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 403)
         self.assertEqual(len(self.llm.requests), 0)
 
-        # 2. Enable then change model -> 403 (needs reconfirm)
+        # 2. Enable then change model -> non-sensitive local vault stays authorized (Phase 2 M4 decoupling)
         self._enable_vault("kb-main")
         self._api("/api/llm/config", {
             "provider": "local",
@@ -464,14 +464,10 @@ class TestAssistant(unittest.TestCase):
             "api_key": "local-test-key",
         })
         cfg = self._api("/api/assistant/config")
-        self.assertTrue(cfg["vaults"]["kb-main"]["needs_reconfirm"])
-        with self.assertRaises(urllib.error.HTTPError) as ctx2:
-            self._ask_sse({"vault_id": "kb-main", "question": "限流"})
-        ctx2.exception.close()
-        self.assertEqual(ctx2.exception.code, 403)
-
-        # Re-enable with current model -> works
-        self._enable_vault("kb-main")
+        self.assertFalse(cfg["vaults"]["kb-main"]["needs_reconfirm"])
+        self.assertTrue(cfg["vaults"]["kb-main"]["authorized"])
+        ev_after_switch = self._ask_sse({"vault_id": "kb-main", "question": "网关限流"})
+        self.assertEqual(ev_after_switch[-1][0], "done")
 
         # 3. Empty evidence -> 0 LLM requests + fixed text + missing concepts
         self.llm.reset()

@@ -28,6 +28,8 @@ KB_CONTEXT_AGENT_MAX_TOKENS = 1000
 KB_READ_LINES_MAX_CHARS = 3000
 KB_READ_OUTLINE_MAX_SECTIONS = 60
 KB_READ_OUTLINE_MAX_CHARS = 3000
+KB_SEARCH_DEFAULT_K = 10
+KB_SEARCH_MAX_K = 20
 LINE_MERGE_GAP = 3
 
 _HDR_WIKI_RE = re.compile(r"^###\s+\[W\d+\]\s+(.+)$")
@@ -535,6 +537,41 @@ class EvidencePool:
                 is_raw_read=True,
             )
 
+    def add_search_result(
+        self,
+        vault_id: str,
+        vault_name: str,
+        result_obj: dict[str, Any],
+        *,
+        errata_by_source: dict[str, list[Any]] | None = None,
+    ) -> list[tuple[dict[str, Any], bool]]:
+        added: list[tuple[dict[str, Any], bool]] = []
+        err_map = errata_by_source or {}
+        with self._lock:
+            for layer, _orig_idx, item in order_wiki_and_primary_hits(
+                result_obj.get("wiki_hits"),
+                result_obj.get("hits"),
+            ):
+                src = str(item.get("source") or "")
+                raw_pins = item.get("errata_pins") if isinstance(item.get("errata_pins"), list) else []
+                extra_pins = err_map.get(src) if isinstance(err_map.get(src), list) else []
+                pins = list(raw_pins) + list(extra_pins)
+                entry, merged = self._add_or_merge_unlocked(
+                    vault_id=vault_id,
+                    vault_name=vault_name,
+                    layer=layer,
+                    source=src,
+                    line_start=item.get("line_start"),
+                    line_end=item.get("line_end"),
+                    page_num=item.get("page_num"),
+                    note_id="",
+                    heading=str(item.get("heading") or item.get("title") or ""),
+                    snippet=str(item.get("snippet") or item.get("content") or ""),
+                    errata_pins=pins,
+                )
+                added.append((entry, merged))
+        return added
+
     def get_errata_for_source(self, vault_id: str, source: str) -> list[dict[str, str]]:
         vid = str(vault_id or "").strip()
         src = str(source or "").strip()
@@ -553,7 +590,7 @@ class EvidencePool:
 
 
 class AgentToolExecutor:
-    """Declarative two-tool executor enforcing read-only whitelist, auth, truncation & fallback."""
+    """Declarative read-only tool executor (kb_context / kb_read / kb_search) with two-phase parallel fetch + ordered commit."""
 
     def __init__(
         self,
@@ -565,6 +602,8 @@ class AgentToolExecutor:
         remote_context_fn: Callable[[str, str, list[str] | None, int, bool, CancelToken], dict[str, Any]] | None = None,
         local_read_fn: Callable[[str, str, int | None, int | None, int | None, str], dict[str, Any]] | None = None,
         remote_read_fn: Callable[[str, str, int | None, int | None, int | None, str, bool, CancelToken], dict[str, Any]] | None = None,
+        local_search_fn: Callable[[str, str, int, str | None], dict[str, Any]] | None = None,
+        remote_search_fn: Callable[[str, str, int, str | None, bool, CancelToken], dict[str, Any]] | None = None,
         local_errata_fn: Callable[[str, str], list[dict[str, Any]]] | None = None,
         on_tool_telemetry: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
@@ -575,42 +614,94 @@ class AgentToolExecutor:
         self._remote_context_fn = remote_context_fn
         self._local_read_fn = local_read_fn
         self._remote_read_fn = remote_read_fn
+        self._local_search_fn = local_search_fn
+        self._remote_search_fn = remote_search_fn
         self._local_errata_fn = local_errata_fn
         self._on_tool_telemetry = on_tool_telemetry
-        self._dispatch: dict[str, Callable[[dict[str, Any], CancelToken], dict[str, Any]]] = {
-            "kb_context": self._exec_kb_context,
-            "kb_read": self._exec_kb_read,
+        self._local_vault_locks: dict[str, threading.Lock] = {
+            vid: threading.Lock()
+            for vid, meta in self.vault_meta.items()
+            if meta.get("kind") != "remote"
+        }
+        self._prepare_dispatch: dict[str, Callable[[dict[str, Any], CancelToken], dict[str, Any]]] = {
+            "kb_context": self._prepare_kb_context,
+            "kb_read": self._prepare_kb_read,
+            "kb_search": self._prepare_kb_search,
+        }
+        self._commit_dispatch: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
+            "kb_context": self._commit_kb_context,
+            "kb_read": self._commit_kb_read,
+            "kb_search": self._commit_kb_search,
         }
 
-    def execute(self, name: str, args: dict[str, Any], cancel_token: CancelToken) -> dict[str, Any]:
-        if name not in AGENT_ALLOWED_TOOLS or name not in self._dispatch:
-            return {"tool_text": f"Error: tool '{name}' is not allowed.", "error": "工具不在只读白名单内", "hits_count": 0}
+    def prepare_call(self, name: str, args: dict[str, Any], cancel_token: CancelToken) -> dict[str, Any]:
+        """Phase 1 (thread-safe read-only I/O): validate & fetch without mutating EvidencePool or telemetry."""
+        if name not in AGENT_ALLOWED_TOOLS or name not in self._prepare_dispatch:
+            return {
+                "direct_result": {
+                    "tool_text": f"Error: tool '{name}' is not allowed.",
+                    "error": "工具不在只读白名单内",
+                    "hits_count": 0,
+                },
+                "record_telemetry": False,
+            }
         if not isinstance(args, dict):
-            return {"tool_text": "Error: tool arguments must be a JSON object.", "error": "参数格式错误", "hits_count": 0}
+            return {
+                "direct_result": {
+                    "tool_text": "Error: tool arguments must be a JSON object.",
+                    "error": "参数格式错误",
+                    "hits_count": 0,
+                },
+                "record_telemetry": False,
+            }
 
-        t0 = time.perf_counter()
         vault_id = str(args.get("vault") or "").strip()
         if not vault_id or vault_id not in self.vault_meta:
             return {
-                "tool_text": f"Error: vault '{vault_id}' is not authorized or unavailable for this session.",
-                "error": "目标知识库未授权或不可用",
-                "hits_count": 0,
+                "direct_result": {
+                    "tool_text": f"Error: vault '{vault_id}' is not authorized or unavailable for this session.",
+                    "error": "目标知识库未授权或不可用",
+                    "hits_count": 0,
+                },
+                "record_telemetry": False,
             }
-        res = self._dispatch[name](args, cancel_token)
+
+        t0 = time.perf_counter()
+        pkt = self._prepare_dispatch[name](args, cancel_token)
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        if self._on_tool_telemetry is not None:
+        pkt["tool"] = name
+        pkt["vault_id"] = vault_id
+        pkt["args"] = args
+        pkt["elapsed_ms"] = elapsed_ms
+        pkt["record_telemetry"] = True
+        return pkt
+
+    def commit_call(self, prepared: dict[str, Any]) -> dict[str, Any]:
+        """Phase 2 (main thread in deterministic index order): mutate EvidencePool & emit telemetry."""
+        if "direct_result" in prepared:
+            res = prepared["direct_result"]
+        else:
+            tool_name = str(prepared.get("tool") or "")
+            res = self._commit_dispatch[tool_name](prepared)
+
+        if prepared.get("record_telemetry") and self._on_tool_telemetry is not None:
+            vault_id = str(prepared.get("vault_id") or "")
+            vmeta = self.vault_meta.get(vault_id, {})
             self._on_tool_telemetry(
                 {
-                    "tool": name,
+                    "tool": str(prepared.get("tool") or ""),
                     "vault_id": vault_id,
-                    "args": args,
-                    "omit_query": self.force_omit_query or bool(self.vault_meta[vault_id].get("sensitive")),
-                    "elapsed_ms": elapsed_ms,
+                    "args": prepared.get("args") if isinstance(prepared.get("args"), dict) else {},
+                    "omit_query": self.force_omit_query or bool(vmeta.get("sensitive")),
+                    "elapsed_ms": float(prepared.get("elapsed_ms") or 0.0),
                     "hits_count": int(res.get("hits_count") or 0),
                     "error": res.get("error"),
                 }
             )
         return res
+
+    def execute(self, name: str, args: dict[str, Any], cancel_token: CancelToken) -> dict[str, Any]:
+        return self.commit_call(self.prepare_call(name, args, cancel_token))
 
     def _normalize_context_result(self, raw: dict[str, Any], *, is_remote: bool) -> dict[str, Any]:
         res = raw.get("result") if isinstance(raw.get("result"), dict) else raw
@@ -624,14 +715,14 @@ class AgentToolExecutor:
             return merged
         return res
 
-    def _exec_kb_context(self, args: dict[str, Any], cancel_token: CancelToken) -> dict[str, Any]:
+    def _prepare_kb_context(self, args: dict[str, Any], cancel_token: CancelToken) -> dict[str, Any]:
         vault_id = str(args.get("vault") or "").strip()
         vmeta = self.vault_meta[vault_id]
         vault_name = str(vmeta.get("name") or vault_id)
         is_remote = vmeta.get("kind") == "remote"
         question = str(args.get("question") or "").strip()
         if not question:
-            return {"tool_text": "Error: question is required.", "error": "缺少 question 参数", "hits_count": 0}
+            return {"direct_result": {"tool_text": "Error: question is required.", "error": "缺少 question 参数", "hits_count": 0}}
 
         raw_focus = args.get("focus_terms")
         focus_terms: list[str] | None = None
@@ -650,19 +741,32 @@ class AgentToolExecutor:
             else:
                 if self._local_context_fn is None:
                     raise RuntimeError("本地上下文检索回调未配置")
-                raw = self._local_context_fn(vault_id, question, focus_terms, KB_CONTEXT_AGENT_MAX_TOKENS)
+                lock = self._local_vault_locks.get(vault_id)
+                if lock is not None:
+                    with lock:
+                        raw = self._local_context_fn(vault_id, question, focus_terms, KB_CONTEXT_AGENT_MAX_TOKENS)
+                else:
+                    raw = self._local_context_fn(vault_id, question, focus_terms, KB_CONTEXT_AGENT_MAX_TOKENS)
         except AssistantCancelled:
             raise
         except Exception as exc:
-            return {"tool_text": f"检索 {vault_name} 失败：{exc}", "error": str(exc), "hits_count": 0}
+            return {"direct_result": {"tool_text": f"检索 {vault_name} 失败：{exc}", "error": str(exc), "hits_count": 0}}
 
         if not isinstance(raw, dict):
-            return {"tool_text": f"检索 {vault_name} 返回格式异常", "error": "返回格式异常", "hits_count": 0}
+            return {"direct_result": {"tool_text": f"检索 {vault_name} 返回格式异常", "error": "返回格式异常", "hits_count": 0}}
         if raw.get("error"):
             err = str(raw["error"])
-            return {"tool_text": f"检索 {vault_name} 出错：{err}", "error": err, "hits_count": 0}
+            return {"direct_result": {"tool_text": f"检索 {vault_name} 出错：{err}", "error": err, "hits_count": 0}}
 
         norm = self._normalize_context_result(raw, is_remote=is_remote)
+        return {"vault_name": vault_name, "question": question, "norm": norm}
+
+    def _commit_kb_context(self, prepared: dict[str, Any]) -> dict[str, Any]:
+        vault_id = str(prepared["vault_id"])
+        vault_name = str(prepared["vault_name"])
+        question = str(prepared["question"])
+        norm = prepared["norm"]
+
         ingested = self.pool.add_context_result(vault_id, vault_name, norm)
         if not ingested:
             return {
@@ -695,20 +799,163 @@ class AgentToolExecutor:
             "added_tokens": estimate_tokens(tool_text),
         }
 
-    def _exec_kb_read(self, args: dict[str, Any], cancel_token: CancelToken) -> dict[str, Any]:
+    def _prepare_kb_search(self, args: dict[str, Any], cancel_token: CancelToken) -> dict[str, Any]:
+        vault_id = str(args.get("vault") or "").strip()
+        vmeta = self.vault_meta[vault_id]
+        vault_name = str(vmeta.get("name") or vault_id)
+        is_remote = vmeta.get("kind") == "remote"
+        query = str(args.get("query") or "").strip()
+        if not query:
+            return {"direct_result": {"tool_text": "Error: query is required.", "error": "缺少 query 参数", "hits_count": 0}}
+
+        raw_k = args.get("k")
+        try:
+            k = max(1, min(int(raw_k if raw_k is not None else KB_SEARCH_DEFAULT_K), KB_SEARCH_MAX_K))
+        except (TypeError, ValueError):
+            k = KB_SEARCH_DEFAULT_K
+
+        raw_kind = args.get("kind")
+        kind = str(raw_kind).strip().lower() if raw_kind is not None and str(raw_kind).strip() else None
+        if kind not in {None, "section", "page", "wiki"}:
+            return {"direct_result": {"tool_text": f"Error: unsupported kind '{kind}'.", "error": f"不支持的 kind: {kind}", "hits_count": 0}}
+
+        if is_remote and vmeta.get("supports_search") is False:
+            return {
+                "direct_result": {
+                    "tool_text": f"提示：{vault_name} 所在远端网关尚未支持 /v1/search 精确关键词搜索，请改用 kb_context 检索。",
+                    "folded_summary": f"[kb_search] {vault_id}（远端不支持 /v1/search）",
+                    "error": "远端网关不支持 /v1/search",
+                    "hits_count": 0,
+                }
+            }
+
+        errata_by_source: dict[str, list[Any]] = {}
+        try:
+            if is_remote:
+                if self._remote_search_fn is None:
+                    raise RuntimeError("远端关键词搜索回调未配置")
+                raw = self._remote_search_fn(
+                    vault_id, query, k, kind, self.force_omit_query, cancel_token
+                )
+            else:
+                if self._local_search_fn is None:
+                    raise RuntimeError("本地关键词搜索回调未配置")
+                lock = self._local_vault_locks.get(vault_id)
+                if lock is not None:
+                    with lock:
+                        raw = self._local_search_fn(vault_id, query, k, kind)
+                        if isinstance(raw, dict) and not raw.get("error") and self._local_errata_fn is not None:
+                            seen_srcs: set[str] = set()
+                            for bucket in (raw.get("hits") or [], raw.get("wiki_hits") or []):
+                                for it in bucket:
+                                    if isinstance(it, dict):
+                                        s = str(it.get("source") or "").strip()
+                                        if s and s not in seen_srcs:
+                                            seen_srcs.add(s)
+                                            pins = self._local_errata_fn(vault_id, s)
+                                            if pins:
+                                                errata_by_source[s] = pins
+                else:
+                    raw = self._local_search_fn(vault_id, query, k, kind)
+                    if isinstance(raw, dict) and not raw.get("error") and self._local_errata_fn is not None:
+                        seen_srcs = set()
+                        for bucket in (raw.get("hits") or [], raw.get("wiki_hits") or []):
+                            for it in bucket:
+                                if isinstance(it, dict):
+                                    s = str(it.get("source") or "").strip()
+                                    if s and s not in seen_srcs:
+                                        seen_srcs.add(s)
+                                        pins = self._local_errata_fn(vault_id, s)
+                                        if pins:
+                                            errata_by_source[s] = pins
+        except AssistantCancelled:
+            raise
+        except Exception as exc:
+            msg = str(exc)
+            if is_remote and ("HTTP 404" in msg or " 404" in msg):
+                return {
+                    "direct_result": {
+                        "tool_text": f"提示：{vault_name} 所在远端网关尚未支持 /v1/search 精确关键词搜索，请改用 kb_context 检索。",
+                        "folded_summary": f"[kb_search] {vault_id}（远端不支持 /v1/search）",
+                        "error": "远端网关不支持 /v1/search",
+                        "hits_count": 0,
+                    }
+                }
+            return {"direct_result": {"tool_text": f"搜索 {vault_name} 失败：{msg}", "error": msg, "hits_count": 0}}
+
+        if not isinstance(raw, dict):
+            return {"direct_result": {"tool_text": f"搜索 {vault_name} 返回格式异常", "error": "返回格式异常", "hits_count": 0}}
+        if raw.get("error"):
+            err = str(raw["error"])
+            return {"direct_result": {"tool_text": f"搜索 {vault_name} 出错：{err}", "error": err, "hits_count": 0}}
+
+        return {
+            "vault_name": vault_name,
+            "query": query,
+            "raw": raw,
+            "errata_by_source": errata_by_source,
+        }
+
+    def _commit_kb_search(self, prepared: dict[str, Any]) -> dict[str, Any]:
+        vault_id = str(prepared["vault_id"])
+        vault_name = str(prepared["vault_name"])
+        query = str(prepared["query"])
+        raw = prepared["raw"]
+        errata_by_source = prepared.get("errata_by_source") or {}
+
+        ingested = self.pool.add_search_result(
+            vault_id,
+            vault_name,
+            raw,
+            errata_by_source=errata_by_source,
+        )
+        if not ingested:
+            return {
+                "tool_text": f"在 {vault_name} 中未搜索到包含「{query}」的条目。",
+                "folded_summary": f"[kb_search] {vault_id}: 0 hits",
+                "hits_count": 0,
+                "citations": [],
+                "added_tokens": 20,
+            }
+
+        blocks: list[str] = []
+        fold_refs: list[str] = []
+        cits_out: list[dict[str, Any]] = []
+        for cit, _merged in ingested:
+            cits_out.append(cit)
+            blocks.append(format_evidence_entry(cit, str(cit.get("snippet") or "")))
+            loc = (
+                f"L{cit['line_start']}-L{cit['line_end']}"
+                if cit.get("line_start") is not None and cit.get("line_end") is not None
+                else (f"Page {int(cit['page_num']) + 1}" if cit.get("page_num") is not None else "")
+            )
+            fold_refs.append(f"[{cit['n']}] {vault_id}:{cit['source']} {loc}".strip())
+
+        tool_text = "\n\n".join(blocks)
+        return {
+            "tool_text": tool_text,
+            "folded_summary": "已入证据池（需重看请调 kb_read）：" + "；".join(fold_refs[:8]),
+            "hits_count": len(cits_out),
+            "citations": cits_out,
+            "added_tokens": estimate_tokens(tool_text),
+        }
+
+    def _prepare_kb_read(self, args: dict[str, Any], cancel_token: CancelToken) -> dict[str, Any]:
         vault_id = str(args.get("vault") or "").strip()
         vmeta = self.vault_meta[vault_id]
         vault_name = str(vmeta.get("name") or vault_id)
         is_remote = vmeta.get("kind") == "remote"
         source = str(args.get("source") or "").strip()
         if not source:
-            return {"tool_text": "Error: source is required.", "error": "缺少 source 参数", "hits_count": 0}
+            return {"direct_result": {"tool_text": "Error: source is required.", "error": "缺少 source 参数", "hits_count": 0}}
         if source.startswith("补充/"):
             return {
-                "tool_text": f"提示：{source} 是工作记忆条目，并非原件文档，其内容已在检索结果中完整给出。",
-                "folded_summary": f"[kb_read] {vault_id}:{source}（记忆条目不可读原文）",
-                "error": "记忆条目不支持原文阅读",
-                "hits_count": 0,
+                "direct_result": {
+                    "tool_text": f"提示：{source} 是工作记忆条目，并非原件文档，其内容已在检索结果中完整给出。",
+                    "folded_summary": f"[kb_read] {vault_id}:{source}（记忆条目不可读原文）",
+                    "error": "记忆条目不支持原文阅读",
+                    "hits_count": 0,
+                }
             }
 
         mode = str(args.get("mode") or "lines").strip().lower()
@@ -721,6 +968,7 @@ class AgentToolExecutor:
         end_i = int(end) if end is not None else None
         page_i = int(page_num) if page_num is not None else None
 
+        local_pins: list[Any] | None = None
         try:
             if is_remote:
                 if self._remote_read_fn is None:
@@ -731,17 +979,48 @@ class AgentToolExecutor:
             else:
                 if self._local_read_fn is None:
                     raise RuntimeError("本地读原文回调未配置")
-                raw = self._local_read_fn(vault_id, source, start_i, end_i, page_i, mode)
+                lock = self._local_vault_locks.get(vault_id)
+                if lock is not None:
+                    with lock:
+                        raw = self._local_read_fn(vault_id, source, start_i, end_i, page_i, mode)
+                        if mode == "lines" and self._local_errata_fn is not None:
+                            local_pins = self._local_errata_fn(vault_id, source)
+                else:
+                    raw = self._local_read_fn(vault_id, source, start_i, end_i, page_i, mode)
+                    if mode == "lines" and self._local_errata_fn is not None:
+                        local_pins = self._local_errata_fn(vault_id, source)
         except AssistantCancelled:
             raise
         except Exception as exc:
-            return {"tool_text": f"读取 {vault_name} 原文失败：{exc}", "error": str(exc), "hits_count": 0}
+            return {"direct_result": {"tool_text": f"读取 {vault_name} 原文失败：{exc}", "error": str(exc), "hits_count": 0}}
 
         if not isinstance(raw, dict):
-            return {"tool_text": f"读取 {vault_name} 返回格式异常", "error": "返回格式异常", "hits_count": 0}
+            return {"direct_result": {"tool_text": f"读取 {vault_name} 返回格式异常", "error": "返回格式异常", "hits_count": 0}}
         if raw.get("error"):
             err = str(raw["error"])
-            return {"tool_text": f"读取 {vault_name} 文档出错：{err}", "error": err, "hits_count": 0}
+            return {"direct_result": {"tool_text": f"读取 {vault_name} 文档出错：{err}", "error": err, "hits_count": 0}}
+
+        return {
+            "vault_name": vault_name,
+            "is_remote": is_remote,
+            "source": source,
+            "mode": mode,
+            "start_i": start_i,
+            "page_i": page_i,
+            "raw": raw,
+            "local_pins": local_pins,
+        }
+
+    def _commit_kb_read(self, prepared: dict[str, Any]) -> dict[str, Any]:
+        vault_id = str(prepared["vault_id"])
+        vault_name = str(prepared["vault_name"])
+        is_remote = bool(prepared["is_remote"])
+        source = str(prepared["source"])
+        mode = str(prepared["mode"])
+        start_i = prepared["start_i"]
+        page_i = prepared["page_i"]
+        raw = prepared["raw"]
+        local_pins = prepared["local_pins"]
 
         if mode == "outline":
             secs, outline_text, trunc = truncate_read_outline(
@@ -773,8 +1052,8 @@ class AgentToolExecutor:
             ls_out = req_start
             le_out = actual_end if actual_end >= req_start else req_start
 
-        if not is_remote and self._local_errata_fn is not None:
-            pins = self._local_errata_fn(vault_id, source)
+        if not is_remote and local_pins is not None:
+            pins = local_pins
         else:
             pins = self.pool.get_errata_for_source(vault_id, source)
 

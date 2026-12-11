@@ -231,6 +231,8 @@ class ConversationStore:
                     if vs not in existing_vids:
                         existing_vids.append(vs)
                 doc["vault_ids"] = existing_vids
+                if sig.get("base_url") or sig.get("model"):
+                    doc["model_signature"] = sig
                 doc["updated_at"] = now
                 if not isinstance(doc.get("turns"), list):
                     doc["turns"] = []
@@ -317,8 +319,37 @@ class ConversationStore:
             tok.cancel(reason="user")
         return existed
 
-    def list_conversations(self, *, limit: int = MAX_CONVERSATIONS) -> list[dict[str, Any]]:
+    def rename_conversation(self, conv_id: str, title: str) -> dict[str, Any] | None:
+        cid = self.validate_conv_id(conv_id)
+        clean_title = " ".join(str(title or "").replace("\r", " ").replace("\n", " ").split()).strip()[:60]
+        if not clean_title:
+            raise ValueError("对话标题不能为空")
+        with self._lock:
+            if cid in self._tombstones:
+                return None
+            doc = self._read_conv_unlocked(cid)
+            if doc is None:
+                return None
+            doc["title"] = clean_title
+            _atomic_write_private_json(self._conv_path(cid), doc)
+            turns = doc.get("turns") if isinstance(doc.get("turns"), list) else []
+            last_status = str(turns[-1].get("status") or "") if turns and isinstance(turns[-1], dict) else ""
+            return {
+                "id": str(doc.get("id") or cid),
+                "title": clean_title,
+                "created_at": str(doc.get("created_at") or ""),
+                "updated_at": str(doc.get("updated_at") or ""),
+                "model_signature": doc.get("model_signature")
+                if isinstance(doc.get("model_signature"), dict)
+                else {"base_url": "", "model": ""},
+                "vault_ids": [str(v) for v in (doc.get("vault_ids") or []) if str(v).strip()],
+                "turn_count": len(turns),
+                "last_status": last_status,
+            }
+
+    def list_conversations(self, *, limit: int = MAX_CONVERSATIONS, query: str = "") -> list[dict[str, Any]]:
         lim = max(1, min(MAX_CONVERSATIONS, int(limit or MAX_CONVERSATIONS)))
+        q_low = str(query or "").strip().lower()
         with self._lock:
             if not self.root_dir.is_dir():
                 return []
@@ -332,17 +363,28 @@ class ConversationStore:
                 if doc is None:
                     continue
                 turns = doc.get("turns") if isinstance(doc.get("turns"), list) else []
+                title_s = str(doc.get("title") or "新对话")
+                vids = [str(v) for v in (doc.get("vault_ids") or []) if str(v).strip()]
+                if q_low:
+                    matched = q_low in title_s.lower() or any(q_low in v.lower() for v in vids)
+                    if not matched:
+                        for t in turns:
+                            if isinstance(t, dict) and q_low in str(t.get("question") or "").lower():
+                                matched = True
+                                break
+                    if not matched:
+                        continue
                 last_status = str(turns[-1].get("status") or "") if turns and isinstance(turns[-1], dict) else ""
                 summaries.append(
                     {
                         "id": str(doc.get("id") or p.stem),
-                        "title": str(doc.get("title") or "新对话"),
+                        "title": title_s,
                         "created_at": str(doc.get("created_at") or ""),
                         "updated_at": str(doc.get("updated_at") or ""),
                         "model_signature": doc.get("model_signature")
                         if isinstance(doc.get("model_signature"), dict)
                         else {"base_url": "", "model": ""},
-                        "vault_ids": [str(v) for v in (doc.get("vault_ids") or []) if str(v).strip()],
+                        "vault_ids": vids,
                         "turn_count": len(turns),
                         "last_status": last_status,
                     }

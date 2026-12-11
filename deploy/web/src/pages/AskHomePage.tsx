@@ -17,26 +17,34 @@ import {
   PanelRightOpen,
   Plus,
   RefreshCw,
+  Search,
   Send,
   ShieldAlert,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Square,
   Trash2,
+  X,
 } from "lucide-react";
+import { api } from "../api/client";
 import { RemoteConfirmModal } from "../components/RemoteConfirmModal";
 import { SafeMarkdownView } from "../components/SafeMarkdownView";
 import { makeCitationKey, useAgentChat } from "../hooks/useAgentChat";
 import { copyToClipboard, openCitationViewerWindow } from "../platform/adapter";
 import type { AgentCitation, AgentTurn, WorkbenchJumpPayload } from "../types";
 import {
+  applyVaultMentionSelection,
   buildWorkbenchJumpPayload,
+  extractAtMentionQuery,
+  filterMentionVaults,
   formatCitationLocation,
   formatToolStepSummary,
   formatVaultRoutingTooltip,
   getRetrievalModeNotice,
   groupCitationsByVault,
   isVaultSensitivePool,
+  type AtMentionMatch,
 } from "../utils/assistantPoolRules";
 
 interface AskHomePageProps {
@@ -62,9 +70,11 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
     assistantForbiddenReason,
     configLoading,
     historyList,
+    historyQuery,
+    setHistoryQuery,
     activeConvId,
     isPersistedConv,
-    isReadOnlyModelMismatch,
+    isModelSwitchedHint,
     turns,
     poolEntries,
     poolSelection,
@@ -78,13 +88,16 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
     refreshConfig,
     refreshHistory,
     toggleVault,
+    selectVaultIdsDirectly,
     startNewChat,
     openConversation,
+    renameConversation,
     deleteConversation,
     enableVault,
     confirmRemoteVault,
     saveRemoteDescription,
     resetToolCache,
+    updateAssistantLlm,
     sendQuestion,
     stopStreaming,
     readCitation,
@@ -95,6 +108,21 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
   const [copiedTurnId, setCopiedTurnId] = useState("");
   const [togglingVid, setTogglingVid] = useState("");
   const [selectedTurnForCitations, setSelectedTurnForCitations] = useState("");
+  const [editingConvId, setEditingConvId] = useState("");
+  const [editingTitle, setEditingTitle] = useState("");
+  const [mentionMatch, setMentionMatch] = useState<AtMentionMatch | null>(null);
+  const [mentionIdx, setMentionIdx] = useState(0);
+  const [llmModalOpen, setLlmModalOpen] = useState(false);
+  const [llmMode, setLlmMode] = useState<"inherit" | "custom">("inherit");
+  const [llmProtocol, setLlmProtocol] = useState<"openai" | "anthropic">("openai");
+  const [llmBaseUrl, setLlmBaseUrl] = useState("");
+  const [llmModel, setLlmModel] = useState("");
+  const [llmApiKey, setLlmApiKey] = useState("");
+  const [llmClearKey, setLlmClearKey] = useState(false);
+  const [llmDisableThinking, setLlmDisableThinking] = useState(false);
+  const [llmSaving, setLlmSaving] = useState(false);
+  const [llmTesting, setLlmTesting] = useState(false);
+  const [llmTestMsg, setLlmTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [modalState, setModalState] = useState<{
     open: boolean;
     mode: "confirm" | "description";
@@ -104,8 +132,63 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
   }>({ open: false, mode: "confirm", vaultId: "", vaultName: "", initialDesc: "" });
 
   const isComposingRef = useRef(false);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const llmDlgRef = useRef<HTMLDialogElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const citationCardRefs = useRef<Record<string, HTMLDivElement | null>>({});
+
+  const mentionCandidates = useMemo(() => {
+    if (!mentionMatch) return [];
+    return filterMentionVaults(poolEntries, mentionMatch.query).slice(0, 8);
+  }, [mentionMatch, poolEntries]);
+
+  useEffect(() => {
+    const dlg = llmDlgRef.current;
+    if (!dlg) return;
+    if (llmModalOpen) {
+      setLlmMode(assistantConfig?.llm_mode === "custom" ? "custom" : "inherit");
+      setLlmProtocol(assistantConfig?.protocol === "anthropic" ? "anthropic" : "openai");
+      setLlmBaseUrl(assistantConfig?.base_url || "");
+      setLlmModel(assistantConfig?.model || "");
+      setLlmApiKey("");
+      setLlmClearKey(false);
+      setLlmDisableThinking(Boolean(assistantConfig?.disable_thinking));
+      setLlmTestMsg(null);
+      if (!dlg.open) dlg.showModal();
+    } else if (dlg.open) {
+      dlg.close();
+    }
+  }, [llmModalOpen, assistantConfig]);
+
+  const handleSelectMentionVault = (vid: string, vname: string) => {
+    const applied = applyVaultMentionSelection(poolEntries, selectedVaultIds, vid, {
+      isPersistedConversation: isPersistedConv,
+    });
+    if (applied.blockedReason) {
+      onToast("info", applied.blockedReason);
+      return;
+    }
+    selectVaultIdsDirectly(applied.nextSelectedIds);
+    if (mentionMatch) {
+      const prefix = input.slice(0, mentionMatch.start);
+      const suffix = input.slice(mentionMatch.end);
+      const inserted = `@${vname} `;
+      const nextVal = `${prefix}${inserted}${suffix}`;
+      setInput(nextVal);
+      setMentionMatch(null);
+      setMentionIdx(0);
+      requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (el) {
+          const pos = prefix.length + inserted.length;
+          el.focus();
+          el.setSelectionRange(pos, pos);
+        }
+      });
+    } else {
+      setMentionMatch(null);
+    }
+  };
 
   useEffect(() => {
     if (refreshSignal > 0) {
@@ -184,8 +267,9 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
 
   const handleSubmit = () => {
     const q = input.trim();
-    if (!q || streaming || selectedVaultIds.length === 0 || isReadOnlyModelMismatch) return;
+    if (!q || streaming || selectedVaultIds.length === 0) return;
     setInput("");
+    setMentionMatch(null);
     void sendQuestion(q);
   };
 
@@ -273,15 +357,39 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
           </div>
         )}
 
+        <div className="px-2.5 pt-2">
+          <div className="flex items-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-1 focus-within:border-[var(--accent)]">
+            <Search className="h-3 w-3 shrink-0 text-[var(--ink-muted)]" />
+            <input
+              type="text"
+              value={historyQuery}
+              onChange={(e) => setHistoryQuery(e.target.value)}
+              placeholder="搜索历史标题或提问..."
+              className="min-w-0 flex-1 bg-transparent text-[11px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none"
+            />
+            {historyQuery && (
+              <button
+                type="button"
+                aria-label="清空历史搜索"
+                onClick={() => setHistoryQuery("")}
+                className="text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            )}
+          </div>
+        </div>
+
         <div className="flex-1 space-y-1 overflow-y-auto p-2.5">
           {historyList.length === 0 ? (
             <div className="rounded-xl border border-dashed border-[var(--border-default)] px-3 py-6 text-center text-[11px] text-[var(--ink-muted)]">
-              暂无已保存的普通对话
+              {historyQuery.trim() ? "未找到匹配的对话记录" : "暂无已保存的普通对话"}
             </div>
           ) : (
             historyList.map((conv) => {
               const isSelected = activeConvId === conv.id;
               const isLiveStreaming = streaming && streamingConvId === conv.id;
+              const isEditing = editingConvId === conv.id;
               const modelDiff =
                 assistantConfig &&
                 (conv.model_signature?.model !== assistantConfig.model ||
@@ -290,49 +398,115 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
               return (
                 <div
                   key={conv.id}
-                  className={`group flex items-start justify-between gap-1.5 rounded-xl border px-2.5 py-2 text-left transition-colors ${
+                  className={`group flex items-start justify-between gap-1 rounded-xl border px-2.5 py-2 text-left transition-colors ${
                     isSelected
                       ? "border-[var(--accent)]/50 bg-[var(--accent-soft)]/50"
                       : "border-transparent hover:border-[var(--border-subtle)] hover:bg-[var(--bg-surface)]"
                   }`}
                 >
-                  <button
-                    type="button"
-                    onClick={() => void openConversation(conv.id)}
-                    className="min-w-0 flex-1 text-left"
-                  >
-                    <div className="flex items-center gap-1.5">
-                      {isLiveStreaming && (
-                        <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-emerald-500" />
-                      )}
-                      <span className="truncate text-xs font-semibold text-[var(--ink-primary)]">
-                        {conv.title || "未命名对话"}
-                      </span>
-                    </div>
-                    <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px] text-[var(--ink-muted)]">
-                      <span>{conv.turn_count} 轮</span>
-                      {conv.model_signature?.model && (
-                        <span className="truncate font-mono">{conv.model_signature.model}</span>
-                      )}
-                      {modelDiff && (
-                        <span className="rounded bg-[var(--bg-muted)] px-1 text-[9px] text-[var(--ink-secondary)]">
-                          只读
-                        </span>
-                      )}
-                    </div>
-                  </button>
-                  <button
-                    type="button"
-                    title="删除对话"
-                    aria-label={`删除对话 ${conv.title}`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void deleteConversation(conv.id);
-                    }}
-                    className="mt-0.5 rounded p-1 text-[var(--ink-muted)] opacity-0 transition-opacity hover:bg-rose-500/10 hover:text-rose-600 group-hover:opacity-100 focus:opacity-100"
-                  >
-                    <Trash2 className="h-3 w-3" />
-                  </button>
+                  {isEditing ? (
+                    <form
+                      className="flex min-w-0 flex-1 items-center gap-1"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        void (async () => {
+                          const ok = await renameConversation(conv.id, editingTitle);
+                          if (ok) {
+                            setEditingConvId("");
+                            setEditingTitle("");
+                          }
+                        })();
+                      }}
+                    >
+                      <input
+                        type="text"
+                        autoFocus
+                        maxLength={60}
+                        value={editingTitle}
+                        onChange={(e) => setEditingTitle(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Escape") {
+                            setEditingConvId("");
+                            setEditingTitle("");
+                          }
+                        }}
+                        className="min-w-0 flex-1 rounded border border-[var(--accent)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-xs text-[var(--ink-primary)] focus:outline-none"
+                      />
+                      <button
+                        type="submit"
+                        title="保存标题"
+                        className="rounded p-1 text-emerald-600 hover:bg-emerald-500/10"
+                      >
+                        <Check className="h-3 w-3" />
+                      </button>
+                      <button
+                        type="button"
+                        title="取消"
+                        onClick={() => {
+                          setEditingConvId("");
+                          setEditingTitle("");
+                        }}
+                        className="rounded p-1 text-[var(--ink-muted)] hover:bg-[var(--bg-muted)]"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </form>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => void openConversation(conv.id)}
+                        className="min-w-0 flex-1 text-left"
+                      >
+                        <div className="flex items-center gap-1.5">
+                          {isLiveStreaming && (
+                            <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-emerald-500" />
+                          )}
+                          <span className="truncate text-xs font-semibold text-[var(--ink-primary)]">
+                            {conv.title || "未命名对话"}
+                          </span>
+                        </div>
+                        <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px] text-[var(--ink-muted)]">
+                          <span>{conv.turn_count} 轮</span>
+                          {conv.model_signature?.model && (
+                            <span className="truncate font-mono">{conv.model_signature.model}</span>
+                          )}
+                          {modelDiff && (
+                            <span className="rounded bg-[var(--bg-muted)] px-1 text-[9px] text-[var(--ink-secondary)]">
+                              已切模型
+                            </span>
+                          )}
+                        </div>
+                      </button>
+                      <div className="mt-0.5 flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+                        <button
+                          type="button"
+                          title="重命名对话"
+                          aria-label={`重命名对话 ${conv.title}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setEditingConvId(conv.id);
+                            setEditingTitle(conv.title || "");
+                          }}
+                          className="rounded p-1 text-[var(--ink-muted)] hover:bg-[var(--bg-muted)] hover:text-[var(--ink-primary)]"
+                        >
+                          <Edit3 className="h-3 w-3" />
+                        </button>
+                        <button
+                          type="button"
+                          title="删除对话"
+                          aria-label={`删除对话 ${conv.title}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void deleteConversation(conv.id);
+                          }}
+                          className="rounded p-1 text-[var(--ink-muted)] hover:bg-rose-500/10 hover:text-rose-600"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      </div>
+                    </>
+                  )}
                 </div>
               );
             })
@@ -352,10 +526,17 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
             {assistantConfig?.model ? (
               <button
                 type="button"
-                onClick={onOpenAgentConfig}
+                onClick={() => setLlmModalOpen(true)}
+                title="点击配置或切换问答专用模型"
                 className="inline-flex items-center gap-1 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[11px] text-[var(--ink-secondary)] hover:border-[var(--accent)]"
               >
+                <SlidersHorizontal className="h-3 w-3 text-[var(--accent)]" />
                 <span>{assistantConfig.model}</span>
+                {assistantConfig.llm_mode === "custom" && (
+                  <span className="rounded bg-[var(--accent-soft)] px-1 text-[10px] font-sans font-semibold text-[var(--accent)]">
+                    专用
+                  </span>
+                )}
                 {assistantConfig.is_local_llm && (
                   <span className="rounded bg-emerald-500/15 px-1 text-[10px] font-sans font-semibold text-emerald-700 dark:text-emerald-300">
                     本机回环
@@ -365,11 +546,11 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
             ) : (
               <button
                 type="button"
-                onClick={onOpenAgentConfig}
+                onClick={() => setLlmModalOpen(true)}
                 className="inline-flex items-center gap-1 rounded-md border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-800 dark:border-amber-700 dark:bg-amber-950/50 dark:text-amber-200"
               >
                 <Sparkles className="h-3 w-3" />
-                点击配置大模型
+                点击配置问答模型
               </button>
             )}
 
@@ -801,31 +982,119 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
               </div>
             )}
 
-            {isReadOnlyModelMismatch ? (
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/80 px-3.5 py-2.5 text-xs text-amber-900 dark:border-amber-800 dark:bg-amber-950/35 dark:text-amber-200">
-                <span>当前大模型已与该历史对话不一致，原记录已锁定为只读，无法直接续问。</span>
+            {isModelSwitchedHint && (
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-200 bg-sky-50/80 px-3 py-1.5 text-[11px] text-sky-900 dark:border-sky-800 dark:bg-sky-950/35 dark:text-sky-200">
+                <span>当前问答模型已切换为 {assistantConfig?.model}，继续追问将直接使用新模型。</span>
                 <button
                   type="button"
                   onClick={() => startNewChat()}
-                  className="rounded-lg bg-[var(--accent)] px-3 py-1 font-semibold text-white hover:bg-[var(--accent-hover)]"
+                  className="font-semibold text-[var(--accent)] hover:underline"
                 >
                   新建对话
                 </button>
               </div>
-            ) : (
+            )}
+
+            <div className="relative">
+              {mentionMatch && mentionCandidates.length > 0 && (
+                <div
+                  role="listbox"
+                  aria-label="选择知识库"
+                  className="absolute bottom-full left-0 z-20 mb-1.5 w-72 overflow-hidden rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] py-1 shadow-xl"
+                >
+                  <div className="border-b border-[var(--border-subtle)] px-2.5 py-1 text-[10px] font-semibold text-[var(--ink-muted)]">
+                    @快捷指定知识库（↑↓ 选择，Enter 确认）
+                  </div>
+                  {mentionCandidates.map((v, idx) => {
+                    const isSensInPersisted = isPersistedConv && isVaultSensitivePool(v);
+                    const isActive = idx === mentionIdx;
+                    return (
+                      <button
+                        key={v.id}
+                        type="button"
+                        disabled={isSensInPersisted}
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          handleSelectMentionVault(v.id, v.name);
+                        }}
+                        className={`flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs ${
+                          isSensInPersisted
+                            ? "cursor-not-allowed opacity-50"
+                            : isActive
+                              ? "bg-[var(--accent-soft)] text-[var(--ink-primary)]"
+                              : "text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)]"
+                        }`}
+                      >
+                        <span className="truncate font-medium">{v.name}</span>
+                        <span className="shrink-0 text-[10px] text-[var(--ink-muted)]">
+                          {isSensInPersisted
+                            ? "需新建无痕会话"
+                            : selectedVaultIds.includes(v.id)
+                              ? "已选"
+                              : v.kind === "remote"
+                                ? "远端"
+                                : "本地"}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
               <div className="flex items-end gap-2 rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-2 shadow-2xs focus-within:border-[var(--accent)]">
                 <textarea
+                  ref={textareaRef}
                   rows={2}
                   value={input}
-                  onChange={(e) => setInput(e.target.value)}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setInput(val);
+                    if (!isComposingRef.current) {
+                      const pos = e.target.selectionStart ?? val.length;
+                      const m = extractAtMentionQuery(val, pos);
+                      setMentionMatch(m);
+                      setMentionIdx(0);
+                    }
+                  }}
+                  onClick={(e) => {
+                    const pos = e.currentTarget.selectionStart ?? input.length;
+                    setMentionMatch(extractAtMentionQuery(input, pos));
+                  }}
                   onCompositionStart={() => {
                     isComposingRef.current = true;
                   }}
-                  onCompositionEnd={() => {
+                  onCompositionEnd={(e) => {
                     isComposingRef.current = false;
+                    const pos = e.currentTarget.selectionStart ?? e.currentTarget.value.length;
+                    setMentionMatch(extractAtMentionQuery(e.currentTarget.value, pos));
+                    setMentionIdx(0);
                   }}
                   onKeyDown={(e) => {
-                    if (e.key === "Enter" && !e.shiftKey && !isComposingRef.current) {
+                    if (isComposingRef.current) return;
+                    if (mentionMatch && mentionCandidates.length > 0) {
+                      if (e.key === "ArrowDown") {
+                        e.preventDefault();
+                        setMentionIdx((prev) => (prev + 1) % mentionCandidates.length);
+                        return;
+                      }
+                      if (e.key === "ArrowUp") {
+                        e.preventDefault();
+                        setMentionIdx((prev) => (prev - 1 + mentionCandidates.length) % mentionCandidates.length);
+                        return;
+                      }
+                      if (e.key === "Enter" || e.key === "Tab") {
+                        e.preventDefault();
+                        const pick = mentionCandidates[mentionIdx] || mentionCandidates[0];
+                        if (pick) handleSelectMentionVault(pick.id, pick.name);
+                        return;
+                      }
+                      if (e.key === "Escape") {
+                        e.preventDefault();
+                        setMentionMatch(null);
+                        return;
+                      }
+                    }
+                    if (e.key === "Enter" && !e.shiftKey) {
                       e.preventDefault();
                       handleSubmit();
                     }
@@ -836,7 +1105,7 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
                       ? "请先配置大模型后再提问..."
                       : selectedVaultIds.length === 0
                         ? "请先在上方勾选或开启至少一个知识库..."
-                        : "输入你的问题，按 Enter 发送、Shift+Enter 换行（模型将自动跨库查找与核验）..."
+                        : "输入问题，支持 @库名 快捷指定知识库；Enter 发送、Shift+Enter 换行..."
                   }
                   className="max-h-36 min-h-[44px] flex-1 resize-none bg-transparent px-2 py-1 text-[13px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
                 />
@@ -861,7 +1130,7 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
                   </button>
                 )}
               </div>
-            )}
+            </div>
           </div>
         </div>
       </main>
@@ -1031,6 +1300,224 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
         }}
         onSaveDescription={saveRemoteDescription}
       />
+
+      <dialog
+        ref={llmDlgRef}
+        onCancel={(e) => {
+          e.preventDefault();
+          setLlmModalOpen(false);
+        }}
+        onClick={(e) => {
+          if (e.target === llmDlgRef.current) setLlmModalOpen(false);
+        }}
+        className="m-auto w-[min(92vw,460px)] rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-0 text-[var(--ink-primary)] shadow-2xl backdrop:bg-black/40"
+      >
+        <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-4 py-3">
+          <div className="flex items-center gap-2 text-sm font-bold">
+            <SlidersHorizontal className="h-4 w-4 text-[var(--accent)]" />
+            <span>问答专用模型配置</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setLlmModalOpen(false)}
+            className="rounded-lg p-1 text-[var(--ink-muted)] hover:bg-[var(--bg-muted)] hover:text-[var(--ink-primary)]"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <div className="space-y-3 p-4 text-xs">
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() => setLlmMode("inherit")}
+              className={`rounded-xl border px-3 py-2 text-left transition-colors ${
+                llmMode === "inherit"
+                  ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                  : "border-[var(--border-default)] bg-[var(--bg-subtle)] text-[var(--ink-secondary)]"
+              }`}
+            >
+              <div className="font-bold">复用整理模型</div>
+              <div className="mt-0.5 text-[11px] opacity-80">跟随全局默认大模型配置</div>
+            </button>
+            <button
+              type="button"
+              onClick={() => setLlmMode("custom")}
+              className={`rounded-xl border px-3 py-2 text-left transition-colors ${
+                llmMode === "custom"
+                  ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                  : "border-[var(--border-default)] bg-[var(--bg-subtle)] text-[var(--ink-secondary)]"
+              }`}
+            >
+              <div className="font-bold">问答专用模型</div>
+              <div className="mt-0.5 text-[11px] opacity-80">独立配置问答协议与模型</div>
+            </button>
+          </div>
+
+          {llmMode === "custom" && (
+            <div className="space-y-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/60 p-3">
+              <div className="grid grid-cols-2 gap-2">
+                <label className="space-y-1">
+                  <span className="block font-semibold text-[var(--ink-secondary)]">协议</span>
+                  <select
+                    value={llmProtocol}
+                    onChange={(e) => setLlmProtocol(e.target.value === "anthropic" ? "anthropic" : "openai")}
+                    className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs"
+                  >
+                    <option value="openai">OpenAI 兼容</option>
+                    <option value="anthropic">Anthropic Messages</option>
+                  </select>
+                </label>
+                <label className="space-y-1">
+                  <span className="block font-semibold text-[var(--ink-secondary)]">模型名称</span>
+                  <input
+                    type="text"
+                    value={llmModel}
+                    onChange={(e) => setLlmModel(e.target.value)}
+                    placeholder="输入模型 ID"
+                    className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs"
+                  />
+                </label>
+              </div>
+
+              <label className="block space-y-1">
+                <span className="block font-semibold text-[var(--ink-secondary)]">接口地址 (Base URL)</span>
+                <input
+                  type="text"
+                  value={llmBaseUrl}
+                  onChange={(e) => setLlmBaseUrl(e.target.value)}
+                  placeholder="输入兼容接口基础地址"
+                  className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-xs"
+                />
+              </label>
+
+              <div className="space-y-1">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-[var(--ink-secondary)]">独立访问凭证（留空复用已有）</span>
+                  {assistantConfig?.has_dedicated_api_key && (
+                    <label className="inline-flex items-center gap-1 text-[11px] text-[var(--ink-muted)]">
+                      <input
+                        type="checkbox"
+                        checked={llmClearKey}
+                        onChange={(e) => setLlmClearKey(e.target.checked)}
+                      />
+                      清空独立凭证
+                    </label>
+                  )}
+                </div>
+                <input
+                  type="password"
+                  value={llmApiKey}
+                  onChange={(e) => setLlmApiKey(e.target.value)}
+                  disabled={llmClearKey}
+                  placeholder={assistantConfig?.api_key_masked ? `当前：${assistantConfig.api_key_masked}` : "本机模型可留空"}
+                  className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-xs disabled:opacity-50"
+                />
+              </div>
+
+              <label className="inline-flex items-center gap-2 text-[11px] text-[var(--ink-secondary)]">
+                <input
+                  type="checkbox"
+                  checked={llmDisableThinking}
+                  onChange={(e) => setLlmDisableThinking(e.target.checked)}
+                />
+                关闭深度思考 (disable_thinking)
+              </label>
+            </div>
+          )}
+
+          {llmTestMsg && (
+            <div
+              className={`rounded-lg px-2.5 py-1.5 text-[11px] ${
+                llmTestMsg.ok
+                  ? "border border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/35 dark:text-emerald-200"
+                  : "border border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-800 dark:bg-rose-950/35 dark:text-rose-200"
+              }`}
+            >
+              {llmTestMsg.text}
+            </div>
+          )}
+        </div>
+
+        <div className="flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] px-4 py-3">
+          <button
+            type="button"
+            disabled={llmTesting || (llmMode === "custom" && (!llmBaseUrl.trim() || !llmModel.trim()))}
+            onClick={() => {
+              void (async () => {
+                setLlmTesting(true);
+                setLlmTestMsg(null);
+                try {
+                  const payload: Record<string, unknown> = { probe_tools: true };
+                  if (llmMode === "custom") {
+                    payload.protocol = llmProtocol;
+                    payload.base_url = llmBaseUrl.trim();
+                    payload.model = llmModel.trim();
+                    if (llmApiKey.trim()) payload.api_key = llmApiKey.trim();
+                  }
+                  const res = await api.testLlmConfig(payload);
+                  const ts = res.tool_support;
+                  const extra = ts
+                    ? ts.supported
+                      ? " · 原生工具调用可用"
+                      : ` · 工具调用将降级 (${ts.reason || "unsupported"})`
+                    : "";
+                  setLlmTestMsg({
+                    ok: Boolean(res.ok),
+                    text: res.ok ? `连通成功 (${res.latency_ms || 0}ms)${extra}` : res.error || "连接测试失败",
+                  });
+                } catch (err) {
+                  setLlmTestMsg({ ok: false, text: (err as Error).message });
+                } finally {
+                  setLlmTesting(false);
+                }
+              })();
+            }}
+            className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] disabled:opacity-50"
+          >
+            {llmTesting ? "测试中..." : "测试连接与工具调用"}
+          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setLlmModalOpen(false)}
+              className="rounded-lg px-3 py-1.5 text-xs font-medium text-[var(--ink-secondary)] hover:bg-[var(--bg-muted)]"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              disabled={llmSaving || (llmMode === "custom" && (!llmBaseUrl.trim() || !llmModel.trim()))}
+              onClick={() => {
+                void (async () => {
+                  setLlmSaving(true);
+                  try {
+                    const ok = await updateAssistantLlm(
+                      llmMode === "inherit"
+                        ? { mode: "inherit" }
+                        : {
+                            mode: "custom",
+                            protocol: llmProtocol,
+                            base_url: llmBaseUrl.trim(),
+                            model: llmModel.trim(),
+                            ...(llmApiKey.trim() ? { api_key: llmApiKey.trim() } : {}),
+                            ...(llmClearKey ? { clear_api_key: true } : {}),
+                            disable_thinking: llmDisableThinking,
+                          },
+                    );
+                    if (ok) setLlmModalOpen(false);
+                  } finally {
+                    setLlmSaving(false);
+                  }
+                })();
+              }}
+              className="rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
+            >
+              {llmSaving ? "保存中..." : "保存配置"}
+            </button>
+          </div>
+        </div>
+      </dialog>
     </div>
   );
 };

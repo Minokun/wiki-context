@@ -49,6 +49,7 @@ from .assistant import (
     _cancel_error_payload,
     agent_answer,
     answer as assistant_answer,
+    probe_anthropic_tool_support,
     probe_openai_tool_support,
 )
 from .assistant_tools import (
@@ -107,7 +108,7 @@ from .gateway import (
 from .lint import lint_vault
 from .indexer import compute_vault_storage_bytes
 from .mcp_server import scrub_secrets
-from .net import describe_trust_store, resolve_llm_api_key
+from .net import describe_trust_store, resolve_llm_api_key, validate_llm_base_url
 from .memory import MemoryEngine, MemoryNote, MemoryStore, resolve_project_key, resolve_project_local_path
 from .memory_dream import draft_memory_fields, dream_memory, enrich_memory_note
 from .ops import detect_stale_mcp_processes, run_doctor
@@ -584,6 +585,7 @@ def _fetch_remote_vaults_cancellable(
             "sensitive": is_sens,
             "llm_egress": eff_egress,
             "domain_profile": dp,
+            "supports_search": bool(v.get("supports_search") is True),
         }
     return out
 
@@ -678,6 +680,7 @@ def probe_remote_gateway(gateway_url: str, token: str, *, timeout: float = 4.0) 
             "sensitive": is_sens,
             "llm_egress": eff_egress,
             "domain_profile": dp,
+            "supports_search": bool(v.get("supports_search") is True),
         })
 
     return {
@@ -1325,32 +1328,41 @@ class ConsoleState:
 
     def _load_llm_secrets(self) -> dict[str, str]:
         if not self.llm_secret_file.is_file():
-            return {"api_key": "", "vlm_api_key": ""}
+            return {"api_key": "", "vlm_api_key": "", "assistant_api_key": ""}
         try:
             d = json.loads(self.llm_secret_file.read_text(encoding="utf-8"))
             if isinstance(d, dict):
                 return {
                     "api_key": str(d.get("api_key") or "").strip(),
                     "vlm_api_key": str(d.get("vlm_api_key") or "").strip(),
+                    "assistant_api_key": str(d.get("assistant_api_key") or "").strip(),
                 }
         except (OSError, ValueError):
             pass
-        return {"api_key": "", "vlm_api_key": ""}
+        return {"api_key": "", "vlm_api_key": "", "assistant_api_key": ""}
 
     def _load_llm_secret(self) -> str:
         return self._load_llm_secrets()["api_key"]
 
-    def _save_llm_secrets(self, *, api_key: str | None = None, vlm_api_key: str | None = None) -> None:
+    def _save_llm_secrets(
+        self,
+        *,
+        api_key: str | None = None,
+        vlm_api_key: str | None = None,
+        assistant_api_key: str | None = None,
+    ) -> None:
         with file_lock(self.state_lock_file, blocking=True):
             cur = self._load_llm_secrets()
             next_main = cur["api_key"] if api_key is None else api_key.strip()
             next_vlm = cur["vlm_api_key"] if vlm_api_key is None else vlm_api_key.strip()
+            next_asst = cur["assistant_api_key"] if assistant_api_key is None else assistant_api_key.strip()
             _atomic_write_json(
                 self.llm_secret_file,
                 {
                     "version": 1,
                     "api_key": next_main,
                     "vlm_api_key": next_vlm,
+                    "assistant_api_key": next_asst,
                     "updated_at": _now_iso(),
                 },
                 private_mode=True,
@@ -1468,6 +1480,134 @@ class ConsoleState:
             "ocr_cmd": ocr_cmd,
             "ocr_ready": ocr_ready,
         }
+
+    def _resolve_assistant_llm_runtime(self) -> dict[str, Any]:
+        """Resolve effective LLM runtime for Q&A: dedicated ``assistant.llm`` (custom) or inherited compiler LLM."""
+        compiler_rt = self._resolve_llm_runtime()
+        with self._lock:
+            data = self._load_console_data()
+            asst = data.get("assistant") if isinstance(data.get("assistant"), dict) else {}
+            acfg = asst.get("llm") if isinstance(asst.get("llm"), dict) else {}
+            secrets_map = self._load_llm_secrets()
+            saved_asst_key = secrets_map["assistant_api_key"]
+
+        mode = str(acfg.get("mode") or "inherit").strip().lower()
+        if mode != "custom":
+            out = dict(compiler_rt)
+            out["llm_mode"] = "inherit"
+            out["has_dedicated_api_key"] = bool(saved_asst_key)
+            return out
+
+        preset_map = {p["id"]: p for p in LLM_PROVIDER_PRESETS}
+        provider = str(acfg.get("provider") or "deepseek").strip().lower()
+        if provider not in preset_map:
+            provider = "custom"
+        preset = preset_map[provider]
+        protocol = str(acfg.get("protocol") or preset["protocol"] or "openai").strip().lower()
+        if protocol not in {"openai", "anthropic"}:
+            protocol = "openai"
+        base_url = str(acfg.get("base_url") or preset["base_url"] or "").strip().rstrip("/")
+        model = str(acfg.get("model") or preset["model"] or "").strip()
+        max_tokens = max(256, min(16384, int(acfg.get("max_tokens") or 4096)))
+        disable_thinking = bool(acfg.get("disable_thinking", provider == "local"))
+
+        env_key = resolve_llm_api_key(base_url, protocol=protocol) if base_url else ""
+        # Reuse compiler saved key only if explicitly pointing to the exact same base_url and no dedicated key saved
+        same_as_compiler = bool(
+            base_url and base_url == str(compiler_rt.get("base_url") or "").strip().rstrip("/")
+        )
+        eff_key = saved_asst_key or env_key or (str(compiler_rt.get("api_key") or "") if same_as_compiler else "")
+        key_optional = (provider == "local") or (bool(base_url) and is_local_llm_url(base_url))
+        key_source = (
+            "saved"
+            if saved_asst_key
+            else ("env" if env_key else ("inherited" if (eff_key and same_as_compiler) else ("local" if key_optional else "none")))
+        )
+        ready = bool(base_url and model and (eff_key or key_optional))
+
+        return {
+            "llm_mode": "custom",
+            "provider": provider,
+            "protocol": protocol,
+            "base_url": base_url,
+            "model": model,
+            "api_key": eff_key,
+            "has_api_key": bool(eff_key),
+            "has_dedicated_api_key": bool(saved_asst_key),
+            "key_optional": key_optional,
+            "api_key_masked": self._mask_secret(eff_key),
+            "key_source": key_source,
+            "ready": ready,
+            "max_tokens": max_tokens,
+            "disable_thinking": disable_thinking,
+        }
+
+    def update_assistant_llm_config(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Update dedicated Q&A model configuration (``mode='inherit'`` or ``mode='custom'``)."""
+        if not isinstance(payload, dict):
+            raise ValueError("配置格式错误")
+        mode = str(payload.get("mode") or "inherit").strip().lower()
+        if mode not in {"inherit", "custom"}:
+            raise ValueError("问答模型模式仅支持 inherit 或 custom")
+
+        asst_secret_upd: str | None = None
+        if mode == "inherit":
+            def _mut_inherit(tx: _StateTx) -> None:
+                asst = dict(tx.console.get("assistant")) if isinstance(tx.console.get("assistant"), dict) else {}
+                cur_llm = dict(asst.get("llm")) if isinstance(asst.get("llm"), dict) else {}
+                cur_llm["mode"] = "inherit"
+                asst["llm"] = cur_llm
+                tx.console["assistant"] = asst
+
+            self._mutate_state(_mut_inherit)
+            if payload.get("clear_api_key"):
+                self._save_llm_secrets(assistant_api_key="")
+            self._tool_support_cache.clear()
+            return self.get_assistant_config()
+
+        preset_map = {p["id"]: p for p in LLM_PROVIDER_PRESETS}
+        provider = str(payload.get("provider") or "custom").strip().lower()
+        if provider not in preset_map:
+            provider = "custom"
+        preset = preset_map[provider]
+        protocol = str(payload.get("protocol") or preset["protocol"] or "openai").strip().lower()
+        if protocol not in {"openai", "anthropic"}:
+            raise ValueError("协议仅支持 openai 或 anthropic")
+        raw_url = str(payload.get("base_url") or preset["base_url"] or "").strip()
+        if not raw_url:
+            raise ValueError("请填写问答模型的接口地址 (base_url)")
+        base_url = validate_llm_base_url(raw_url)
+        model = str(payload.get("model") or preset["model"] or "").strip()
+        if not model:
+            raise ValueError("请填写问答模型的模型名称 (model)")
+        max_tokens = max(256, min(16384, int(payload.get("max_tokens") or 4096)))
+        disable_thinking = bool(payload.get("disable_thinking", provider == "local"))
+
+        if payload.get("clear_api_key"):
+            asst_secret_upd = ""
+        elif "api_key" in payload:
+            raw_k = str(payload.get("api_key") or "").strip()
+            if raw_k:
+                asst_secret_upd = raw_k
+
+        def _mut_custom(tx: _StateTx) -> None:
+            asst = dict(tx.console.get("assistant")) if isinstance(tx.console.get("assistant"), dict) else {}
+            asst["llm"] = {
+                "mode": "custom",
+                "provider": provider,
+                "protocol": protocol,
+                "base_url": base_url,
+                "model": model,
+                "max_tokens": max_tokens,
+                "disable_thinking": disable_thinking,
+            }
+            tx.console["assistant"] = asst
+
+        self._mutate_state(_mut_custom)
+        if asst_secret_upd is not None:
+            self._save_llm_secrets(assistant_api_key=asst_secret_upd)
+        self._tool_support_cache.clear()
+        return self.get_assistant_config()
 
     def get_llm_compiler_status(self) -> dict[str, Any]:
         rt = self._resolve_llm_runtime()
@@ -1736,17 +1876,18 @@ class ConsoleState:
             disable_thinking=eff_disable_thinking,
         )
         if bool(ov.get("probe_tools")):
+            eff_resolved_key = resolve_llm_api_key(eff_url, explicit_key=eff_key or None, protocol=eff_proto)
             if eff_proto == "anthropic":
-                res["tool_support"] = {
-                    "supported": False,
-                    "called_tool": False,
-                    "reason": "anthropic_fallback",
-                    "channel": "none",
-                }
+                res["tool_support"] = probe_anthropic_tool_support(
+                    base_url=eff_url,
+                    api_key=eff_resolved_key,
+                    model=eff_model,
+                    timeout=20.0,
+                )
             else:
                 res["tool_support"] = probe_openai_tool_support(
                     base_url=eff_url,
-                    api_key=resolve_llm_api_key(eff_url, explicit_key=eff_key or None, protocol=eff_proto),
+                    api_key=eff_resolved_key,
                     model=eff_model,
                     disable_thinking=eff_disable_thinking,
                     timeout=20.0,
@@ -3608,7 +3749,7 @@ class ConsoleState:
         return bool(isinstance(cfg, dict) and cfg.get("disabled") is True)
 
     def get_assistant_config(self) -> dict[str, Any]:
-        rt = self._resolve_llm_runtime()
+        rt = self._resolve_assistant_llm_runtime()
         cur_base = str(rt.get("base_url") or "").strip().rstrip("/")
         cur_model = str(rt.get("model") or "").strip()
         cur_local = is_local_llm_url(cur_base) if cur_base else False
@@ -3663,11 +3804,9 @@ class ConsoleState:
             auth_rec = enabled_vaults.get(vid) if isinstance(enabled_vaults.get(vid), dict) else None
             auth_base = str((auth_rec or {}).get("base_url") or "").strip().rstrip("/")
             auth_model = str((auth_rec or {}).get("model") or "").strip()
-            raw_enabled = bool(auth_rec is not None and (auth_base or auth_model))
-            matches_current = bool(
-                raw_enabled and cur_base and cur_model and auth_base == cur_base and auth_model == cur_model
-            )
-            needs_reconfirm = bool(raw_enabled and not matches_current)
+            raw_enabled = auth_rec is not None
+            # Decoupled from (base_url, model): non-sensitive & remote allow vaults stay authorized across model switches.
+            needs_reconfirm = False
 
             if item.get("kind") != "remote":
                 raw_p = str(item.get("path") or "").strip()
@@ -3691,12 +3830,13 @@ class ConsoleState:
                     "kind": "local",
                     "name": vname,
                     "enabled": raw_enabled,
-                    "authorized": bool(matches_current and not blocked_reason and llm_ready),
+                    "authorized": bool(raw_enabled and not blocked_reason and llm_ready),
                     "needs_reconfirm": needs_reconfirm,
                     "sensitive": sensitive,
                     "llm_egress": "only_local" if sensitive else "allow",
                     "domain_profile": dp_local,
                     "manual_description": "",
+                    "supports_search": True,
                     "undeclared_confirmed": True,
                     "needs_undeclared_confirm": False,
                     "online": True,
@@ -3735,6 +3875,7 @@ class ConsoleState:
                 )
                 dp_rem = dict(matched_rv.get("domain_profile") or {})
                 vname = str(matched_rv.get("name") or item.get("name") or rvid)
+                supports_search = bool(matched_rv.get("supports_search") is True)
                 if eff_egress in {"only_local", "forbid", "allow"} and vid in conf_map:
                     stale_confirm_ids.append(vid)
             else:
@@ -3745,6 +3886,7 @@ class ConsoleState:
                 )
                 dp_rem = dict(item.get("cached_domain_profile") or {}) if isinstance(item.get("cached_domain_profile"), dict) else {}
                 vname = str(item.get("name") or rvid)
+                supports_search = False
 
             confirmed = eff_egress != "undeclared" or (
                 vid not in stale_confirm_ids
@@ -3775,12 +3917,13 @@ class ConsoleState:
                 "kind": "remote",
                 "name": vname,
                 "enabled": raw_enabled,
-                "authorized": bool(online and matches_current and confirmed and not blocked_reason and llm_ready),
+                "authorized": bool(online and raw_enabled and confirmed and not blocked_reason and llm_ready),
                 "needs_reconfirm": needs_reconfirm,
                 "sensitive": is_sens,
                 "llm_egress": eff_egress,
                 "domain_profile": dp_rem,
                 "manual_description": manual_desc,
+                "supports_search": supports_search,
                 "undeclared_confirmed": confirmed,
                 "needs_undeclared_confirm": bool(eff_egress == "undeclared" and not confirmed),
                 "online": online,
@@ -3812,10 +3955,18 @@ class ConsoleState:
         return {
             "enabled": True,
             "llm_ready": llm_ready,
+            "llm_mode": str(rt.get("llm_mode") or "inherit"),
             "provider": str(rt.get("provider") or ""),
             "protocol": str(rt.get("protocol") or "openai"),
             "base_url": cur_base,
             "model": cur_model,
+            "max_tokens": int(rt.get("max_tokens") or 4096),
+            "disable_thinking": bool(rt.get("disable_thinking", False)),
+            "has_api_key": bool(rt.get("has_api_key")),
+            "has_dedicated_api_key": bool(rt.get("has_dedicated_api_key")),
+            "api_key_masked": str(rt.get("api_key_masked") or ""),
+            "key_source": str(rt.get("key_source") or "none"),
+            "key_optional": bool(rt.get("key_optional")),
             "is_local_llm": cur_local,
             "tool_support_degraded": self._tool_support_cache.is_unsupported(cur_base, cur_model),
             "vaults": vaults_out,
@@ -3877,7 +4028,7 @@ class ConsoleState:
             self._mutate_state(_mut_unconfirm)
             return self.get_assistant_config()
 
-        rt = self._resolve_llm_runtime()
+        rt = self._resolve_assistant_llm_runtime()
         cur_base = str(rt.get("base_url") or "").strip().rstrip("/")
         cur_model = str(rt.get("model") or "").strip()
         if not rt.get("ready") or not cur_base or not cur_model:
@@ -3950,7 +4101,7 @@ class ConsoleState:
             self._mutate_state(_mut_disable)
             return self.get_assistant_config()
 
-        rt = self._resolve_llm_runtime()
+        rt = self._resolve_assistant_llm_runtime()
         cur_base = str(rt.get("base_url") or "").strip().rstrip("/")
         cur_model = str(rt.get("model") or "").strip()
         if not rt.get("ready") or not cur_base or not cur_model:
@@ -4099,7 +4250,7 @@ class ConsoleState:
         except KeyError:
             return 404, {"status": "not_found", "error": f"未找到知识库 '{vid}'"}
 
-        rt = self._resolve_llm_runtime()
+        rt = self._resolve_assistant_llm_runtime()
         cur_base = str(rt.get("base_url") or "").strip().rstrip("/")
         cur_model = str(rt.get("model") or "").strip()
         cur_local = is_local_llm_url(cur_base) if cur_base else False
@@ -4113,11 +4264,6 @@ class ConsoleState:
         auth_rec = ev.get(vid)
         if not isinstance(auth_rec, dict):
             return 403, {"status": "unauthorized", "error": "该知识库未开启内置问答，无法重读出处原文"}
-        if (
-            str(auth_rec.get("base_url") or "").strip().rstrip("/") != cur_base
-            or str(auth_rec.get("model") or "").strip() != cur_model
-        ):
-            return 403, {"status": "unauthorized", "error": "模型或接口地址已变更，请重新确认授权后重读"}
 
         if rec.get("kind") != "remote":
             vpath = self.get_vault_path(vid)
@@ -4230,7 +4376,7 @@ class ConsoleState:
         rec = self.get_vault_record(vid)
         if rec.get("kind") == "remote":
             raise ValueError("远端挂载库暂不支持内置问答")
-        rt = self._resolve_llm_runtime()
+        rt = self._resolve_assistant_llm_runtime()
         cur_base = str(rt.get("base_url") or "").strip().rstrip("/")
         cur_model = str(rt.get("model") or "").strip()
 
@@ -4241,10 +4387,6 @@ class ConsoleState:
         auth_rec = enabled_vaults.get(vid)
         if not isinstance(auth_rec, dict):
             raise PermissionError("该知识库尚未开启内置问答，请先授权开启")
-        auth_base = str(auth_rec.get("base_url") or "").strip().rstrip("/")
-        auth_model = str(auth_rec.get("model") or "").strip()
-        if not auth_base or not auth_model or auth_base != cur_base or auth_model != cur_model:
-            raise PermissionError("当前模型或接口地址已变更，请重新确认授权后再提问")
 
         vpath = self.get_vault_path(vid)
         cfg = VaultConfig.load(vpath)
@@ -5771,21 +5913,13 @@ def create_console_server(
                     return
                 existing_conv = state.conversations.get_conversation(req_conv_id)
 
-            rt = state._resolve_llm_runtime()
+            rt = state._resolve_assistant_llm_runtime()
             cur_base = str(rt.get("base_url") or "").strip().rstrip("/")
             cur_model = str(rt.get("model") or "").strip()
             cur_local = is_local_llm_url(cur_base) if cur_base else False
             if not rt.get("ready") or not cur_base or not cur_model:
                 self._send_json(400, {"error": "尚未配置可用的大模型"})
                 return
-
-            if existing_conv is not None:
-                saved_sig = existing_conv.get("model_signature") if isinstance(existing_conv.get("model_signature"), dict) else {}
-                saved_base = str(saved_sig.get("base_url") or "").strip().rstrip("/")
-                saved_model = str(saved_sig.get("model") or "").strip()
-                if saved_base != cur_base or saved_model != cur_model:
-                    self._send_json(403, {"error": "当前模型或接口地址已与该历史对话不一致，请新建对话或切回原模型"})
-                    return
 
             with state._lock:
                 cdata = state._load_console_data()
@@ -5815,11 +5949,6 @@ def create_console_server(
                 auth_rec = enabled_vaults.get(vid)
                 if not isinstance(auth_rec, dict):
                     self._send_json(403, {"error": f"知识库 '{vid}' 尚未开启内置问答，请先授权开启"})
-                    return
-                auth_base = str(auth_rec.get("base_url") or "").strip().rstrip("/")
-                auth_model = str(auth_rec.get("model") or "").strip()
-                if not auth_base or not auth_model or auth_base != cur_base or auth_model != cur_model:
-                    self._send_json(403, {"error": f"当前模型或接口地址已变更，请重新确认授权知识库 '{vid}'"})
                     return
 
                 if vrec.get("kind") != "remote":
@@ -5937,6 +6066,7 @@ def create_console_server(
                     "kind": "local",
                     "sensitive": bool(vcfg.sensitive),
                     "llm_egress": "only_local" if vcfg.sensitive else "allow",
+                    "supports_search": True,
                 }
                 effective_metas.append(meta)
                 vault_catalog.append({
@@ -5945,6 +6075,7 @@ def create_console_server(
                     "docs": int(st.get("docs") or 0),
                     "domain_profile": dict(getattr(vcfg, "domain_profile", None) or {}),
                     "manual_description": "",
+                    "supports_search": True,
                 })
 
             for vid, vrec, gw, rvid, tok in remote_specs:
@@ -6002,12 +6133,14 @@ def create_console_server(
                     self._send_json(403, {"error": f"远端库 '{v_label}' 未声明外发策略 (undeclared)，请先完成安全确认"})
                     return
 
+                rem_supports_search = bool(matched.get("supports_search") is True)
                 meta = {
                     "id": vid,
                     "name": str(matched.get("name") or v_label),
                     "kind": "remote",
                     "sensitive": is_sens,
                     "llm_egress": eff_egress,
+                    "supports_search": rem_supports_search,
                 }
                 effective_metas.append(meta)
                 remote_bindings[vid] = {
@@ -6016,6 +6149,7 @@ def create_console_server(
                     "token": tok,
                     "sensitive": is_sens,
                     "llm_egress": eff_egress,
+                    "supports_search": rem_supports_search,
                 }
                 vault_catalog.append({
                     "id": vid,
@@ -6023,6 +6157,7 @@ def create_console_server(
                     "docs": int(matched.get("docs") or 0),
                     "domain_profile": dict(matched.get("domain_profile") or {}),
                     "manual_description": str(vrec.get("manual_description") or ""),
+                    "supports_search": rem_supports_search,
                 })
 
             if stale_confirm_vids:
@@ -6209,6 +6344,43 @@ def create_console_server(
                     "error_text": str(info.get("error") or "")[:300],
                 })
 
+            def _local_search(vid: str, query: str, k: int, kind: str | None) -> dict[str, Any]:
+                svc = local_services[vid]
+                args: dict[str, Any] = {"query": query, "k": int(k)}
+                if kind:
+                    args["kind"] = kind
+                if force_omit_query or bool(svc.cfg.sensitive):
+                    args["omit_query"] = True
+                return svc.tool_search(args, principal=Principal(uid="console-admin", groups=("admin",)))
+
+            def _remote_search(
+                vid: str,
+                query: str,
+                k: int,
+                kind: str | None,
+                omit_q: bool,
+                ctok: CancelToken,
+            ) -> dict[str, Any]:
+                rb = remote_bindings[vid]
+                payload: dict[str, Any] = {
+                    "vault": rb["remote_vault_id"],
+                    "query": query,
+                    "k": int(k),
+                }
+                if kind:
+                    payload["kind"] = kind
+                if omit_q:
+                    payload["omit_query"] = True
+                return _http_json_request_cancellable(
+                    f"{rb['gateway_url']}/v1/search",
+                    method="POST",
+                    token=rb["token"],
+                    payload=payload,
+                    connect_timeout=3.0,
+                    read_timeout=12.0,
+                    cancel_token=ctok,
+                )
+
             executor = AgentToolExecutor(
                 pool=pool,
                 vault_meta={m["id"]: m for m in effective_metas},
@@ -6217,6 +6389,8 @@ def create_console_server(
                 remote_context_fn=_remote_ctx,
                 local_read_fn=_local_read,
                 remote_read_fn=_remote_read,
+                local_search_fn=_local_search,
+                remote_search_fn=_remote_search,
                 local_errata_fn=lambda vid, src: _collect_local_errata_for_source(local_services[vid], src),
                 on_tool_telemetry=_on_tool_tel,
             )
@@ -6245,6 +6419,8 @@ def create_console_server(
                     question=q_str,
                     vault_catalog=vault_catalog,
                     execute_tool=executor.execute,
+                    prepare_tool=executor.prepare_call,
+                    commit_tool=executor.commit_call,
                     fallback_retrieve_all=executor.fallback_retrieve_all,
                     get_evidence_snapshot=pool.snapshot,
                     history=hist_payload,
@@ -6490,7 +6666,11 @@ def create_console_server(
                         return
                     if path == "/api/assistant/history/list":
                         lim = int((qs.get("limit") or ["200"])[0] or 200)
-                        self._send_json(200, {"conversations": state.conversations.list_conversations(limit=lim)})
+                        q_filter = (qs.get("q") or [""])[0]
+                        self._send_json(
+                            200,
+                            {"conversations": state.conversations.list_conversations(limit=lim, query=q_filter)},
+                        )
                         return
                     if path == "/api/assistant/history/get":
                         cid = (qs.get("conv_id") or [""])[0]
@@ -6792,9 +6972,24 @@ def create_console_server(
                     self._send_json(200, res)
                     return
 
+                if path == "/api/assistant/llm":
+                    res = state.update_assistant_llm_config(body)
+                    self._send_json(200, res)
+                    return
+
                 if path == "/api/assistant/reset-tool-cache":
                     state._tool_support_cache.clear()
                     self._send_json(200, {"cleared": True})
+                    return
+
+                if path == "/api/assistant/history/rename":
+                    cid = str(body.get("conv_id") or "").strip()
+                    title = str(body.get("title") or "").strip()
+                    updated_conv = state.conversations.rename_conversation(cid, title)
+                    if updated_conv is None:
+                        self._send_json(404, {"error": f"未找到对话 '{cid}'"})
+                        return
+                    self._send_json(200, {"conversation": updated_conv})
                     return
 
                 if path == "/api/assistant/history/delete":

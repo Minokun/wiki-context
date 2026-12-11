@@ -1,8 +1,11 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
+  applyVaultMentionSelection,
   buildWorkbenchJumpPayload,
   computeVaultSelectionState,
+  extractAtMentionQuery,
+  filterMentionVaults,
   formatCitationLocation,
   formatJumpPayloadLocation,
   formatToolStepSummary,
@@ -247,5 +250,37 @@ describe("assistantPoolRules state machine", () => {
       }),
       "wiki-empty",
     );
+  });
+
+  it("formats kb_search tool summary and supports @vault mention helpers", () => {
+    assert.equal(
+      formatToolStepSummary(
+        { tool: "kb_search", vault: "v-local", args: { query: "限流阈值" }, hits_count: 4 },
+        { "v-local": "本地研发库" },
+      ),
+      "搜索「本地研发库」关键词：限流阈值",
+    );
+
+    const m1 = extractAtMentionQuery("请帮我查 @研发", 8);
+    assert.deepEqual(m1, { start: 5, end: 8, query: "研发" });
+    assert.equal(extractAtMentionQuery("user@example.com", 12), null);
+    assert.equal(extractAtMentionQuery("hello @v1 之后", 12), null);
+
+    const filtered = filterMentionVaults(allVaults, "本地");
+    assert.deepEqual(filtered.map((v) => v.id).sort(), ["v-local", "v-local-sens"]);
+
+    // Persisted conversation blocks selecting sensitive vault via @mention
+    const blocked = applyVaultMentionSelection(allVaults, ["v-local"], "v-local-sens", {
+      isPersistedConversation: true,
+    });
+    assert.ok(blocked.blockedReason);
+    assert.deepEqual(blocked.nextSelectedIds, ["v-local"]);
+
+    // Selecting local sensitive switches away from incompatible remote vault
+    const switched = applyVaultMentionSelection(allVaults, ["v-rem-allow"], "v-local-sens", {
+      isPersistedConversation: false,
+    });
+    assert.equal(switched.blockedReason, undefined);
+    assert.deepEqual(switched.nextSelectedIds, ["v-local-sens"]);
   });
 });

@@ -286,6 +286,11 @@ export function formatToolStepSummary(step: ToolStepLike, vaultNames?: Record<st
     const hits = typeof step.hits === "number" ? `（命中 ${step.hits} 条）` : "";
     return q ? `检索「${vName}」：${q}${hits}` : `检索「${vName}」${hits}`;
   }
+  if (step.tool === "kb_search") {
+    const q = String(args.query || "").trim();
+    const hits = typeof step.hits === "number" ? `（命中 ${step.hits} 条）` : "";
+    return q ? `搜索「${vName}」关键词：${q}${hits}` : `搜索「${vName}」关键词${hits}`;
+  }
   if (step.tool === "kb_read") {
     const src = String(args.source || "").trim() || "文档";
     const mode = String(args.mode || "lines");
@@ -307,6 +312,87 @@ export function formatToolStepSummary(step: ToolStepLike, vaultNames?: Record<st
     return `调用工具 ${step.tool}`;
   }
   return "检索步骤";
+}
+
+export interface AtMentionMatch {
+  start: number;
+  end: number;
+  query: string;
+}
+
+/** Detect an active `@vault` mention token immediately before `cursorPos` (not inside an email). */
+export function extractAtMentionQuery(text: string, cursorPos: number): AtMentionMatch | null {
+  const safeCursor = Math.max(0, Math.min(cursorPos, text.length));
+  const before = text.slice(0, safeCursor);
+  const atIdx = before.lastIndexOf("@");
+  if (atIdx < 0) return null;
+  // Require start of string or whitespace / punctuation before `@` (avoid emails like a@b.com)
+  if (atIdx > 0 && !/[\s，。；、,.;:!?()（）【】[\]]/.test(before[atIdx - 1])) {
+    return null;
+  }
+  const query = before.slice(atIdx + 1);
+  if (/[\s\r\n]/.test(query)) return null;
+  return { start: atIdx, end: safeCursor, query };
+}
+
+/** Filter authorized vaults matching `@query` by name or id (prefix matches first). */
+export function filterMentionVaults<T extends VaultPoolEntry>(vaults: T[], query: string): T[] {
+  const q = query.trim().toLowerCase();
+  const authVaults = vaults.filter((v) => v.authorized);
+  if (!q) return authVaults;
+  const scored: { v: T; rank: number }[] = [];
+  for (const v of authVaults) {
+    const nameL = v.name.toLowerCase();
+    const idL = v.id.toLowerCase();
+    if (nameL.startsWith(q) || idL.startsWith(q)) {
+      scored.push({ v, rank: 0 });
+    } else if (nameL.includes(q) || idL.includes(q)) {
+      scored.push({ v, rank: 1 });
+    }
+  }
+  scored.sort((a, b) => a.rank - b.rank || a.v.name.localeCompare(b.v.name));
+  return scored.map((x) => x.v);
+}
+
+/** Apply `@vault` selection respecting cross-sensitive-pool mutex & persisted-conversation isolation. */
+export function applyVaultMentionSelection(
+  vaults: VaultPoolEntry[],
+  currentSelectedIds: string[],
+  targetVaultId: string,
+  options?: { isPersistedConversation?: boolean },
+): { nextSelectedIds: string[]; blockedReason?: string } {
+  const target = vaults.find((v) => v.id === targetVaultId);
+  if (!target || !target.authorized) {
+    return { nextSelectedIds: currentSelectedIds, blockedReason: "该知识库未授权" };
+  }
+  const isPersisted = Boolean(options?.isPersistedConversation);
+  if (isPersisted && isVaultSensitivePool(target)) {
+    return {
+      nextSelectedIds: currentSelectedIds,
+      blockedReason: "已落盘普通对话不可混入敏感或仅本机库，请新建无痕会话",
+    };
+  }
+  const stateBefore = computeVaultSelectionState(vaults, currentSelectedIds, {
+    isPersistedConversation: isPersisted,
+  });
+  const status = stateBefore.perVault[targetVaultId];
+  if (status?.disabled) {
+    // Switching cleanly to just the mentioned vault when compatible (not persisted-sensitive)
+    const singleState = computeVaultSelectionState(vaults, [targetVaultId], {
+      isPersistedConversation: isPersisted,
+    });
+    if (singleState.validSelectedIds.includes(targetVaultId)) {
+      return { nextSelectedIds: singleState.validSelectedIds };
+    }
+    return { nextSelectedIds: currentSelectedIds, blockedReason: status.disabledReason || "跨敏感池互斥" };
+  }
+  const next = currentSelectedIds.includes(targetVaultId)
+    ? currentSelectedIds
+    : [...currentSelectedIds, targetVaultId];
+  const stateAfter = computeVaultSelectionState(vaults, next, {
+    isPersistedConversation: isPersisted,
+  });
+  return { nextSelectedIds: stateAfter.validSelectedIds };
 }
 
 /** Build jump payload preserving 0-based pageNum explicitly. */

@@ -532,6 +532,7 @@ export interface AssistantVaultAuth {
   llm_egress?: LlmEgressPolicy | "undeclared";
   domain_profile?: DomainProfile;
   manual_description?: string;
+  supports_search?: boolean;
   undeclared_confirmed?: boolean;
   needs_undeclared_confirm?: boolean;
   online?: boolean;
@@ -544,10 +545,18 @@ export interface AssistantVaultAuth {
 export interface AssistantConfigResponse {
   enabled: boolean;
   llm_ready: boolean;
+  llm_mode?: "inherit" | "custom";
   provider: string;
   protocol: string;
   base_url: string;
   model: string;
+  max_tokens?: number;
+  disable_thinking?: boolean;
+  has_api_key?: boolean;
+  has_dedicated_api_key?: boolean;
+  api_key_masked?: string;
+  key_source?: string;
+  key_optional?: boolean;
   is_local_llm: boolean;
   tool_support_degraded?: boolean;
   vaults: Record<string, AssistantVaultAuth>;

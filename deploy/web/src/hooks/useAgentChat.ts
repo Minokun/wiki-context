@@ -28,6 +28,8 @@ export function useAgentChat(options: {
   const [configLoading, setConfigLoading] = useState(true);
 
   const [historyList, setHistoryList] = useState<AgentConversationSummary[]>([]);
+  const [historyQuery, setHistoryQueryState] = useState("");
+  const historyQueryRef = useRef("");
   const [activeConvId, setActiveConvId] = useState("");
   const [activeConvModelSig, setActiveConvModelSig] = useState<{ base_url: string; model: string } | null>(null);
   const [isPersistedConv, setIsPersistedConv] = useState(false);
@@ -70,7 +72,7 @@ export function useAgentChat(options: {
     [poolEntries, selectedVaultIds, isPersistedConv],
   );
 
-  const isReadOnlyModelMismatch = useMemo(() => {
+  const isModelSwitchedHint = useMemo(() => {
     if (!isPersistedConv || !activeConvModelSig || !assistantConfig) return false;
     const curBase = String(assistantConfig.base_url || "").trim().replace(/\/+$/, "");
     const curModel = String(assistantConfig.model || "").trim();
@@ -80,14 +82,27 @@ export function useAgentChat(options: {
     return savedBase !== curBase || savedModel !== curModel;
   }, [isPersistedConv, activeConvModelSig, assistantConfig]);
 
-  const refreshHistory = useCallback(async () => {
+  // Policy A: non-sensitive persisted conversations can continue seamlessly after switching models.
+  const isReadOnlyModelMismatch = false;
+
+  const refreshHistory = useCallback(async (qOverride?: string) => {
     try {
-      const res = await api.listAssistantHistory(200);
+      const q = qOverride !== undefined ? qOverride : historyQueryRef.current;
+      const res = await api.listAssistantHistory(200, q);
       setHistoryList(res.conversations || []);
     } catch {
       // ignore if disabled or forbidden
     }
   }, []);
+
+  const setHistoryQuery = useCallback(
+    (q: string) => {
+      historyQueryRef.current = q;
+      setHistoryQueryState(q);
+      void refreshHistory(q);
+    },
+    [refreshHistory],
+  );
 
   const refreshConfig = useCallback(async () => {
     setConfigLoading(true);
@@ -234,6 +249,49 @@ export function useAgentChat(options: {
     },
     [poolEntries, onToast],
   );
+
+  const renameConversation = useCallback(
+    async (convId: string, title: string): Promise<boolean> => {
+      const clean = title.trim();
+      if (!clean) {
+        onToast("error", "对话标题不能为空");
+        return false;
+      }
+      try {
+        const res = await api.renameAssistantHistory(convId, clean);
+        const updated = res.conversation;
+        setHistoryList((prev) =>
+          prev.map((c) => (c.id === convId ? { ...c, title: updated?.title || clean } : c)),
+        );
+        onToast("success", "已更新对话标题");
+        return true;
+      } catch (e) {
+        onToast("error", e instanceof Error ? e.message : String(e));
+        return false;
+      }
+    },
+    [onToast],
+  );
+
+  const updateAssistantLlm = useCallback(
+    async (payload: Parameters<typeof api.updateAssistantLlm>[0]): Promise<boolean> => {
+      try {
+        const cfg = await api.updateAssistantLlm(payload);
+        setAssistantConfig(cfg);
+        onToast("success", payload.mode === "custom" ? "已保存问答专用模型" : "已切换为继承编译模型");
+        return true;
+      } catch (e) {
+        onToast("error", e instanceof Error ? e.message : String(e));
+        return false;
+      }
+    },
+    [onToast],
+  );
+
+  const selectVaultIdsDirectly = useCallback((nextIds: string[]) => {
+    userTouchedSelectionRef.current = true;
+    setSelectedVaultIds(nextIds);
+  }, []);
 
   const deleteConversation = useCallback(
     async (convId: string) => {
@@ -578,10 +636,13 @@ export function useAgentChat(options: {
     assistantForbiddenReason,
     configLoading,
     historyList,
+    historyQuery,
+    setHistoryQuery,
     activeConvId,
     activeConvModelSig,
     isPersistedConv,
     isReadOnlyModelMismatch,
+    isModelSwitchedHint,
     turns,
     poolEntries,
     poolSelection,
@@ -595,13 +656,16 @@ export function useAgentChat(options: {
     refreshConfig,
     refreshHistory,
     toggleVault,
+    selectVaultIdsDirectly,
     startNewChat,
     openConversation,
+    renameConversation,
     deleteConversation,
     enableVault,
     confirmRemoteVault,
     saveRemoteDescription,
     resetToolCache,
+    updateAssistantLlm,
     sendQuestion,
     stopStreaming,
     readCitation,

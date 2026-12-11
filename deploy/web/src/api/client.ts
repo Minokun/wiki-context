@@ -203,11 +203,16 @@ export const api = {
     model?: string;
     api_key?: string;
     disable_thinking?: boolean;
+    probe_tools?: boolean;
   }) =>
-    requestJson<{ ok: boolean; latency_ms: number; reply: string; model: string }>(
-      "/api/llm/test",
-      payload || {},
-    ),
+    requestJson<{
+      ok: boolean;
+      latency_ms: number;
+      reply: string;
+      model: string;
+      error?: string;
+      tool_support?: { supported: boolean; reason?: string; status?: number };
+    }>("/api/llm/test", payload || {}),
   watchVault: (vault_id: string, enabled: boolean) =>
     requestJson<{ vault_id: string; watching: boolean }>("/api/vaults/watch", { vault_id, enabled }),
   lintVault: (vault_id: string) =>
@@ -311,14 +316,33 @@ export const api = {
     }),
   resetAssistantToolCache: () =>
     requestJson<{ cleared: boolean }>("/api/assistant/reset-tool-cache", {}),
-  listAssistantHistory: (limit = 200) =>
-    requestJson<{ conversations: AgentConversationSummary[] }>(
-      `/api/assistant/history/list?limit=${limit}`,
-    ),
+  updateAssistantLlm: (payload: {
+    mode: "inherit" | "custom";
+    provider?: string;
+    protocol?: "openai" | "anthropic";
+    base_url?: string;
+    model?: string;
+    api_key?: string;
+    clear_api_key?: boolean;
+    max_tokens?: number;
+    disable_thinking?: boolean;
+  }) => requestJson<AssistantConfigResponse>("/api/assistant/llm", payload),
+  listAssistantHistory: (limit = 200, q = "") => {
+    const qs = new URLSearchParams({ limit: String(limit) });
+    if (q.trim()) qs.set("q", q.trim());
+    return requestJson<{ conversations: AgentConversationSummary[] }>(
+      `/api/assistant/history/list?${qs.toString()}`,
+    );
+  },
   getAssistantHistory: (conv_id: string) =>
     requestJson<AgentConversationDetail>(
       `/api/assistant/history/get?conv_id=${encodeURIComponent(conv_id)}`,
     ),
+  renameAssistantHistory: (conv_id: string, title: string) =>
+    requestJson<{ conversation: AgentConversationSummary }>("/api/assistant/history/rename", {
+      conv_id,
+      title,
+    }),
   deleteAssistantHistory: (conv_id: string) =>
     requestJson<{ deleted: boolean; conv_id: string }>("/api/assistant/history/delete", { conv_id }),
   readAssistantCitation: async (payload: {

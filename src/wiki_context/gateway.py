@@ -3,7 +3,7 @@
 Supports hosting one or multiple vaults in a single threaded process:
 - `POST /mcp` (default vault) & `POST /mcp/<vault_id>` (named vault) — Streamable HTTP MCP
   (`202 Accepted` on JSON-RPC notifications, `405` on GET SSE probe, `200` on DELETE)
-- `POST /v1/context` & `POST /v1/read` — Lightweight REST APIs
+- `POST /v1/context`, `POST /v1/read` & `POST /v1/search` — Lightweight REST APIs
 - `GET /v1/vaults` & `GET /v1/whoami` — Authenticated discovery
 - `GET /healthz` — Unauthenticated liveness & generation probe
 - Constant-time SHA-256 Bearer Token authentication + hot-reloaded JSON token/ACL file.
@@ -743,6 +743,7 @@ class GatewayRoutesMixin:
                         "sensitive": is_sens,
                         "llm_egress": eff_egress,
                         "domain_profile": dp,
+                        "supports_search": True,
                     })
             eff_def = def_vid if (def_vid and user.can_access_vault(def_vid)) else (visible[0]["id"] if visible else "")
             self._send_json(200, {"default": eff_def, "vaults": visible})
@@ -805,7 +806,7 @@ class GatewayRoutesMixin:
             return True
 
         is_mcp, mcp_vid, mcp_svc = self._match_mcp_route(path)
-        if not is_mcp and path not in {"/v1/context", "/v1/read"}:
+        if not is_mcp and path not in {"/v1/context", "/v1/read", "/v1/search"}:
             return False
 
         client_ip = self._client_ip()
@@ -846,7 +847,7 @@ class GatewayRoutesMixin:
             self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}})
             return True
 
-        # /v1/context or /v1/read
+        # /v1/context, /v1/read, or /v1/search
         body, err = self._read_json_body()
         if err is not None or not isinstance(body, dict):
             self._send_json(400, {"error": err or "JSON object body required"})
@@ -864,16 +865,26 @@ class GatewayRoutesMixin:
         tok_pol = self.gateway.tokens.get_token_llm_egress_policy(self.headers.get("Authorization") or "")
         eff_egress = resolve_effective_llm_egress(tok_pol, vault_sensitive=bool(svc.cfg.sensitive))
         req_omit_q = bool(body.get("omit_query")) or (eff_egress == "only_local")
-        out = svc.tool_context(body, principal=user) if path == "/v1/context" else svc.tool_read(body, principal=user)
+        t_call0 = time.perf_counter()
+        if path == "/v1/context":
+            out = svc.tool_context(body, principal=user)
+            tool_name = "wiki_context"
+        elif path == "/v1/search":
+            out = svc.tool_search(body, principal=user)
+            tool_name = "wiki_search"
+        else:
+            out = svc.tool_read(body, principal=user)
+            tool_name = "wiki_read"
+        call_elapsed_ms = round((time.perf_counter() - t_call0) * 1000.0, 2)
         status = 400 if "error" in out else 200
         if isinstance(out.get("error"), str) and "Access denied" in out["error"]:
             status = 403
         svc._record_telemetry(
             principal=user,
-            tool="wiki_context" if path == "/v1/context" else "wiki_read",
+            tool=tool_name,
             args=body,
             out=out,
-            elapsed_ms=float(out.get("elapsed_ms") or 0.0),
+            elapsed_ms=float(out.get("elapsed_ms") or call_elapsed_ms),
             is_err=("error" in out),
             is_remote=True,
             client_ip=client_ip,
