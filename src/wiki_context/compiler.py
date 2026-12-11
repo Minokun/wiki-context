@@ -229,6 +229,43 @@ def _sanitize_dangling_wikilinks(md: str, valid_targets: set[str]) -> str:
     return "".join(part if (i % 2 == 1) else _replace_non_code(part) for i, part in enumerate(parts))
 
 
+def _resolve_stale_source_mirrors(
+    cfg: VaultConfig,
+    sources: list[str],
+    manifest: dict[str, Any],
+) -> tuple[list[tuple[str, Path]], list[str]]:
+    """Resolve existing primary mirror paths and missing source refs for a stale/missing Wiki page."""
+    existing: list[tuple[str, Path]] = []
+    missing: list[str] = []
+    seen_existing: set[str] = set()
+    seen_missing: set[str] = set()
+    for s_ref in sources:
+        clean = clean_source_ref(s_ref)
+        if not clean or not cfg.is_source_ref(clean):
+            continue
+        norm_ref = cfg.normalize_source_ref(clean)
+        rel = cfg.strip_source_prefix(norm_ref).lstrip("/")
+        entry = manifest.get(rel) if isinstance(manifest, dict) else None
+        mp: Path | None = None
+        if isinstance(entry, dict) and entry.get("mirror"):
+            cand = cfg.mirrors_root / str(entry["mirror"]).lstrip("/")
+            if cand.is_file():
+                mp = cand
+        if mp is None:
+            fallback = cfg.mirrors_root / f"{rel}.md"
+            if fallback.is_file():
+                mp = fallback
+        if mp is not None:
+            if norm_ref not in seen_existing:
+                seen_existing.add(norm_ref)
+                existing.append((norm_ref, mp))
+        else:
+            if norm_ref not in seen_missing:
+                seen_missing.add(norm_ref)
+                missing.append(norm_ref)
+    return existing, missing
+
+
 def _ensure_frontmatter_integrity(
     md: str,
     *,
@@ -237,6 +274,8 @@ def _ensure_frontmatter_integrity(
     doc_type: str,
     today: str,
     force_title: bool = False,
+    remove_sources: set[str] | None = None,
+    cfg: VaultConfig | None = None,
 ) -> str:
     """Ensure YAML frontmatter has required sources, unique title, and draft status."""
     fm, body = split_frontmatter(md)
@@ -247,9 +286,16 @@ def _ensure_frontmatter_integrity(
             f"sources:\n{srcs_yaml}\n---\n\n{md.lstrip()}"
         )
 
+    prune_set = set(remove_sources or ())
+    def _norm_ref(raw_s: str) -> str:
+        c = clean_source_ref(raw_s)
+        return cfg.normalize_source_ref(c) if (cfg is not None and c and cfg.is_source_ref(c)) else c
+
     meta = parse_wiki_frontmatter(fm)
-    existing_srcs = [clean_source_ref(s) for s in meta["sources"]]
-    missing_srcs = [s for s in required_sources if s not in existing_srcs]
+    kept_existing_srcs = [s for s in meta["sources"] if _norm_ref(s) not in prune_set]
+    kept_norm = {_norm_ref(s) for s in kept_existing_srcs}
+    missing_srcs = [s for s in required_sources if _norm_ref(s) not in kept_norm and _norm_ref(s) not in prune_set]
+    need_rewrite_srcs = bool(missing_srcs) or (len(kept_existing_srcs) != len(meta["sources"]))
 
     fm_lines = fm.splitlines()
     out_lines: list[str] = []
@@ -274,24 +320,15 @@ def _ensure_frontmatter_integrity(
                 has_type = True
             elif k in {"updated", "更新"}:
                 has_updated = True
-            if k in {"sources", "来源"} and missing_srcs:
-                rest = line.split(":", 1)[1].strip()
-                if rest.startswith("[") and rest.endswith("]"):
-                    all_srcs = [*meta["sources"], *missing_srcs]
-                    out_lines.append(f"{k}:")
-                    for s in all_srcs:
-                        out_lines.append(f"  - {s}")
-                    inserted_srcs = True
-                    i += 1
-                    continue
-                out_lines.append(line)
-                i += 1
-                while i < len(fm_lines) and (fm_lines[i][:1].isspace() or not fm_lines[i].strip()):
-                    out_lines.append(fm_lines[i])
-                    i += 1
-                for s in missing_srcs:
+            if k in {"sources", "来源"} and need_rewrite_srcs:
+                all_srcs = [*kept_existing_srcs, *missing_srcs]
+                out_lines.append(f"{k}:")
+                for s in all_srcs:
                     out_lines.append(f"  - {s}")
                 inserted_srcs = True
+                i += 1
+                while i < len(fm_lines) and (fm_lines[i][:1].isspace() or not fm_lines[i].strip()):
+                    i += 1
                 continue
         out_lines.append(line)
         i += 1
@@ -304,7 +341,7 @@ def _ensure_frontmatter_integrity(
         out_lines.append(f"updated: {today}")
     if missing_srcs and not inserted_srcs:
         out_lines.append("sources:")
-        for s in [*meta["sources"], *missing_srcs]:
+        for s in [*kept_existing_srcs, *missing_srcs]:
             out_lines.append(f"  - {s}")
 
     rebuilt = "---\n" + "\n".join(out_lines).rstrip() + "\n---\n" + body
@@ -1310,7 +1347,14 @@ def plan_compilation(
     raw_stale_pages = check_vault_freshness(cfg.root, only_stale=True)
     eligible_stale_pages: list[dict] = []
     skipped_reviewed_pages: list[str] = []
+    skipped_missing_pages: list[str] = []
     for s_item in raw_stale_pages:
+        existing_mirrors, _missing_srcs = _resolve_stale_source_mirrors(
+            cfg, s_item.get("sources") or [], manifest
+        )
+        if not existing_mirrors:
+            skipped_missing_pages.append(s_item["page"])
+            continue
         wp_check = cfg.wiki_root / s_item["page"]
         is_reviewed = False
         if wp_check.is_file():
@@ -1324,7 +1368,7 @@ def plan_compilation(
         else:
             eligible_stale_pages.append(s_item)
 
-    stale_pages = raw_stale_pages if include_reviewed_stale else eligible_stale_pages
+    stale_pages = eligible_stale_pages
     mem_store = MemoryStore(cfg.root)
     active_notes = mem_store.list_notes(status="active")
     return {
@@ -1332,6 +1376,7 @@ def plan_compilation(
         "uncompiled_sources": [u["source"] for u in uncompiled],
         "stale_pages": [s["page"] for s in stale_pages],
         "skipped_reviewed_pages": skipped_reviewed_pages,
+        "skipped_missing_pages": skipped_missing_pages,
         "active_notes": [n.note_id for n in active_notes],
         "duplicate_sources_skipped": duplicate_skipped,
         "cluster_count": len(clusters),
@@ -1340,6 +1385,7 @@ def plan_compilation(
         "_uncompiled_items": uncompiled,
         "_stale_items": stale_pages,
         "_active_notes": active_notes,
+        "_manifest": manifest,
     }
 
 
@@ -1398,6 +1444,8 @@ def compile_vault(
         project_rollup=eff_rollup,
         is_zh=is_zh,
     )
+    skipped_missing_pages: list[str] = list(plan.get("skipped_missing_pages") or [])
+    plan_manifest: dict[str, Any] = plan.get("_manifest") if isinstance(plan.get("_manifest"), dict) else {}
     if dry_run:
         top_units = units_all if unlimited else units_all[:eff_max_items]
         return {
@@ -1405,6 +1453,7 @@ def compile_vault(
             "dry_run": True,
             "uncompiled_sources": plan["uncompiled_sources"],
             "stale_pages": plan["stale_pages"],
+            "skipped_missing_pages": skipped_missing_pages,
             "active_notes": plan["active_notes"],
             "duplicate_sources_skipped": plan.get("duplicate_sources_skipped", 0),
             "cluster_count": len(units_all),
@@ -1454,6 +1503,7 @@ def compile_vault(
             "refreshed_pages": [],
             "consolidated_notes": [],
             "skipped_reviewed_pages": skipped_reviewed_pages,
+            "skipped_missing_pages": skipped_missing_pages,
             "failed_units": [],
             "duplicate_sources_skipped": plan.get("duplicate_sources_skipped", 0),
             "remaining_uncompiled": 0,
@@ -1843,20 +1893,26 @@ def compile_vault(
         if not wp.is_file():
             return None
         old_raw = wp.read_text(encoding="utf-8", errors="replace")
+        existing_mirrors, missing_sources = _resolve_stale_source_mirrors(
+            cfg, s_item.get("sources") or [], plan_manifest
+        )
         src_blobs: list[str] = []
-        for s_ref in s_item["sources"]:
-            rel = cfg.strip_source_prefix(clean_source_ref(s_ref))
-            mp = cfg.mirrors_root / f"{rel}.md"
-            if mp.is_file():
-                _, mb = split_frontmatter(mp.read_text(encoding="utf-8", errors="replace"))
-                cleaned_mb = _compress_mirror_for_llm(mb)
-                src_blobs.append(f"--- SOURCE: {s_ref} ---\n{cleaned_mb[:12000]}")
+        for norm_ref, mp in existing_mirrors:
+            _, mb = split_frontmatter(mp.read_text(encoding="utf-8", errors="replace"))
+            cleaned_mb = _compress_mirror_for_llm(mb)
+            src_blobs.append(f"--- SOURCE: {norm_ref} ---\n{cleaned_mb[:12000]}")
         if not src_blobs:
             return None
 
+        removed_note = (
+            f"Note: The following previously cited source(s) were removed from the vault and must be dropped from `sources:`: {', '.join(missing_sources)}.\n"
+            if missing_sources
+            else ""
+        )
         usr_prompt = (
             f"Update this stale Wiki page ({wp.name}) to reflect the updated primary source(s) below. "
-            f"Keep it concise (800-1500 chars), set `updated: {today}`, and preserve all valid `sources:` entries and wikilinks.\n\n"
+            f"Keep it concise (800-1500 chars), set `updated: {today}`, and preserve all valid `sources:` entries and wikilinks.\n"
+            f"{removed_note}\n"
             f"=== Existing Wiki Page ===\n{old_raw[:8000]}\n\n"
             + "\n\n".join(src_blobs)
         )
@@ -1865,7 +1921,7 @@ def compile_vault(
             raise RuntimeError(f"LLM returned empty content while refreshing stale page {wp.name}")
         old_fm, _ = split_frontmatter(old_raw)
         old_meta = parse_wiki_frontmatter(old_fm)
-        req_srcs = [cfg.normalize_source_ref(clean_source_ref(s)) for s in s_item.get("sources") or [] if clean_source_ref(s)]
+        req_srcs = [norm_ref for norm_ref, _ in existing_mirrors]
         updated_md = _ensure_frontmatter_integrity(
             updated_md,
             required_sources=req_srcs,
@@ -1873,6 +1929,8 @@ def compile_vault(
             doc_type=old_meta.get("type") or "topic",
             today=today,
             force_title=False,
+            remove_sources=set(missing_sources),
+            cfg=cfg,
         )
         updated_md = _sanitize_dangling_wikilinks(updated_md, valid_wikilink_targets)
         wp.write_text(updated_md.rstrip() + "\n", encoding="utf-8")
@@ -2060,6 +2118,7 @@ def compile_vault(
             "refreshed_pages": [],
             "consolidated_notes": [],
             "skipped_reviewed_pages": skipped_reviewed_pages,
+            "skipped_missing_pages": skipped_missing_pages,
             "failed_units": failed_units,
             "duplicate_sources_skipped": plan.get("duplicate_sources_skipped", 0),
             "remaining_uncompiled": remaining_uncompiled,
@@ -2123,6 +2182,7 @@ def compile_vault(
         "refreshed_pages": refreshed_pages,
         "consolidated_notes": consolidated_notes,
         "skipped_reviewed_pages": skipped_reviewed_pages,
+        "skipped_missing_pages": skipped_missing_pages,
         "failed_units": failed_units,
         "duplicate_sources_skipped": plan.get("duplicate_sources_skipped", 0),
         "remaining_uncompiled": remaining_uncompiled,

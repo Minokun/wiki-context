@@ -912,6 +912,134 @@ class TestCompilerAndLint(unittest.TestCase):
             finally:
                 st.close()
 
+    def test_missing_source_stale_pages_excluded_from_pending_and_reported_as_skipped_missing(self):
+        from unittest import mock
+
+        from wiki_context.console import ConsoleState
+        from wiki_context.freshness import check_vault_freshness
+
+        with tempfile.TemporaryDirectory() as td:
+            v = Path(td) / "missing-kb"
+            cfg_dir = Path(td) / "wctx-home"
+            fake_home = Path(td) / "fake-home"
+            fake_home.mkdir()
+            init_vault(v, name="MissingKB", layout="zh")
+            src_doc = v / "史料" / "已删除方案.md"
+            src_doc.write_text("# 已删除方案\n\n初始内容。\n", encoding="utf-8")
+            sync_vault(v)
+
+            calls = {"n": 0}
+
+            def fake_llm(_s: str, _u: str) -> str:
+                calls["n"] += 1
+                return (
+                    '---\ntitle: "已删除方案"\ntype: source\nstatus: draft\nupdated: 2026-11-24\n'
+                    "sources:\n  - 史料/已删除方案.md\n---\n\n# 已删除方案\n\n## 概览\n初始摘要。\n\n"
+                    "## 关联页面\n\n[[知识库总览]]\n\n## 来源\n\n- 史料/已删除方案.md\n"
+                )
+
+            compile_vault(v, llm_fn=fake_llm, max_items=5)
+            calls_after_initial = calls["n"]
+            self.assertGreaterEqual(calls_after_initial, 1)
+
+            # Delete primary source and re-sync (prunes mirror & index entry -> freshness state == "missing")
+            src_doc.unlink()
+            sync_vault(v)
+            fresh_rows = check_vault_freshness(v, only_stale=True)
+            self.assertEqual([r["state"] for r in fresh_rows], ["missing"])
+
+            # plan_compilation must NOT count unrefreshable all-missing pages as pending stale_pages
+            plan = plan_compilation(v)
+            self.assertEqual(plan["stale_pages"], [])
+            self.assertEqual(plan["skipped_missing_pages"], ["已删除方案.md"])
+
+            # compile_vault returns noop immediately without invoking LLM
+            res = compile_vault(v, llm_fn=fake_llm, max_items=5)
+            self.assertTrue(res.get("noop"))
+            self.assertEqual(res.get("skipped_missing_pages"), ["已删除方案.md"])
+            self.assertEqual(calls["n"], calls_after_initial)
+
+            st = ConsoleState(
+                config_dir=cfg_dir,
+                extra_vault_specs={"miss": v},
+                client_home=fake_home,
+                enable_watcher=False,
+            )
+            try:
+                v_info = next(x for x in st.list_vaults_detailed() if x["id"] == "miss")
+                self.assertEqual(v_info["stale_count"], 0)
+                with mock.patch.object(
+                    st,
+                    "_resolve_llm_runtime",
+                    return_value={
+                        "ready": True,
+                        "model": "m",
+                        "base_url": "https://api.example.com/v1",
+                        "api_key": "k",
+                        "protocol": "openai",
+                        "max_items_per_run": 0,
+                        "workers": 1,
+                        "max_tokens": 2048,
+                        "disable_thinking": False,
+                        "auto_compile_on_sync": False,
+                        "skip_csv": True,
+                        "project_rollup": True,
+                    },
+                ):
+                    job = st.start_compile_job("miss", trigger="manual")
+                self.assertEqual(job["status"], "done")
+                self.assertTrue(job["noop"])
+                self.assertEqual(job["result"]["skipped_missing_pages"], ["已删除方案.md"])
+            finally:
+                st.close()
+
+    def test_partial_missing_source_stale_page_refreshes_and_prunes_deleted_source(self):
+        from wiki_context.freshness import check_vault_freshness, parse_wiki_frontmatter, split_frontmatter
+
+        with tempfile.TemporaryDirectory() as td:
+            v = Path(td) / "partial-missing-kb"
+            init_vault(v, name="PartialKB", layout="zh")
+            (v / "史料" / "专题").mkdir(parents=True, exist_ok=True)
+            doc_a = v / "史料" / "专题" / "文档A.md"
+            doc_b = v / "史料" / "专题" / "文档B.md"
+            doc_a.write_text("# 文档A\n\n参数 A=10。\n", encoding="utf-8")
+            doc_b.write_text("# 文档B\n\n参数 B=20。\n", encoding="utf-8")
+            sync_vault(v)
+
+            def fake_llm(_s: str, usr: str) -> str:
+                if "Update this stale Wiki page" in usr:
+                    # Simulate LLM accidentally keeping the deleted source in frontmatter;
+                    # _ensure_frontmatter_integrity(remove_sources=...) must prune it cleanly.
+                    return (
+                        '---\ntitle: "专题-综述"\ntype: synthesis\nstatus: draft\nupdated: 2026-12-11\n'
+                        "sources:\n  - 史料/专题/文档A.md\n  - 史料/专题/文档B.md\n---\n\n"
+                        "# 专题-综述\n\n## 概览\n仅保留文档A最新参数。\n\n## 关联页面\n\n[[知识库总览]]\n\n"
+                        "## 来源\n\n- 史料/专题/文档A.md\n"
+                    )
+                return (
+                    '---\ntitle: "专题-综述"\ntype: synthesis\nstatus: draft\nupdated: 2026-12-10\n'
+                    "sources:\n  - 史料/专题/文档A.md\n  - 史料/专题/文档B.md\n---\n\n"
+                    "# 专题-综述\n\n## 概览\n初始综述。\n\n## 关联页面\n\n[[知识库总览]]\n\n"
+                    "## 来源\n\n- 史料/专题/文档A.md\n- 史料/专题/文档B.md\n"
+                )
+
+            compile_vault(v, llm_fn=fake_llm, max_items=5)
+            # Delete doc_b while keeping doc_a
+            doc_b.unlink()
+            sync_vault(v)
+
+            plan = plan_compilation(v)
+            self.assertEqual(plan["stale_pages"], ["专题-综述.md"])
+            self.assertEqual(plan["skipped_missing_pages"], [])
+
+            res = compile_vault(v, llm_fn=fake_llm, max_items=5)
+            self.assertEqual(res["refreshed_pages"], ["专题-综述.md"])
+
+            fm, _ = split_frontmatter((v / "知识库" / "专题-综述.md").read_text(encoding="utf-8"))
+            meta = parse_wiki_frontmatter(fm)
+            self.assertEqual(meta["sources"], ["史料/专题/文档A.md"])
+            self.assertEqual(check_vault_freshness(v, only_stale=True), [])
+
 
 if __name__ == "__main__":
     unittest.main()

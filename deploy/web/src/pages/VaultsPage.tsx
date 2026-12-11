@@ -449,12 +449,27 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
         onTrackCompileJob(vid, job);
         onToast("info", "已开始用 AI 整理全部待处理文档，完成后会自动更新索引");
       } else {
-        const skippedReviewed = Array.isArray(
-          (job.result as { skipped_reviewed_pages?: string[] } | undefined)?.skipped_reviewed_pages,
-        )
-          ? ((job.result as { skipped_reviewed_pages?: string[] }).skipped_reviewed_pages || [])
+        const resObj = (job.result || {}) as {
+          skipped_reviewed_pages?: string[];
+          skipped_missing_pages?: string[];
+        };
+        const skippedReviewed = Array.isArray(resObj.skipped_reviewed_pages)
+          ? resObj.skipped_reviewed_pages
           : [];
-        if (skippedReviewed.length > 0) {
+        const skippedMissing = Array.isArray(resObj.skipped_missing_pages)
+          ? resObj.skipped_missing_pages
+          : [];
+        if (skippedMissing.length > 0 && skippedReviewed.length > 0) {
+          onToast(
+            "info",
+            `有 ${skippedMissing.length} 篇摘要的原始文档已删除无法自动更新，另有 ${skippedReviewed.length} 篇人工审阅页面受保护已跳过，其余均已整理完成`,
+          );
+        } else if (skippedMissing.length > 0) {
+          onToast(
+            "info",
+            `有 ${skippedMissing.length} 篇摘要引用的原始文档已被删除，无法自动更新（可在知识库目录中检查或清理），其余文档均已整理完成`,
+          );
+        } else if (skippedReviewed.length > 0) {
           onToast(
             "info",
             `有 ${skippedReviewed.length} 篇已人工审阅 (status: reviewed) 页面受保护已跳过，其余文档均已整理完成`,

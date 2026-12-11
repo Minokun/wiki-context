@@ -3319,6 +3319,7 @@ class ConsoleState:
             "uncompiled_sources": plan.get("uncompiled_sources", []),
             "stale_pages": plan.get("stale_pages", []),
             "skipped_reviewed_pages": plan.get("skipped_reviewed_pages", []),
+            "skipped_missing_pages": plan.get("skipped_missing_pages", []),
             "active_notes": plan.get("active_notes", []),
             "uncompiled_count": len(plan.get("uncompiled_sources") or []),
             "stale_count": len(plan.get("stale_pages") or []),
@@ -3365,6 +3366,7 @@ class ConsoleState:
                     "refreshed_pages": [],
                     "consolidated_notes": [],
                     "skipped_reviewed_pages": list(plan.get("skipped_reviewed_pages") or []),
+                    "skipped_missing_pages": list(plan.get("skipped_missing_pages") or []),
                     "noop": True,
                 },
             }

@@ -1,3 +1,27 @@
+# Active Roadmap (`v0.6.0`): ima 只读同步源 + 搜读写闭环升级
+
+> 详细方案与架构设计：[docs/ima-and-v060-proposal.md](docs/ima-and-v060-proposal.md)
+> 当前状态：方案已定稿，待 `v0.5.32` 发布完成后按 M1 → M4 顺序推进。
+
+- [ ] **M1 · P0-1 问答「图文并茂」原图内嵌展示**：`assistant_tools.py` 附带 `.json` sidecar 视觉附件元数据 + `GET /api/assistant/visual-asset` 权限校验接口 + `AskHomePage.tsx` 回答内嵌缩略图与高清灯箱。
+- [ ] **M1 · P0-2 问答「边问边记」一键沉淀**：`POST /api/assistant/save-note` 支持一键将问答结论带出处存为指定库 Markdown 笔记或提炼写入第 4 层记忆，保存后自动触发增量索引。
+- [ ] **M2 · ima 外部只读数据源对接（客户端登录 + 递归同步）**：
+  - [ ] Tauri 客户端内嵌受控 Webview 打开 `https://ima.qq.com/agent-interface`，支持登录授权后自动回传/一键保存 `Client ID` 与 `API Key`（0600 权限存储，保留手动粘贴兜底）。
+  - [ ] `src/wiki_context/ima_sync.py`：实现 ima OpenAPI 个人库/共享库/笔记增量只读同步（显式处理 `get_knowledge_list` 多层子文件夹递归），自动接入现有 `sync_vault()` + FTS5 + 跨库问答 + MCP。
+  - [ ] 前端 `VaultsPage.tsx` 新增「连接腾讯 ima（只读同步）」入口与定时/手动同步控制。
+- [ ] **M3 · P1-1 网页 / 公众号 URL 一键入库**：`POST /api/vaults/import-url` + 正文抽取转 Markdown + URL 哈希去重 + 前端批量粘贴链接弹窗。
+- [ ] **M3 · P1-2 深度研究 / 复杂任务报告模式**：问答页「深度报告」开关、子问题拆解多轮跨库检索、带完整出处映射长报告生成与 Markdown / Word 导出。
+- [ ] **M4 · P2-1 & P2-2（`v0.6.x`）**：单文档/专题一键交互式思维导图（Mermaid/Markmap）；会议录音转纪要（本地 Whisper / 云端 ASR）自动落库。
+
+---
+
+# Ready to Release (`v0.5.32`): 缺失源页面编译卡死修复与提示优化
+- [x] **排除全来源缺失页面避免编译死循环**：[src/wiki_context/compiler.py](src/wiki_context/compiler.py) + [src/wiki_context/console.py](src/wiki_context/console.py) — 新增 `_resolve_stale_source_mirrors()` 统一校验待更新页面镜像存在性；将所有引用源均已删除的 `missing` 页面从 `stale_pages` 移入 `skipped_missing_pages`（不再计入待整理数），部分源删除时刷新并自动清理 frontmatter 死链来源。
+- [x] **前端提示优化与构建**：[deploy/web/src/pages/VaultsPage.tsx](deploy/web/src/pages/VaultsPage.tsx) + [deploy/web/src/App.tsx](deploy/web/src/App.tsx) — 明确展示 `skipped_missing_pages` 提示，消除「新增 0 篇、更新 0 篇」误导提示；已重新构建 `ui_dist`。
+- [x] **回归测试与版本升级**：[tests/test_compiler_and_lint.py](tests/test_compiler_and_lint.py) 新增全缺失跳过与部分缺失清理 2 项单元测试（全部通过）；已同步升级版本至 `0.5.32`（`pyproject.toml`、`__init__.py`、`package.json`、`tauri.conf.json`、`Cargo.toml`），待执行本地 commit/tag/push 触发发布。
+
+---
+
 # Completed (`v0.5.27`): Zero-Drop Watcher Resync & Raw-Source Unsynced Detection
 - [x] **Zero-drop watcher resync**: [deploy/desktop/src-tauri/src/watcher.rs](deploy/desktop/src-tauri/src/watcher.rs) + [src/wiki_context/watcher.py](src/wiki_context/watcher.py) + [src/wiki_context/console.py](src/wiki_context/console.py) — tagged source vs wiki watch events (`changed_scope`), raised debounce to `5s`, queued follow-up resyncs during active sync/compile/8s cooldown instead of dropping, ignored `wiki` compile-echo events, and cancelled pending timers on `close()`.
 - [x] **Raw-source unsynced detection & UI**: [src/wiki_context/sync.py](src/wiki_context/sync.py) + [src/wiki_context/console.py](src/wiki_context/console.py) + [deploy/web/src/layouts/AppShell.tsx](deploy/web/src/layouts/AppShell.tsx) + [deploy/web/src/pages/VaultsPage.tsx](deploy/web/src/pages/VaultsPage.tsx) — persisted `source_size`/`source_mtime_ns` in `.manifest.json`, added `detect_unsynced_sources()` (`unsynced_count`/`unsynced_sample`) + 3s TTL cache in `list_vaults_detailed()`, and surfaced amber unsynced indicators & sync button highlights in the UI.
