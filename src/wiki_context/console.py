@@ -3318,6 +3318,7 @@ class ConsoleState:
             "vault": plan.get("vault", vault_id),
             "uncompiled_sources": plan.get("uncompiled_sources", []),
             "stale_pages": plan.get("stale_pages", []),
+            "skipped_reviewed_pages": plan.get("skipped_reviewed_pages", []),
             "active_notes": plan.get("active_notes", []),
             "uncompiled_count": len(plan.get("uncompiled_sources") or []),
             "stale_count": len(plan.get("stale_pages") or []),
@@ -3351,14 +3352,21 @@ class ConsoleState:
             + len(plan.get("stale_pages") or [])
             + (1 if plan.get("active_notes") else 0)
         )
-        if pending_total == 0 and trigger != "manual":
+        if pending_total == 0:
+            self._compile_plan_cache.pop(vault_id, None)
             return {
                 "job_id": "",
                 "kind": "compile",
                 "vault_id": vault_id,
                 "status": "done",
                 "noop": True,
-                "result": {"compiled_pages": [], "refreshed_pages": [], "consolidated_notes": [], "noop": True},
+                "result": {
+                    "compiled_pages": [],
+                    "refreshed_pages": [],
+                    "consolidated_notes": [],
+                    "skipped_reviewed_pages": list(plan.get("skipped_reviewed_pages") or []),
+                    "noop": True,
+                },
             }
 
         if max_items is not None:
@@ -6211,18 +6219,29 @@ def create_console_server(
                     self._send_json(404, {"error": "该对话已被删除，请新建对话"})
                     return
 
-            # Build compact history for multi-turn agent continuity
+            # Build compact history for multi-turn agent continuity (including interrupted/failed turns so "继续" keeps context)
             hist_payload = body.get("history") if isinstance(body.get("history"), list) else None
             if hist_payload is None and existing_conv is not None:
-                hist_payload = [
-                    {
-                        "q": str(t.get("question") or ""),
-                        "a": str(t.get("answer") or ""),
-                        "citations": t.get("citations") or [],
-                    }
-                    for t in (existing_conv.get("turns") or [])
-                    if isinstance(t, dict) and str(t.get("status") or "") == "done" and str(t.get("answer") or "").strip()
-                ]
+                hist_payload = []
+                for t in existing_conv.get("turns") or []:
+                    if not isinstance(t, dict):
+                        continue
+                    t_q = str(t.get("question") or "").strip()
+                    t_a = str(t.get("answer") or "")
+                    t_st = str(t.get("status") or "").strip().lower()
+                    t_err = str(t.get("error") or "").strip()
+                    if not t_q:
+                        continue
+                    if (t_st == "done" and t_a.strip()) or t_st in {"error", "timeout", "cancelled"} or t_err:
+                        hist_payload.append(
+                            {
+                                "q": t_q,
+                                "a": t_a,
+                                "status": t_st or "done",
+                                "error": t_err[:200],
+                                "citations": t.get("citations") or [],
+                            }
+                        )
 
             pool = EvidencePool()
             tool_trace: list[dict[str, Any]] = []

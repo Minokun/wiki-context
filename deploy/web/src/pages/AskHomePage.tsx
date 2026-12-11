@@ -99,6 +99,7 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
     resetToolCache,
     updateAssistantLlm,
     sendQuestion,
+    retryTurn,
     stopStreaming,
     readCitation,
   } = useAgentChat({ onToast });
@@ -796,13 +797,23 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
                       {/* Replaced / Error notice */}
                       {turn.error && (
                         <div
-                          className={`rounded-lg px-2.5 py-1.5 text-xs ${
+                          className={`flex flex-wrap items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs ${
                             turn.error_code === "replaced"
                               ? "border border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-800 dark:bg-amber-950/35 dark:text-amber-200"
                               : "border border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-800 dark:bg-rose-950/35 dark:text-rose-200"
                           }`}
                         >
-                          {turn.error}
+                          <span className="min-w-0 flex-1 break-words">{turn.error}</span>
+                          {!turn.streaming && !streaming && turn.error_code !== "replaced" && (
+                            <button
+                              type="button"
+                              onClick={() => retryTurn(turn.id)}
+                              className="inline-flex shrink-0 items-center gap-1 rounded-md border border-rose-300 bg-white/80 px-2 py-0.5 text-[11px] font-semibold text-rose-700 hover:bg-white dark:border-rose-700 dark:bg-rose-950/60 dark:text-rose-200 dark:hover:bg-rose-900/60"
+                            >
+                              <RefreshCw className="h-3 w-3" />
+                              重试
+                            </button>
+                          )}
                         </div>
                       )}
 

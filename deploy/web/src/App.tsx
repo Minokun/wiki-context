@@ -243,6 +243,7 @@ const AppInner: React.FC = () => {
             const resObj = (st.result || {}) as {
               compiled_pages?: string[];
               refreshed_pages?: string[];
+              skipped_reviewed_pages?: string[];
               failed_units?: { title?: string; error?: string }[];
               remaining_uncompiled?: number;
               remaining_stale?: number;
@@ -252,6 +253,7 @@ const AppInner: React.FC = () => {
             };
             const cCnt = (resObj.compiled_pages || []).length;
             const rCnt = (resObj.refreshed_pages || []).length;
+            const skippedRevCnt = (resObj.skipped_reviewed_pages || []).length;
             const fUnits = resObj.failed_units || [];
             const rem = (resObj.remaining_uncompiled || 0) + (resObj.remaining_stale || 0);
             const batchLimit = resObj.batch_limit ?? 0;
@@ -263,7 +265,12 @@ const AppInner: React.FC = () => {
                   : `「${vaultName}」已停止整理`,
               );
             } else if (resObj.noop) {
-              pushToast("info", `「${vaultName}」所有文档都已整理完成，无需重复处理`);
+              pushToast(
+                "info",
+                skippedRevCnt > 0
+                  ? `「${vaultName}」有 ${skippedRevCnt} 篇已人工审阅 (status: reviewed) 页面受保护已跳过，其余文档均已整理完成`
+                  : `「${vaultName}」所有文档都已整理完成，无需重复处理`,
+              );
             } else if (rem > 0 && batchLimit > 0) {
               pushToast(
                 "success",

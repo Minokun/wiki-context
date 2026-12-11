@@ -1207,6 +1207,7 @@ def plan_compilation(
     include_images: bool = False,
     skip_csv: bool | None = None,
     project_rollup: bool | None = None,
+    include_reviewed_stale: bool = False,
 ) -> dict:
     """Inspect vault and return deduplicated ``uncompiled_sources`` + ``stale_wiki_pages`` without calling an LLM."""
     cfg = VaultConfig.load(vault)
@@ -1306,13 +1307,31 @@ def plan_compilation(
         project_rollup=eff_rollup,
         is_zh=(cfg.layout == "zh"),
     )
-    stale_pages = check_vault_freshness(cfg.root, only_stale=True)
+    raw_stale_pages = check_vault_freshness(cfg.root, only_stale=True)
+    eligible_stale_pages: list[dict] = []
+    skipped_reviewed_pages: list[str] = []
+    for s_item in raw_stale_pages:
+        wp_check = cfg.wiki_root / s_item["page"]
+        is_reviewed = False
+        if wp_check.is_file():
+            fm_s, _ = split_frontmatter(wp_check.read_text(encoding="utf-8", errors="replace"))
+            st_val = str(parse_wiki_frontmatter(fm_s).get("status") or "").strip().lower()
+            is_reviewed = st_val == "reviewed"
+        if is_reviewed:
+            skipped_reviewed_pages.append(s_item["page"])
+            if include_reviewed_stale:
+                eligible_stale_pages.append(s_item)
+        else:
+            eligible_stale_pages.append(s_item)
+
+    stale_pages = raw_stale_pages if include_reviewed_stale else eligible_stale_pages
     mem_store = MemoryStore(cfg.root)
     active_notes = mem_store.list_notes(status="active")
     return {
         "vault": cfg.name,
         "uncompiled_sources": [u["source"] for u in uncompiled],
         "stale_pages": [s["page"] for s in stale_pages],
+        "skipped_reviewed_pages": skipped_reviewed_pages,
         "active_notes": [n.note_id for n in active_notes],
         "duplicate_sources_skipped": duplicate_skipped,
         "cluster_count": len(clusters),
@@ -1368,6 +1387,7 @@ def compile_vault(
         include_images=include_images,
         skip_csv=eff_skip_csv,
         project_rollup=eff_rollup,
+        include_reviewed_stale=True,
     )
     is_zh = cfg.layout == "zh"
     units_all = _group_uncompiled_into_clusters(

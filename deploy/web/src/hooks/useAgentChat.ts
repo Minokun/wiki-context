@@ -440,11 +440,19 @@ export function useAgentChat(options: {
 
       const baseTurns = turnsRef.current;
       const historyPayload = baseTurns
-        .filter((t) => !t.error && t.answer.trim().length > 0)
+        .filter(
+          (t) =>
+            t.question.trim().length > 0 &&
+            ((!t.error && t.answer.trim().length > 0) ||
+              Boolean(t.error) ||
+              t.citations.length > 0),
+        )
         .slice(-3)
         .map((t) => ({
           q: t.question,
           a: t.answer.slice(0, 600),
+          status: t.error ? "error" : "done",
+          ...(t.error ? { error: t.error.slice(0, 200) } : {}),
           citations: t.citations,
         }));
 
@@ -667,6 +675,14 @@ export function useAgentChat(options: {
     resetToolCache,
     updateAssistantLlm,
     sendQuestion,
+    retryTurn: useCallback(
+      (turnId: string) => {
+        const target = turnsRef.current.find((t) => t.id === turnId);
+        if (!target || !target.question.trim()) return;
+        void sendQuestion(target.question);
+      },
+      [sendQuestion],
+    ),
     stopStreaming,
     readCitation,
   };

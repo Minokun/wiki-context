@@ -38,12 +38,39 @@ FIXED_NO_HIT_TEXT = "知识库中未找到相关内容"
 DEFAULT_STREAM_READ_TIMEOUT = 30.0
 DEFAULT_PLAIN_READ_TIMEOUT = 60.0
 DEFAULT_TOTAL_TIMEOUT = 120.0
+DEFAULT_LLM_MAX_RETRIES = 2
+DEFAULT_LLM_RETRY_BASE_DELAY = 0.6
+_TRANSIENT_HTTP_CODES = frozenset({429, 500, 502, 503, 504})
 
 _THINKING_HINT_ERROR = "模型仅输出了思考过程，正文为空；请在模型设置中关闭思考模式后重试"
 
 
 class AssistantCancelled(RuntimeError):
     """Raised when an in-flight assistant request is cancelled."""
+
+
+class _TransientLLMError(RuntimeError):
+    """Retryable transport/5xx/429 error before any visible delta was emitted."""
+
+    def __init__(self, message: str, *, can_retry: bool = True) -> None:
+        super().__init__(message)
+        self.can_retry = can_retry
+
+
+def _sleep_cancellable(delay_sec: float, cancel_token: CancelToken) -> None:
+    """Sleep up to ``delay_sec`` seconds while waking promptly on cancellation."""
+    if delay_sec <= 0:
+        if cancel_token.is_cancelled:
+            raise AssistantCancelled("请求已取消")
+        return
+    deadline = time.monotonic() + delay_sec
+    while True:
+        if cancel_token.is_cancelled:
+            raise AssistantCancelled("请求已取消")
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return
+        time.sleep(min(0.05, rem))
 
 
 def is_local_llm_url(url: str) -> bool:
@@ -379,9 +406,19 @@ def build_messages(
     for turn in recent:
         hq = apply_secret_scrub(str(turn.get("q") or turn.get("question") or "").strip())
         ha = apply_secret_scrub(str(turn.get("a") or turn.get("answer") or "").strip()[:600])
-        if hq and ha:
-            msgs.append({"role": "user", "content": hq})
-            msgs.append({"role": "assistant", "content": ha})
+        t_status = str(turn.get("status") or "").strip().lower()
+        t_err = apply_secret_scrub(str(turn.get("error") or "").strip()[:160])
+        is_interrupted = t_status in {"error", "timeout", "cancelled"} or bool(t_err)
+        if not hq:
+            continue
+        if not ha and not is_interrupted:
+            continue
+        if is_interrupted and not ha:
+            ha = "[上轮回答因模型或网络异常中断，尚未完成最终回复；若用户说「继续」，请衔接上轮问题继续回答]"
+        elif is_interrupted and ha:
+            ha = f"{ha}\n[上轮回答在输出中途因异常中断；若用户说「继续」，请衔接上轮问题继续完成]"
+        msgs.append({"role": "user", "content": hq})
+        msgs.append({"role": "assistant", "content": ha})
 
     clean_q = apply_secret_scrub((question or "").strip())
     missing = [apply_secret_scrub(str(m).strip()) for m in (missing_concepts or []) if str(m).strip()]
@@ -567,7 +604,10 @@ def _call_openai_compat(
         except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
             if cancel_token.is_cancelled:
                 raise AssistantCancelled("请求已取消") from exc
-            raise RuntimeError(format_network_error(exc, target=endpoint, timeout_sec=timeout)) from exc
+            raise _TransientLLMError(
+                format_network_error(exc, target=endpoint, timeout_sec=timeout),
+                can_retry=not emitted_parts,
+            ) from exc
 
     use_stream = True
     use_kwarg = bool(disable_thinking)
@@ -576,11 +616,24 @@ def _call_openai_compat(
 
     def _run_with_400_fallback(max_tokens: int) -> tuple[str, bool, bool]:
         nonlocal use_stream, use_kwarg, stripped_kwarg, fell_back_plain
+        retries_used = 0
         while True:
             try:
                 return _post_once(stream=use_stream, use_thinking_kwarg=use_kwarg, max_tokens=max_tokens)
+            except _TransientLLMError as exc:
+                if exc.can_retry and retries_used < DEFAULT_LLM_MAX_RETRIES:
+                    retries_used += 1
+                    emit("thinking", True)
+                    _sleep_cancellable(DEFAULT_LLM_RETRY_BASE_DELAY * (2 ** (retries_used - 1)), cancel_token)
+                    continue
+                raise RuntimeError(str(exc)) from exc
             except urllib.error.HTTPError as exc:
                 code, detail = _parse_http_error(exc)
+                if code in _TRANSIENT_HTTP_CODES and retries_used < DEFAULT_LLM_MAX_RETRIES:
+                    retries_used += 1
+                    emit("thinking", True)
+                    _sleep_cancellable(DEFAULT_LLM_RETRY_BASE_DELAY * (2 ** (retries_used - 1)), cancel_token)
+                    continue
                 if code in {400, 422}:
                     if use_kwarg and not stripped_kwarg:
                         use_kwarg = False
@@ -644,15 +697,17 @@ def _call_anthropic(
                 raw = resp.read().decode("utf-8", errors="replace")
         except AssistantCancelled:
             raise
-        except urllib.error.HTTPError as exc:
-            code, detail = _parse_http_error(exc)
-            raise RuntimeError(f"大模型接口返回 HTTP {code}：{detail}") from exc
+        except urllib.error.HTTPError:
+            raise
         except TLSUnavailable as exc:
             raise RuntimeError(str(exc)) from exc
         except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
             if cancel_token.is_cancelled:
                 raise AssistantCancelled("请求已取消") from exc
-            raise RuntimeError(format_network_error(exc, target=endpoint, timeout_sec=plain_read_timeout)) from exc
+            raise _TransientLLMError(
+                format_network_error(exc, target=endpoint, timeout_sec=plain_read_timeout),
+                can_retry=True,
+            ) from exc
 
         try:
             parsed = json.loads(raw)
@@ -671,9 +726,30 @@ def _call_anthropic(
         truncated = stop_reason == "max_tokens"
         return text, saw_thinking, truncated
 
-    text, saw_thinking, truncated = _post_once(init_max_tokens)
+    def _post_with_retry(max_tokens: int) -> tuple[str, bool, bool]:
+        retries_used = 0
+        while True:
+            try:
+                return _post_once(max_tokens)
+            except _TransientLLMError as exc:
+                if exc.can_retry and retries_used < DEFAULT_LLM_MAX_RETRIES:
+                    retries_used += 1
+                    emit("thinking", True)
+                    _sleep_cancellable(DEFAULT_LLM_RETRY_BASE_DELAY * (2 ** (retries_used - 1)), cancel_token)
+                    continue
+                raise RuntimeError(str(exc)) from exc
+            except urllib.error.HTTPError as exc:
+                code, detail = _parse_http_error(exc)
+                if code in _TRANSIENT_HTTP_CODES and retries_used < DEFAULT_LLM_MAX_RETRIES:
+                    retries_used += 1
+                    emit("thinking", True)
+                    _sleep_cancellable(DEFAULT_LLM_RETRY_BASE_DELAY * (2 ** (retries_used - 1)), cancel_token)
+                    continue
+                raise RuntimeError(f"大模型接口返回 HTTP {code}：{detail}") from exc
+
+    text, saw_thinking, truncated = _post_with_retry(init_max_tokens)
     if not text.strip() and (saw_thinking or truncated) and init_max_tokens < 8192:
-        text, saw_thinking2, truncated = _post_once(8192)
+        text, saw_thinking2, truncated = _post_with_retry(8192)
         saw_thinking = saw_thinking or saw_thinking2
     if not text.strip():
         if saw_thinking:
@@ -1410,7 +1486,10 @@ def _call_openai_tool_step(
         except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
             if cancel_token.is_cancelled:
                 raise AssistantCancelled("请求已取消") from exc
-            raise RuntimeError(format_network_error(exc, target=endpoint, timeout_sec=timeout)) from exc
+            raise _TransientLLMError(
+                format_network_error(exc, target=endpoint, timeout_sec=timeout),
+                can_retry=not emitted_any,
+            ) from exc
 
         return {
             "channel": "stream" if stream else "plain",
@@ -1430,11 +1509,24 @@ def _call_openai_tool_step(
 
     def _run_with_fallback(max_tokens: int) -> dict[str, Any]:
         nonlocal use_stream, use_kwarg, stripped_kwarg, fell_back_plain
+        retries_used = 0
         while True:
             try:
                 return _post_once(stream=use_stream, use_thinking_kwarg=use_kwarg, max_tokens=max_tokens)
+            except _TransientLLMError as exc:
+                if exc.can_retry and retries_used < DEFAULT_LLM_MAX_RETRIES:
+                    retries_used += 1
+                    emit("thinking", True)
+                    _sleep_cancellable(DEFAULT_LLM_RETRY_BASE_DELAY * (2 ** (retries_used - 1)), cancel_token)
+                    continue
+                raise RuntimeError(str(exc)) from exc
             except urllib.error.HTTPError as exc:
                 code, detail = _parse_http_error(exc)
+                if code in _TRANSIENT_HTTP_CODES and retries_used < DEFAULT_LLM_MAX_RETRIES:
+                    retries_used += 1
+                    emit("thinking", True)
+                    _sleep_cancellable(DEFAULT_LLM_RETRY_BASE_DELAY * (2 ** (retries_used - 1)), cancel_token)
+                    continue
                 if code in {400, 422}:
                     if use_kwarg and not stripped_kwarg:
                         use_kwarg = False
@@ -1698,13 +1790,18 @@ def _call_anthropic_tool_step(
             code, detail = _parse_http_error(exc)
             if _looks_like_tools_rejection(code, detail):
                 raise ToolsUnsupportedError(code, detail) from exc
+            if code in _TRANSIENT_HTTP_CODES:
+                raise _TransientLLMError(f"大模型接口返回 HTTP {code}：{detail}", can_retry=True) from exc
             raise RuntimeError(f"大模型接口返回 HTTP {code}：{detail}") from exc
         except TLSUnavailable as exc:
             raise RuntimeError(str(exc)) from exc
         except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
             if cancel_token.is_cancelled:
                 raise AssistantCancelled("请求已取消") from exc
-            raise RuntimeError(format_network_error(exc, target=endpoint, timeout_sec=timeout_v)) from exc
+            raise _TransientLLMError(
+                format_network_error(exc, target=endpoint, timeout_sec=timeout_v),
+                can_retry=True,
+            ) from exc
 
         with resp:
             ctype = str(resp.headers.get("Content-Type") or "").lower()
@@ -1913,14 +2010,27 @@ def _call_anthropic_tool_step(
                 "streamed_delta": streamed_delta,
             }
 
+    def _run_with_retry(use_stream: bool, max_tokens: int) -> dict[str, Any]:
+        retries_used = 0
+        while True:
+            try:
+                return _run_once(use_stream, max_tokens)
+            except _TransientLLMError as exc:
+                if exc.can_retry and retries_used < DEFAULT_LLM_MAX_RETRIES:
+                    retries_used += 1
+                    emit("thinking", True)
+                    _sleep_cancellable(DEFAULT_LLM_RETRY_BASE_DELAY * (2 ** (retries_used - 1)), cancel_token)
+                    continue
+                raise RuntimeError(str(exc)) from exc
+
     try:
-        res = _run_once(True, init_max_tokens)
+        res = _run_with_retry(True, init_max_tokens)
     except (AssistantCancelled, ToolsUnsupportedError):
         raise
     except Exception:
         if cancel_token.is_cancelled:
             raise AssistantCancelled("请求已取消")
-        res = _run_once(False, init_max_tokens)
+        res = _run_with_retry(False, init_max_tokens)
 
     if (
         not res["tool_calls"]
@@ -1929,7 +2039,7 @@ def _call_anthropic_tool_step(
         and (res["saw_thinking"] or res["truncated"])
         and init_max_tokens < 8192
     ):
-        res = _run_once(False, 8192)
+        res = _run_with_retry(False, 8192)
     return res
 
 
@@ -1980,31 +2090,46 @@ def _cancel_error_payload(reason: str, total_timeout_sec: float) -> dict[str, st
 
 
 def _format_turn_history_for_agent(history: list[dict[str, Any]] | None) -> list[dict[str, str]]:
-    """Build cross-turn history strictly stripping reasoning_content and adding cited source hints."""
+    """Build cross-turn history strictly stripping reasoning_content and preserving interrupted turns."""
     msgs: list[dict[str, str]] = []
     recent = [h for h in (history or []) if isinstance(h, dict)][-3:]
     for turn in recent:
         hq = apply_secret_scrub(str(turn.get("q") or turn.get("question") or "").strip())
         ha = apply_secret_scrub(str(turn.get("a") or turn.get("answer") or "").strip()[:600])
-        if not hq or not ha:
+        t_status = str(turn.get("status") or "").strip().lower()
+        t_err = apply_secret_scrub(str(turn.get("error") or "").strip()[:160])
+        is_interrupted = t_status in {"error", "timeout", "cancelled"} or bool(t_err)
+        if not hq:
             continue
         cited = turn.get("cited_sources") or turn.get("citations") or []
         src_labels: list[str] = []
         if isinstance(cited, list):
             for c in cited[:6]:
                 if isinstance(c, dict):
+                    vlabel = str(c.get("vault_name") or c.get("vault_id") or "").strip()
                     s = str(c.get("source") or "").strip()
                     h = str(c.get("heading") or "").strip()
                     ls, le, pn = c.get("line_start"), c.get("line_end"), c.get("page_num")
                     loc = f"L{ls}-L{le}" if ls is not None and le is not None else (f"Page {int(pn) + 1}" if pn is not None else "")
-                    piece = " | ".join(x for x in (s, h, loc) if x)
+                    head_s = f"[{vlabel}] {s}" if vlabel and s else s
+                    piece = " | ".join(x for x in (head_s, h, loc) if x)
                     if piece and piece not in src_labels:
                         src_labels.append(piece)
                 elif isinstance(c, str) and c.strip():
                     if c.strip() not in src_labels:
                         src_labels.append(c.strip())
+        if not ha and not is_interrupted and not src_labels:
+            continue
+        if is_interrupted or not ha:
+            if ha:
+                ha = apply_secret_scrub(
+                    f"{ha}\n[上轮回答因模型或网络异常中断，未能输出完整；若用户说「继续」，请衔接上轮问题与来源继续完成]"
+                )
+            else:
+                ha = "[上轮回答因模型或网络异常中断，未能完成最终作答；若用户说「继续」或追问，请基于上轮问题与已定位来源继续检索并直接回答]"
         if src_labels:
-            ha = apply_secret_scrub(f"{ha}\n[上轮已引用来源: {'; '.join(src_labels)}]")
+            label_tag = "上轮已定位来源" if (is_interrupted or not str(turn.get("a") or turn.get("answer") or "").strip()) else "上轮已引用来源"
+            ha = apply_secret_scrub(f"{ha}\n[{label_tag}: {'; '.join(src_labels)}]")
         msgs.append({"role": "user", "content": hq})
         msgs.append({"role": "assistant", "content": ha})
     return msgs

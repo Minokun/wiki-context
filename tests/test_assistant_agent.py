@@ -961,6 +961,110 @@ class AgentLoopTests(unittest.TestCase):
         self.assertEqual(done["tool_calls"], 2)
         self.assertIn("Anthropic 并行检索结果 [1][2]。", "".join(p for e, p in events if e == "delta"))
 
+    def test_transient_502_auto_retry_recovers_after_tool_calls(self) -> None:
+        from unittest import mock
+
+        def handler(idx: int, _path: str, _body: dict[str, Any]) -> dict[str, Any]:
+            if idx == 0:
+                return {
+                    "kind": "sse",
+                    "chunks": [
+                        {
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "delta": {
+                                        "tool_calls": [
+                                            {
+                                                "index": 0,
+                                                "id": "call_1",
+                                                "type": "function",
+                                                "function": {
+                                                    "name": "kb_context",
+                                                    "arguments": json.dumps({"vault": "vault_a", "question": "google api key"}),
+                                                },
+                                            }
+                                        ]
+                                    },
+                                    "finish_reason": "tool_calls",
+                                }
+                            ]
+                        }
+                    ],
+                }
+            if idx == 1:
+                return {"kind": "http_error", "status": 502, "payload": {"error": "Bad Gateway"}}
+            return {"kind": "sse", "chunks": _sse_text_chunks("已找到配置 [1]。")}
+
+        self.server.handler_fn = handler
+        pool_cits = [{"n": 1, "vault_id": "vault_a", "vault_name": "弓网科技", "source": "知识库/API配置.md", "line_start": 10, "line_end": 20}]
+        with mock.patch.object(assistant_mod, "DEFAULT_LLM_RETRY_BASE_DELAY", 0.01):
+            events = list(
+                agent_answer(
+                    question="我的 google api key 呢",
+                    vault_catalog=_sample_catalog(),
+                    execute_tool=lambda _n, _a, _t: {
+                        "tool_text": "[1] 知识库/API配置.md: key info",
+                        "folded_summary": "[1]",
+                        "hits_count": 1,
+                        "citations": pool_cits,
+                    },
+                    fallback_retrieve_all=lambda _q, _t: {},
+                    get_evidence_snapshot=lambda: (list(pool_cits), "[1] key info"),
+                    llm_runtime=self.runtime,
+                    tool_support_cache=ToolSupportCache(),
+                )
+            )
+        done = [p for e, p in events if e == "done"]
+        self.assertEqual(len(done), 1)
+        self.assertEqual(len(self.server.requests), 3)
+        self.assertIn("已找到配置 [1]。", "".join(p for e, p in events if e == "delta"))
+
+    def test_failed_turn_history_preserved_for_continue_followup(self) -> None:
+        self.server.handler_fn = lambda _i, _p, _b: {
+            "kind": "sse",
+            "chunks": _sse_text_chunks("接着上一轮关于 google api key 的查询继续处理。"),
+        }
+        failed_history = [
+            {
+                "q": "我的google api key呢",
+                "a": "",
+                "status": "error",
+                "error": "无法连接：[SSL: UNEXPECTED_EOF_WHILE_READING]",
+                "citations": [
+                    {
+                        "n": 1,
+                        "vault_id": "vault_a",
+                        "vault_name": "个人信息",
+                        "source": "知识库/AI与开发平台账号.md",
+                        "line_start": 20,
+                        "line_end": 45,
+                    }
+                ],
+            }
+        ]
+        events = list(
+            agent_answer(
+                question="继续",
+                vault_catalog=_sample_catalog(),
+                execute_tool=lambda _n, _a, _t: {"tool_text": "", "folded_summary": "", "hits_count": 0, "citations": []},
+                fallback_retrieve_all=lambda _q, _t: {},
+                history=failed_history,
+                llm_runtime=self.runtime,
+                tool_support_cache=ToolSupportCache(),
+            )
+        )
+        done = [p for e, p in events if e == "done"][0]
+        self.assertEqual(done["retrieval_mode"], "no_retrieval_followup")
+        sent_msgs = self.server.requests[0]["body"]["messages"]
+        user_msgs = [m["content"] for m in sent_msgs if m["role"] == "user"]
+        asst_msgs = [m["content"] for m in sent_msgs if m["role"] == "assistant"]
+        self.assertEqual(user_msgs, ["我的google api key呢", "继续"])
+        self.assertEqual(len(asst_msgs), 1)
+        self.assertIn("上轮回答因模型或网络异常中断", asst_msgs[0])
+        self.assertIn("[个人信息] 知识库/AI与开发平台账号.md", asst_msgs[0])
+        self.assertIn("L20-L45", asst_msgs[0])
+
 
 if __name__ == "__main__":
     unittest.main()

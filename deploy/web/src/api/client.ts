@@ -867,7 +867,7 @@ export async function streamAgentAsk(
     vault_ids: string[];
     question: string;
     conv_id?: string;
-    history?: { q: string; a: string; citations?: AgentCitation[] }[];
+    history?: { q: string; a: string; status?: string; error?: string; citations?: AgentCitation[] }[];
   },
   handlers: {
     onMeta?: (meta: {

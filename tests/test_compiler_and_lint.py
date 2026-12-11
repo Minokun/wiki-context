@@ -847,6 +847,71 @@ class TestCompilerAndLint(unittest.TestCase):
         self.assertFalse(ns_off.skip_csv)
         self.assertFalse(ns_off.project_rollup)
 
+    def test_plan_compilation_excludes_reviewed_stale_from_pending_count(self):
+        from wiki_context.console import ConsoleState
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            v = Path(td) / "reviewed-kb"
+            cfg_dir = Path(td) / "wctx-home"
+            fake_home = Path(td) / "fake-home"
+            fake_home.mkdir()
+            init_vault(v, name="ReviewedKB", layout="zh")
+            (v / "史料" / "核心规范.md").write_text("# 核心规范\n\n版本 V1。\n", encoding="utf-8")
+            sync_vault(v)
+
+            def fake_llm(_s: str, _u: str) -> str:
+                return (
+                    '---\ntitle: "核心规范"\ntype: source\nstatus: draft\nupdated: 2026-11-24\n'
+                    "sources:\n  - 史料/核心规范.md\n---\n\n# 核心规范\n\n## 概览\nV1。\n\n"
+                    "## 关联页面\n\n[[知识库总览]]\n\n## 来源\n\n- 史料/核心规范.md\n"
+                )
+
+            compile_vault(v, llm_fn=fake_llm, max_items=5)
+            # Mark compiled wiki page as human-reviewed, then mutate source so freshness marks it stale
+            wp = v / "知识库" / "核心规范.md"
+            wp.write_text(wp.read_text(encoding="utf-8").replace("status: draft", "status: reviewed", 1), encoding="utf-8")
+            (v / "史料" / "核心规范.md").write_text("# 核心规范\n\n版本 V2。\n", encoding="utf-8")
+            sync_vault(v)
+
+            plan = plan_compilation(v)
+            self.assertEqual(plan["stale_pages"], [])
+            self.assertEqual(plan["skipped_reviewed_pages"], ["核心规范.md"])
+
+            st = ConsoleState(
+                config_dir=cfg_dir,
+                extra_vault_specs={"rev": v},
+                client_home=fake_home,
+                enable_watcher=False,
+            )
+            try:
+                v_info = next(x for x in st.list_vaults_detailed() if x["id"] == "rev")
+                self.assertEqual(v_info["stale_count"], 0)
+                with mock.patch.object(
+                    st,
+                    "_resolve_llm_runtime",
+                    return_value={
+                        "ready": True,
+                        "model": "m",
+                        "base_url": "https://api.example.com/v1",
+                        "api_key": "k",
+                        "protocol": "openai",
+                        "max_items_per_run": 0,
+                        "workers": 1,
+                        "max_tokens": 2048,
+                        "disable_thinking": False,
+                        "auto_compile_on_sync": False,
+                        "skip_csv": True,
+                        "project_rollup": True,
+                    },
+                ):
+                    job = st.start_compile_job("rev", trigger="manual")
+                self.assertEqual(job["status"], "done")
+                self.assertTrue(job["noop"])
+                self.assertEqual(job["result"]["skipped_reviewed_pages"], ["核心规范.md"])
+            finally:
+                st.close()
+
 
 if __name__ == "__main__":
     unittest.main()

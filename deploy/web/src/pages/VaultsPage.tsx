@@ -433,6 +433,7 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
   ]);
 
   const [cancellingJobId, setCancellingJobId] = useState("");
+  const [startingCompileVid, setStartingCompileVid] = useState("");
 
   const handleStartCompile = async (vid: string) => {
     if (!llmCompiler?.ready) {
@@ -440,17 +441,33 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
       onToast("info", "请先填写大模型 API Key");
       return;
     }
+    if (startingCompileVid === vid) return;
+    setStartingCompileVid(vid);
     try {
       const job = await api.compileVaultAsync(vid);
       if (job.job_id && job.status === "running") {
         onTrackCompileJob(vid, job);
         onToast("info", "已开始用 AI 整理全部待处理文档，完成后会自动更新索引");
       } else {
-        onToast("info", "当前没有需要整理的新增或变更文档");
+        const skippedReviewed = Array.isArray(
+          (job.result as { skipped_reviewed_pages?: string[] } | undefined)?.skipped_reviewed_pages,
+        )
+          ? ((job.result as { skipped_reviewed_pages?: string[] }).skipped_reviewed_pages || [])
+          : [];
+        if (skippedReviewed.length > 0) {
+          onToast(
+            "info",
+            `有 ${skippedReviewed.length} 篇已人工审阅 (status: reviewed) 页面受保护已跳过，其余文档均已整理完成`,
+          );
+        } else {
+          onToast("info", "当前没有需要整理的新增或变更文档");
+        }
         onRefresh();
       }
     } catch (e) {
       onToast("error", e instanceof Error ? e.message : String(e));
+    } finally {
+      setStartingCompileVid((cur) => (cur === vid ? "" : cur));
     }
   };
 
@@ -2451,20 +2468,22 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
 
                   <button
                     type="button"
-                    disabled={activeCompileJob?.status === "running"}
+                    disabled={activeCompileJob?.status === "running" || startingCompileVid === activeVault.id}
                     onClick={() => void handleStartCompile(activeVault.id)}
                     className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--accent)] py-2 font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
                   >
-                    {activeCompileJob?.status === "running" ? (
+                    {activeCompileJob?.status === "running" || startingCompileVid === activeVault.id ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
                     ) : (
                       <Sparkles className="h-3.5 w-3.5" />
                     )}
                     {activeCompileJob?.status === "running"
                       ? "正在整理文档..."
-                      : `AI 整理新文档并更新索引${
-                          activePendingCount > 0 ? ` (${activePendingCount})` : ""
-                        }`}
+                      : startingCompileVid === activeVault.id
+                        ? "正在启动整理..."
+                        : `AI 整理新文档并更新索引${
+                            activePendingCount > 0 ? ` (${activePendingCount})` : ""
+                          }`}
                   </button>
 
                   {activeCompileJob?.status !== "running" &&
