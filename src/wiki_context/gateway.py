@@ -36,7 +36,28 @@ if TYPE_CHECKING:
 
 MAX_HTTP_BODY_BYTES = 1 * 1024 * 1024
 VALID_LLM_EGRESS_POLICIES = frozenset({"allow", "only_local", "forbid"})
-VALID_TOKEN_SCOPES = frozenset({"kb:context", "kb:ask", "kb:remote_proxy"})
+VALID_TOKEN_SCOPES = frozenset({"kb:context", "kb:ask", "kb:remote_proxy", "memory:read", "memory:write"})
+_TAILSCALE_CGNAT = ipaddress.ip_network("100.64.0.0/10")
+
+
+def _is_lan_client_ip(raw_ip: str) -> bool:
+    """True only for loopback, RFC1918 private LAN, or Tailscale CGNAT addresses."""
+    s = str(raw_ip or "").strip().split("%", 1)[0]
+    if not s:
+        return False
+    try:
+        ip = ipaddress.ip_address(s)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
+        return False
+    if ip.is_loopback:
+        return True
+    if isinstance(ip, ipaddress.IPv4Address):
+        return bool(ip.is_private or ip in _TAILSCALE_CGNAT)
+    return bool(ip.is_private)
 DEFAULT_FILE_TOKEN_SCOPES: tuple[str, ...] = ("kb:context",)
 DEFAULT_ENV_TOKEN_SCOPES: tuple[str, ...] = ("kb:context", "kb:ask")
 
@@ -484,6 +505,8 @@ class MultiVaultGateway:
         fp: str = "",
         on_redeem_pairing: Callable[[str, str, str], dict[str, Any]] | None = None,
         ask_manager: Any = None,
+        pair_request_manager: Any = None,
+        memory_engine: Any = None,
     ):
         if not vault_map and not allow_empty_vaults:
             raise ValueError("At least one vault must be configured for MultiVaultGateway")
@@ -493,6 +516,8 @@ class MultiVaultGateway:
         self.fp = fp
         self.on_redeem_pairing = on_redeem_pairing
         self.ask_manager = ask_manager
+        self.pair_request_manager = pair_request_manager
+        self.memory_engine = memory_engine
         self._lock = threading.RLock()
         self.services: dict[str, KBService] = {}
         self.default_vault_id: str = ""
@@ -880,6 +905,10 @@ class GatewayRoutesMixin:
             tok_scopes = list(self.gateway.tokens.get_token_scopes(auth_hdr))
             has_remote = "kb:remote_proxy" in tok_scopes
             has_ask = "kb:ask" in tok_scopes
+            has_mem_read = "memory:read" in tok_scopes
+            has_mem_write = "memory:write" in tok_scopes
+            mem_engine = getattr(self.gateway, "memory_engine", None)
+            pair_mgr = getattr(self.gateway, "pair_request_manager", None)
             mgr = getattr(self.gateway, "ask_manager", None)
             if mgr is not None:
                 ask_ready, _ = mgr.is_ask_ready()
@@ -943,6 +972,14 @@ class GatewayRoutesMixin:
                         "thinking_modes": ["auto", "fast", "think", "deep"],
                         "voice_profile": True,
                     },
+                    "memory": {
+                        "enabled": mem_engine is not None,
+                        "read": bool(mem_engine is not None and has_mem_read),
+                        "write": bool(mem_engine is not None and has_mem_write),
+                    },
+                    "pairing": {
+                        "device_request": pair_mgr is not None,
+                    },
                     "limits": limits,
                     "principal": {
                         "uid": user.uid,
@@ -954,6 +991,31 @@ class GatewayRoutesMixin:
                     "vaults": vaults,
                 },
             )
+            return True
+
+        if path.startswith("/v1/pair/status/"):
+            client_ip = self._client_ip()
+            if not _is_lan_client_ip(client_ip):
+                self._send_json(403, {"error": f"Forbidden: pairing status only allowed from LAN (got '{client_ip}')"})
+                return True
+            pair_mgr = getattr(self.gateway, "pair_request_manager", None)
+            if pair_mgr is None:
+                self._send_json(404, {"error": "Device pairing request API is not enabled"})
+                return True
+            req_id = path[len("/v1/pair/status/"):].strip("/")
+            poll_secret = str(self.headers.get("X-Wctx-Poll-Secret") or "").strip()  # type: ignore[attr-defined]
+            if not poll_secret:
+                parsed = urlparse(self.path)  # type: ignore[attr-defined]
+                poll_secret = (parse_qs(parsed.query).get("poll_secret") or [""])[0]
+            try:
+                st_res = pair_mgr.poll_status(req_id, poll_secret)
+            except KeyError as exc:
+                self._send_json(404, {"error": str(exc)})
+                return True
+            except PermissionError as exc:
+                self._send_json(403, {"error": str(exc)})
+                return True
+            self._send_json(200, st_res)
             return True
 
         if path.startswith("/v1/jobs/"):
@@ -1008,6 +1070,31 @@ class GatewayRoutesMixin:
         return False
 
     def try_gateway_delete(self, path: str) -> bool:
+        if path.startswith("/v1/pair/status/"):
+            client_ip = self._client_ip()
+            if not _is_lan_client_ip(client_ip):
+                self._send_json(403, {"error": f"Forbidden: pairing status only allowed from LAN (got '{client_ip}')"})
+                return True
+            pair_mgr = getattr(self.gateway, "pair_request_manager", None)
+            if pair_mgr is None:
+                self._send_json(404, {"error": "Device pairing request API is not enabled"})
+                return True
+            req_id = path[len("/v1/pair/status/"):].strip("/")
+            poll_secret = str(self.headers.get("X-Wctx-Poll-Secret") or "").strip()  # type: ignore[attr-defined]
+            if not poll_secret:
+                parsed = urlparse(self.path)  # type: ignore[attr-defined]
+                poll_secret = (parse_qs(parsed.query).get("poll_secret") or [""])[0]
+            try:
+                st_res = pair_mgr.poll_status(req_id, poll_secret)
+            except KeyError as exc:
+                self._send_json(404, {"error": str(exc)})
+                return True
+            except PermissionError as exc:
+                self._send_json(403, {"error": str(exc)})
+                return True
+            self._send_json(200, st_res)
+            return True
+
         if path.startswith("/v1/jobs/"):
             user = self._require_auth(path=path)
             if user is None:
@@ -1082,8 +1169,49 @@ class GatewayRoutesMixin:
             self._send_json(200, res)
             return True
 
+        if path == "/v1/pair/request":
+            client_ip = self._client_ip()
+            if not _is_lan_client_ip(client_ip):
+                self._send_json(403, {"error": f"Forbidden: pairing request only allowed from LAN (got '{client_ip}')"})
+                return True
+            pair_mgr = getattr(self.gateway, "pair_request_manager", None)
+            if pair_mgr is None:
+                self._send_json(404, {"error": "Device pairing request API is not enabled"})
+                return True
+            body, err = self._read_json_body()
+            if err is not None or not isinstance(body, dict):
+                self._send_json(400, {"error": err or "JSON object body required"})
+                return True
+            try:
+                created = pair_mgr.create_request(
+                    device_id=str(body.get("device_id") or ""),
+                    device_name=str(body.get("device_name") or ""),
+                    client_ip=client_ip,
+                    requested_scopes=body.get("scopes") if isinstance(body.get("scopes"), list) else None,
+                )
+            except RuntimeError as exc:
+                self._send_json(429, {"error": str(exc)})
+                return True
+            self._send_json(
+                201,
+                {
+                    **created,
+                    "host": socket.gethostname(),
+                    "instance_id": self.gateway.instance_id,
+                    "fp": self.gateway.fp,
+                },
+            )
+            return True
+
         is_mcp, mcp_vid, mcp_svc = self._match_mcp_route(path)
-        if not is_mcp and path not in {"/v1/context", "/v1/read", "/v1/search", "/v1/ask"}:
+        if not is_mcp and path not in {
+            "/v1/context",
+            "/v1/read",
+            "/v1/search",
+            "/v1/ask",
+            "/v1/memory/recall",
+            "/v1/memory/save",
+        }:
             return False
 
         client_ip = self._client_ip()
@@ -1091,6 +1219,122 @@ class GatewayRoutesMixin:
         if user is None:
             return True
         auth_hdr = self.headers.get("Authorization") or ""  # type: ignore[attr-defined]
+
+        if path in {"/v1/memory/recall", "/v1/memory/save"}:
+            mem_engine = getattr(self.gateway, "memory_engine", None)
+            if mem_engine is None:
+                self._send_json(
+                    501,
+                    {
+                        "code": "MEMORY_UNAVAILABLE",
+                        "error": "Local memory engine is not enabled on this gateway",
+                        "spoken_hint": "当前本地网关未启用记忆功能。",
+                    },
+                )
+                return True
+            need_scope = "memory:read" if path == "/v1/memory/recall" else "memory:write"
+            if not self._require_scope(auth_hdr, need_scope, spoken_hint="当前令牌没有本地记忆权限。"):
+                return True
+            from .memory import is_incognito_active
+            from .gateway_ask import sanitize_for_speech
+
+            if is_incognito_active():
+                self._send_json(
+                    403,
+                    {
+                        "code": "INCOGNITO_ACTIVE",
+                        "error": "Incognito privacy mode is active; local memory access paused",
+                        "spoken_hint": "本地现在开启了隐私无痕模式，暂时不读写记忆。",
+                    },
+                )
+                return True
+            body, err = self._read_json_body()
+            if err is not None or not isinstance(body, dict):
+                self._send_json(400, {"error": err or "JSON object body required"})
+                return True
+            if path == "/v1/memory/recall":
+                q = str(body.get("query") or "").strip()
+                scope = str(body.get("scope") or "auto").strip().lower() or "auto"
+                try:
+                    limit = max(1, min(int(body.get("limit") or 5), 8))
+                except (TypeError, ValueError):
+                    limit = 5
+                hits = mem_engine.recall(query=q, scope=scope, limit=limit, record_access=True)
+                items_out: list[dict[str, Any]] = []
+                speech_parts: list[str] = []
+                for note, score in hits:
+                    clean_txt = apply_secret_scrub(str(note.text or ""))
+                    spoken = sanitize_for_speech(clean_txt, max_chars=90)
+                    if spoken and spoken not in speech_parts:
+                        speech_parts.append(spoken)
+                    items_out.append({
+                        "id": note.note_id,
+                        "kind": note.kind,
+                        "scope": note.scope,
+                        "text": clean_txt,
+                        "score": round(float(score), 3),
+                        "updated_at": str(getattr(note, "updated_at", "") or note.created_at or ""),
+                    })
+                summary_speech = sanitize_for_speech("；".join(speech_parts[:3]), max_chars=170)
+                if not summary_speech:
+                    summary_speech = "本地记忆里暂时没找到相关的记录。"
+                if self.gateway.telemetry is not None:
+                    self.gateway.telemetry.record({
+                        "client": "http",
+                        "mode": "memory_recall",
+                        "principal_uid": user.uid,
+                        "vault_id": "__memory__",
+                        "tool": "memory_recall",
+                        "query": "",
+                        "omit_query": True,
+                        "elapsed_ms": 0.0,
+                        "is_error": False,
+                        "client_ip": client_ip,
+                    })
+                self._send_json(200, {
+                    "items": items_out,
+                    "count": len(items_out),
+                    "summary_speech": summary_speech,
+                })
+                return True
+
+            # POST /v1/memory/save
+            raw_text = str(body.get("text") or "").strip()
+            if not raw_text:
+                self._send_json(400, {"error": "text is required"})
+                return True
+            clean_save_text = apply_secret_scrub(raw_text)[:1200]
+            kind = str(body.get("kind") or "fact").strip().lower() or "fact"
+            if kind not in {"profile", "preference", "rule", "decision", "fact", "procedure", "episode", "pin"}:
+                kind = "fact"
+            tags = [str(t).strip()[:32] for t in (body.get("tags") or []) if str(t).strip()][:8]
+            note, _save_meta = mem_engine.save(
+                clean_save_text,
+                kind=kind,
+                scope="global",
+                tags=tags,
+                author=user.uid,
+            )
+            if self.gateway.telemetry is not None:
+                self.gateway.telemetry.record({
+                    "client": "http",
+                    "mode": "memory_save",
+                    "principal_uid": user.uid,
+                    "vault_id": "__memory__",
+                    "tool": "memory_save",
+                    "query": "",
+                    "omit_query": True,
+                    "elapsed_ms": 0.0,
+                    "is_error": False,
+                    "client_ip": client_ip,
+                })
+            self._send_json(200, {
+                "ok": True,
+                "id": note.note_id,
+                "kind": note.kind,
+                "speech": "好的，已经记在你的本地记忆里了。",
+            })
+            return True
 
         if path == "/v1/ask":
             if not self._require_scope(auth_hdr, "kb:ask", spoken_hint="当前令牌没有知识库问答权限。"):

@@ -87,6 +87,7 @@ from .compiler import (
 )
 from .context import AllowAllPolicy, PrefixACLPolicy, Principal, SynonymBook
 from .discovery import (
+    DevicePairRequestManager,
     LanDiscoveryResponder,
     PairingManager,
     compute_host_fingerprint,
@@ -905,6 +906,8 @@ def build_standalone_gateway_context(
 
     fp = compute_host_fingerprint(instance_id, host_secret) if (instance_id and host_secret) else ""
     pairing_mgr = PairingManager(storage_path=cfg_dir / "pairing_tickets.json")
+    pair_req_mgr = DevicePairRequestManager(storage_path=cfg_dir / "device_pair_requests.json")
+    memory_engine = MemoryEngine(cfg_dir / "memory", flat_layout=False, scrub_fn=scrub_secrets)
     telemetry = TelemetryStore(
         db_path=cfg_dir / "telemetry.sqlite",
         async_writer=True,
@@ -1058,6 +1061,8 @@ def build_standalone_gateway_context(
         "telemetry": telemetry,
         "llm_runtime_provider": _standalone_llm_runtime,
         "remote_vaults_provider": _standalone_remote_vaults,
+        "pair_request_manager": pair_req_mgr,
+        "memory_engine": memory_engine,
     }
 
 
@@ -1118,6 +1123,7 @@ class ConsoleState:
         self.instance_id = str(init_data.get("instance_id") or "")
         self.fp = compute_host_fingerprint(self.instance_id, str(tok_data.get("host_secret") or ""))
         self.pairing = PairingManager(storage_path=self.config_dir / "pairing_tickets.json")
+        self.pair_requests = DevicePairRequestManager(storage_path=self.config_dir / "device_pair_requests.json")
         self.telemetry = TelemetryStore(
             db_path=self.config_dir / "telemetry.sqlite",
             async_writer=True,
@@ -1158,6 +1164,8 @@ class ConsoleState:
             instance_id=self.instance_id,
             fp=self.fp,
             on_redeem_pairing=self.redeem_pairing_ticket,
+            pair_request_manager=self.pair_requests,
+            memory_engine=self._global_memory_engine(),
         )
         self.gateway.ask_manager = GatewayAskManager(
             self.gateway,
@@ -2165,9 +2173,11 @@ class ConsoleState:
                     fp=self.fp,
                     host_label=socket.gethostname(),
                     get_gateway_port=lambda: self._lan_server.server_address[1] if self._lan_server else None,
-                    get_capabilities=lambda: ["context", "ask", "jobs"]
-                    if self._resolve_assistant_llm_runtime().get("ready")
-                    else ["context"],
+                    get_capabilities=lambda: (
+                        ["context", "ask", "jobs", "memory", "pair_request"]
+                        if self._resolve_assistant_llm_runtime().get("ready")
+                        else ["context", "memory", "pair_request"]
+                    ),
                 )
                 self._udp_responder.start()
 
@@ -5515,6 +5525,79 @@ class ConsoleState:
             "paired_nodes": nodes,
         }
 
+    def list_device_pair_requests(self) -> dict[str, Any]:
+        pending = self.pair_requests.list_pending()
+        vaults_out: list[dict[str, Any]] = []
+        with self._lock:
+            for vid, svc in self.gateway.services.items():
+                vaults_out.append({
+                    "id": vid,
+                    "name": svc.cfg.name,
+                    "sensitive": bool(svc.cfg.sensitive),
+                })
+        return {"requests": pending, "vaults": vaults_out}
+
+    def approve_device_pair_request(
+        self,
+        request_id_or_code: str,
+        *,
+        allowed_vaults: list[str] | None = None,
+        scopes: list[str] | None = None,
+        llm_egress_policy: str = "",
+    ) -> dict[str, Any]:
+        pending = self.pair_requests.list_pending()
+        target = "".join(str(request_id_or_code or "").split())
+        match = next(
+            (r for r in pending if r["request_id"] == target or r["verify_code"] == target),
+            None,
+        )
+        if match is None:
+            raise KeyError(f"未找到待审批的设备配对请求: {target}")
+
+        norm_scopes: list[str] = []
+        valid_scopes = {"kb:context", "kb:ask", "memory:read", "memory:write"}
+        raw_scopes = (
+            scopes
+            if scopes is not None
+            else (match.get("requested_scopes") or ["kb:context", "kb:ask", "memory:read", "memory:write"])
+        )
+        for s in raw_scopes:
+            sc = str(s or "").strip()
+            if sc in valid_scopes and sc not in norm_scopes:
+                norm_scopes.append(sc)
+        if not norm_scopes:
+            raise ValueError("请至少勾选一项授权权限")
+
+        vaults_list = [str(v).strip() for v in (allowed_vaults or []) if str(v).strip()]
+        needs_vaults = any(sc in {"kb:context", "kb:ask"} for sc in norm_scopes)
+        if needs_vaults and not vaults_list:
+            raise ValueError("启用知识库访问时请至少选择一个授权知识库")
+
+        dev_name = str(match.get("device_name") or match.get("device_id") or "EVA S31").strip()
+        uid_slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", dev_name.lower()).strip("-") or "device"
+        minted = self.create_token(
+            uid=f"dev-{uid_slug}-{secrets.token_hex(2)}",
+            label=f"Device: {dev_name}",
+            groups=["reader"],
+            allowed_vaults=vaults_list,
+            llm_egress_policy=llm_egress_policy,
+            scopes=norm_scopes,
+        )
+        rec = minted["record"]
+        approved = self.pair_requests.approve(
+            match["request_id"],
+            token=str(minted["token"]),
+            token_id=str(rec.get("id") or ""),
+            allowed_vaults=vaults_list,
+            scopes=norm_scopes,
+            host_name=socket.gethostname(),
+            fp=self.fp,
+        )
+        return {"ok": True, **approved}
+
+    def reject_device_pair_request(self, request_id_or_code: str) -> dict[str, Any]:
+        return {"ok": self.pair_requests.reject(request_id_or_code)}
+
     # -- Tokens & Role Prefix ACL ------------------------------------------- #
 
     def list_tokens_public(self) -> list[dict[str, Any]]:
@@ -7679,6 +7762,13 @@ def create_console_server(
             if self.try_gateway_get(path):
                 return
 
+            if path == "/pair":
+                if not self._is_allowed_host():
+                    self._send_json(403, {"error": "Disallowed Host header"})
+                    return
+                self._send_html(200, _DEVICE_PAIR_APPROVAL_HTML)
+                return
+
             if path == "/api/logs/stream":
                 self._handle_logs_sse(qs)
                 return
@@ -7793,6 +7883,9 @@ def create_console_server(
                     if path == "/api/network/discover":
                         force = (qs.get("refresh") or ["0"])[0] in {"1", "true"}
                         self._send_json(200, state.discover_network(force_refresh=force))
+                        return
+                    if path == "/api/network/pair-requests":
+                        self._send_json(200, state.list_device_pair_requests())
                         return
                     if path == "/api/network/ip-access":
                         self._send_json(200, state.list_ip_access(current_client_ip=self._client_ip()))
@@ -8284,6 +8377,23 @@ def create_console_server(
                         sync_clients=bool(body.get("sync_clients", False)),
                         allow_loopback=bool(body.get("allow_loopback", False)),
                     )
+                    self._send_json(200, res)
+                    return
+
+                if path.startswith("/api/network/pair-requests/") and path.endswith("/approve"):
+                    req_id = path[len("/api/network/pair-requests/"):-len("/approve")].strip("/")
+                    res = state.approve_device_pair_request(
+                        req_id,
+                        allowed_vaults=body.get("allowed_vaults"),
+                        scopes=body.get("scopes"),
+                        llm_egress_policy=str(body.get("llm_egress_policy") or ""),
+                    )
+                    self._send_json(200, res)
+                    return
+
+                if path.startswith("/api/network/pair-requests/") and path.endswith("/reject"):
+                    req_id = path[len("/api/network/pair-requests/"):-len("/reject")].strip("/")
+                    res = state.reject_device_pair_request(req_id)
                     self._send_json(200, res)
                     return
 
@@ -8811,3 +8921,91 @@ def run_console(
         except Exception:
             pass
     return 0
+
+
+_DEVICE_PAIR_APPROVAL_HTML = """<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Wiki Context · 设备配对授权</title>
+<style>
+  body{margin:0;background:#0b111b;color:#e5eef9;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;padding:24px}
+  .wrap{max-width:720px;margin:0 auto}
+  h1{font-size:20px;margin:0 0 6px}
+  .sub{color:#8da2bd;font-size:13px;margin-bottom:20px}
+  .card{background:#121b2b;border:1px solid #22334d;border-radius:14px;padding:18px;margin-bottom:14px}
+  .code{font-family:ui-monospace,SFMono-Regular,monospace;font-size:30px;font-weight:700;letter-spacing:4px;color:#38bdf8;margin:8px 0}
+  .row{display:flex;gap:14px;flex-wrap:wrap;margin:10px 0}
+  label.chk{display:inline-flex;align-items:center;gap:6px;background:#0d1522;border:1px solid #23354f;padding:6px 10px;border-radius:8px;font-size:13px;cursor:pointer}
+  .btns{display:flex;gap:10px;margin-top:14px}
+  button{border:0;border-radius:9px;padding:9px 16px;font-size:13px;font-weight:600;cursor:pointer}
+  .ok{background:#0ea5e9;color:#04131f}
+  .no{background:#243247;color:#cbd5e1}
+  .empty{color:#7a8ca5;text-align:center;padding:36px 16px;border:1px dashed #24344d;border-radius:14px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>局域网设备配对授权</h1>
+  <div class="sub">请核对 EVA 设备屏幕显示的 6 位验证码，勾选允许访问的知识库和本地记忆后点击「允许连接」。所有查询仅在局域网内直连完成。</div>
+  <div id="list" class="empty">正在等待设备发起配对请求…</div>
+</div>
+<script>
+let csrf = '';
+const esc = s => String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+async function boot(){
+  const r = await fetch('/api/bootstrap'); const d = await r.json(); csrf = d.csrf_token || '';
+  await refresh();
+  setInterval(refresh, 2000);
+}
+async function refresh(){
+  const r = await fetch('/api/network/pair-requests', {headers:{'X-CSRF-Token': csrf}});
+  const d = await r.json();
+  const root = document.getElementById('list');
+  const reqs = d.requests || [];
+  const vaults = d.vaults || [];
+  if (!reqs.length){ root.className='empty'; root.textContent='暂无待审批的设备请求（请在手表「设置 → 本地知识库」点击发现并选择本机）'; return; }
+  root.className='';
+  root.innerHTML = reqs.map(req => `
+    <div class="card" id="c-${esc(req.request_id)}">
+      <div style="font-weight:600">${esc(req.device_name)} <span style="color:#7a8ca5;font-weight:400">(${esc(req.client_ip)}) · ${req.expires_in}s 后过期</span></div>
+      <div class="code">${esc(req.verify_code.slice(0,3)+' '+req.verify_code.slice(3))}</div>
+      <div style="font-size:12px;color:#8da2bd;margin-top:8px">授权知识库：</div>
+      <div class="row">
+        ${vaults.length ? vaults.map(v=>`<label class="chk"><input type="checkbox" name="v-${esc(req.request_id)}" value="${esc(v.id)}" checked />${esc(v.name || v.id)}${v.sensitive?' (敏感/本地模型)':''}</label>`).join('') : '<span style="font-size:12px;color:#fbbf24">当前无已就绪本地库，可先仅授权本地记忆</span>'}
+      </div>
+      <div style="font-size:12px;color:#8da2bd">授权能力：</div>
+      <div class="row">
+        <label class="chk"><input type="checkbox" name="s-${esc(req.request_id)}" value="kb:context" checked />知识库检索</label>
+        <label class="chk"><input type="checkbox" name="s-${esc(req.request_id)}" value="kb:ask" checked />知识库问答</label>
+        <label class="chk"><input type="checkbox" name="s-${esc(req.request_id)}" value="memory:read" checked />读取本地记忆</label>
+        <label class="chk"><input type="checkbox" name="s-${esc(req.request_id)}" value="memory:write" checked />写入本地记忆</label>
+      </div>
+      <div class="btns">
+        <button class="ok" onclick="approveReq('${esc(req.request_id)}')">允许连接</button>
+        <button class="no" onclick="rejectReq('${esc(req.request_id)}')">拒绝</button>
+      </div>
+    </div>`).join('');
+}
+async function approveReq(id){
+  const vs = Array.from(document.querySelectorAll(`input[name="v-${id}"]:checked`)).map(x=>x.value);
+  const ss = Array.from(document.querySelectorAll(`input[name="s-${id}"]:checked`)).map(x=>x.value);
+  const r = await fetch(`/api/network/pair-requests/${encodeURIComponent(id)}/approve`, {
+    method:'POST', headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},
+    body: JSON.stringify({allowed_vaults: vs, scopes: ss})
+  });
+  const d = await r.json();
+  if (!r.ok) { alert(d.error || '审批失败'); return; }
+  await refresh();
+}
+async function rejectReq(id){
+  await fetch(`/api/network/pair-requests/${encodeURIComponent(id)}/reject`, {
+    method:'POST', headers:{'Content-Type':'application/json','X-CSRF-Token':csrf}, body:'{}'
+  });
+  await refresh();
+}
+boot();
+</script>
+</body>
+</html>"""
