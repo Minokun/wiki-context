@@ -326,3 +326,36 @@ export async function openCitationViewerWindow(params: CitationWindowParams): Pr
   );
   return Boolean(win);
 }
+
+export async function openImaAuthWindow(
+  onCaptured: (creds: { clientId: string; apiKey: string }) => void,
+): Promise<{ mode: "desktop" | "web"; unlisten: () => void }> {
+  if (isTauriRuntime()) {
+    const [{ invoke }, { listen }] = await Promise.all([
+      import("@tauri-apps/api/core"),
+      import("@tauri-apps/api/event"),
+    ]);
+    const unlisten = await listen<{
+      clientId?: string;
+      apiKey?: string;
+      client_id?: string;
+      api_key?: string;
+    }>(
+      "ima-auth-credentials",
+      (event) => {
+        const cid = String(event.payload?.clientId || event.payload?.client_id || "").trim();
+        const key = String(event.payload?.apiKey || event.payload?.api_key || "").trim();
+        if (cid && key) {
+          onCaptured({ clientId: cid, apiKey: key });
+        }
+      },
+    );
+    await invoke("open_ima_auth_window");
+    return { mode: "desktop", unlisten };
+  }
+  if (typeof window !== "undefined") {
+    window.open("https://ima.qq.com/agent-interface", "_blank", "noopener,noreferrer");
+  }
+  return { mode: "web", unlisten: () => {} };
+}
+

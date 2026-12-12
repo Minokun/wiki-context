@@ -281,6 +281,16 @@ export function formatToolStepSummary(step: ToolStepLike, vaultNames?: Record<st
   const vName = (vid && vaultNames?.[vid]) || vid || "知识库";
   const args = step.args || {};
 
+  if (step.tool === "research_plan") {
+    const sqs = Array.isArray(args.sub_questions) ? args.sub_questions : [];
+    if (step.status === "running") {
+      return "正在规划深度研究大纲与子课题...";
+    }
+    const cnt = sqs.length || (typeof step.hits === "number" ? step.hits : 0);
+    return cnt > 0
+      ? `研究规划完成：拆解为 ${cnt} 个子课题（${sqs.slice(0, 2).join("；")}${sqs.length > 2 ? "…" : ""}）`
+      : "研究规划完成";
+  }
   if (step.tool === "kb_context") {
     const q = String(args.question || args.query || "").trim();
     const hits = typeof step.hits === "number" ? `（命中 ${step.hits} 条）` : "";

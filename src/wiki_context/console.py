@@ -10,6 +10,7 @@ Provides a zero-dependency local Web Control Plane for:
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import ipaddress
@@ -49,9 +50,12 @@ from .assistant import (
     _cancel_error_payload,
     agent_answer,
     answer as assistant_answer,
+    deep_research_answer,
     probe_anthropic_tool_support,
     probe_openai_tool_support,
 )
+from .report_export import build_docx_report, build_markdown_report
+from .web_import import import_urls_to_vault
 from .assistant_tools import (
     AgentToolExecutor,
     EvidencePool,
@@ -105,8 +109,10 @@ from .gateway import (
     normalize_llm_egress_policy,
     resolve_effective_llm_egress,
 )
+from .freshness import snapshot_wiki_hashes
+from .ima_sync import ImaClient, ImaOpenApiError, _mask_secret, sync_ima_kb_to_vault
 from .lint import lint_vault
-from .indexer import compute_vault_storage_bytes
+from .indexer import compute_vault_storage_bytes, rebuild_index
 from .mcp_server import scrub_secrets
 from .net import describe_trust_store, resolve_llm_api_key, validate_llm_base_url
 from .memory import MemoryEngine, MemoryNote, MemoryStore, resolve_project_key, resolve_project_local_path
@@ -115,6 +121,7 @@ from .ops import detect_stale_mcp_processes, run_doctor
 from .scaffold import (
     create_managed_vault,
     import_external_folder,
+    init_vault,
     inspect_folder,
     mount_source_folder,
     onboard_folder,
@@ -979,6 +986,7 @@ class ConsoleState:
         self._unsynced_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self._profile_gen_inflight: set[str] = set()
         self._job_lock = threading.Lock()
+        self._sync_trigger_tls = threading.local()
         self._closed = False
         self._hydrating_vaults: set[str] = set()
         self._vault_access_errors: dict[str, str] = {}
@@ -2336,6 +2344,12 @@ class ConsoleState:
                 })
             entry["source_prefixes"] = subdirs
             entry["folder_tree"] = folder_tree
+            if item.get("source_type"):
+                entry["source_type"] = str(item.get("source_type"))
+            if item.get("ima_kb_id"):
+                entry["ima_kb_id"] = str(item.get("ima_kb_id"))
+            if item.get("ima_last_synced_at"):
+                entry["ima_last_synced_at"] = str(item.get("ima_last_synced_at"))
 
             svc = self.gateway.services.get(vid)
             if svc is None and ((cfg.index_root / "current.json").is_file() or (cfg.index_root / "bm25.sqlite").is_file()):
@@ -2688,14 +2702,275 @@ class ConsoleState:
         self._refresh_watcher_targets()
         return {"vault_id": vault_id, **rep}
 
-    def sync_registered_vault(self, vault_id: str, *, force: bool = False) -> dict[str, Any]:
+    def sync_registered_vault(self, vault_id: str, *, force: bool = False, trigger: str | None = None) -> dict[str, Any]:
+        eff_trigger = trigger if trigger is not None else getattr(self._sync_trigger_tls, "trigger", "manual")
+        rec = self.get_vault_record(vault_id)
         vpath = self.get_vault_path(vault_id)
-        rep = sync_vault(vpath, force=force, config_dir=self.config_dir, rebuild=True)
+        ima_report: dict[str, Any] | None = None
+        if rec.get("source_type") == "ima" and rec.get("ima_kb_id") and eff_trigger != "watcher":
+            creds = self._load_ima_credentials()
+            cid = str(creds.get("client_id") or "").strip()
+            akey = str(creds.get("api_key") or "").strip()
+            if not cid or not akey:
+                raise ValueError("尚未配置腾讯 ima API 凭证，请先重新授权或填写 Client ID 与 API Key")
+            client = ImaClient(cid, akey)
+            ima_report = sync_ima_kb_to_vault(
+                client,
+                kb_id=str(rec["ima_kb_id"]),
+                kb_name=str(rec.get("name") or vault_id),
+                vault_dir=vpath,
+                force=force,
+                config_dir=self.config_dir,
+            )
+            self._update_ima_vault_sync_ts(vault_id, str(ima_report.get("synced_at") or ""))
+            rep = dict(ima_report.get("vault_sync") or {})
+        else:
+            rep = sync_vault(vpath, force=force, config_dir=self.config_dir, rebuild=True)
         self.gateway.upsert_vault(vault_id, vpath)
         with self._lock:
             self._compile_plan_cache.pop(vault_id, None)
             self._unsynced_cache.pop(vault_id, None)
-        return {"vault_id": vault_id, **rep}
+        out = {"vault_id": vault_id, **rep}
+        if ima_report is not None:
+            out["ima_sync"] = ima_report
+        return out
+
+    # ---- Tencent ima Read-Only Integration (v0.6.0 M2) ----
+
+    def _ima_creds_file(self) -> Path:
+        return self.config_dir / "ima_credentials.json"
+
+    def _load_ima_credentials(self) -> dict[str, Any]:
+        p = self._ima_creds_file()
+        if not p.is_file():
+            return {}
+        try:
+            parsed = json.loads(p.read_text(encoding="utf-8"))
+            return parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            return {}
+
+    def _save_ima_credentials_file(self, payload: dict[str, Any]) -> None:
+        p = self._ima_creds_file()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, p)
+        try:
+            os.chmod(p, 0o600)
+        except OSError:
+            pass
+
+    def _update_ima_vault_sync_ts(self, vault_id: str, synced_at: str) -> None:
+        if not synced_at:
+            return
+        def _mut(tx: _StateTx) -> None:
+            for v in tx.console.get("vaults") or []:
+                if isinstance(v, dict) and str(v.get("id") or "") == vault_id:
+                    v["ima_last_synced_at"] = synced_at
+                    break
+        self._mutate_state(_mut)
+
+    def get_ima_status(self) -> dict[str, Any]:
+        creds = self._load_ima_credentials()
+        cid = str(creds.get("client_id") or "").strip()
+        akey = str(creds.get("api_key") or "").strip()
+        has_creds = bool(cid and akey)
+        with self._lock:
+            data = self._load_console_data()
+        connected_vaults: list[dict[str, Any]] = []
+        for v in data.get("vaults") or []:
+            if isinstance(v, dict) and v.get("source_type") == "ima":
+                connected_vaults.append({
+                    "vault_id": str(v.get("id") or ""),
+                    "name": str(v.get("name") or v.get("id") or ""),
+                    "ima_kb_id": str(v.get("ima_kb_id") or ""),
+                    "last_synced_at": str(v.get("ima_last_synced_at") or ""),
+                })
+        return {
+            "connected": has_creds,
+            "has_credentials": has_creds,
+            "client_id_masked": _mask_secret(cid),
+            "api_key_masked": _mask_secret(akey),
+            "updated_at": str(creds.get("updated_at") or ""),
+            "vaults": connected_vaults,
+        }
+
+    def _enrich_ima_kbs(self, kbs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        with self._lock:
+            data = self._load_console_data()
+        by_kb_id: dict[str, dict[str, Any]] = {}
+        for v in data.get("vaults") or []:
+            if isinstance(v, dict) and v.get("source_type") == "ima" and v.get("ima_kb_id"):
+                by_kb_id[str(v["ima_kb_id"])] = v
+        enriched: list[dict[str, Any]] = []
+        for kb in kbs:
+            kid = str(kb.get("kb_id") or "")
+            linked = by_kb_id.get(kid)
+            enriched.append({
+                **kb,
+                "connected_vault_id": str(linked.get("id") or "") if linked else "",
+                "last_synced_at": str(linked.get("ima_last_synced_at") or "") if linked else "",
+            })
+        return enriched
+
+    def save_ima_credentials(
+        self,
+        client_id: str,
+        api_key: str,
+        *,
+        verify: bool = True,
+        client_factory: Callable[[str, str], Any] | None = None,
+    ) -> dict[str, Any]:
+        cid = str(client_id or "").strip()
+        akey = str(api_key or "").strip()
+        if not cid or not akey:
+            raise ValueError("请填写完整的 ima Client ID 与 API Key")
+        kbs: list[dict[str, Any]] = []
+        if verify:
+            cli = client_factory(cid, akey) if client_factory is not None else ImaClient(cid, akey)
+            try:
+                probe = cli.test_connection()
+                kbs = list(probe.get("kbs") or [])
+            except ImaOpenApiError as exc:
+                raise ValueError(str(exc)) from exc
+        updated_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        self._save_ima_credentials_file({
+            "client_id": cid,
+            "api_key": akey,
+            "updated_at": updated_at,
+        })
+        status = self.get_ima_status()
+        status["kbs"] = self._enrich_ima_kbs(kbs)
+        return status
+
+    def clear_ima_credentials(self) -> dict[str, Any]:
+        p = self._ima_creds_file()
+        if p.is_file():
+            try:
+                p.unlink()
+            except OSError:
+                pass
+        return self.get_ima_status()
+
+    def list_ima_kbs(
+        self,
+        *,
+        client_factory: Callable[[str, str], Any] | None = None,
+    ) -> dict[str, Any]:
+        creds = self._load_ima_credentials()
+        cid = str(creds.get("client_id") or "").strip()
+        akey = str(creds.get("api_key") or "").strip()
+        if not cid or not akey:
+            raise ValueError("尚未连接腾讯 ima，请先登录获取或输入 Client ID 与 API Key")
+        cli = client_factory(cid, akey) if client_factory is not None else ImaClient(cid, akey)
+        try:
+            kbs = cli.list_knowledge_bases()
+        except ImaOpenApiError as exc:
+            raise ValueError(str(exc)) from exc
+        return {"kbs": self._enrich_ima_kbs(kbs)}
+
+    def connect_ima_kb(
+        self,
+        *,
+        kb_id: str,
+        kb_name: str = "",
+        vault_id: str = "",
+        sync_now: bool = True,
+        async_sync: bool = True,
+        client_factory: Callable[[str, str], Any] | None = None,
+    ) -> dict[str, Any]:
+        kid = str(kb_id or "").strip()
+        if not kid:
+            raise ValueError("缺少 ima 知识库 ID")
+        creds = self._load_ima_credentials()
+        cid = str(creds.get("client_id") or "").strip()
+        akey = str(creds.get("api_key") or "").strip()
+        if not cid or not akey:
+            raise ValueError("尚未连接腾讯 ima，请先保存 Client ID 与 API Key")
+        display_name = str(kb_name or "").strip() or f"ima-{kid[:8]}"
+
+        def _mut_register(tx: _StateTx) -> tuple[str, Path, bool]:
+            vaults = list(tx.console.get("vaults") or [])
+            for existing in vaults:
+                if isinstance(existing, dict) and existing.get("source_type") == "ima" and str(existing.get("ima_kb_id") or "") == kid:
+                    vid_ex = str(existing["id"])
+                    return vid_ex, Path(str(existing["path"])).expanduser().resolve(), False
+            existing_ids = {str(v.get("id") or "") for v in vaults if isinstance(v, dict)}
+            req_vid = str(vault_id or "").strip()
+            if req_vid and req_vid not in existing_ids:
+                new_vid = req_vid
+            else:
+                new_vid = _slugify_vault_id(f"ima-{display_name}", existing_ids)
+            vdir = (self.vaults_dir / new_vid).resolve()
+            vdir.mkdir(parents=True, exist_ok=True)
+            init_vault(vdir, layout="zh", name=display_name)
+            vaults.append({
+                "id": new_vid,
+                "kind": "local",
+                "source_type": "ima",
+                "ima_kb_id": kid,
+                "storage_mode": "managed",
+                "name": display_name,
+                "layout": "zh",
+                "path": str(vdir),
+                "ima_last_synced_at": "",
+            })
+            tx.console["vaults"] = vaults
+            return new_vid, vdir, True
+
+        vid, vpath, created = self._mutate_state(_mut_register)
+        self.gateway.upsert_vault(vid, vpath)
+
+        job_rec: dict[str, Any] | None = None
+        sync_res: dict[str, Any] | None = None
+        if sync_now:
+            if async_sync and client_factory is None:
+                job_rec = self.start_sync_job(vid, force=False, trigger="manual")
+            else:
+                cli = client_factory(cid, akey) if client_factory is not None else ImaClient(cid, akey)
+                sync_res = sync_ima_kb_to_vault(
+                    cli,
+                    kb_id=kid,
+                    kb_name=display_name,
+                    vault_dir=vpath,
+                    config_dir=self.config_dir,
+                )
+                self._update_ima_vault_sync_ts(vid, str(sync_res.get("synced_at") or ""))
+                self.gateway.upsert_vault(vid, vpath)
+                with self._lock:
+                    self._compile_plan_cache.pop(vid, None)
+                    self._unsynced_cache.pop(vid, None)
+
+        return {
+            "ok": True,
+            "created": created,
+            "vault_id": vid,
+            "name": display_name,
+            "ima_kb_id": kid,
+            "path": str(vpath),
+            "job": job_rec,
+            "sync_result": sync_res,
+        }
+
+    def disconnect_ima_kb(self, *, vault_id: str = "", clear_credentials: bool = False) -> dict[str, Any]:
+        vid = str(vault_id or "").strip()
+        removed_vault = False
+        if vid:
+            self.remove_vault_detailed(vid, cleanup_workspace=False)
+            removed_vault = True
+        if clear_credentials:
+            self.clear_ima_credentials()
+        return {
+            "ok": True,
+            "removed_vault": removed_vault,
+            "vault_id": vid,
+            "status": self.get_ima_status(),
+        }
 
     def lint_registered_vault(self, vault_id: str) -> dict[str, Any]:
         vpath = self.get_vault_path(vault_id)
@@ -3590,7 +3865,11 @@ class ConsoleState:
 
         def _worker() -> None:
             try:
-                res = self.sync_registered_vault(vault_id, force=force)
+                self._sync_trigger_tls.trigger = trigger
+                try:
+                    res = self.sync_registered_vault(vault_id, force=force)
+                finally:
+                    self._sync_trigger_tls.trigger = "manual"
                 rt = self._resolve_llm_runtime()
                 cjob: dict[str, Any] | None = None
                 if rt["ready"] and rt["auto_compile_on_sync"]:
@@ -4378,6 +4657,256 @@ class ConsoleState:
             start_line=start_line,
             page_num=page_num,
         )
+
+    def read_assistant_visual_asset(
+        self,
+        *,
+        vault_id: str,
+        source: str,
+        asset: str,
+    ) -> tuple[int, bytes | dict[str, Any], str]:
+        vid = (vault_id or "").strip()
+        src = (source or "").strip()
+        ast = (asset or "").strip()
+        if not vid or not src or not ast:
+            return 400, {"error": "缺少 vault_id、source 或 asset 参数"}, ""
+        if src.startswith("补充/"):
+            return 400, {"error": "记忆条目不包含图片资产"}, ""
+        try:
+            rec = self.get_vault_record(vid)
+        except KeyError:
+            return 404, {"error": f"未找到知识库 '{vid}'"}, ""
+        if rec.get("kind") == "remote":
+            return 400, {"error": "暂不支持远端库的原图内嵌预览"}, ""
+
+        with self._lock:
+            data = self._load_console_data()
+        asst = data.get("assistant") if isinstance(data.get("assistant"), dict) else {}
+        if not asst.get("enabled", True):
+            return 403, {"error": "内置问答助手已被禁用"}, ""
+        ev = asst.get("enabled_vaults") if isinstance(asst.get("enabled_vaults"), dict) else {}
+        if not isinstance(ev.get(vid), dict):
+            return 403, {"error": f"知识库 '{vid}' 尚未授权用于内置问答"}, ""
+
+        rt = self._resolve_assistant_llm_runtime()
+        cur_base = str(rt.get("base_url") or "").strip().rstrip("/")
+        cur_local = is_local_llm_url(cur_base) if cur_base else False
+        vpath = self.get_vault_path(vid)
+        cfg = VaultConfig.load(vpath)
+        if cfg.sensitive and not cur_local:
+            return 403, {"error": "敏感知识库仅允许在接入本机回环大模型时访问"}, ""
+
+        svc = self.gateway.services.get(vid)
+        if svc is None:
+            svc = self.gateway.upsert_vault(vid, vpath)
+        res, _is_err = svc.tool_inspect_visual(
+            {"source": src, "asset": ast},
+            principal=Principal(uid="console-admin", groups=("admin",)),
+        )
+        if isinstance(res, dict) and "error" in res:
+            err_msg = str(res["error"] or "读取图片失败")
+            st_code = 403 if "Access denied" in err_msg else 404
+            return st_code, {"error": err_msg}, ""
+        if isinstance(res, list):
+            for block in res:
+                if isinstance(block, dict) and block.get("type") == "image" and block.get("data"):
+                    try:
+                        raw_bytes = base64.b64decode(str(block["data"]))
+                    except Exception:
+                        return 500, {"error": "图片数据解码失败"}, ""
+                    mime = str(block.get("mimeType") or "image/png").strip() or "image/png"
+                    return 200, raw_bytes, mime
+        return 404, {"error": "未找到可展示的图片内容"}, ""
+
+    def save_assistant_note(
+        self,
+        *,
+        vault_id: str,
+        mode: str = "wiki_note",
+        title: str = "",
+        question: str = "",
+        answer: str = "",
+        citations: list[dict[str, Any]] | None = None,
+        memory_kind: str = "insight",
+    ) -> dict[str, Any]:
+        vid = (vault_id or "").strip()
+        clean_mode = (mode or "wiki_note").strip().lower()
+        ans_txt = (answer or "").strip()
+        q_txt = (question or "").strip()
+        if not vid:
+            raise ValueError("请选择目标本地知识库")
+        if clean_mode not in {"wiki_note", "memory"}:
+            raise ValueError(f"不支持的沉淀模式：{clean_mode}")
+        if not ans_txt:
+            raise ValueError("回答内容为空，无法沉淀")
+
+        rec = self.get_vault_record(vid)
+        if rec.get("kind") == "remote":
+            raise ValueError("远端只读库不支持直接沉淀，请选择本地知识库")
+        vpath = self.get_vault_path(vid)
+
+        clean_title = (title or "").strip()
+        if not clean_title:
+            clean_title = (q_txt[:40].strip() if q_txt else "") or "问答沉淀笔记"
+
+        related_sources: list[str] = []
+        seen_src: set[str] = set()
+        clean_cits: list[dict[str, Any]] = []
+        for c in citations or []:
+            if not isinstance(c, dict):
+                continue
+            clean_cits.append(c)
+            c_vid = str(c.get("vault_id") or "").strip()
+            c_layer = str(c.get("layer") or "").strip().lower()
+            if (c_vid and c_vid != vid) or c_layer == "memory":
+                continue
+            s = str(c.get("source") or "").strip()
+            if s and not s.startswith("补充/") and s not in seen_src:
+                seen_src.add(s)
+                related_sources.append(s)
+
+        if clean_mode == "memory":
+            mem_text = f"【{clean_title}】\n{ans_txt}"
+            if len(mem_text) > 1600:
+                mem_text = mem_text[:1597].rstrip() + "..."
+            item = self.create_memory(
+                vid,
+                text=mem_text,
+                kind=(memory_kind or "insight").strip() or "insight",
+                related_sources=related_sources[:12],
+                tags=["assistant-saved"],
+                author="assistant",
+            )
+            return {
+                "ok": True,
+                "mode": "memory",
+                "vault_id": vid,
+                "note_id": str(item.get("note_id") or item.get("id") or ""),
+                "title": clean_title,
+                "item": item,
+            }
+
+        # wiki_note mode: write strictly inside cfg.wiki_root (NEVER cfg.sources_root)
+        cfg = VaultConfig.load(vpath)
+        wiki_root = cfg.wiki_root
+        wiki_root.mkdir(parents=True, exist_ok=True)
+
+        slug = re.sub(r"[\\/:*?\"<>|\s]+", "-", clean_title)
+        slug = re.sub(r"-+", "-", slug).strip(".-_")[:60]
+        if not slug:
+            slug = f"assistant-note-{time.strftime('%Y%m%d-%H%M%S')}"
+        note_path = wiki_root / f"{slug}.md"
+        used_suffix: int | None = None
+        suffix = 2
+        while note_path.exists():
+            used_suffix = suffix
+            note_path = wiki_root / f"{slug}-{suffix}.md"
+            suffix += 1
+        doc_title = f"{clean_title} ({used_suffix})" if used_suffix is not None else clean_title
+
+        def _yaml_esc(val: str) -> str:
+            return val.replace("\\", "\\\\").replace('"', '\\"').replace("\r", " ").replace("\n", " ")
+
+        today_str = time.strftime("%Y-%m-%d")
+        yaml_title = _yaml_esc(doc_title)
+        fm_lines = [
+            "---",
+            f'title: "{yaml_title}"',
+            "type: note",
+            "status: draft",
+            f"updated: {today_str}",
+        ]
+        if related_sources:
+            fm_lines.append("sources:")
+            for s in related_sources[:20]:
+                fm_lines.append(f'  - "{_yaml_esc(s)}"')
+        else:
+            fm_lines.append("sources: []")
+        fm_lines.append("---")
+
+        body_parts = ["\n".join(fm_lines), f"# {doc_title}"]
+        if q_txt:
+            body_parts.append(f"## 问题\n\n{q_txt}")
+        body_parts.append(f"## 结论\n\n{ans_txt}")
+        if clean_cits:
+            ref_lines = ["## 参考出处", ""]
+            for c in clean_cits:
+                n_val = c.get("n")
+                s_val = str(c.get("source") or "").strip()
+                h_val = str(c.get("heading") or "").strip()
+                v_val = str(c.get("vault_name") or c.get("vault_id") or "").strip()
+                loc = ""
+                if c.get("line_start") is not None:
+                    le = c.get("line_end") if c.get("line_end") is not None else c.get("line_start")
+                    loc = f"L{c['line_start']}-L{le}"
+                elif c.get("page_num") is not None:
+                    loc = f"Page {int(c['page_num']) + 1}"
+                meta_bits = [b for b in (v_val, h_val, loc) if b]
+                meta_str = f" ({' · '.join(meta_bits)})" if meta_bits else ""
+                prefix = f"[{n_val}] " if n_val is not None else ""
+                ref_lines.append(f"- {prefix}{s_val}{meta_str}")
+            body_parts.append("\n".join(ref_lines))
+
+        note_path.write_text("\n\n".join(body_parts) + "\n", encoding="utf-8")
+        rel_path = note_path.relative_to(vpath).as_posix()
+
+        if cfg.catalog_path.exists():
+            try:
+                cat_text = cfg.catalog_path.read_text(encoding="utf-8")
+                rel_in_wiki = note_path.relative_to(wiki_root).as_posix()
+                entry_line = f"- [{doc_title}]({rel_in_wiki}) — 问答沉淀 ({today_str})"
+                if rel_in_wiki not in cat_text:
+                    sep = "\n" if cat_text.endswith("\n") or not cat_text else "\n\n"
+                    cfg.catalog_path.write_text(cat_text + sep + entry_line + "\n", encoding="utf-8")
+            except OSError:
+                pass
+
+        try:
+            snapshot_wiki_hashes(vpath, page=rel_path)
+        except Exception:
+            pass
+        rebuild_index(vpath)
+        self.gateway.upsert_vault(vid, vpath)
+        self._compile_plan_cache.pop(vid, None)
+
+        return {
+            "ok": True,
+            "mode": "wiki_note",
+            "vault_id": vid,
+            "path": rel_path,
+            "filename": note_path.name,
+            "title": doc_title,
+        }
+
+    def import_vault_urls(
+        self,
+        *,
+        vault_id: str,
+        urls: list[str],
+        folder: str = "",
+        overwrite: bool = False,
+    ) -> dict[str, Any]:
+        vid = (vault_id or "").strip()
+        if not vid:
+            raise ValueError("请选择目标本地知识库")
+        rec = self.get_vault_record(vid)
+        if rec.get("kind") == "remote":
+            raise ValueError("远端只读库不支持直接导入网页链接，请选择本地知识库")
+        if rec.get("source_type") == "ima":
+            raise ValueError("ima 只读同步库不支持直接导入网页链接，请选择本地知识库")
+        vpath = self.get_vault_path(vid)
+        res = import_urls_to_vault(
+            vpath,
+            urls,
+            folder=folder,
+            overwrite=overwrite,
+        )
+        if int(res.get("imported_count") or 0) > 0:
+            self.gateway.upsert_vault(vid, vpath)
+            self._compile_plan_cache.pop(vid, None)
+            self._unsynced_cache.pop(vid, None)
+        res["vault_id"] = vid
+        return res
 
     def prepare_assistant_ask(self, vault_id: str) -> tuple[dict[str, Any], VaultConfig, dict[str, Any]]:
         vid = (vault_id or "").strip()
@@ -5499,7 +6028,6 @@ def create_console_server(
     csrf_token = secrets.token_urlsafe(24)
     eff_admin_token = (admin_token if admin_token is not None else os.environ.get("WCTX_ADMIN_TOKEN") or "").strip()
     stop_evt = shutdown_event or threading.Event()
-    is_loopback_bind = _is_loopback_host(host)
     ui_dist_dir = Path(__file__).resolve().parent / "ui_dist"
     if not ui_dist_dir.is_dir():
         meipass = getattr(sys, "_MEIPASS", None)
@@ -5600,13 +6128,22 @@ def create_console_server(
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 self.close_connection = True
 
-        def _send_bytes(self, status: int, data: bytes, content_type: str, cache_control: str = "public, max-age=3600") -> None:
+        def _send_bytes(
+            self,
+            status: int,
+            data: bytes,
+            content_type: str,
+            cache_control: str = "public, max-age=3600",
+            extra_headers: dict[str, str] | None = None,
+        ) -> None:
             try:
                 self.send_response(status)
                 self.send_header("Content-Type", content_type)
                 self.send_header("Cache-Control", cache_control)
                 self.send_header("X-Frame-Options", "DENY")
                 for hk, hv in self._cors_headers().items():
+                    self.send_header(hk, hv)
+                for hk, hv in (extra_headers or {}).items():
                     self.send_header(hk, hv)
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
@@ -6426,6 +6963,10 @@ def create_console_server(
             err_txt = ""
             client_disconnected = False
 
+            ask_mode = str(body.get("mode") or "fast").strip().lower()
+            if ask_mode not in {"fast", "deep_research"}:
+                ask_mode = "fast"
+
             try:
                 _send_sse_headers()
                 _write_sse("meta", {
@@ -6434,25 +6975,46 @@ def create_console_server(
                     "incognito": session_is_sensitive,
                     "vault_ids": effective_vids,
                     "excluded_vaults": excluded_vaults,
+                    "mode": ask_mode,
                 })
 
-                for ev_name, payload in agent_answer(
-                    question=q_str,
-                    vault_catalog=vault_catalog,
-                    execute_tool=executor.execute,
-                    prepare_tool=executor.prepare_call,
-                    commit_tool=executor.commit_call,
-                    fallback_retrieve_all=executor.fallback_retrieve_all,
-                    get_evidence_snapshot=pool.snapshot,
-                    history=hist_payload,
-                    llm_runtime=rt,
-                    cancel_token=cancel_token,
-                    check_cancelled=_is_client_closed,
-                    tool_support_cache=state._tool_support_cache,
-                    stream_read_timeout=state._assistant_stream_timeout,
-                    plain_read_timeout=state._assistant_plain_timeout,
-                    total_timeout_sec=state._assistant_total_timeout,
-                ):
+                stream_iter = (
+                    deep_research_answer(
+                        question=q_str,
+                        vault_catalog=vault_catalog,
+                        execute_tool=executor.execute,
+                        prepare_tool=executor.prepare_call,
+                        commit_tool=executor.commit_call,
+                        fallback_retrieve_all=executor.fallback_retrieve_all,
+                        get_evidence_snapshot=pool.snapshot,
+                        history=hist_payload,
+                        llm_runtime=rt,
+                        cancel_token=cancel_token,
+                        check_cancelled=_is_client_closed,
+                        stream_read_timeout=state._assistant_stream_timeout,
+                        plain_read_timeout=state._assistant_plain_timeout,
+                        total_timeout_sec=max(state._assistant_total_timeout, 180.0),
+                    )
+                    if ask_mode == "deep_research"
+                    else agent_answer(
+                        question=q_str,
+                        vault_catalog=vault_catalog,
+                        execute_tool=executor.execute,
+                        prepare_tool=executor.prepare_call,
+                        commit_tool=executor.commit_call,
+                        fallback_retrieve_all=executor.fallback_retrieve_all,
+                        get_evidence_snapshot=pool.snapshot,
+                        history=hist_payload,
+                        llm_runtime=rt,
+                        cancel_token=cancel_token,
+                        check_cancelled=_is_client_closed,
+                        tool_support_cache=state._tool_support_cache,
+                        stream_read_timeout=state._assistant_stream_timeout,
+                        plain_read_timeout=state._assistant_plain_timeout,
+                        total_timeout_sec=state._assistant_total_timeout,
+                    )
+                )
+                for ev_name, payload in stream_iter:
                     if ev_name == "tool":
                         if isinstance(payload, dict) and str(payload.get("status") or "") not in {"running", "note"}:
                             tool_trace.append(payload)
@@ -6550,9 +7112,6 @@ def create_console_server(
         def _check_assistant_guard(self) -> bool:
             if state.is_assistant_disabled():
                 self._send_json(404, {"error": "Assistant feature is disabled"})
-                return False
-            if not is_loopback_bind:
-                self._send_json(403, {"error": "Assistant is disabled when console is bound to a non-loopback host"})
                 return False
             return True
 
@@ -6700,6 +7259,29 @@ def create_console_server(
                             self._send_json(404, {"error": f"未找到对话 '{cid}'"})
                             return
                         self._send_json(200, doc)
+                        return
+                    if path == "/api/assistant/visual-asset":
+                        st_v, payload_v, mime_v = state.read_assistant_visual_asset(
+                            vault_id=(qs.get("vault_id") or [""])[0],
+                            source=(qs.get("source") or [""])[0],
+                            asset=(qs.get("asset") or [""])[0],
+                        )
+                        if st_v == 200 and isinstance(payload_v, bytes):
+                            self._send_bytes(
+                                200,
+                                payload_v,
+                                mime_v or "image/png",
+                                cache_control="private, max-age=300",
+                                extra_headers={"X-Content-Type-Options": "nosniff"},
+                            )
+                            return
+                        self._send_json(st_v, payload_v if isinstance(payload_v, dict) else {"error": "读取图片失败"})
+                        return
+                    if path == "/api/integrations/ima/status":
+                        self._send_json(200, state.get_ima_status())
+                        return
+                    if path == "/api/integrations/ima/kbs":
+                        self._send_json(200, state.list_ima_kbs())
                         return
                     if path == "/api/logs/list":
                         lim = int((qs.get("limit") or ["100"])[0])
@@ -7029,6 +7611,110 @@ def create_console_server(
                         mode=str(body.get("mode") or "lines"),
                     )
                     self._send_json(st_c, res_c)
+                    return
+
+                if path == "/api/assistant/save-note":
+                    raw_cits = body.get("citations")
+                    res_s = state.save_assistant_note(
+                        vault_id=str(body.get("vault_id") or ""),
+                        mode=str(body.get("mode") or "wiki_note"),
+                        title=str(body.get("title") or ""),
+                        question=str(body.get("question") or ""),
+                        answer=str(body.get("answer") or ""),
+                        citations=raw_cits if isinstance(raw_cits, list) else None,
+                        memory_kind=str(body.get("memory_kind") or "insight"),
+                    )
+                    self._send_json(200, res_s)
+                    return
+
+                if path == "/api/assistant/export-report":
+                    fmt = str(body.get("format") or "md").strip().lower()
+                    r_title = str(body.get("title") or "").strip() or "深度研究报告"
+                    r_q = str(body.get("question") or "").strip()
+                    r_md = str(body.get("markdown") or "").strip()
+                    raw_cits = body.get("citations")
+                    cits_list = raw_cits if isinstance(raw_cits, list) else []
+                    if not r_md:
+                        self._send_json(400, {"error": "报告内容为空，无法导出"})
+                        return
+                    safe_name = re.sub(r"[\\/:*?\"<>|\s]+", "-", r_title).strip(".-_")[:50] or "research-report"
+                    from urllib.parse import quote as _url_quote
+                    ext = "docx" if fmt == "docx" else "md"
+                    if ext == "docx":
+                        raw_bytes = build_docx_report(title=r_title, question=r_q, markdown=r_md, citations=cits_list)
+                        ctype = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                    else:
+                        raw_bytes = build_markdown_report(title=r_title, question=r_q, markdown=r_md, citations=cits_list).encode("utf-8")
+                        ctype = "text/markdown; charset=utf-8"
+                    fname = f"{safe_name}.{ext}"
+                    self._send_bytes(
+                        200,
+                        raw_bytes,
+                        ctype,
+                        cache_control="no-store",
+                        extra_headers={
+                            "Content-Disposition": f"attachment; filename=\"report.{ext}\"; filename*=UTF-8''{_url_quote(fname)}",
+                            "X-Content-Type-Options": "nosniff",
+                        },
+                    )
+                    return
+
+                if path == "/api/vaults/import-url":
+                    raw_urls = body.get("urls")
+                    if isinstance(raw_urls, str):
+                        urls_list = [ln.strip() for ln in raw_urls.splitlines() if ln.strip()]
+                    elif isinstance(raw_urls, list):
+                        urls_list = [str(u).strip() for u in raw_urls if str(u).strip()]
+                    else:
+                        single_u = str(body.get("url") or "").strip()
+                        urls_list = [single_u] if single_u else []
+                    res_imp = state.import_vault_urls(
+                        vault_id=str(body.get("vault_id") or ""),
+                        urls=urls_list,
+                        folder=str(body.get("folder") or ""),
+                        overwrite=bool(body.get("overwrite", False)),
+                    )
+                    self._send_json(200, res_imp)
+                    return
+
+                if path == "/api/integrations/ima/credentials":
+                    if body.get("clear"):
+                        self._send_json(200, state.clear_ima_credentials())
+                        return
+                    res_ima = state.save_ima_credentials(
+                        client_id=str(body.get("client_id") or ""),
+                        api_key=str(body.get("api_key") or ""),
+                        verify=bool(body.get("verify", True)),
+                    )
+                    self._send_json(200, res_ima)
+                    return
+
+                if path == "/api/integrations/ima/connect":
+                    res_conn = state.connect_ima_kb(
+                        kb_id=str(body.get("kb_id") or ""),
+                        kb_name=str(body.get("kb_name") or ""),
+                        vault_id=str(body.get("vault_id") or ""),
+                        sync_now=bool(body.get("sync_now", True)),
+                        async_sync=bool(body.get("async", True)),
+                    )
+                    self._send_json(200, res_conn)
+                    return
+
+                if path == "/api/integrations/ima/sync":
+                    vid_ima = str(body.get("vault_id") or "").strip()
+                    if not vid_ima:
+                        self._send_json(400, {"error": "缺少 vault_id"})
+                        return
+                    job_ima = state.start_sync_job(vid_ima, force=bool(body.get("force", False)), trigger="manual")
+                    self._send_json(200, job_ima)
+                    return
+
+                if path == "/api/integrations/ima/disconnect":
+                    res_disc = state.disconnect_ima_kb(
+                        vault_id=str(body.get("vault_id") or ""),
+                        clear_credentials=bool(body.get("clear_credentials", False)),
+                    )
+                    self._send_json(200, res_disc)
                     return
 
                 if path == "/api/assistant/agent-ask":

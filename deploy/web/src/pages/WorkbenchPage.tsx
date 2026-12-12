@@ -197,7 +197,7 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({
       }
       setAssistantSupported(true);
       if (res.forbidden) {
-        setAssistantForbiddenReason(res.error || "非回环绑定下已禁用问答");
+        setAssistantForbiddenReason(res.error || "内置问答当前不可用");
         setAssistantConfig(null);
       } else {
         setAssistantForbiddenReason("");

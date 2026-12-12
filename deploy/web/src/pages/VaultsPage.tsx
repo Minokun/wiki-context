@@ -4,6 +4,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  CloudDownload,
   Copy,
   Edit3,
   ExternalLink,
@@ -12,6 +13,7 @@ import {
   FolderInput,
   FolderOpen,
   FolderTree,
+  Globe,
   HardDrive,
   KeyRound,
   Link2,
@@ -31,6 +33,7 @@ import { formatShanghaiDateTime } from "../utils/time";
 import { formatUnsyncedTooltip, getVaultSummaryStatusText } from "../utils/vaultStatus";
 import { BrandGlyph } from "../components/BrandIcons";
 import { FolderPickerModal } from "../components/FolderPickerModal";
+import { ImaConnectModal } from "../components/ImaConnectModal";
 import {
   copyToClipboard,
   isTauriRuntime,
@@ -171,6 +174,13 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
   const [pickerMode, setPickerMode] = useState<"onboard" | "mount" | "relink">("onboard");
   const [relinkMountName, setRelinkMountName] = useState("");
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [importUrlOpen, setImportUrlOpen] = useState(false);
+  const [importUrlRaw, setImportUrlRaw] = useState("");
+  const [importUrlFolder, setImportUrlFolder] = useState("");
+  const [importUrlOverwrite, setImportUrlOverwrite] = useState(false);
+  const [importUrlSubmitting, setImportUrlSubmitting] = useState(false);
+  const [importUrlResult, setImportUrlResult] = useState<Awaited<ReturnType<typeof api.importVaultUrls>> | null>(null);
+  const [imaModalOpen, setImaModalOpen] = useState(false);
 
   // Onboarding state
   const [selectedPath, setSelectedPath] = useState("");
@@ -1073,12 +1083,18 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                 {activeVault && activeVault.kind === "local" && (
                   <span
                     className={`rounded-md px-2 py-0.5 text-xs font-medium ${
-                      activeVault.storage_mode === "managed"
-                        ? "bg-[var(--accent-soft)] text-[var(--accent)]"
-                        : "bg-[var(--bg-muted)] text-[var(--ink-secondary)]"
+                      activeVault.source_type === "ima"
+                        ? "bg-sky-500/15 text-sky-700 dark:text-sky-300"
+                        : activeVault.storage_mode === "managed"
+                          ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                          : "bg-[var(--bg-muted)] text-[var(--ink-secondary)]"
                     }`}
                   >
-                    {activeVault.storage_mode === "managed" ? "原目录只读" : "原地自包含"}
+                    {activeVault.source_type === "ima"
+                      ? "腾讯 ima 只读同步"
+                      : activeVault.storage_mode === "managed"
+                        ? "原目录只读"
+                        : "原地自包含"}
                   </span>
                 )}
               </div>
@@ -1379,13 +1395,35 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
               ))}
             </div>
 
-            <button
-              type="button"
-              onClick={() => void chooseFolder("onboard")}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)]"
-            >
-              <FolderOpen className="h-3.5 w-3.5" /> 添加文件夹
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              {activeVault && activeVault.kind !== "remote" && activeVault.source_type !== "ima" && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setImportUrlResult(null);
+                    setImportUrlOpen(true);
+                  }}
+                  title="批量粘贴网页或微信公众号链接，自动提取正文转 Markdown 并去重入库"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-semibold text-[var(--ink-primary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                >
+                  <Globe className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" /> 粘贴链接入库
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setImaModalOpen(true)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-semibold text-[var(--ink-primary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+              >
+                <CloudDownload className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" /> 连接腾讯 ima
+              </button>
+              <button
+                type="button"
+                onClick={() => void chooseFolder("onboard")}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)]"
+              >
+                <FolderOpen className="h-3.5 w-3.5" /> 添加文件夹
+              </button>
+            </div>
           </div>
 
           {/* Pending Onboard Inspector Banner */}
@@ -1604,7 +1642,12 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                               <span className="truncate text-[14px] font-bold text-[var(--ink-primary)]">
                                 {v.name}
                               </span>
-                              {v.kind === "local" && v.storage_mode === "managed" && (
+                              {v.kind === "local" && v.source_type === "ima" && (
+                                <span className="shrink-0 whitespace-nowrap rounded bg-sky-500/15 px-1.5 py-0.5 text-[11px] font-semibold text-sky-700 dark:text-sky-300">
+                                  ima 只读同步
+                                </span>
+                              )}
+                              {v.kind === "local" && v.storage_mode === "managed" && v.source_type !== "ima" && (
                                 <span className="shrink-0 whitespace-nowrap rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--accent)]">
                                   原目录只读
                                 </span>
@@ -3083,6 +3126,186 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
           ) : null}
         </div>
       </aside>
+
+      <ImaConnectModal
+        open={imaModalOpen}
+        onClose={() => setImaModalOpen(false)}
+        onConnected={(vid) => {
+          void onRefresh();
+          if (vid) onSelectVault(vid);
+        }}
+        onToast={onToast}
+      />
+
+      {importUrlOpen && activeVault && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px]">
+          <div className="flex max-h-[88vh] w-full max-w-xl flex-col overflow-hidden rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] shadow-2xl">
+            <div className="flex items-center justify-between border-b border-[var(--border-default)] px-5 py-3.5">
+              <div className="flex items-center gap-2">
+                <Globe className="h-4 w-4 text-emerald-600" />
+                <div>
+                  <h3 className="text-sm font-bold text-[var(--ink-primary)]">粘贴网页 / 公众号链接入库</h3>
+                  <p className="text-[11px] text-[var(--ink-muted)]">
+                    目标知识库：{activeVault.name} · 自动抽取正文转 Markdown 并按链接哈希去重
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setImportUrlOpen(false)}
+                className="rounded-lg p-1 text-[var(--ink-muted)] hover:bg-[var(--bg-muted)] hover:text-[var(--ink-primary)]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                const matches = importUrlRaw.match(/https?:\/\/[^\s"'<>()\[\]]+/gi) || [];
+                const urls = Array.from(
+                  new Set(matches.map((m) => m.replace(/[，。；、！？,.;!?]+$/, "").trim()).filter(Boolean)),
+                );
+                if (urls.length === 0) {
+                  onToast("error", "请至少粘贴一个有效的 http:// 或 https:// 链接");
+                  return;
+                }
+                setImportUrlSubmitting(true);
+                setImportUrlResult(null);
+                try {
+                  const res = await api.importVaultUrls({
+                    vault_id: activeVault.id,
+                    urls,
+                    folder: importUrlFolder.trim(),
+                    overwrite: importUrlOverwrite,
+                  });
+                  setImportUrlResult(res);
+                  if (res.imported_count > 0) {
+                    onToast(
+                      "success",
+                      `已入库 ${res.imported_count} 篇网页${res.skipped_count > 0 ? `，自动去重跳过 ${res.skipped_count} 篇` : ""}`,
+                    );
+                    void onRefresh();
+                  } else if (res.skipped_count > 0 && res.error_count === 0) {
+                    onToast("info", `全部 ${res.skipped_count} 个链接已入库（自动去重跳过）`);
+                  } else {
+                    onToast("error", `导入完成：成功 ${res.imported_count}，失败 ${res.error_count}`);
+                  }
+                } catch (err) {
+                  onToast("error", err instanceof Error ? err.message : String(err));
+                } finally {
+                  setImportUrlSubmitting(false);
+                }
+              }}
+              className="flex-1 space-y-4 overflow-y-auto px-5 py-4"
+            >
+              <div>
+                <label className="mb-1.5 block text-xs font-semibold text-[var(--ink-secondary)]">
+                  网页或微信公众号链接（支持批量粘贴，每行一个，最多 20 条）
+                </label>
+                <textarea
+                  rows={5}
+                  value={importUrlRaw}
+                  onChange={(e) => setImportUrlRaw(e.target.value)}
+                  placeholder={"https://mp.weixin.qq.com/s/...\nhttps://example.com/article"}
+                  className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-subtle)] p-3 font-mono text-xs leading-relaxed text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:border-[var(--accent)] focus:outline-none"
+                />
+              </div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-xs font-semibold text-[var(--ink-secondary)]">
+                    保存子目录（可选）
+                  </label>
+                  <input
+                    type="text"
+                    value={importUrlFolder}
+                    onChange={(e) => setImportUrlFolder(e.target.value)}
+                    placeholder="留空默认存入 网页剪藏"
+                    className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-subtle)] px-3 py-2 text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:border-[var(--accent)] focus:outline-none"
+                  />
+                </div>
+                <div className="flex items-end pb-1.5">
+                  <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-[var(--ink-secondary)]">
+                    <input
+                      type="checkbox"
+                      checked={importUrlOverwrite}
+                      onChange={(e) => setImportUrlOverwrite(e.target.checked)}
+                      className="rounded border-[var(--border-strong)]"
+                    />
+                    若链接已入库则重新抓取覆盖
+                  </label>
+                </div>
+              </div>
+              {importUrlResult && (
+                <div className="space-y-2 rounded-xl border border-[var(--border-default)] bg-[var(--bg-subtle)] p-3 text-xs">
+                  <div className="flex items-center justify-between font-semibold text-[var(--ink-primary)]">
+                    <span>
+                      入库 {importUrlResult.imported_count} · 去重跳过 {importUrlResult.skipped_count} · 失败{" "}
+                      {importUrlResult.error_count}
+                    </span>
+                    <span className="font-mono text-[11px] font-normal text-[var(--ink-muted)]">
+                      目录：{importUrlResult.target_folder}
+                    </span>
+                  </div>
+                  <div className="max-h-40 space-y-1.5 overflow-y-auto">
+                    {importUrlResult.items.map((item, idx) => (
+                      <div
+                        key={`${item.url}-${idx}`}
+                        className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="truncate font-medium text-[var(--ink-primary)]">
+                            {item.title || item.url}
+                          </span>
+                          <span
+                            className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                              item.status === "imported"
+                                ? "bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300"
+                                : item.status === "skipped_duplicate"
+                                  ? "bg-amber-100 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300"
+                                  : "bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300"
+                            }`}
+                          >
+                            {item.status === "imported" ? "已入库" : item.status === "skipped_duplicate" ? "已去重" : "失败"}
+                          </span>
+                        </div>
+                        <div className="mt-0.5 truncate text-[11px] text-[var(--ink-muted)]">
+                          {item.status === "imported"
+                            ? `${item.rel_path}（${item.chars ?? 0} 字）`
+                            : item.reason || item.error || ""}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+              <div className="flex items-center justify-end gap-2 border-t border-[var(--border-subtle)] pt-3">
+                <button
+                  type="button"
+                  onClick={() => setImportUrlOpen(false)}
+                  className="rounded-lg border border-[var(--border-strong)] px-3.5 py-2 text-xs font-semibold text-[var(--ink-secondary)] hover:bg-[var(--bg-muted)]"
+                >
+                  关闭
+                </button>
+                <button
+                  type="submit"
+                  disabled={importUrlSubmitting || !importUrlRaw.trim()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-4 py-2 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
+                >
+                  {importUrlSubmitting ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" /> 抓取入库中...
+                    </>
+                  ) : (
+                    <>
+                      <Link2 className="h-3.5 w-3.5" /> 开始抓取入库
+                    </>
+                  )}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       <FolderPickerModal
         open={pickerOpen}

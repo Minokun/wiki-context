@@ -1327,14 +1327,22 @@ class KBService:
                         break
                 else:
                     w_rel = raw_src
-                if "/" in w_rel or not w_rel.endswith(".md"):
+                w_rel_clean = w_rel.strip()
+                parts = w_rel_clean.split("/")
+                if (
+                    not w_rel_clean
+                    or "\\" in w_rel_clean
+                    or w_rel_clean.startswith("/")
+                    or not w_rel_clean.endswith(".md")
+                    or any(not seg or seg in {".", ".."} or seg.startswith(".") for seg in parts)
+                ):
                     return {"error": "Invalid Wiki page path"}
                 w_root = self.cfg.wiki_root.resolve()
-                wpath = (w_root / w_rel).resolve()
+                wpath = (w_root / w_rel_clean).resolve()
                 if w_root not in wpath.parents or not wpath.is_file():
                     return {"error": f"Wiki page not found: {raw_src}"}
                 # Enforce Wiki ACL via indexed provenance
-                w_norm = f"{self.cfg.wiki_prefix}{w_rel}"
+                w_norm = f"{self.cfg.wiki_prefix}{w_rel_clean}"
                 w_refs = snap.index.get_wiki_sources(w_norm)
                 if not self.policy.can_access_wiki(user, w_norm, w_refs):
                     return {"error": f"Access denied (无权访问): {raw_src}"}

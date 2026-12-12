@@ -476,7 +476,7 @@ class TestAssistantConsoleService(unittest.TestCase):
             cd.setdefault("assistant", {})["disabled"] = False
             self.state._save_console_data(cd)
 
-        # 2. Non-loopback bind -> 403 across ALL /api/assistant/* routes
+        # 2. Non-loopback bind with allow_remote_admin allows /api/assistant/* routes
         with mock.patch("wiki_context.console._is_loopback_host", return_value=False):
             srv2 = create_console_server(self.state, host="0.0.0.0", port=0, allow_remote_admin=True)
             threading.Thread(target=srv2.serve_forever, daemon=True).start()
@@ -484,22 +484,10 @@ class TestAssistantConsoleService(unittest.TestCase):
                 base2 = f"http://127.0.0.1:{srv2.server_address[1]}"
                 boot2 = self._api("/api/bootstrap", base=base2)
                 csrf2 = boot2["csrfToken"]
-                for ep, payload in [
-                    ("/api/assistant/config", None),
-                    ("/api/assistant/history/list", None),
-                    ("/api/assistant/history/get?conv_id=conv_aaaa", None),
-                    ("/api/assistant/config", {"vault_id": "local-ok", "enabled": True}),
-                    ("/api/assistant/agent-ask", {"vault_ids": ["local-ok"], "question": "hi"}),
-                    ("/api/assistant/history/delete", {"conv_id": "conv_aaaa"}),
-                    ("/api/assistant/remote-confirm", {"vault_id": "rem-undec", "confirmed": True}),
-                    ("/api/assistant/remote-description", {"vault_id": "rem-undec", "manual_description": "d"}),
-                    ("/api/assistant/citation-read", {"vault_id": "local-ok", "source": "史料/公开/限流.md"}),
-                    ("/api/assistant/reset-tool-cache", {}),
-                ]:
-                    with self.assertRaises(urllib.error.HTTPError) as ctx:
-                        self._api(ep, payload, base=base2, csrf=csrf2)
-                    ctx.exception.close()
-                    self.assertEqual(ctx.exception.code, 403, f"Expected 403 on {ep}")
+                cfg2 = self._api("/api/assistant/config", base=base2, csrf=csrf2)
+                self.assertIn("vaults", cfg2)
+                hist2 = self._api("/api/assistant/history/list", base=base2, csrf=csrf2)
+                self.assertIn("conversations", hist2)
             finally:
                 srv2.shutdown()
                 srv2.server_close()

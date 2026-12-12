@@ -528,7 +528,8 @@ class TestAssistant(unittest.TestCase):
         ctx_r.exception.close()
         self.assertEqual(ctx_r.exception.code, 400)
 
-        # 6. Non-loopback binding -> 403 on config & ask
+        # 6. Non-loopback binding with allow_remote_admin allows config & ask
+        self.llm.reset(mode="openai_stream")
         with mock.patch("wiki_context.console._is_loopback_host", return_value=False):
             srv2 = create_console_server(self.state, host="0.0.0.0", port=0, allow_remote_admin=True)
             t2 = threading.Thread(target=srv2.serve_forever, daemon=True)
@@ -539,21 +540,23 @@ class TestAssistant(unittest.TestCase):
                     m2 = re.search(r'"csrfToken":\s*"([^"]+)"', r2.read().decode("utf-8"))
                     assert m2 is not None
                     csrf2 = m2.group(1)
-                for ep, body in [
-                    ("/api/assistant/config", None),
-                    ("/api/assistant/config", {"vault_id": "kb-main", "enabled": True}),
-                    ("/api/assistant/ask", {"vault_id": "kb-main", "question": "限流"}),
-                ]:
-                    req2 = urllib.request.Request(
-                        f"{base2}{ep}",
-                        data=(json.dumps(body).encode("utf-8") if body is not None else None),
-                        headers={"X-WCTX-CSRF": csrf2, "Content-Type": "application/json"},
-                        method="POST" if body is not None else "GET",
-                    )
-                    with self.assertRaises(urllib.error.HTTPError) as ctx_nl:
-                        urllib.request.urlopen(req2, timeout=5)
-                    ctx_nl.exception.close()
-                    self.assertEqual(ctx_nl.exception.code, 403)
+                req_cfg = urllib.request.Request(
+                    f"{base2}/api/assistant/config",
+                    headers={"X-WCTX-CSRF": csrf2},
+                    method="GET",
+                )
+                with urllib.request.urlopen(req_cfg, timeout=5) as r_cfg:
+                    self.assertEqual(r_cfg.status, 200)
+                req_ask = urllib.request.Request(
+                    f"{base2}/api/assistant/ask",
+                    data=json.dumps({"vault_id": "kb-main", "question": "网关限流"}).encode("utf-8"),
+                    headers={"X-WCTX-CSRF": csrf2, "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_ask, timeout=5) as r_ask:
+                    self.assertEqual(r_ask.status, 200)
+                    evs_nl = _parse_sse_response(r_ask.read())
+                self.assertEqual(evs_nl[-1][0], "done")
             finally:
                 srv2.shutdown()
                 srv2.server_close()

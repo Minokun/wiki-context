@@ -10,6 +10,9 @@ import type {
   AsyncJobRecord,
   CitationReadResponse,
   DoctorResponse,
+  ImaKbItem,
+  ImaStatusResponse,
+  ImportUrlResponse,
   IpAccessPolicy,
   IpAccessResponse,
   LlmCompilerStatus,
@@ -371,6 +374,103 @@ export const api = {
       };
     }
   },
+  fetchAssistantVisualAssetBlobUrl: async (
+    vault_id: string,
+    source: string,
+    asset: string,
+    signal?: AbortSignal,
+  ): Promise<string> => {
+    const boot = await getBootstrapConfig();
+    const headers = await authHeaders();
+    const qs = new URLSearchParams({ vault_id, source, asset });
+    const resp = await fetch(`${boot.baseUrl}/api/assistant/visual-asset?${qs.toString()}`, {
+      method: "GET",
+      headers,
+      signal,
+    });
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status}`);
+    }
+    const blob = await resp.blob();
+    return URL.createObjectURL(blob);
+  },
+  saveAssistantNote: (payload: {
+    vault_id: string;
+    mode: "wiki_note" | "memory";
+    title: string;
+    question: string;
+    answer: string;
+    citations?: AgentCitation[];
+    memory_kind?: string;
+  }) =>
+    requestJson<{
+      ok: boolean;
+      mode: "wiki_note" | "memory";
+      vault_id: string;
+      title: string;
+      path?: string;
+      filename?: string;
+      note_id?: string;
+    }>("/api/assistant/save-note", payload),
+  exportAssistantReport: async (payload: {
+    title: string;
+    question?: string;
+    markdown: string;
+    citations?: AgentCitation[];
+    format: "md" | "docx";
+  }): Promise<{ blob: Blob; filename: string }> => {
+    const boot = await getBootstrapConfig();
+    const headers = await authHeaders({ "Content-Type": "application/json" });
+    const resp = await fetch(`${boot.baseUrl}/api/assistant/export-report`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(payload),
+    });
+    if (!resp.ok) {
+      let msg = `导出失败 (HTTP ${resp.status})`;
+      try {
+        const errObj = await resp.json();
+        if (errObj?.error) msg = String(errObj.error);
+      } catch {
+        // ignore
+      }
+      throw new Error(msg);
+    }
+    const blob = await resp.blob();
+    const ext = payload.format === "docx" ? "docx" : "md";
+    const safe = (payload.title || "深度研究报告").replace(/[\\/:*?"<>|\s]+/g, "-").slice(0, 48) || "research-report";
+    return { blob, filename: `${safe}.${ext}` };
+  },
+  importVaultUrls: (payload: {
+    vault_id: string;
+    urls: string[];
+    folder?: string;
+    overwrite?: boolean;
+  }) => requestJson<ImportUrlResponse>("/api/vaults/import-url", payload),
+
+  // Tencent ima Read-Only Integration
+  getImaStatus: () => requestJson<ImaStatusResponse>("/api/integrations/ima/status"),
+  saveImaCredentials: (payload: { client_id: string; api_key: string; verify?: boolean }) =>
+    requestJson<ImaStatusResponse>("/api/integrations/ima/credentials", payload),
+  clearImaCredentials: () =>
+    requestJson<ImaStatusResponse>("/api/integrations/ima/credentials", { clear: true }),
+  listImaKbs: () => requestJson<{ kbs: ImaKbItem[] }>("/api/integrations/ima/kbs"),
+  connectImaKb: (payload: { kb_id: string; kb_name?: string; vault_id?: string; sync_now?: boolean; async?: boolean }) =>
+    requestJson<{
+      ok: boolean;
+      created: boolean;
+      vault_id: string;
+      name: string;
+      ima_kb_id: string;
+      job?: AsyncJobRecord | null;
+    }>("/api/integrations/ima/connect", payload),
+  syncImaVault: (vault_id: string, force = false) =>
+    requestJson<AsyncJobRecord>("/api/integrations/ima/sync", { vault_id, force }),
+  disconnectIma: (payload: { vault_id?: string; clear_credentials?: boolean }) =>
+    requestJson<{ ok: boolean; removed_vault: boolean; status: ImaStatusResponse }>(
+      "/api/integrations/ima/disconnect",
+      payload,
+    ),
 
   // Logs & Telemetry
   logsList: (params: {
@@ -866,6 +966,7 @@ export async function streamAgentAsk(
   payload: {
     vault_ids: string[];
     question: string;
+    mode?: "fast" | "deep_research";
     conv_id?: string;
     history?: { q: string; a: string; status?: string; error?: string; citations?: AgentCitation[] }[];
   },
@@ -876,6 +977,7 @@ export async function streamAgentAsk(
       incognito: boolean;
       vault_ids: string[];
       excluded_vaults: { id: string; name: string; error: string }[];
+      mode?: "fast" | "deep_research";
     }) => void;
     onTool?: (step: AgentToolStep) => void;
     onEvidence?: (resp: { citations?: AgentCitation[] }) => void;

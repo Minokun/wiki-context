@@ -1,15 +1,18 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  BookmarkPlus,
   BookOpen,
   Bot,
   Check,
   ChevronRight,
   Copy,
+  Download,
   Edit3,
   ExternalLink,
   Eye,
   FileSearch,
+  FileText,
   Globe,
   History,
   Lock,
@@ -30,6 +33,7 @@ import {
 import { api } from "../api/client";
 import { RemoteConfirmModal } from "../components/RemoteConfirmModal";
 import { SafeMarkdownView } from "../components/SafeMarkdownView";
+import { VisualAssetStrip } from "../components/VisualAssetStrip";
 import { makeCitationKey, useAgentChat } from "../hooks/useAgentChat";
 import { copyToClipboard, openCitationViewerWindow } from "../platform/adapter";
 import type { AgentCitation, AgentTurn, WorkbenchJumpPayload } from "../types";
@@ -76,6 +80,8 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
     isPersistedConv,
     isModelSwitchedHint,
     turns,
+    askMode,
+    setAskMode,
     poolEntries,
     poolSelection,
     selectedVaultIds,
@@ -107,6 +113,7 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
   const [input, setInput] = useState("");
   const [rightOpen, setRightOpen] = useState(true);
   const [copiedTurnId, setCopiedTurnId] = useState("");
+  const [exportingKey, setExportingKey] = useState("");
   const [togglingVid, setTogglingVid] = useState("");
   const [selectedTurnForCitations, setSelectedTurnForCitations] = useState("");
   const [editingConvId, setEditingConvId] = useState("");
@@ -131,10 +138,17 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
     vaultName: string;
     initialDesc: string;
   }>({ open: false, mode: "confirm", vaultId: "", vaultName: "", initialDesc: "" });
+  const [saveTurn, setSaveTurn] = useState<AgentTurn | null>(null);
+  const [saveVaultId, setSaveVaultId] = useState("");
+  const [saveMode, setSaveMode] = useState<"wiki_note" | "memory">("wiki_note");
+  const [saveMemoryKind, setSaveMemoryKind] = useState("insight");
+  const [saveTitle, setSaveTitle] = useState("");
+  const [saveSubmitting, setSaveSubmitting] = useState(false);
 
   const isComposingRef = useRef(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const llmDlgRef = useRef<HTMLDialogElement | null>(null);
+  const saveDlgRef = useRef<HTMLDialogElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const citationCardRefs = useRef<Record<string, HTMLDivElement | null>>({});
 
@@ -216,6 +230,75 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
     const vmap = assistantConfig?.vaults || {};
     return Object.entries(vmap).map(([id, info]) => ({ id, info }));
   }, [assistantConfig]);
+
+  const localVaultItems = useMemo(
+    () => allVaultItems.filter((x) => x.info.kind !== "remote"),
+    [allVaultItems],
+  );
+
+  useEffect(() => {
+    const dlg = saveDlgRef.current;
+    if (!dlg) return;
+    if (saveTurn) {
+      if (!dlg.open) dlg.showModal();
+    } else if (dlg.open) {
+      dlg.close();
+    }
+  }, [saveTurn]);
+
+  const handleExportReport = async (turn: AgentTurn, format: "md" | "docx") => {
+    const k = `${turn.id}:${format}`;
+    setExportingKey(k);
+    try {
+      const { blob, filename } = await api.exportAssistantReport({
+        title: (turn.question || "深度研究报告").trim().slice(0, 48),
+        question: turn.question,
+        markdown: turn.answer,
+        citations: turn.citations,
+        format,
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 2000);
+      onToast("success", `已导出 ${filename}`);
+    } catch (err) {
+      onToast("error", err instanceof Error ? err.message : String(err));
+    } finally {
+      setExportingKey("");
+    }
+  };
+
+  const openSaveNoteModal = (turn: AgentTurn) => {
+    const localIdSet = new Set(localVaultItems.map((x) => x.id));
+    let defaultVid = "";
+    for (const c of turn.citations || []) {
+      if (localIdSet.has(c.vault_id)) {
+        defaultVid = c.vault_id;
+        break;
+      }
+    }
+    if (!defaultVid) {
+      for (const vid of selectedVaultIds) {
+        if (localIdSet.has(vid)) {
+          defaultVid = vid;
+          break;
+        }
+      }
+    }
+    if (!defaultVid && localVaultItems.length > 0) {
+      defaultVid = localVaultItems[0].id;
+    }
+    setSaveVaultId(defaultVid);
+    setSaveMode("wiki_note");
+    setSaveMemoryKind("insight");
+    setSaveTitle((turn.question || "").trim().slice(0, 48) || "问答沉淀笔记");
+    setSaveTurn(turn);
+  };
 
   const authorizedVaultItems = useMemo(
     () => allVaultItems.filter((x) => Boolean(x.info.authorized)),
@@ -316,7 +399,7 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
         <div className="max-w-md rounded-2xl border border-rose-200 bg-rose-50/80 p-5 text-xs text-rose-900 dark:border-rose-800 dark:bg-rose-950/35 dark:text-rose-200">
           <div className="flex items-center gap-2 text-sm font-bold">
             <Lock className="h-4 w-4 shrink-0" />
-            非本机回环绑定下已禁用内置问答
+            内置问答当前不可用
           </div>
           <p className="mt-1.5 leading-relaxed opacity-90">{assistantForbiddenReason}</p>
         </div>
@@ -817,6 +900,11 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
                         </div>
                       )}
 
+                      {/* Inline Visual Assets from Citations */}
+                      {!turn.streaming && turn.citations.length > 0 && !suppress && (
+                        <VisualAssetStrip citations={turn.citations} suppress={suppress} />
+                      )}
+
                       {/* Turn Footer Actions */}
                       {!turn.streaming && (turn.answer || (turn.citations.length > 0 && !suppress)) && (
                         <div className="flex items-center justify-between pt-1 text-[11px] text-[var(--ink-muted)]">
@@ -833,20 +921,57 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
                                 查看 {turn.citations.length} 条出处
                               </button>
                             )}
+                            {(turn.mode === "deep_research" || turn.retrieval_mode === "deep_research") && (
+                              <span className="inline-flex items-center gap-1 rounded-full bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300">
+                                <FileText className="h-2.5 w-2.5" />
+                                深度报告
+                              </span>
+                            )}
                           </div>
                           {turn.answer && (
-                            <button
-                              type="button"
-                              onClick={() => void handleCopyAnswer(turn)}
-                              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-[var(--bg-muted)] hover:text-[var(--ink-primary)]"
-                            >
-                              {copiedTurnId === turn.id ? (
-                                <Check className="h-3 w-3 text-emerald-600" />
-                              ) : (
-                                <Copy className="h-3 w-3" />
-                              )}
-                              <span>复制</span>
-                            </button>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={exportingKey === `${turn.id}:md`}
+                                onClick={() => void handleExportReport(turn, "md")}
+                                title="导出为 Markdown 报告（含完整参考来源）"
+                                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-[var(--bg-muted)] hover:text-[var(--accent)] disabled:opacity-50"
+                              >
+                                <Download className="h-3 w-3" />
+                                <span>MD</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={exportingKey === `${turn.id}:docx`}
+                                onClick={() => void handleExportReport(turn, "docx")}
+                                title="导出为 Word (.docx) 报告（含完整参考来源）"
+                                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-[var(--bg-muted)] hover:text-[var(--accent)] disabled:opacity-50"
+                              >
+                                <FileText className="h-3 w-3" />
+                                <span>Word</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => openSaveNoteModal(turn)}
+                                title="一键沉淀为知识库笔记或第 4 层记忆"
+                                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-[var(--bg-muted)] hover:text-[var(--accent)]"
+                              >
+                                <BookmarkPlus className="h-3 w-3" />
+                                <span>沉淀</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleCopyAnswer(turn)}
+                                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-[var(--bg-muted)] hover:text-[var(--ink-primary)]"
+                              >
+                                {copiedTurnId === turn.id ? (
+                                  <Check className="h-3 w-3 text-emerald-600" />
+                                ) : (
+                                  <Copy className="h-3 w-3" />
+                                )}
+                                <span>复制</span>
+                              </button>
+                            </div>
                           )}
                         </div>
                       )}
@@ -862,10 +987,37 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
         {/* Composer & Vault Pool Selector Footer */}
         <div className="border-t border-[var(--border-default)] bg-[var(--bg-subtle)]/60 px-4 py-3 sm:px-6">
           <div className="mx-auto max-w-3xl space-y-2.5">
-            {/* Authorized Vault Selection Pills */}
+            {/* Mode Toggle + Authorized Vault Selection Pills */}
             {allVaultItems.length > 0 && (
               <div className="space-y-1.5">
                 <div className="flex flex-wrap items-center gap-1.5">
+                  <div className="mr-1 inline-flex items-center rounded-full border border-[var(--border-default)] bg-[var(--bg-surface)] p-0.5 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setAskMode("fast")}
+                      className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-semibold transition-colors ${
+                        askMode === "fast"
+                          ? "bg-[var(--accent)] text-white"
+                          : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+                      }`}
+                    >
+                      <Sparkles className="h-3 w-3" />
+                      快速问答
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAskMode("deep_research")}
+                      title="先拆解子课题并多轮跨库深检，输出带完整出处的长篇研究报告，支持导出 MD / Word"
+                      className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-semibold transition-colors ${
+                        askMode === "deep_research"
+                          ? "bg-indigo-600 text-white"
+                          : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+                      }`}
+                    >
+                      <FileText className="h-3 w-3" />
+                      深度报告
+                    </button>
+                  </div>
                   <span className="text-[11px] font-semibold text-[var(--ink-muted)]">检索范围：</span>
                   {authorizedVaultItems.map(({ id, info }) => {
                     const selected = selectedVaultIds.includes(id);
@@ -1527,6 +1679,165 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
               {llmSaving ? "保存中..." : "保存配置"}
             </button>
           </div>
+        </div>
+      </dialog>
+
+      {/* Native <dialog> Modal for Save Answer as Wiki Note or Layer-4 Memory */}
+      <dialog
+        ref={saveDlgRef}
+        onCancel={(e) => {
+          e.preventDefault();
+          if (!saveSubmitting) setSaveTurn(null);
+        }}
+        onClick={(e) => {
+          if (e.target === saveDlgRef.current && !saveSubmitting) setSaveTurn(null);
+        }}
+        className="m-auto w-[min(92vw,460px)] rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-0 text-[var(--ink-primary)] shadow-2xl backdrop:bg-black/40"
+      >
+        <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-4 py-3">
+          <div className="flex items-center gap-2 text-sm font-bold">
+            <BookmarkPlus className="h-4 w-4 text-[var(--accent)]" />
+            <span>边问边记 · 一键沉淀</span>
+          </div>
+          <button
+            type="button"
+            disabled={saveSubmitting}
+            onClick={() => setSaveTurn(null)}
+            className="rounded-lg p-1 text-[var(--ink-muted)] hover:bg-[var(--bg-muted)] hover:text-[var(--ink-primary)]"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <div className="space-y-3 p-4 text-xs">
+          {localVaultItems.length === 0 ? (
+            <div className="rounded-xl border border-amber-200 bg-amber-50/80 px-3 py-2.5 text-amber-900 dark:border-amber-800 dark:bg-amber-950/35 dark:text-amber-200">
+              当前没有可写入的本地知识库（远端只读库不支持直接沉淀）。请先在「知识库」中接入至少一个本地文件夹。
+            </div>
+          ) : (
+            <>
+              <label className="block space-y-1">
+                <span className="block font-semibold text-[var(--ink-secondary)]">目标本地知识库</span>
+                <select
+                  value={saveVaultId}
+                  onChange={(e) => setSaveVaultId(e.target.value)}
+                  className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs"
+                >
+                  {localVaultItems.map(({ id, info }) => (
+                    <option key={id} value={id}>
+                      {info.name || id}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setSaveMode("wiki_note")}
+                  className={`rounded-xl border px-3 py-2 text-left transition-colors ${
+                    saveMode === "wiki_note"
+                      ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                      : "border-[var(--border-default)] bg-[var(--bg-subtle)] text-[var(--ink-secondary)]"
+                  }`}
+                >
+                  <div className="font-bold">知识库笔记</div>
+                  <div className="mt-0.5 text-[11px] opacity-80">写入知识库/笔记并立即可检</div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSaveMode("memory")}
+                  className={`rounded-xl border px-3 py-2 text-left transition-colors ${
+                    saveMode === "memory"
+                      ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                      : "border-[var(--border-default)] bg-[var(--bg-subtle)] text-[var(--ink-secondary)]"
+                  }`}
+                >
+                  <div className="font-bold">第 4 层记忆</div>
+                  <div className="mt-0.5 text-[11px] opacity-80">沉淀为长期经验/决策/勘误</div>
+                </button>
+              </div>
+
+              {saveMode === "memory" && (
+                <label className="block space-y-1">
+                  <span className="block font-semibold text-[var(--ink-secondary)]">记忆类型</span>
+                  <select
+                    value={saveMemoryKind}
+                    onChange={(e) => setSaveMemoryKind(e.target.value)}
+                    className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs"
+                  >
+                    <option value="insight">经验洞察 (insight)</option>
+                    <option value="decision">决策结论 (decision)</option>
+                    <option value="fact">事实记录 (fact)</option>
+                    <option value="errata">勘误修正 (errata)</option>
+                    <option value="preference">偏好规范 (preference)</option>
+                  </select>
+                </label>
+              )}
+
+              <label className="block space-y-1">
+                <span className="block font-semibold text-[var(--ink-secondary)]">标题</span>
+                <input
+                  type="text"
+                  value={saveTitle}
+                  onChange={(e) => setSaveTitle(e.target.value)}
+                  placeholder="输入沉淀笔记或记忆标题"
+                  className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs"
+                />
+              </label>
+
+              {saveTurn && saveTurn.citations.length > 0 && (
+                <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-[11px] text-[var(--ink-muted)]">
+                  将自动关联本轮引用的 {saveTurn.citations.length} 条参考出处（原件目录保持只读不被改动）。
+                </div>
+              )}
+            </>
+          )}
+        </div>
+
+        <div className="flex items-center justify-end gap-2 border-t border-[var(--border-subtle)] px-4 py-3">
+          <button
+            type="button"
+            disabled={saveSubmitting}
+            onClick={() => setSaveTurn(null)}
+            className="rounded-lg px-3 py-1.5 text-xs font-medium text-[var(--ink-secondary)] hover:bg-[var(--bg-muted)]"
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            disabled={saveSubmitting || !saveVaultId || !saveTitle.trim() || !saveTurn?.answer}
+            onClick={() => {
+              if (!saveTurn) return;
+              void (async () => {
+                setSaveSubmitting(true);
+                try {
+                  const res = await api.saveAssistantNote({
+                    vault_id: saveVaultId,
+                    mode: saveMode,
+                    title: saveTitle.trim(),
+                    question: saveTurn.question,
+                    answer: saveTurn.answer,
+                    citations: saveTurn.citations,
+                    memory_kind: saveMemoryKind,
+                  });
+                  if (res.mode === "wiki_note") {
+                    onToast("success", `已沉淀为知识库笔记：${res.filename || res.path || res.title}`);
+                  } else {
+                    onToast("success", `已沉淀为第 4 层记忆（${res.note_id || "已保存"}）`);
+                  }
+                  setSaveTurn(null);
+                } catch (err) {
+                  onToast("error", `沉淀失败：${(err as Error).message}`);
+                } finally {
+                  setSaveSubmitting(false);
+                }
+              })();
+            }}
+            className="rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
+          >
+            {saveSubmitting ? "沉淀中..." : "确认沉淀"}
+          </button>
         </div>
       </dialog>
     </div>

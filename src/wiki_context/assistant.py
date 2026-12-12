@@ -2723,3 +2723,541 @@ def agent_answer(
         elif kind == "_error":
             yield ("error", {"code": "error", "error": str(val or "生成失败")})
             return
+
+
+# ---------------------------------------------------------------------------
+# P1-2: Deep Research / Complex Multi-Stage Report Mode
+# ---------------------------------------------------------------------------
+
+DEEP_RESEARCH_PLAN_SYSTEM_PROMPT = (
+    "你是知识库深度研究规划专家。请将用户的复杂问题拆解为 2 到 4 个互不重叠、可直接检索的子问题，并拟定一份结构化报告大纲。\n"
+    "请严格只输出一段合法 JSON，不要输出任何额外解释或代码块标记，格式如下：\n"
+    '{"title": "报告标题（20字以内）", "outline": ["一、核心结论", "二、...", "三、..."], '
+    '"sub_questions": [{"query": "具体检索子问题1", "focus_terms": ["关键词1", "关键词2"]}]}'
+)
+
+DEEP_RESEARCH_REPORT_SYSTEM_PROMPT = (
+    "你是专业深度研究分析专家。请严格基于提供的知识库检索证据池，撰写一份结构完整、逻辑严谨的深度研究报告。\n"
+    "【硬性要求】\n"
+    "1. 严格零幻觉：每一项关键事实、数据、指标、参数、结论都必须在句末或段末用 [1]、[2] 标注对应证据编号；绝不编造证据池中不存在的数字或来源。\n"
+    "2. 结构清晰：包含「## 执行摘要」「## 专题深度分析（按拟定大纲分节）」「## 关键对比与结论」（适合对比时使用 Markdown 表格）「## 证据缺口与待补充项」。\n"
+    "3. 忠实保留勘误：如证据中包含人工勘误（errata），必须优先采信并在文中明确说明。\n"
+    "4. 信息密度高：避免空泛套话，直接提炼可落地的具体条款、数字、机制与差异。"
+)
+
+
+def _parse_research_plan(raw_text: str, fallback_question: str) -> tuple[str, list[str], list[dict[str, Any]]]:
+    """Parse JSON research plan from LLM output with graceful fallback."""
+    txt = (raw_text or "").strip()
+    m = re.search(r"\{[\s\S]*\}", txt)
+    parsed: dict[str, Any] = {}
+    if m:
+        try:
+            obj = json.loads(m.group(0))
+            if isinstance(obj, dict):
+                parsed = obj
+        except ValueError:
+            parsed = {}
+
+    title = str(parsed.get("title") or "").strip() or f"{fallback_question[:24]} 深度研究报告"
+    raw_outline = parsed.get("outline")
+    outline = [str(x).strip() for x in raw_outline if str(x).strip()][:6] if isinstance(raw_outline, list) else []
+    if not outline:
+        outline = ["一、执行摘要", "二、核心事实与机制分析", "三、关键结论与建议"]
+
+    sub_qs: list[dict[str, Any]] = []
+    raw_sq = parsed.get("sub_questions")
+    if isinstance(raw_sq, list):
+        seen_q: set[str] = set()
+        for item in raw_sq:
+            if isinstance(item, str) and item.strip():
+                q = item.strip()
+                ft: list[str] = []
+            elif isinstance(item, dict) and str(item.get("query") or "").strip():
+                q = str(item.get("query") or "").strip()
+                raw_ft = item.get("focus_terms")
+                ft = [str(t).strip() for t in raw_ft if str(t).strip()][:4] if isinstance(raw_ft, list) else []
+            else:
+                continue
+            if q.lower() in seen_q:
+                continue
+            seen_q.add(q.lower())
+            sub_qs.append({"query": q, "focus_terms": ft})
+            if len(sub_qs) >= 4:
+                break
+
+    if not sub_qs:
+        sub_qs = [{"query": fallback_question, "focus_terms": []}]
+    return title, outline, sub_qs
+
+
+def _is_fatal_stage1_error(exc: Exception) -> bool:
+    """Return True when Stage 1 planning fails due to auth, endpoint, or network errors."""
+    cause = getattr(exc, "__cause__", None)
+    for err in (exc, cause):
+        if isinstance(err, urllib.error.HTTPError) and err.code in {401, 403, 404}:
+            return True
+        if isinstance(err, urllib.error.URLError):
+            return True
+    msg = str(exc).lower()
+    return any(
+        tok in msg
+        for tok in (
+            "http 401",
+            "http 403",
+            "http 404",
+            "unauthorized",
+            "invalid api key",
+            "connection refused",
+            "无法连接",
+            "连接大模型",
+        )
+    )
+
+
+def deep_research_answer(
+    *,
+    question: str,
+    vault_catalog: list[dict[str, Any]],
+    execute_tool: Callable[[str, dict[str, Any], CancelToken], dict[str, Any]],
+    fallback_retrieve_all: Callable[[str, CancelToken], dict[str, Any]],
+    prepare_tool: Callable[[str, dict[str, Any], CancelToken], dict[str, Any]] | None = None,
+    commit_tool: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    get_evidence_snapshot: Callable[[], tuple[list[dict[str, Any]], str]] | None = None,
+    history: list[dict[str, Any]] | None = None,
+    llm_runtime: dict[str, Any],
+    cancel_token: CancelToken | None = None,
+    check_cancelled: Callable[[], bool] | None = None,
+    stream_read_timeout: float = DEFAULT_STREAM_READ_TIMEOUT,
+    plain_read_timeout: float = DEFAULT_PLAIN_READ_TIMEOUT,
+    total_timeout_sec: float = 180.0,
+) -> Iterator[tuple[str, Any]]:
+    """Run three-stage Deep Research report generation over authorized vaults.
+
+    Stage 1: Decompose complex question into 2-4 sub-questions + report outline.
+    Stage 2: Multi-round cross-vault retrieval populating the shared EvidencePool.
+    Stage 3: Stream structured long-form Markdown report with [1][2] citations.
+    """
+    t0 = time.monotonic()
+    token = cancel_token or CancelToken()
+    q_clean = (question or "").strip()
+    if not q_clean:
+        yield ("error", {"code": "invalid_input", "error": "请输入研究主题或问题"})
+        return
+
+    protocol = str(llm_runtime.get("protocol") or "openai").strip().lower()
+    raw_base_url = str(llm_runtime.get("base_url") or "").strip()
+    model = str(llm_runtime.get("model") or "").strip()
+    if not raw_base_url or not model:
+        yield ("error", {"code": "missing_config", "error": "尚未配置可用的大模型地址或模型名称"})
+        return
+    try:
+        base_url = validate_llm_base_url(raw_base_url)
+    except ValueError as exc:
+        yield ("error", {"code": "invalid_url", "error": str(exc)})
+        return
+
+    explicit_key = str(llm_runtime.get("api_key") or "").strip()
+    api_key = resolve_llm_api_key(base_url, explicit_key=explicit_key or None, protocol=protocol)
+    if not api_key and not is_local_llm_url(base_url):
+        yield ("error", {"code": "missing_key", "error": "缺少大模型 API 密钥，请先在设置中配置密钥"})
+        return
+
+    disable_thinking = bool(llm_runtime.get("disable_thinking", False))
+    is_anthropic = protocol == "anthropic"
+    report_max_tokens = max(_initial_max_tokens(llm_runtime), 4096)
+    hist_list = [h for h in (history or []) if isinstance(h, dict)]
+    eff_timeout = max(float(total_timeout_sec or 180.0), 120.0)
+
+    ev_q: queue.Queue[tuple[str, Any]] = queue.Queue()
+    total_chars = 0
+
+    def _emit(k: str, v: Any) -> None:
+        ev_q.put((k, v))
+
+    def _worker() -> None:
+        try:
+            # --- Stage 1: Research Plan & Sub-question Decomposition ---
+            _emit(
+                "tool",
+                {
+                    "round": 0,
+                    "id": "research_plan",
+                    "tool": "research_plan",
+                    "status": "running",
+                    "args": {"question": q_clean},
+                },
+            )
+            vault_desc_lines = [
+                f"- {v.get('id')}: {v.get('name') or v.get('id')}"
+                + (f"（{v.get('description')}）" if v.get("description") else "")
+                for v in vault_catalog
+            ]
+            plan_user = (
+                f"可用知识库列表：\n{chr(10).join(vault_desc_lines)}\n\n"
+                f"用户研究问题：{apply_secret_scrub(q_clean)}"
+            )
+            plan_buf: list[str] = []
+
+            def _plan_emit(k: str, v: Any) -> None:
+                if k == "delta":
+                    plan_buf.append(str(v))
+
+            try:
+                if is_anthropic:
+                    _call_anthropic(
+                        base_url=base_url,
+                        api_key=api_key,
+                        model=model,
+                        sys_prompt=DEEP_RESEARCH_PLAN_SYSTEM_PROMPT,
+                        messages=[{"role": "user", "content": plan_user}],
+                        init_max_tokens=1024,
+                        cancel_token=token,
+                        plain_read_timeout=plain_read_timeout,
+                        emit=_plan_emit,
+                    )
+                else:
+                    _call_openai_compat(
+                        base_url=base_url,
+                        api_key=api_key,
+                        model=model,
+                        sys_prompt=DEEP_RESEARCH_PLAN_SYSTEM_PROMPT,
+                        messages=[{"role": "user", "content": plan_user}],
+                        disable_thinking=True,
+                        init_max_tokens=1024,
+                        cancel_token=token,
+                        stream_read_timeout=stream_read_timeout,
+                        plain_read_timeout=plain_read_timeout,
+                        emit=_plan_emit,
+                    )
+            except AssistantCancelled:
+                raise
+            except Exception as exc:
+                if _is_fatal_stage1_error(exc):
+                    _emit(
+                        "tool",
+                        {
+                            "round": 0,
+                            "id": "research_plan",
+                            "tool": "research_plan",
+                            "status": "error",
+                            "error": str(exc),
+                        },
+                    )
+                    raise
+                plan_buf.clear()
+
+            report_title, outline, sub_questions = _parse_research_plan("".join(plan_buf), q_clean)
+            _emit(
+                "tool",
+                {
+                    "round": 0,
+                    "id": "research_plan",
+                    "tool": "research_plan",
+                    "status": "done",
+                    "hits": len(sub_questions),
+                    "args": {
+                        "title": report_title,
+                        "outline": outline,
+                        "sub_questions": [sq["query"] for sq in sub_questions],
+                    },
+                },
+            )
+
+            # --- Stage 2: Multi-round Cross-vault Deep Retrieval (parallel per sub-question) ---
+            all_vids = [str(v.get("id") or "") for v in vault_catalog if str(v.get("id") or "")]
+            target_vaults = all_vids[:8]
+            if len(all_vids) > 8:
+                _emit(
+                    "tool",
+                    {
+                        "round": 0,
+                        "status": "note",
+                        "note": f"已选知识库超过 8 个，深度研究将优先检索前 8 个（{len(target_vaults)}/{len(all_vids)}）",
+                    },
+                )
+            total_tool_calls = 0
+            max_calls = min(16, max(12, len(target_vaults) * 2))
+            use_two_phase = prepare_tool is not None and commit_tool is not None
+
+            for sq_idx, sq in enumerate(sub_questions, start=1):
+                if token.is_cancelled:
+                    raise AssistantCancelled(token.cancel_reason or "user")
+                if total_tool_calls >= max_calls:
+                    break
+                sq_query = str(sq.get("query") or "").strip()
+                sq_focus = sq.get("focus_terms") if isinstance(sq.get("focus_terms"), list) else []
+
+                batch: list[tuple[str, str, dict[str, Any]]] = []
+                for vid in target_vaults:
+                    if total_tool_calls >= max_calls:
+                        break
+                    total_tool_calls += 1
+                    tc_id = f"dr_{sq_idx}_{vid}"
+                    tc_args = {"vault": vid, "question": sq_query, "focus_terms": sq_focus}
+                    batch.append((vid, tc_id, tc_args))
+                    _emit(
+                        "tool",
+                        {
+                            "round": sq_idx,
+                            "id": tc_id,
+                            "tool": "kb_context",
+                            "vault": vid,
+                            "args": tc_args,
+                            "status": "running",
+                        },
+                    )
+
+                if not batch:
+                    break
+
+                fetched: dict[int, Any] = {}
+                if len(batch) == 1:
+                    _, _, tc_args0 = batch[0]
+                    if token.is_cancelled:
+                        raise AssistantCancelled(token.cancel_reason or "user")
+                    try:
+                        fetched[0] = (
+                            prepare_tool("kb_context", tc_args0, token)  # type: ignore[misc]
+                            if use_two_phase
+                            else execute_tool("kb_context", tc_args0, token)
+                        )
+                    except AssistantCancelled:
+                        raise
+                    except Exception as exc:
+                        fetched[0] = (
+                            {
+                                "direct_result": {
+                                    "tool_text": f"调用 kb_context 失败：{exc}",
+                                    "error": str(exc),
+                                    "hits_count": 0,
+                                },
+                                "record_telemetry": False,
+                            }
+                            if use_two_phase
+                            else {
+                                "tool_text": f"调用 kb_context 失败：{exc}",
+                                "error": str(exc),
+                                "hits_count": 0,
+                            }
+                        )
+                else:
+                    def _run_dr_slot(slot_idx: int) -> tuple[int, Any]:
+                        _, _, s_args = batch[slot_idx]
+                        if token.is_cancelled:
+                            raise AssistantCancelled(token.cancel_reason or "user")
+                        if use_two_phase:
+                            return slot_idx, prepare_tool("kb_context", s_args, token)  # type: ignore[misc]
+                        return slot_idx, execute_tool("kb_context", s_args, token)
+
+                    max_w = min(AGENT_PARALLEL_MAX_WORKERS, len(batch))
+                    with ThreadPoolExecutor(max_workers=max_w) as tp:
+                        futs = [tp.submit(_run_dr_slot, idx_b) for idx_b in range(len(batch))]
+                        cancelled_exc: AssistantCancelled | None = None
+                        for idx_b, fut in zip(range(len(batch)), futs):
+                            try:
+                                _sidx, val = fut.result()
+                                fetched[idx_b] = val
+                            except AssistantCancelled as exc:
+                                if cancelled_exc is None:
+                                    cancelled_exc = exc
+                                if not token.is_cancelled:
+                                    token.cancel(reason="user")
+                            except Exception as exc:
+                                fetched[idx_b] = (
+                                    {
+                                        "direct_result": {
+                                            "tool_text": f"调用 kb_context 失败：{exc}",
+                                            "error": str(exc),
+                                            "hits_count": 0,
+                                        },
+                                        "record_telemetry": False,
+                                    }
+                                    if use_two_phase
+                                    else {
+                                        "tool_text": f"调用 kb_context 失败：{exc}",
+                                        "error": str(exc),
+                                        "hits_count": 0,
+                                    }
+                                )
+                        if cancelled_exc is not None or token.is_cancelled:
+                            raise cancelled_exc or AssistantCancelled("请求已取消")
+
+                for idx_b, (vid, tc_id, tc_args) in enumerate(batch):
+                    res = commit_tool(fetched[idx_b]) if use_two_phase else fetched[idx_b]  # type: ignore[misc]
+                    if get_evidence_snapshot is not None:
+                        snap_cits, _ = get_evidence_snapshot()
+                        if snap_cits:
+                            _emit("evidence", {"citations": snap_cits})
+                    _emit(
+                        "tool",
+                        {
+                            "round": sq_idx,
+                            "id": tc_id,
+                            "tool": "kb_context",
+                            "vault": vid,
+                            "args": tc_args,
+                            "status": "error" if res.get("error") else "done",
+                            "hits": int(res.get("hits_count") or 0),
+                            "error": res.get("error"),
+                        },
+                    )
+
+            cits: list[dict[str, Any]] = []
+            ev_text = ""
+            if get_evidence_snapshot is not None:
+                cits, ev_text = get_evidence_snapshot()
+
+            if not cits or not ev_text.strip():
+                raw_fb = fallback_retrieve_all(q_clean, token)
+                if get_evidence_snapshot is not None:
+                    cits, ev_text = get_evidence_snapshot()
+                elif isinstance(raw_fb.get("citations"), list) and isinstance(raw_fb.get("evidence_text"), str):
+                    cits = raw_fb["citations"]
+                    ev_text = raw_fb["evidence_text"]
+                if cits:
+                    _emit("evidence", {"citations": cits})
+
+            if not cits or not ev_text.strip():
+                _emit("delta", FIXED_NO_HIT_TEXT)
+                _emit(
+                    "_finish",
+                    {
+                        "channel": "none",
+                        "chars": len(FIXED_NO_HIT_TEXT),
+                        "truncated": False,
+                        "llm_called": True,
+                        "retrieval_mode": "deep_research",
+                        "rounds": len(sub_questions),
+                        "tool_calls": total_tool_calls,
+                        "research_plan": {
+                            "title": report_title,
+                            "outline": outline,
+                            "sub_questions": [sq["query"] for sq in sub_questions],
+                        },
+                    },
+                )
+                return
+
+            # --- Stage 3: Long-Form Structured Report Synthesis ---
+            outline_str = "\n".join(f"- {o}" for o in outline)
+            sq_str = "\n".join(f"{i}. {sq['query']}" for i, sq in enumerate(sub_questions, start=1))
+            report_user = (
+                f"【研究主题】\n{apply_secret_scrub(q_clean)}\n\n"
+                f"【建议标题】{report_title}\n\n"
+                f"【拟定大纲】\n{outline_str}\n\n"
+                f"【已检索子课题】\n{sq_str}\n\n"
+                f"【去重证据池（请严格使用 [编号] 引用）】\n{ev_text}\n\n"
+                "请输出完整的 Markdown 深度研究报告："
+            )
+            report_msgs: list[dict[str, Any]] = []
+            for h in hist_list[-2:]:
+                hq = str(h.get("q") or "").strip()
+                ha = str(h.get("a") or "").strip()
+                if hq and ha:
+                    report_msgs.append({"role": "user", "content": apply_secret_scrub(hq)})
+                    report_msgs.append({"role": "assistant", "content": apply_secret_scrub(ha[:500])})
+            report_msgs.append({"role": "user", "content": report_user})
+
+            counted_chars = 0
+
+            def _counting_emit(k: str, v: Any) -> None:
+                nonlocal counted_chars
+                if k == "delta":
+                    counted_chars += len(str(v))
+                _emit(k, v)
+
+            if is_anthropic:
+                ch, trunc = _call_anthropic(
+                    base_url=base_url,
+                    api_key=api_key,
+                    model=model,
+                    sys_prompt=DEEP_RESEARCH_REPORT_SYSTEM_PROMPT,
+                    messages=report_msgs,
+                    init_max_tokens=report_max_tokens,
+                    cancel_token=token,
+                    plain_read_timeout=plain_read_timeout,
+                    emit=_counting_emit,
+                )
+            else:
+                ch, trunc = _call_openai_compat(
+                    base_url=base_url,
+                    api_key=api_key,
+                    model=model,
+                    sys_prompt=DEEP_RESEARCH_REPORT_SYSTEM_PROMPT,
+                    messages=report_msgs,
+                    disable_thinking=disable_thinking,
+                    init_max_tokens=report_max_tokens,
+                    cancel_token=token,
+                    stream_read_timeout=stream_read_timeout,
+                    plain_read_timeout=plain_read_timeout,
+                    emit=_counting_emit,
+                )
+
+            _emit(
+                "_finish",
+                {
+                    "channel": ch,
+                    "chars": counted_chars,
+                    "truncated": trunc,
+                    "llm_called": True,
+                    "retrieval_mode": "deep_research",
+                    "rounds": len(sub_questions),
+                    "tool_calls": total_tool_calls,
+                    "research_plan": {
+                        "title": report_title,
+                        "outline": outline,
+                        "sub_questions": [sq["query"] for sq in sub_questions],
+                    },
+                },
+            )
+        except AssistantCancelled:
+            _emit("_cancelled", token.cancel_reason or "user")
+        except Exception as exc:
+            _emit("_error", str(exc))
+
+    thread = threading.Thread(target=_worker, name="wctx-assistant-deep-research", daemon=True)
+    thread.start()
+
+    last_ping_at = time.monotonic()
+    while True:
+        now = time.monotonic()
+        if token.is_cancelled or (check_cancelled is not None and check_cancelled()):
+            if not token.is_cancelled:
+                token.cancel(reason="user")
+            yield ("error", _cancel_error_payload(token.cancel_reason or "user", eff_timeout))
+            return
+        if (now - t0) >= eff_timeout:
+            token.cancel(reason="timeout")
+            yield ("error", _cancel_error_payload("timeout", eff_timeout))
+            return
+
+        try:
+            kind, val = ev_q.get(timeout=0.2)
+        except queue.Empty:
+            if (time.monotonic() - last_ping_at) >= 1.0:
+                last_ping_at = time.monotonic()
+                yield ("ping", None)
+            continue
+
+        last_ping_at = time.monotonic()
+        if kind == "delta":
+            total_chars += len(str(val))
+            yield ("delta", val)
+        elif kind == "reset_delta":
+            total_chars = 0
+            yield ("reset_delta", None)
+        elif kind in {"thinking", "tool", "evidence"}:
+            yield (kind, val)
+        elif kind == "_finish":
+            meta = dict(val) if isinstance(val, dict) else {}
+            meta["elapsed_ms"] = round((time.monotonic() - t0) * 1000.0, 1)
+            meta.setdefault("chars", total_chars)
+            yield ("done", meta)
+            return
+        elif kind == "_cancelled":
+            yield ("error", _cancel_error_payload(str(val or token.cancel_reason or "user"), eff_timeout))
+            return
+        elif kind == "_error":
+            yield ("error", {"code": "error", "error": str(val or "深度报告生成失败")})
+            return

@@ -597,11 +597,19 @@ def _compute_input_signature(cfg: VaultConfig, *, primary_sig: str | None = None
     h.update(f"primary={p_sig};".encode("utf-8"))
 
     if cfg.wiki_root.is_dir():
-        for wp in sorted(cfg.wiki_root.glob("*.md")):
+        wiki_root_res = cfg.wiki_root.resolve()
+        for wp in sorted(cfg.wiki_root.rglob("*.md")):
+            if wp.is_symlink():
+                continue
             try:
+                rel_w = wp.relative_to(cfg.wiki_root)
+                if any(part.startswith(".") for part in rel_w.parts):
+                    continue
+                if wiki_root_res not in wp.resolve().parents:
+                    continue
                 st = wp.stat()
-                h.update(f"W:{wp.name}:{st.st_size}:{st.st_mtime_ns}\n".encode("utf-8"))
-            except OSError:
+                h.update(f"W:{rel_w.as_posix()}:{st.st_size}:{st.st_mtime_ns}\n".encode("utf-8"))
+            except (OSError, ValueError):
                 pass
 
     return h.hexdigest()
@@ -612,9 +620,19 @@ def _collect_wiki_sections(cfg: VaultConfig, indexed_hashes: dict[str, str]) -> 
     wiki_sections: list[dict] = []
     wiki_doc_count = 0
     if cfg.wiki_root.is_dir():
-        for wp in sorted(cfg.wiki_root.glob("*.md")):
+        wiki_root_res = cfg.wiki_root.resolve()
+        for wp in sorted(cfg.wiki_root.rglob("*.md")):
             if wp.is_symlink():
                 continue
+            try:
+                rel_w = wp.relative_to(cfg.wiki_root)
+                if any(part.startswith(".") for part in rel_w.parts):
+                    continue
+                if wiki_root_res not in wp.resolve().parents:
+                    continue
+            except (OSError, ValueError):
+                continue
+            rel_posix = rel_w.as_posix()
             wiki_doc_count += 1
             raw_w = wp.read_text(encoding="utf-8", errors="replace")
             fm_w, _ = split_frontmatter(raw_w)
@@ -634,7 +652,7 @@ def _collect_wiki_sections(cfg: VaultConfig, indexed_hashes: dict[str, str]) -> 
             w_chunks = split_markdown_sections(cleaned_raw)
             for wc in w_chunks:
                 wiki_sections.append({
-                    "source": f"{cfg.wiki_prefix}{wp.name}",
+                    "source": f"{cfg.wiki_prefix}{rel_posix}",
                     "title": title,
                     "heading": wc["heading_path"] or title,
                     "table_header": wc["table_header"],

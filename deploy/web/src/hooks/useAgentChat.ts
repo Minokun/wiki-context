@@ -35,6 +35,7 @@ export function useAgentChat(options: {
   const [isPersistedConv, setIsPersistedConv] = useState(false);
 
   const [turns, setTurns] = useState<AgentTurn[]>([]);
+  const [askMode, setAskMode] = useState<"fast" | "deep_research">("fast");
   const [selectedVaultIds, setSelectedVaultIds] = useState<string[]>([]);
   const [streaming, setStreaming] = useState(false);
   const [streamingConvId, setStreamingConvId] = useState("");
@@ -110,7 +111,7 @@ export function useAgentChat(options: {
       const res = await api.getAssistantConfig();
       setAssistantSupported(res.supported);
       if (res.forbidden) {
-        setAssistantForbiddenReason(res.error || "当前绑定方式下已禁用内置问答");
+        setAssistantForbiddenReason(res.error || "内置问答当前不可用");
         setAssistantConfig(null);
       } else {
         setAssistantForbiddenReason("");
@@ -423,9 +424,10 @@ export function useAgentChat(options: {
   }, []);
 
   const sendQuestion = useCallback(
-    async (rawQuestion: string) => {
+    async (rawQuestion: string, modeOverride?: "fast" | "deep_research") => {
       const q = rawQuestion.trim();
       const vids = poolSelection.validSelectedIds;
+      const effMode = modeOverride || askMode;
       if (!q || vids.length === 0) return;
       if (isReadOnlyModelMismatch) {
         onToast("error", "当前模型与历史对话不一致，请新建对话或切回原模型");
@@ -459,6 +461,7 @@ export function useAgentChat(options: {
       const localTurnId = `${Date.now()}-${mySeq}`;
       const newTurn: AgentTurn = {
         id: localTurnId,
+        mode: effMode,
         question: q,
         answer: "",
         citations: [],
@@ -479,6 +482,7 @@ export function useAgentChat(options: {
           {
             vault_ids: vids,
             question: q,
+            mode: effMode,
             ...(activeConvIdRef.current ? { conv_id: activeConvIdRef.current } : {}),
             ...(poolSelection.isIncognito || !activeConvIdRef.current ? { history: historyPayload } : {}),
           },
@@ -628,6 +632,7 @@ export function useAgentChat(options: {
       }
     },
     [
+      askMode,
       assistantConfig,
       isReadOnlyModelMismatch,
       onToast,
@@ -652,6 +657,8 @@ export function useAgentChat(options: {
     isReadOnlyModelMismatch,
     isModelSwitchedHint,
     turns,
+    askMode,
+    setAskMode,
     poolEntries,
     poolSelection,
     selectedVaultIds: poolSelection.validSelectedIds,
@@ -679,7 +686,11 @@ export function useAgentChat(options: {
       (turnId: string) => {
         const target = turnsRef.current.find((t) => t.id === turnId);
         if (!target || !target.question.trim()) return;
-        void sendQuestion(target.question);
+        const origMode =
+          target.mode === "deep_research" || target.retrieval_mode === "deep_research"
+            ? "deep_research"
+            : target.mode;
+        void sendQuestion(target.question, origMode);
       },
       [sendQuestion],
     ),

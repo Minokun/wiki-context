@@ -203,7 +203,7 @@ export const AnswerPane: React.FC<AnswerPaneProps> = ({
       <div className="rounded-xl border border-rose-200 bg-rose-50/70 p-4 text-xs text-rose-900 dark:border-rose-800 dark:bg-rose-950/35 dark:text-rose-200">
         <div className="flex items-center gap-1.5 font-semibold">
           <Lock className="h-4 w-4" />
-          非本机回环绑定下已禁用内置问答
+          内置问答当前不可用
         </div>
         <p className="mt-1 opacity-90">{assistantForbiddenReason}</p>
       </div>

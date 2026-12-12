@@ -1,24 +1,24 @@
 # Active Roadmap (`v0.6.0`): ima 只读同步源 + 搜读写闭环升级
 
 > 详细方案与架构设计：[docs/ima-and-v060-proposal.md](docs/ima-and-v060-proposal.md)
-> 当前状态：方案已定稿，待 `v0.5.32` 发布完成后按 M1 → M4 顺序推进。
+> 当前状态：`v0.6.0`（**M1 + M2 + M3**）已完成开发、全量 Review 加固与回归验证（Python 300/300、Rust Tauri check/test、Web typecheck/build 均通过），下一步推进 `v0.6.x` **M4（P2-1 思维导图 + P2-2 会议录音转纪要）**。
 
-- [ ] **M1 · P0-1 问答「图文并茂」原图内嵌展示**：`assistant_tools.py` 附带 `.json` sidecar 视觉附件元数据 + `GET /api/assistant/visual-asset` 权限校验接口 + `AskHomePage.tsx` 回答内嵌缩略图与高清灯箱。
-- [ ] **M1 · P0-2 问答「边问边记」一键沉淀**：`POST /api/assistant/save-note` 支持一键将问答结论带出处存为指定库 Markdown 笔记或提炼写入第 4 层记忆，保存后自动触发增量索引。
-- [ ] **M2 · ima 外部只读数据源对接（客户端登录 + 递归同步）**：
-  - [ ] Tauri 客户端内嵌受控 Webview 打开 `https://ima.qq.com/agent-interface`，支持登录授权后自动回传/一键保存 `Client ID` 与 `API Key`（0600 权限存储，保留手动粘贴兜底）。
-  - [ ] `src/wiki_context/ima_sync.py`：实现 ima OpenAPI 个人库/共享库/笔记增量只读同步（显式处理 `get_knowledge_list` 多层子文件夹递归），自动接入现有 `sync_vault()` + FTS5 + 跨库问答 + MCP。
-  - [ ] 前端 `VaultsPage.tsx` 新增「连接腾讯 ima（只读同步）」入口与定时/手动同步控制。
-- [ ] **M3 · P1-1 网页 / 公众号 URL 一键入库**：`POST /api/vaults/import-url` + 正文抽取转 Markdown + URL 哈希去重 + 前端批量粘贴链接弹窗。
-- [ ] **M3 · P1-2 深度研究 / 复杂任务报告模式**：问答页「深度报告」开关、子问题拆解多轮跨库检索、带完整出处映射长报告生成与 Markdown / Word 导出。
+- [x] **M1 · P0-1 问答「图文并茂」原图内嵌展示**：`assistant_tools.py` 透传并合并 `visual_assets` + `GET /api/assistant/visual-asset` 权限校验接口 + `VisualAssetStrip.tsx` & `AskHomePage.tsx` 回答内嵌缩略图与高清灯箱。
+- [x] **M1 · P0-2 问答「边问边记」一键沉淀**：`POST /api/assistant/save-note` 支持一键将问答结论带出处存为指定本地库 Markdown 笔记（严格写入 `wiki_root`，自动触发 `rebuild_index`）或写入第 4 层记忆，前端新增「沉淀」按钮与弹窗。
+- [x] **M2 · ima 外部只读数据源对接（客户端登录 + 递归同步）**：
+  - [x] Tauri 客户端内嵌受控 Webview 打开 `https://ima.qq.com/agent-interface`，支持登录授权后自动回传/一键保存 `Client ID` 与 `API Key`（0600 权限存储，保留手动粘贴兜底）。
+  - [x] `src/wiki_context/ima_sync.py`：实现 ima OpenAPI 个人库/共享库/笔记增量只读同步（显式处理 `get_knowledge_list` 多层子文件夹递归），自动接入现有 `sync_vault()` + FTS5 + 跨库问答 + MCP。
+  - [x] 前端 `VaultsPage.tsx` 新增「连接腾讯 ima（只读同步）」入口与手动同步与断开控制。
+- [x] **M3 · P1-1 网页 / 公众号 URL 一键入库**：`src/wiki_context/web_import.py` + `POST /api/vaults/import-url` + 正文/公众号抽取转 Markdown + URL 哈希去重 + `VaultsPage.tsx` 批量粘贴链接入库弹窗。
+- [x] **M3 · P1-2 深度研究 / 复杂任务报告模式**：`deep_research_answer()` 三阶段编排（大纲与子问题拆解 → 多轮跨库深检 → 长报告综合）+ `src/wiki_context/report_export.py` + `POST /api/assistant/export-report`（Markdown / 纯标准库 Word `.docx`）+ 问答页「快速问答 / 深度报告」切换与一键导出按钮。
 - [ ] **M4 · P2-1 & P2-2（`v0.6.x`）**：单文档/专题一键交互式思维导图（Mermaid/Markmap）；会议录音转纪要（本地 Whisper / 云端 ASR）自动落库。
 
 ---
 
-# Ready to Release (`v0.5.32`): 缺失源页面编译卡死修复与提示优化
+# Completed (`v0.5.32`): 缺失源页面编译卡死修复与提示优化
 - [x] **排除全来源缺失页面避免编译死循环**：[src/wiki_context/compiler.py](src/wiki_context/compiler.py) + [src/wiki_context/console.py](src/wiki_context/console.py) — 新增 `_resolve_stale_source_mirrors()` 统一校验待更新页面镜像存在性；将所有引用源均已删除的 `missing` 页面从 `stale_pages` 移入 `skipped_missing_pages`（不再计入待整理数），部分源删除时刷新并自动清理 frontmatter 死链来源。
 - [x] **前端提示优化与构建**：[deploy/web/src/pages/VaultsPage.tsx](deploy/web/src/pages/VaultsPage.tsx) + [deploy/web/src/App.tsx](deploy/web/src/App.tsx) — 明确展示 `skipped_missing_pages` 提示，消除「新增 0 篇、更新 0 篇」误导提示；已重新构建 `ui_dist`。
-- [x] **回归测试与版本升级**：[tests/test_compiler_and_lint.py](tests/test_compiler_and_lint.py) 新增全缺失跳过与部分缺失清理 2 项单元测试（全部通过）；已同步升级版本至 `0.5.32`（`pyproject.toml`、`__init__.py`、`package.json`、`tauri.conf.json`、`Cargo.toml`），待执行本地 commit/tag/push 触发发布。
+- [x] **回归测试与发布**：[tests/test_compiler_and_lint.py](tests/test_compiler_and_lint.py) 新增全缺失跳过与部分缺失清理 2 项单元测试（全部通过）；已同步升级版本至 `0.5.32` 并推送 `main` + tag `v0.5.32`（`d08e520`）。
 
 ---
 

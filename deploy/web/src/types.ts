@@ -162,6 +162,9 @@ export interface VaultInfo {
   sensitive?: boolean;
   llm_egress?: LlmEgressPolicy | "undeclared";
   manual_description?: string;
+  source_type?: "local" | "ima" | string;
+  ima_kb_id?: string;
+  ima_last_synced_at?: string;
 }
 
 export type LlmEgressPolicy = "" | "allow" | "only_local" | "forbid";
@@ -601,6 +604,7 @@ export interface AgentCitation {
   heading?: string;
   snippet?: string;
   errata_pins?: { note_id?: string; text: string }[];
+  visual_assets?: string[];
 }
 
 export interface AgentToolStep {
@@ -619,6 +623,7 @@ export interface AgentToolStep {
 export interface AgentTurn {
   id: string;
   turn_id?: string;
+  mode?: "fast" | "deep_research";
   question: string;
   answer: string;
   citations: AgentCitation[];
@@ -640,6 +645,28 @@ export interface AgentTurn {
     incognito?: boolean;
     excluded_vaults?: { id: string; name: string; error: string }[];
   };
+}
+
+export interface ImportUrlResultItem {
+  url: string;
+  normalized_url?: string;
+  url_hash?: string;
+  status: "imported" | "skipped_duplicate" | "error";
+  title?: string;
+  rel_path?: string;
+  chars?: number;
+  reason?: string;
+  error?: string;
+}
+
+export interface ImportUrlResponse {
+  ok: boolean;
+  vault_id: string;
+  imported_count: number;
+  skipped_count: number;
+  error_count: number;
+  target_folder: string;
+  items: ImportUrlResultItem[];
 }
 
 export interface AgentConversationSummary {
@@ -699,4 +726,28 @@ export interface WorkbenchJumpPayload {
   lineStart: number | null;
   lineEnd: number | null;
   pageNum: number | null;
+}
+
+export interface ImaKbItem {
+  kb_id: string;
+  name: string;
+  description?: string;
+  knowledge_count: number;
+  is_shared?: boolean;
+  connected_vault_id?: string;
+}
+
+export interface ImaStatusResponse {
+  connected?: boolean;
+  has_credentials: boolean;
+  client_id_masked?: string;
+  api_key_masked?: string;
+  updated_at?: string;
+  vaults?: {
+    vault_id: string;
+    name: string;
+    ima_kb_id: string;
+    last_synced_at?: string;
+  }[];
+  kbs?: ImaKbItem[];
 }

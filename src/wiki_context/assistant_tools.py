@@ -364,6 +364,20 @@ def _merge_errata_lists(existing: list[dict[str, str]], incoming: list[Any]) -> 
     return out
 
 
+def _merge_visual_assets(existing: list[str], incoming: list[Any], limit: int = 4) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in list(existing or []) + list(incoming or []):
+        val = str(raw or "").strip()
+        if not val or val in seen:
+            continue
+        seen.add(val)
+        out.append(val)
+        if len(out) >= limit:
+            break
+    return out
+
+
 class EvidencePool:
     """Thread-safe cross-vault citation registry with 0-based page_num and safe interval merge."""
 
@@ -385,6 +399,7 @@ class EvidencePool:
         heading: str,
         snippet: str,
         errata_pins: list[Any] | None = None,
+        visual_assets: list[Any] | None = None,
         is_raw_read: bool = False,
     ) -> tuple[dict[str, Any], bool]:
         vid = str(vault_id or "").strip()
@@ -394,6 +409,7 @@ class EvidencePool:
         nid = str(note_id or "").strip()
         txt = apply_secret_scrub(str(snippet or "").strip())
         pins = _merge_errata_lists([], errata_pins or [])
+        vis = _merge_visual_assets([], visual_assets or [])
 
         ls = int(line_start) if line_start is not None else None
         le = int(line_end) if line_end is not None else ls
@@ -421,6 +437,7 @@ class EvidencePool:
                     c["line_start"] = min(old_s, ls)
                     c["line_end"] = max(old_e, le)
                     c["errata_pins"] = _merge_errata_lists(c["errata_pins"], pins)
+                    c["visual_assets"] = _merge_visual_assets(c.get("visual_assets") or [], vis)
                     # Only replace snippet when raw read completely covers old range (never concat windowed text).
                     if is_raw_read and ls <= old_s and le >= old_e and txt:
                         c["snippet"] = txt
@@ -431,6 +448,7 @@ class EvidencePool:
                     continue
                 if c["line_start"] is None and c["page_num"] is not None and int(c["page_num"]) == pn:
                     c["errata_pins"] = _merge_errata_lists(c["errata_pins"], pins)
+                    c["visual_assets"] = _merge_visual_assets(c.get("visual_assets") or [], vis)
                     if is_raw_read and txt:
                         c["snippet"] = txt
                     return dict(c), True
@@ -440,6 +458,7 @@ class EvidencePool:
                     continue
                 if c["line_start"] is None and c["page_num"] is None and c["heading"] == hd:
                     c["errata_pins"] = _merge_errata_lists(c["errata_pins"], pins)
+                    c["visual_assets"] = _merge_visual_assets(c.get("visual_assets") or [], vis)
                     return dict(c), True
 
         entry = {
@@ -455,6 +474,7 @@ class EvidencePool:
             "heading": hd,
             "snippet": txt,
             "errata_pins": pins,
+            "visual_assets": vis,
         }
         self._items.append(entry)
         return dict(entry), False
@@ -505,6 +525,7 @@ class EvidencePool:
                     heading=str(item.get("heading") or ""),
                     snippet=str(item.get("content") or item.get("snippet") or ""),
                     errata_pins=item.get("errata_pins") if isinstance(item.get("errata_pins"), list) else [],
+                    visual_assets=item.get("visual_assets") if isinstance(item.get("visual_assets"), list) else [],
                 )
                 added.append((entry, merged))
         return added
@@ -568,6 +589,7 @@ class EvidencePool:
                     heading=str(item.get("heading") or item.get("title") or ""),
                     snippet=str(item.get("snippet") or item.get("content") or ""),
                     errata_pins=pins,
+                    visual_assets=item.get("visual_assets") if isinstance(item.get("visual_assets"), list) else [],
                 )
                 added.append((entry, merged))
         return added
