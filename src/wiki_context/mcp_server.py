@@ -871,8 +871,16 @@ class KBService:
             self._retired.clear()
         for s in snaps:
             s.index.close()
+        for s in snaps:
+            s.index.wait_borrowed(0.5)
         if self._owns_telemetry and self.telemetry is not None:
             self.telemetry.close()
+
+    def __enter__(self) -> KBService:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
     def _current_mtime_key(self) -> tuple[int, int]:
         cur = self.cfg.index_root / "current.json"
@@ -884,23 +892,27 @@ class KBService:
     def _load_snapshot(self) -> KBSnapshot:
         mkey = self._current_mtime_key()
         index = BM25Index(self.vault, exclude_patterns=self.exclude_patterns)
-        gen_dir = index._resolve_generation_dir()
+        try:
+            gen_dir = index._resolve_generation_dir()
 
-        summary: dict = {}
-        sum_p = gen_dir / "summary.json"
-        if sum_p.is_file():
-            summary = json.loads(sum_p.read_text(encoding="utf-8"))
+            summary: dict = {}
+            sum_p = gen_dir / "summary.json"
+            if sum_p.is_file():
+                summary = json.loads(sum_p.read_text(encoding="utf-8"))
 
-        gen_id = str(summary.get("generation_id") or gen_dir.name)
-        return KBSnapshot(
-            generation_id=gen_id,
-            mtime_key=mkey,
-            index=index,
-            summary=summary,
-            gen_dir=gen_dir,
-            cfg=self.cfg,
-            exclude_patterns=self.exclude_patterns,
-        )
+            gen_id = str(summary.get("generation_id") or gen_dir.name)
+            return KBSnapshot(
+                generation_id=gen_id,
+                mtime_key=mkey,
+                index=index,
+                summary=summary,
+                gen_dir=gen_dir,
+                cfg=self.cfg,
+                exclude_patterns=self.exclude_patterns,
+            )
+        except Exception:
+            index.close()
+            raise
 
     def _get_snapshot(self) -> KBSnapshot:
         now_key = self._current_mtime_key()
@@ -2220,7 +2232,12 @@ def run_stdio_server(vault: Path | str) -> int:
             tel = TelemetryStore(db_path=db_override, async_writer=False)
         except Exception:
             tel = None
-    svc = KBService(vault, telemetry=tel, telemetry_mode="stdio", owns_telemetry=True, local_memory=True)
+    try:
+        svc = KBService(vault, telemetry=tel, telemetry_mode="stdio", owns_telemetry=True, local_memory=True)
+    except Exception:
+        if tel is not None:
+            tel.close()
+        raise
     try:
         while True:
             raw_line = sys.stdin.buffer.readline(MAX_STDIN_BYTES + 1)

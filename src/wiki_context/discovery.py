@@ -184,9 +184,10 @@ class PairingManager:
         instance_id: str,
         fp: str,
         urls: list[str],
-        allowed_vaults: list[str],
+        allowed_vaults: list[str] | None,
         groups: list[str],
         llm_egress_policy: str = "",
+        scopes: list[str] | None = None,
         ttl_sec: int = DEFAULT_PAIRING_TTL_SEC,
         allow_loopback: bool = False,
     ) -> dict[str, Any]:
@@ -195,11 +196,25 @@ class PairingManager:
         otp_id = f"otp_{secrets.token_hex(4)}"
         otp_secret = secrets.token_urlsafe(18)
         exp = int(time.time()) + ttl
-        allowed_list = list(allowed_vaults) or ["*"]
+        if allowed_vaults is None:
+            allowed_list = ["*"]
+        else:
+            allowed_list = [str(x).strip() for x in allowed_vaults if str(x).strip()]
+            if not allowed_list:
+                raise ValueError("allowed_vaults 不能为空，请至少选择一个授权知识库")
         groups_list = list(groups) or ["reader"]
         norm_egress = str(llm_egress_policy or "").strip().lower()
         if norm_egress not in {"allow", "only_local", "forbid"}:
             norm_egress = ""
+        valid_scopes = {"kb:context", "kb:ask", "kb:remote_proxy"}
+        if scopes is None:
+            scopes_list = ["kb:context"]
+        else:
+            scopes_list = []
+            for s in scopes:
+                sc = str(s or "").strip()
+                if sc in valid_scopes and sc not in scopes_list:
+                    scopes_list.append(sc)
 
         with self._lock:
             if self._storage_path is not None and self._lock_path is not None:
@@ -213,6 +228,7 @@ class PairingManager:
                         "allowed_vaults": allowed_list,
                         "groups": groups_list,
                         "llm_egress_policy": norm_egress,
+                        "scopes": scopes_list,
                         "attempts": 0,
                     }
                     self._save_file_tickets_locked(tickets)
@@ -224,6 +240,7 @@ class PairingManager:
                     "allowed_vaults": allowed_list,
                     "groups": groups_list,
                     "llm_egress_policy": norm_egress,
+                    "scopes": scopes_list,
                     "attempts": 0,
                 }
 
@@ -274,6 +291,7 @@ class PairingManager:
                     "allowed_vaults": list(mem_rec["allowed_vaults"]),
                     "groups": list(mem_rec["groups"]),
                     "llm_egress_policy": str(mem_rec.get("llm_egress_policy") or ""),
+                    "scopes": list(mem_rec.get("scopes") or ["kb:context"]),
                 }
 
             self._storage_path.parent.mkdir(parents=True, exist_ok=True)
@@ -303,6 +321,7 @@ class PairingManager:
                     "allowed_vaults": list(rec.get("allowed_vaults") or ["*"]),
                     "groups": list(rec.get("groups") or ["reader"]),
                     "llm_egress_policy": str(rec.get("llm_egress_policy") or ""),
+                    "scopes": list(rec.get("scopes") or ["kb:context"]),
                 }
 
 
@@ -432,11 +451,13 @@ class LanDiscoveryResponder:
         fp: str,
         host_label: str,
         get_gateway_port: Callable[[], int | None],
+        get_capabilities: Callable[[], list[str]] | None = None,
     ):
         self.instance_id = instance_id
         self.fp = fp
         self.host_label = host_label
         self.get_gateway_port = get_gateway_port
+        self.get_capabilities = get_capabilities
         self._stop = threading.Event()
         self._sock: socket.socket | None = None
         self._thread: threading.Thread | None = None
@@ -472,13 +493,24 @@ class LanDiscoveryResponder:
             gw_port = self.get_gateway_port()
             if not gw_port:
                 continue
+            caps_list = ["context"]
+            if self.get_capabilities is not None:
+                try:
+                    raw_caps = self.get_capabilities() or []
+                    cleaned = [str(c).strip() for c in raw_caps if str(c).strip()]
+                    if cleaned:
+                        caps_list = cleaned
+                except Exception:
+                    pass
             reply = json.dumps({
                 "v": 1,
+                "protocol_version": "1.0",
                 "instance_id": self.instance_id,
                 "fp": self.fp,
                 "host": self.host_label,
                 "gateway_port": int(gw_port),
                 "version": __version__,
+                "capabilities": caps_list,
             }, ensure_ascii=False).encode("utf-8")
             try:
                 self._sock.sendto(reply, addr)

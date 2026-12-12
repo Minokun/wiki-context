@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 import sys
@@ -145,15 +146,12 @@ class TestFTS5P0ToP3Hardening(unittest.TestCase):
             # Verify backward compatibility with pre-existing 2-column `fts_units(head, body)` SQLite files
             cur = json.loads((v / "mirrors" / ".index" / "current.json").read_text(encoding="utf-8"))
             db_file = v / "mirrors" / ".index" / cur["generation_id"] / "bm25.sqlite"
-            con = sqlite3.connect(str(db_file))
-            try:
+            with contextlib.closing(sqlite3.connect(str(db_file))) as con:
                 rows_2col = con.execute("SELECT rowid, head, body FROM fts_units").fetchall()
                 con.execute("DROP TABLE fts_units")
                 con.execute("CREATE VIRTUAL TABLE fts_units USING fts5(head, body, tokenize='ascii')")
                 con.executemany("INSERT INTO fts_units(rowid, head, body) VALUES (?, ?, ?)", rows_2col)
                 con.commit()
-            finally:
-                con.close()
 
             live_rules["reader"] = {"allow": ["sources/public/**"], "deny": ["sources/public/secret/**"]}
             idx_legacy = BM25Index(v, backend="sqlite")

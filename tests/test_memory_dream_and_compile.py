@@ -282,9 +282,12 @@ class TestMemoryDreamAndCompile(unittest.TestCase):
             # 1. Without configured LLM, /api/memory/autofill returns 400 with Chinese hint
             with self.assertRaises(urllib.error.HTTPError) as ctx:
                 post_json("/api/memory/autofill", {"vault_id": "__global__", "text": "回复简洁点"})
-            self.assertEqual(ctx.exception.code, 400)
-            err_body = json.loads(ctx.exception.read().decode("utf-8"))
-            self.assertIn("尚未配置整理大模型", err_body["error"])
+            try:
+                self.assertEqual(ctx.exception.code, 400)
+                err_body = json.loads(ctx.exception.read().decode("utf-8"))
+                self.assertIn("尚未配置整理大模型", err_body["error"])
+            finally:
+                ctx.exception.close()
 
             # 2. Configure local LLM (no API key needed) and mock build_http_llm_caller
             post_json("/api/llm/config", {

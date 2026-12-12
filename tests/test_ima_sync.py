@@ -178,6 +178,7 @@ class TestImaSync(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             state = ConsoleState(config_dir=root / "cfg")
+            self.addCleanup(state.close)
             with patch("wiki_context.console.ImaClient", return_value=fake_client):
                 saved = state.save_ima_credentials("sample-cid-1001", "sample-val-2002", verify=True)
                 self.assertTrue(saved["has_credentials"])
@@ -257,12 +258,71 @@ class TestImaSync(unittest.TestCase):
 
             # Console watcher trigger must NOT hit remote ima API
             state = ConsoleState(config_dir=root / "cfg2")
+            self.addCleanup(state.close)
             with patch("wiki_context.console.ImaClient", return_value=client):
                 state.save_ima_credentials("sample-cid-1001", "sample-val-2002", verify=True)
                 conn = state.connect_ima_kb(kb_id="kb_001", kb_name="测试ima", sync_now=False, async_sync=False)
             with patch("wiki_context.console.sync_ima_kb_to_vault") as m_ima:
                 state.sync_registered_vault(conn["vault_id"], trigger="watcher")
                 m_ima.assert_not_called()
+
+    def test_stub_items_marked_with_sync_quality_and_persisted(self) -> None:
+        client = _FakeImaClient()
+        # Add 22 items with neither resolved_note_id nor dl_url so stub_items caps at 20 while stub_count == 22
+        stub_entries = [
+            {
+                "media_id": f"stub_{i:02d}",
+                "media_type": 2,
+                "title": f"仅摘要条目-{i:02d}.pdf",
+                "update_time": f"2026-12-02T00:{i:02d}:00Z",
+                "abstract": f"摘要内容 {i:02d}",
+            }
+            for i in range(22)
+        ]
+        client.folders["folder_sub"].extend(stub_entries)
+
+        orig_post = client._post
+
+        def _post_with_empty_media_info(path: str, payload: dict[str, Any]) -> dict[str, Any]:
+            if path.lstrip("/") == "wiki/v1/get_media_info" and str(payload.get("media_id") or "").startswith("stub_"):
+                return {}
+            return orig_post(path, payload)
+
+        with patch.object(client, "_post", side_effect=_post_with_empty_media_info):
+            with tempfile.TemporaryDirectory() as td:
+                vdir = Path(td) / "ima_stub_v"
+                init_vault(vdir, layout="zh", name="存根测试")
+                res1 = sync_ima_kb_to_vault(
+                    client=client,
+                    kb_id="kb_001",
+                    kb_name="存根测试",
+                    vault_dir=vdir,
+                )
+                self.assertEqual(res1["stub_count"], 22)
+                self.assertEqual(len(res1["stub_items"]), 20)
+                self.assertEqual(res1["stub_items"][0]["media_id"], "stub_00")
+
+                cfg = VaultConfig.load(vdir)
+                stub_md = (cfg.sources_root / res1["stub_items"][0]["rel_path"]).read_text(encoding="utf-8")
+                self.assertIn('sync_quality: "stub_only"', stub_md)
+                self.assertIn("摘要内容 00", stub_md)
+
+                import json as _json
+
+                state_doc = _json.loads((vdir / ".ima_sync_state.json").read_text(encoding="utf-8"))
+                self.assertTrue(state_doc["items"]["stub_00"].get("is_stub"))
+                self.assertNotIn("is_stub", state_doc["items"]["note_01"])
+
+                # Subsequent incremental sync still reports persisted stubs
+                res2 = sync_ima_kb_to_vault(
+                    client=client,
+                    kb_id="kb_001",
+                    kb_name="存根测试",
+                    vault_dir=vdir,
+                )
+                self.assertEqual(res2["synced"], 0)
+                self.assertEqual(res2["stub_count"], 22)
+                self.assertEqual(len(res2["stub_items"]), 20)
 
 
 if __name__ == "__main__":

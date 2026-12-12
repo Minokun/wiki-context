@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import socket
 import sys
 from pathlib import Path
 
@@ -20,9 +21,11 @@ from .console import (
     probe_remote_gateway,
     run_console,
 )
+from .discovery import LanDiscoveryResponder
 from .eval_harness import evaluate_vault
 from .freshness import check_vault_freshness, snapshot_wiki_hashes
 from .gateway import MultiVaultGateway, TokenRegistry, create_http_server, parse_vault_specs, selftest_gateway
+from .gateway_ask import GatewayAskManager
 from .indexer import check_index, rebuild_index
 from .lint import lint_vault
 from .mcp_server import KBService, run_stdio_server, scrub_secrets, selftest_mcp
@@ -159,6 +162,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_gw.add_argument("--port", type=int, default=8090, help="Bind port (default: 8090)")
     p_gw.add_argument("--token-file", help="Path to hot-reloaded JSON token & ACL config (defaults to ~/.wiki-context/tokens.json if present)")
     p_gw.add_argument("--config-dir", help="Console config directory when loading vaults/tokens automatically")
+    p_gw.add_argument("--lan-discovery", action="store_true", help="Respond to LAN UDP discovery probes (48765/udp)")
     p_gw.add_argument("--test", action="store_true", help="Run gateway HTTP self-test and exit")
 
     # bridge (local stdio -> remote HTTP MCP)
@@ -632,7 +636,24 @@ def main(argv: list[str] | None = None) -> int:
                 fp=gw_ctx["fp"],
                 on_redeem_pairing=gw_ctx["on_redeem_pairing"],
             )
+            gw.ask_manager = GatewayAskManager(
+                gw,
+                llm_runtime_provider=gw_ctx["llm_runtime_provider"],
+                remote_vaults_provider=gw_ctx["remote_vaults_provider"],
+            )
             srv = create_http_server(gw, host=args.host, port=args.port, allow_zero_tokens=True)
+            udp_resp = None
+            if getattr(args, "lan_discovery", False) and gw_ctx["instance_id"] and gw_ctx["fp"]:
+                udp_resp = LanDiscoveryResponder(
+                    instance_id=gw_ctx["instance_id"],
+                    fp=gw_ctx["fp"],
+                    host_label=socket.gethostname(),
+                    get_gateway_port=lambda: srv.server_address[1],
+                    get_capabilities=lambda: ["context", "ask", "jobs"]
+                    if gw.ask_manager.is_ask_ready()[0]
+                    else ["context"],
+                )
+                udp_resp.start()
             print(
                 f"wiki-context gateway listening on http://{args.host}:{args.port} "
                 f"(vaults={list(vmap)}, default='{gw.default_vault_id}', "
@@ -644,6 +665,8 @@ def main(argv: list[str] | None = None) -> int:
             except KeyboardInterrupt:
                 pass
             finally:
+                if udp_resp is not None:
+                    udp_resp.stop()
                 srv.server_close()
                 gw.close()
                 gw_ctx["telemetry"].close()

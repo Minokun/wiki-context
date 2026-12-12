@@ -35,12 +35,13 @@ import { RemoteConfirmModal } from "../components/RemoteConfirmModal";
 import { SafeMarkdownView } from "../components/SafeMarkdownView";
 import { VisualAssetStrip } from "../components/VisualAssetStrip";
 import { makeCitationKey, useAgentChat } from "../hooks/useAgentChat";
-import { copyToClipboard, openCitationViewerWindow } from "../platform/adapter";
-import type { AgentCitation, AgentTurn, WorkbenchJumpPayload } from "../types";
+import { copyToClipboard, openCitationViewerWindow, saveExportedFile } from "../platform/adapter";
+import type { AgentCitation, AgentTurn, AssistantConfigResponse, ResearchPlan, WorkbenchJumpPayload } from "../types";
 import {
   applyVaultMentionSelection,
   buildWorkbenchJumpPayload,
   extractAtMentionQuery,
+  extractTurnResearchPlan,
   filterMentionVaults,
   formatCitationLocation,
   formatToolStepSummary,
@@ -48,12 +49,238 @@ import {
   getRetrievalModeNotice,
   groupCitationsByVault,
   isVaultSensitivePool,
+  shouldOfferDeepResearchEscalation,
   type AtMentionMatch,
 } from "../utils/assistantPoolRules";
+
+interface ResearchPlanEditorCardProps {
+  heading: string;
+  submitLabel: string;
+  initialPlan: ResearchPlan;
+  busy?: boolean;
+  onSubmit: (plan: ResearchPlan) => void;
+  onCancel: () => void;
+}
+
+const ResearchPlanEditorCard: React.FC<ResearchPlanEditorCardProps> = ({
+  heading,
+  submitLabel,
+  initialPlan,
+  busy = false,
+  onSubmit,
+  onCancel,
+}) => {
+  const [title, setTitle] = useState(initialPlan.title);
+  const [outline, setOutline] = useState<string[]>(
+    initialPlan.outline.length > 0 ? initialPlan.outline : ["一、执行摘要"],
+  );
+  const [subQuestions, setSubQuestions] = useState<
+    { query: string; focusTermsText: string }[]
+  >(
+    initialPlan.sub_questions.length > 0
+      ? initialPlan.sub_questions.map((sq) => ({
+          query: sq.query,
+          focusTermsText: (sq.focus_terms || []).join("，"),
+        }))
+      : [{ query: initialPlan.title, focusTermsText: "" }],
+  );
+
+  const handleConfirm = () => {
+    const cleanTitle = title.trim().slice(0, 80) || "深度研究报告";
+    const cleanOutline = outline
+      .map((x) => x.trim().slice(0, 120))
+      .filter(Boolean)
+      .slice(0, 12);
+    const cleanSqs = subQuestions
+      .map((sq) => {
+        const q = sq.query.trim().slice(0, 240);
+        if (!q) return null;
+        const ft = sq.focusTermsText
+          .split(/[,，、;\n]+/)
+          .map((t) => t.trim().slice(0, 40))
+          .filter(Boolean)
+          .slice(0, 8);
+        return ft.length > 0 ? { query: q, focus_terms: ft } : { query: q };
+      })
+      .filter((x): x is { query: string; focus_terms?: string[] } => x !== null)
+      .slice(0, 6);
+    if (cleanOutline.length === 0 || cleanSqs.length === 0) return;
+    onSubmit({
+      title: cleanTitle,
+      outline: cleanOutline,
+      sub_questions: cleanSqs,
+    });
+  };
+
+  return (
+    <div className="space-y-2.5 rounded-xl border border-indigo-300/80 bg-indigo-50/50 p-3 text-xs dark:border-indigo-700/70 dark:bg-indigo-950/25">
+      <div className="flex items-center justify-between gap-2">
+        <span className="font-bold text-indigo-800 dark:text-indigo-200">{heading}</span>
+        <button
+          type="button"
+          disabled={busy}
+          onClick={onCancel}
+          className="rounded p-0.5 text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+          title="收起/取消"
+        >
+          <X className="h-3.5 w-3.5" />
+        </button>
+      </div>
+
+      <label className="block space-y-1">
+        <span className="text-[11px] font-semibold text-[var(--ink-secondary)]">报告标题</span>
+        <input
+          type="text"
+          maxLength={80}
+          value={title}
+          onChange={(e) => setTitle(e.target.value)}
+          className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs text-[var(--ink-primary)]"
+        />
+      </label>
+
+      <div className="space-y-1">
+        <div className="flex items-center justify-between">
+          <span className="text-[11px] font-semibold text-[var(--ink-secondary)]">
+            报告大纲（1–12 节）
+          </span>
+          {outline.length < 12 && (
+            <button
+              type="button"
+              onClick={() => setOutline((prev) => [...prev, ""])}
+              className="text-[11px] font-semibold text-indigo-600 hover:underline dark:text-indigo-300"
+            >
+              + 添加章节
+            </button>
+          )}
+        </div>
+        <div className="space-y-1">
+          {outline.map((item, idx) => (
+            <div key={`ol-${idx}`} className="flex items-center gap-1.5">
+              <input
+                type="text"
+                maxLength={120}
+                value={item}
+                onChange={(e) =>
+                  setOutline((prev) => prev.map((v, i) => (i === idx ? e.target.value : v)))
+                }
+                placeholder={`第 ${idx + 1} 节大纲标题`}
+                className="min-w-0 flex-1 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-1 text-xs"
+              />
+              {outline.length > 1 && (
+                <button
+                  type="button"
+                  onClick={() => setOutline((prev) => prev.filter((_, i) => i !== idx))}
+                  className="rounded p-1 text-[var(--ink-muted)] hover:text-rose-600"
+                  title="删除该节"
+                >
+                  <Trash2 className="h-3 w-3" />
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+      </div>
+
+      <div className="space-y-1">
+        <div className="flex items-center justify-between">
+          <span className="text-[11px] font-semibold text-[var(--ink-secondary)]">
+            检索子课题（1–6 条）
+          </span>
+          {subQuestions.length < 6 && (
+            <button
+              type="button"
+              onClick={() =>
+                setSubQuestions((prev) => [...prev, { query: "", focusTermsText: "" }])
+              }
+              className="text-[11px] font-semibold text-indigo-600 hover:underline dark:text-indigo-300"
+            >
+              + 添加子课题
+            </button>
+          )}
+        </div>
+        <div className="space-y-1.5">
+          {subQuestions.map((sq, idx) => (
+            <div
+              key={`sq-${idx}`}
+              className="space-y-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2"
+            >
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  maxLength={240}
+                  value={sq.query}
+                  onChange={(e) =>
+                    setSubQuestions((prev) =>
+                      prev.map((v, i) => (i === idx ? { ...v, query: e.target.value } : v)),
+                    )
+                  }
+                  placeholder={`检索子课题 ${idx + 1}`}
+                  className="min-w-0 flex-1 rounded border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-1 text-xs"
+                />
+                {subQuestions.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => setSubQuestions((prev) => prev.filter((_, i) => i !== idx))}
+                    className="rounded p-1 text-[var(--ink-muted)] hover:text-rose-600"
+                    title="删除该子课题"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                  </button>
+                )}
+              </div>
+              <input
+                type="text"
+                value={sq.focusTermsText}
+                onChange={(e) =>
+                  setSubQuestions((prev) =>
+                    prev.map((v, i) =>
+                      i === idx ? { ...v, focusTermsText: e.target.value } : v,
+                    ),
+                  )
+                }
+                placeholder="可选聚焦关键词（逗号分隔，最多 8 个）"
+                className="w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2 py-0.5 text-[11px] text-[var(--ink-secondary)]"
+              />
+            </div>
+          ))}
+        </div>
+      </div>
+
+      <div className="flex items-center justify-end gap-2 pt-1">
+        <button
+          type="button"
+          disabled={busy}
+          onClick={onCancel}
+          className="rounded-lg px-2.5 py-1 text-[11px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--bg-muted)]"
+        >
+          取消
+        </button>
+        <button
+          type="button"
+          disabled={
+            busy ||
+            !outline.some((x) => x.trim().length > 0) ||
+            !subQuestions.some((sq) => sq.query.trim().length > 0)
+          }
+          onClick={handleConfirm}
+          className="rounded-lg bg-indigo-600 px-3 py-1 text-[11px] font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+        >
+          {submitLabel}
+        </button>
+      </div>
+    </div>
+  );
+};
 
 interface AskHomePageProps {
   visible: boolean;
   refreshSignal: number;
+  assistantConfig: AssistantConfigResponse | null;
+  assistantSupported: boolean;
+  assistantForbiddenReason: string;
+  configLoading: boolean;
+  onRefreshConfig: () => Promise<void>;
+  onApplyAssistantConfig: (cfg: AssistantConfigResponse) => void;
   onOpenAgentConfig: () => void;
   onOpenVaultsPage: () => void;
   onJumpWorkbenchCitation: (payload: WorkbenchJumpPayload) => void;
@@ -63,16 +290,18 @@ interface AskHomePageProps {
 export const AskHomePage: React.FC<AskHomePageProps> = ({
   visible,
   refreshSignal,
+  assistantConfig,
+  assistantSupported,
+  assistantForbiddenReason,
+  configLoading,
+  onRefreshConfig,
+  onApplyAssistantConfig,
   onOpenAgentConfig,
   onOpenVaultsPage,
   onJumpWorkbenchCitation,
   onToast,
 }) => {
   const {
-    assistantConfig,
-    assistantSupported,
-    assistantForbiddenReason,
-    configLoading,
     historyList,
     historyQuery,
     setHistoryQuery,
@@ -82,6 +311,12 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
     turns,
     askMode,
     setAskMode,
+    planBeforeSearch,
+    setPlanBeforeSearch,
+    planning,
+    pendingPlan,
+    requestResearchPlan,
+    cancelPendingPlan,
     poolEntries,
     poolSelection,
     selectedVaultIds,
@@ -91,7 +326,6 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
     activeCitationKey,
     citationReads,
     setActiveCitationKey,
-    refreshConfig,
     refreshHistory,
     toggleVault,
     selectVaultIdsDirectly,
@@ -108,7 +342,15 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
     retryTurn,
     stopStreaming,
     readCitation,
-  } = useAgentChat({ onToast });
+  } = useAgentChat({
+    assistantConfig,
+    assistantSupported,
+    assistantForbiddenReason,
+    configLoading,
+    onRefreshConfig,
+    onApplyAssistantConfig,
+    onToast,
+  });
 
   const [input, setInput] = useState("");
   const [rightOpen, setRightOpen] = useState(true);
@@ -116,6 +358,7 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
   const [exportingKey, setExportingKey] = useState("");
   const [togglingVid, setTogglingVid] = useState("");
   const [selectedTurnForCitations, setSelectedTurnForCitations] = useState("");
+  const [editingPlanTurnId, setEditingPlanTurnId] = useState("");
   const [editingConvId, setEditingConvId] = useState("");
   const [editingTitle, setEditingTitle] = useState("");
   const [mentionMatch, setMentionMatch] = useState<AtMentionMatch | null>(null);
@@ -207,10 +450,9 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
 
   useEffect(() => {
     if (refreshSignal > 0) {
-      void refreshConfig();
       void refreshHistory();
     }
-  }, [refreshSignal, refreshConfig, refreshHistory]);
+  }, [refreshSignal, refreshHistory]);
 
   useEffect(() => {
     if (visible && streaming) {
@@ -257,15 +499,11 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
         citations: turn.citations,
         format,
       });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 2000);
-      onToast("success", `已导出 ${filename}`);
+      const res = await saveExportedFile(blob, filename, format);
+      if (res.saved) {
+        const savedName = res.path ? res.path.split(/[/\\]/).pop() || filename : filename;
+        onToast("success", `已导出 ${savedName}`);
+      }
     } catch (err) {
       onToast("error", err instanceof Error ? err.message : String(err));
     } finally {
@@ -301,12 +539,32 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
   };
 
   const authorizedVaultItems = useMemo(
-    () => allVaultItems.filter((x) => Boolean(x.info.authorized)),
-    [allVaultItems],
+    () =>
+      allVaultItems.filter((x) =>
+        Boolean(
+          x.info.authorized ||
+            (assistantConfig?.remote_probe_skipped && x.info.probe_pending && x.info.boot_eligible),
+        ),
+      ),
+    [allVaultItems, assistantConfig?.remote_probe_skipped],
   );
   const setupNeededVaultItems = useMemo(
-    () => allVaultItems.filter((x) => !x.info.authorized),
-    [allVaultItems],
+    () =>
+      allVaultItems.filter(
+        (x) =>
+          !x.info.authorized &&
+          !(assistantConfig?.remote_probe_skipped && x.info.probe_pending && x.info.boot_eligible),
+      ),
+    [allVaultItems, assistantConfig?.remote_probe_skipped],
+  );
+  const offlineOrBlockedRemoteItem = useMemo(
+    () =>
+      setupNeededVaultItems.find(
+        (x) =>
+          x.info.kind === "remote" &&
+          (x.info.online === false || Boolean(x.info.online_error) || Boolean(x.info.blocked_reason)),
+      ) || null,
+    [setupNeededVaultItems],
   );
 
   // Determine which turn's citations show in the right panel
@@ -351,9 +609,17 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
 
   const handleSubmit = () => {
     const q = input.trim();
-    if (!q || streaming || selectedVaultIds.length === 0) return;
+    if (!q || streaming || planning || selectedVaultIds.length === 0) return;
     setInput("");
     setMentionMatch(null);
+    if (askMode === "deep_research" && planBeforeSearch) {
+      void requestResearchPlan(q).then((ok) => {
+        if (!ok) {
+          setInput((prev) => prev || q);
+        }
+      });
+      return;
+    }
     void sendQuestion(q);
   };
 
@@ -741,11 +1007,21 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
                             {info.sensitive && <Lock className="h-3.5 w-3.5 text-amber-600" />}
                             <span>{info.name || id}</span>
                           </div>
-                          {info.blocked_reason && (
-                            <div className="mt-0.5 text-[11px] text-[var(--ink-muted)]">{info.blocked_reason}</div>
+                          {(info.blocked_reason || info.online_error) && (
+                            <div className="mt-0.5 text-[11px] text-[var(--ink-muted)]">
+                              {info.online_error || info.blocked_reason}
+                            </div>
                           )}
                         </div>
-                        {info.llm_egress === "forbid" ? (
+                        {info.kind === "remote" && info.online === false ? (
+                          <button
+                            type="button"
+                            onClick={onOpenVaultsPage}
+                            className="rounded-lg border border-rose-300 bg-rose-50 px-2.5 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-100 dark:border-rose-700 dark:bg-rose-950/40 dark:text-rose-200"
+                          >
+                            前往知识库管理
+                          </button>
+                        ) : info.llm_egress === "forbid" ? (
                           <span className="rounded bg-rose-500/10 px-2 py-0.5 text-[11px] font-semibold text-rose-600">
                             提供方禁止外发
                           </span>
@@ -787,6 +1063,8 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
                 const modeNotice = getRetrievalModeNotice(turn.retrieval_mode || turn.meta?.retrieval_mode);
                 const suppress = Boolean(modeNotice?.suppressCitations);
                 const finishedSteps = turn.toolSteps.filter((s) => s.status !== "running");
+                const turnPlan = extractTurnResearchPlan(turn);
+                const canEscalateDeepResearch = shouldOfferDeepResearchEscalation(turn);
                 return (
                   <article key={turn.id} className="space-y-2.5">
                     {/* User Question */}
@@ -908,7 +1186,7 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
                       {/* Turn Footer Actions */}
                       {!turn.streaming && (turn.answer || (turn.citations.length > 0 && !suppress)) && (
                         <div className="flex items-center justify-between pt-1 text-[11px] text-[var(--ink-muted)]">
-                          <div className="flex items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
                             {turn.citations.length > 0 && !suppress && (
                               <button
                                 type="button"
@@ -926,6 +1204,35 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
                                 <FileText className="h-2.5 w-2.5" />
                                 深度报告
                               </span>
+                            )}
+                            {turnPlan && !streaming && !planning && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setEditingPlanTurnId((prev) => (prev === turn.id ? "" : turn.id))
+                                }
+                                className="inline-flex items-center gap-1 rounded-md border border-indigo-200 bg-indigo-50/70 px-2 py-0.5 text-[10px] font-semibold text-indigo-700 hover:bg-indigo-100 dark:border-indigo-700 dark:bg-indigo-950/40 dark:text-indigo-300"
+                              >
+                                <Edit3 className="h-2.5 w-2.5" />
+                                修改大纲重跑
+                              </button>
+                            )}
+                            {canEscalateDeepResearch && !streaming && !planning && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setAskMode("deep_research");
+                                  if (planBeforeSearch) {
+                                    void requestResearchPlan(turn.question);
+                                  } else {
+                                    void sendQuestion(turn.question, "deep_research");
+                                  }
+                                }}
+                                className="inline-flex items-center gap-1 rounded-md border border-indigo-300 bg-indigo-600 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-indigo-700"
+                              >
+                                <Sparkles className="h-2.5 w-2.5" />
+                                带证据转入深研
+                              </button>
                             )}
                           </div>
                           {turn.answer && (
@@ -975,6 +1282,21 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
                           )}
                         </div>
                       )}
+                      {/* Inline Deep Research Outline Rerun Editor */}
+                      {editingPlanTurnId === turn.id && turnPlan && !turn.streaming && (
+                        <ResearchPlanEditorCard
+                          heading="修改研究大纲与子课题后重跑（跳过 Stage 1）"
+                          submitLabel="按此大纲重跑深研"
+                          initialPlan={turnPlan}
+                          busy={streaming || planning}
+                          onCancel={() => setEditingPlanTurnId("")}
+                          onSubmit={(editedPlan) => {
+                            setEditingPlanTurnId("");
+                            setAskMode("deep_research");
+                            void sendQuestion(turn.question, "deep_research", editedPlan);
+                          }}
+                        />
+                      )}
                     </div>
                   </article>
                 );
@@ -1018,6 +1340,20 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
                       深度报告
                     </button>
                   </div>
+                  {askMode === "deep_research" && (
+                    <label
+                      className="mr-1 inline-flex cursor-pointer items-center gap-1 rounded-full border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)] hover:border-indigo-400"
+                      title="开启后先生成大纲与子课题供确认或微调，再执行多轮检索与报告撰写"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={planBeforeSearch}
+                        onChange={(e) => setPlanBeforeSearch(e.target.checked)}
+                        className="h-3 w-3 accent-indigo-600"
+                      />
+                      <span>先规划再检索</span>
+                    </label>
+                  )}
                   <span className="text-[11px] font-semibold text-[var(--ink-muted)]">检索范围：</span>
                   {authorizedVaultItems.map(({ id, info }) => {
                     const selected = selectedVaultIds.includes(id);
@@ -1043,6 +1379,11 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
                         {info.kind === "remote" && <Globe className="h-3 w-3 shrink-0" />}
                         {isSensPool && <Lock className="h-3 w-3 shrink-0 text-amber-600" />}
                         <span>{info.name || id}</span>
+                        {info.probe_pending && info.boot_eligible && (
+                          <span className="rounded bg-amber-500/15 px-1 text-[10px] text-amber-700 dark:text-amber-300">
+                            正在探测远端网关…
+                          </span>
+                        )}
                         {info.kind === "remote" && (
                           <span
                             role="button"
@@ -1119,14 +1460,34 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
                             {togglingVid === id ? "..." : "开启"}
                           </button>
                         ) : (
-                          <span className="text-[10px]" title={info.blocked_reason}>
-                            受限
+                          <span
+                            className={`text-[10px] ${info.kind === "remote" && info.online === false ? "font-semibold text-rose-500" : ""}`}
+                            title={info.online_error || info.blocked_reason}
+                          >
+                            {info.kind === "remote" && info.online === false ? "离线" : "受限"}
                           </span>
                         )}
                       </div>
                     );
                   })}
                 </div>
+
+                {llmReady && authorizedVaultItems.length === 0 && offlineOrBlockedRemoteItem && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-200 bg-rose-50/70 px-3 py-1.5 text-[11px] text-rose-800 dark:border-rose-800 dark:bg-rose-950/35 dark:text-rose-200">
+                    <span className="min-w-0 flex-1 truncate">
+                      「{offlineOrBlockedRemoteItem.info.name || offlineOrBlockedRemoteItem.id}」不可用：
+                      {offlineOrBlockedRemoteItem.info.online_error ||
+                        offlineOrBlockedRemoteItem.info.blocked_reason}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={onOpenVaultsPage}
+                      className="shrink-0 font-semibold text-[var(--accent)] hover:underline"
+                    >
+                      前往知识库管理
+                    </button>
+                  </div>
+                )}
 
                 {disabledPoolBanner && (
                   <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-amber-700 dark:text-amber-300">
@@ -1156,6 +1517,19 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
                   新建对话
                 </button>
               </div>
+            )}
+
+            {pendingPlan && (
+              <ResearchPlanEditorCard
+                heading={`研究规划预览：${pendingPlan.question}`}
+                submitLabel="确认规划并开始深研"
+                initialPlan={pendingPlan.plan}
+                busy={streaming || planning}
+                onCancel={cancelPendingPlan}
+                onSubmit={(confirmedPlan) => {
+                  void sendQuestion(pendingPlan.question, "deep_research", confirmedPlan);
+                }}
+              />
             )}
 
             <div className="relative">
@@ -1262,17 +1636,19 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
                       handleSubmit();
                     }
                   }}
-                  disabled={!llmReady || selectedVaultIds.length === 0}
+                  disabled={!llmReady || selectedVaultIds.length === 0 || planning}
                   placeholder={
                     !llmReady
                       ? "请先配置大模型后再提问..."
                       : selectedVaultIds.length === 0
                         ? "请先在上方勾选或开启至少一个知识库..."
-                        : "输入问题，支持 @库名 快捷指定知识库；Enter 发送、Shift+Enter 换行..."
+                        : planning
+                          ? "正在生成深度研究规划..."
+                          : "输入问题，支持 @库名 快捷指定知识库；Enter 发送、Shift+Enter 换行..."
                   }
                   className="max-h-36 min-h-[44px] flex-1 resize-none bg-transparent px-2 py-1 text-[13px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
                 />
-                {streaming ? (
+                {streaming || planning ? (
                   <button
                     type="button"
                     onClick={stopStreaming}
@@ -1289,7 +1665,7 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
                     className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-xl bg-[var(--accent)] px-3.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-45"
                   >
                     <Send className="h-3.5 w-3.5" />
-                    发送
+                    {askMode === "deep_research" && planBeforeSearch ? "生成规划" : "发送"}
                   </button>
                 )}
               </div>

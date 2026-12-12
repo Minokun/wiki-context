@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -191,12 +192,11 @@ class P1StructuralEdgesTest(unittest.TestCase):
         # Simulate pre-P1 bm25.sqlite by dropping the 3 derived edge tables
         cur_meta = json.loads((vdir / "史料_md" / ".index" / "current.json").read_text(encoding="utf-8"))
         db_path = vdir / "史料_md" / ".index" / cur_meta["generation_id"] / "bm25.sqlite"
-        con = sqlite3.connect(str(db_path))
-        con.executescript(
-            "DROP TABLE IF EXISTS doc_targets; DROP TABLE IF EXISTS doc_links; DROP TABLE IF EXISTS doc_link_candidates;"
-        )
-        con.commit()
-        con.close()
+        with contextlib.closing(sqlite3.connect(str(db_path))) as con:
+            con.executescript(
+                "DROP TABLE IF EXISTS doc_targets; DROP TABLE IF EXISTS doc_links; DROP TABLE IF EXISTS doc_link_candidates;"
+            )
+            con.commit()
 
         svc = KBService(vdir)
         try:

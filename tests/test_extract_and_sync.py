@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -13,15 +14,22 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from wiki_context.config import VaultConfig  # noqa: E402
+from wiki_context.config import VaultConfig, normalize_domain_profile  # noqa: E402
 from wiki_context.extract import (  # noqa: E402
     _compact_pdf_layout_padding,
     _strip_pdf_repeated_noise,
     extract_document,
 )
+from wiki_context.ops import run_doctor  # noqa: E402
 from wiki_context.policy import source_skip_reason  # noqa: E402
 from wiki_context.scaffold import init_vault  # noqa: E402
-from wiki_context.sync import _split_command_template, sync_vault  # noqa: E402
+from wiki_context.sync import (  # noqa: E402
+    HttpVLMProvider,
+    _split_command_template,
+    detect_unsynced_sources,
+    resolve_asr_cmd_from_console_config,
+    sync_vault,
+)
 
 
 def _write_minimal_docx(path: Path, heading: str, cell_a: str, cell_b: str) -> None:
@@ -349,6 +357,82 @@ class TestExtractAndSync(unittest.TestCase):
             self.assertTrue(seen_reqs[1][0].endswith("/messages"))
             self.assertEqual(seen_reqs[1][1]["x-api-key"], "sk-ant")
             self.assertEqual(seen_reqs[1][2]["messages"][0]["content"][0]["type"], "image")
+
+    def test_asr_cmd_console_config_sync_detect_unsynced_and_doctor(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            cfg_dir = root / "cfg"
+            home_dir = root / "home"
+            cfg_dir.mkdir(parents=True, exist_ok=True)
+            home_dir.mkdir(parents=True, exist_ok=True)
+            v = root / "asr-vault"
+            init_vault(v, name="ASRVault")
+
+            audio_file = v / "sources" / "meeting.mp3"
+            audio_file.write_bytes(b"ID3fake-audio-bytes")
+
+            asr_script = root / "fake_asr.py"
+            asr_script.write_text(
+                "import pathlib, sys\n"
+                "pathlib.Path(sys.argv[2]).write_text('00:00:01.000 --> 00:00:04.000\\n讨论Q3 ASR配置透传\\n', encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            asr_cmd = f'"{sys.executable}" "{asr_script}" "{{input}}" "{{output}}"'
+            (cfg_dir / "console.json").write_text(
+                json.dumps(
+                    {
+                        "llm_compiler": {
+                            "ocr_cmd": "echo ocr {input}",
+                            "asr_cmd": asr_cmd,
+                        }
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+
+            with mock.patch.dict(os.environ, {"WCTX_ASR_CMD": "", "WCTX_OCR_CMD": ""}):
+                # HttpVLMProvider.resolve_from_console_config preserves 2-tuple return
+                vlm_prov, ocr_cmd_res = HttpVLMProvider.resolve_from_console_config(cfg_dir)
+                self.assertIsNone(vlm_prov)
+                self.assertEqual(ocr_cmd_res, "echo ocr {input}")
+                self.assertEqual(resolve_asr_cmd_from_console_config(cfg_dir), asr_cmd)
+
+                # detect_unsynced_sources respects config_dir and explicit has_asr override
+                u_no_cfg = detect_unsynced_sources(v)
+                self.assertEqual(u_no_cfg["unsynced_count"], 0)
+                u_with_cfg = detect_unsynced_sources(v, config_dir=cfg_dir)
+                self.assertEqual(u_with_cfg["unsynced_count"], 1)
+                self.assertEqual(u_with_cfg["sample_paths"], ["meeting.mp3"])
+                u_disabled = detect_unsynced_sources(v, has_asr=False, config_dir=cfg_dir)
+                self.assertEqual(u_disabled["unsynced_count"], 0)
+
+                # run_doctor reads console.json llm_compiler ocr_cmd/asr_cmd
+                doc = run_doctor(config_dir=cfg_dir, client_home=home_dir)
+                self.assertTrue(doc["tools"]["ocr_cmd_configured"])
+                self.assertTrue(doc["tools"]["asr_cmd_configured"])
+
+                # sync_vault executes cmd-asr without shell=True
+                orig_run = subprocess.run
+
+                def _assert_no_shell_run(*args, **kwargs):
+                    self.assertFalse(kwargs.get("shell", False))
+                    return orig_run(*args, **kwargs)
+
+                with mock.patch("wiki_context.sync.subprocess.run", side_effect=_assert_no_shell_run):
+                    res = sync_vault(v, config_dir=cfg_dir, rebuild=True)
+                self.assertEqual(res["converted"], 1)
+                self.assertEqual(res["failed"], 0)
+                mirror_txt = (v / "mirrors" / "meeting.mp3.md").read_text(encoding="utf-8")
+                self.assertIn('converter: "cmd-asr"', mirror_txt)
+                self.assertIn("讨论Q3 ASR配置透传", mirror_txt)
+
+    def test_normalize_domain_profile_exclusion_hint(self) -> None:
+        # Clamped to 30 chars and counts toward non-empty check
+        prof = normalize_domain_profile({"exclusion_hint": "不含  财务报表与人事" + "x" * 40})
+        self.assertEqual(len(prof["exclusion_hint"]), 30)
+        self.assertTrue(prof["exclusion_hint"].startswith("不含 财务报表与人事"))
+        self.assertEqual(normalize_domain_profile({"exclusion_hint": "   "}), {})
 
 
 if __name__ == "__main__":

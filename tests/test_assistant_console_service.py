@@ -15,6 +15,8 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from contextlib import closing
+import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -387,6 +389,7 @@ class TestAssistantConsoleService(unittest.TestCase):
         self.srv.server_close()
         self.state.close()
         self.spy_gw.close()
+        self.rem_tel.close()
         self.llm.close()
         self._tmp.cleanup()
 
@@ -594,7 +597,7 @@ class TestAssistantConsoleService(unittest.TestCase):
         self.assertFalse(any("/mcp" in p for p in self.spy_gw.paths))
 
         self.state.telemetry.flush()
-        with sqlite3.connect(self.cfg_dir / "telemetry.sqlite") as con:
+        with closing(sqlite3.connect(self.cfg_dir / "telemetry.sqlite")) as con:
             lrows = con.execute(
                 "SELECT tool, query_redacted, focus_terms_json, missing_concepts_json, hit_sources_json "
                 "FROM mcp_invocations ORDER BY id ASC"
@@ -606,7 +609,7 @@ class TestAssistantConsoleService(unittest.TestCase):
             self.assertEqual(m_j, "[]")
             self.assertEqual(h_j, "[]")
 
-        with sqlite3.connect(self.rem_tel_db) as con:
+        with closing(sqlite3.connect(self.rem_tel_db)) as con:
             rrows = con.execute(
                 "SELECT tool, query_redacted, focus_terms_json, missing_concepts_json, hit_sources_json, primary_count "
                 "FROM mcp_invocations ORDER BY id ASC"
@@ -992,6 +995,389 @@ class TestAssistantConsoleService(unittest.TestCase):
         self.assertEqual([c["id"] for c in q_hit["conversations"]], [conv_id])
         q_miss = self._api("/api/assistant/history/list?q=nonexistent_xyz_999")
         self.assertEqual(q_miss["conversations"], [])
+
+    def test_w2a_export_report_16mib_413_and_60char_filename(self) -> None:
+        from wiki_context.console import MAX_EXPORT_REPORT_BYTES
+
+        self.assertEqual(MAX_EXPORT_REPORT_BYTES, 16 * 1024 * 1024)
+
+        # 1. > 4 MiB and <= 16 MiB succeeds on /api/assistant/export-report & truncates safe_name to 60 chars
+        long_title = "A" * 75
+        big_md = "# 报告\n" + ("x" * (5 * 1024 * 1024))
+        req = urllib.request.Request(
+            f"{self.base}/api/assistant/export-report",
+            data=json.dumps({
+                "title": long_title,
+                "question": "Q",
+                "markdown": big_md,
+                "format": "md",
+            }).encode("utf-8"),
+            headers={"X-WCTX-CSRF": self.csrf, "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            self.assertEqual(resp.status, 200)
+            cd = resp.headers.get("Content-Disposition") or ""
+            self.assertIn("filename*=UTF-8''", cd)
+            self.assertIn(f"{'A' * 60}.md", cd)
+            self.assertNotIn(f"{'A' * 61}.md", cd)
+            body_bytes = resp.read()
+            self.assertGreater(len(body_bytes), 5 * 1024 * 1024)
+
+        # 2. > 16 MiB JSON body on /api/assistant/export-report returns HTTP 413
+        over_16m_payload = json.dumps({
+            "title": "超大报告",
+            "markdown": "y" * (MAX_EXPORT_REPORT_BYTES + 1024),
+            "format": "md",
+        }).encode("utf-8")
+        conn_413 = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            conn_413.putrequest("POST", "/api/assistant/export-report")
+            conn_413.putheader("X-WCTX-CSRF", self.csrf)
+            conn_413.putheader("Content-Type", "application/json")
+            conn_413.putheader("Content-Length", str(len(over_16m_payload)))
+            conn_413.endheaders()
+            try:
+                conn_413.send(over_16m_payload)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            resp_413 = conn_413.getresponse()
+            resp_413.read()
+            self.assertEqual(resp_413.status, 413)
+        finally:
+            conn_413.close()
+
+        # 3. Post-build bytes > 16 MiB also returns HTTP 413
+        with mock.patch("wiki_context.console.build_markdown_report", return_value="z" * (MAX_EXPORT_REPORT_BYTES + 10)):
+            req_post = urllib.request.Request(
+                f"{self.base}/api/assistant/export-report",
+                data=json.dumps({"title": "构建超限", "markdown": "ok", "format": "md"}).encode("utf-8"),
+                headers={"X-WCTX-CSRF": self.csrf, "Content-Type": "application/json"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx_post_413:
+                urllib.request.urlopen(req_post, timeout=10)
+            ctx_post_413.exception.close()
+            self.assertEqual(ctx_post_413.exception.code, 413)
+
+        # 4. Other POST routes keep 4 MiB limit
+        other_over_4m = json.dumps({"conv_id": "conv_a", "title": "t" * (4 * 1024 * 1024 + 512)}).encode("utf-8")
+        conn_400 = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            conn_400.putrequest("POST", "/api/assistant/history/rename")
+            conn_400.putheader("X-WCTX-CSRF", self.csrf)
+            conn_400.putheader("Content-Type", "application/json")
+            conn_400.putheader("Content-Length", str(len(other_over_4m)))
+            conn_400.endheaders()
+            try:
+                conn_400.send(other_over_4m)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            resp_400 = conn_400.getresponse()
+            resp_400.read()
+            self.assertEqual(resp_400.status, 400)
+        finally:
+            conn_400.close()
+
+    def test_w2a_skip_remote_probe_fast_paths_and_cached_supports_search(self) -> None:
+        # 1. Connect, update, and test persist cached_supports_search
+        conn = self._api("/api/remotes/connect", {
+            "gateway_url": self.spy_gw.base_url,
+            "token": "tok_allow",
+            "remote_vault_ids": ["rem_pub"],
+            "sync_clients": False,
+        })
+        rem_vid = conn["connected_vaults"][0]["id"]
+        self._api("/api/remotes/update", {"vault_id": rem_vid, "sync_clients": False})
+        self._api("/api/remotes/test", {"vault_id": rem_vid})
+        cdata = json.loads((self.cfg_dir / "console.json").read_text(encoding="utf-8"))
+        rem_rec = next(v for v in cdata["vaults"] if v["id"] == rem_vid)
+        self.assertIn("cached_supports_search", rem_rec)
+        self.assertTrue(rem_rec["cached_supports_search"])
+
+        # Enable remote vault + insert a synthetic undeclared confirmation entry to verify skip_remote_probe skips pruning
+        self._api("/api/assistant/config", {"vault_id": rem_vid, "enabled": True})
+        with self.state._lock:
+            cd = self.state._load_console_data()
+            cd.setdefault("assistant", {}).setdefault("remote_undeclared_confirmations", {})[rem_vid] = {
+                "gateway_url": self.spy_gw.base_url,
+                "remote_vault_id": "rem_pub",
+                "base_url": self.llm.base_url,
+                "model": "mock-agent",
+            }
+            self.state._save_console_data(cd)
+            self.state._remote_probe_cache.clear()
+
+        # 2. Hang remote gateway /v1/vaults and verify both ?skip_remote_probe=1 paths return immediately without probing
+        self.spy_gw.hang_vaults = True
+        self.spy_gw.clear_paths()
+        try:
+            t0 = time.monotonic()
+            ov = self._api("/api/overview?skip_remote_probe=1")
+            cfg = self._api("/api/assistant/config?skip_remote_probe=1")
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 2.0)
+            self.assertEqual(self.spy_gw.paths, [])
+
+            ov_rem = next(v for v in ov["vaults"] if v["id"] == rem_vid)
+            self.assertFalse(ov_rem["ready"])
+            self.assertTrue(ov_rem["probe_pending"])
+            self.assertEqual(ov_rem["online_error"], "")
+
+            self.assertTrue(cfg["remote_probe_skipped"])
+            cfg_rem = cfg["vaults"][rem_vid]
+            self.assertIsNone(cfg_rem["online"])
+            self.assertTrue(cfg_rem["probe_pending"])
+            self.assertEqual(cfg_rem["online_error"], "")
+            self.assertFalse(cfg_rem["authorized"])
+            self.assertTrue(cfg_rem["boot_eligible"])
+            self.assertTrue(cfg_rem["supports_search"])
+
+            # stale_confirm_ids must NOT be pruned during skip_remote_probe
+            cd_after = json.loads((self.cfg_dir / "console.json").read_text(encoding="utf-8"))
+            self.assertIn(rem_vid, cd_after["assistant"]["remote_undeclared_confirmations"])
+        finally:
+            self.spy_gw.hang_vaults = False
+
+    def test_w2a_q1_q2_q3_console_routes_and_cache_invalidation(self) -> None:
+        # Q1: list_vaults_detailed reads ima_stub_count / ima_stub_items from .ima_sync_state.json
+        ima_dir = self.root / "ima_v"
+        init_vault(ima_dir, name="IMA存根库", layout="zh")
+        (ima_dir / ".ima_sync_state.json").write_text(
+            json.dumps({
+                "kb_id": "kb_1",
+                "items": {
+                    "m1": {"title": "存根文档A", "rel_path": "存根文档A.md", "is_stub": True},
+                    "m2": {"title": "存根文档B", "rel_path": "存根文档B.md", "is_stub": True},
+                    "m3": {"title": "完整文档C", "rel_path": "完整文档C.md"},
+                },
+            }, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        with self.state._lock:
+            cd = self.state._load_console_data()
+            cd["vaults"].append({
+                "id": "ima-stub",
+                "kind": "local",
+                "source_type": "ima",
+                "ima_kb_id": "kb_1",
+                "storage_mode": "managed",
+                "name": "IMA存根库",
+                "layout": "zh",
+                "path": str(ima_dir),
+            })
+            self.state._save_console_data(cd)
+
+        detailed = self.state.list_vaults_detailed(skip_remote_probe=True)
+        ima_entry = next(v for v in detailed if v["id"] == "ima-stub")
+        self.assertEqual(ima_entry["ima_stub_count"], 2)
+        self.assertEqual([x["media_id"] for x in ima_entry["ima_stub_items"]], ["m1", "m2"])
+
+        # Q2: POST /api/vaults/import-content on managed local vault writes wiki_root only, rejects remote & ima, keeps 4 MiB limit
+        ext_src = self.root / "managed_raw_src"
+        ext_src.mkdir(parents=True)
+        (ext_src / "intro.md").write_text("# Intro\nHello.\n", encoding="utf-8")
+        onb = self._api("/api/vaults/onboard", {
+            "path": str(ext_src),
+            "vault_id": "managed-q2",
+            "storage_mode": "managed",
+            "auto_compile": False,
+        })
+        self.assertEqual(onb["storage_mode"], "managed")
+
+        imp1 = self._api("/api/vaults/import-content", {
+            "vault_id": "managed-q2",
+            "title": "安全剪藏测试",
+            "content": "<h1>剪藏标题</h1><script>alert(1)</script><p>有效正文段落。</p>",
+            "content_format": "html",
+            "folder": "剪藏区",
+        })
+        self.assertEqual(imp1["status"], "imported")
+        self.assertEqual(imp1["imported_count"], 1)
+        self.assertEqual(list(ext_src.rglob("*")), [ext_src / "intro.md"])
+
+        imp_dup = self._api("/api/vaults/import-content", {
+            "vault_id": "managed-q2",
+            "title": "安全剪藏测试",
+            "content": "<h1>剪藏标题</h1><p>有效正文段落。</p>",
+            "content_format": "html",
+            "folder": "剪藏区",
+        })
+        self.assertEqual(imp_dup["status"], "skipped_duplicate")
+        self.assertEqual(imp_dup["skipped_count"], 1)
+
+        # ima & remote must be rejected
+        with self.assertRaises(urllib.error.HTTPError) as ctx_ima:
+            self._api("/api/vaults/import-content", {"vault_id": "ima-stub", "content": "# test"})
+        ctx_ima.exception.close()
+        self.assertEqual(ctx_ima.exception.code, 400)
+
+        self._connect_remote_as("rem-q2", "rem_pub", "tok_allow")
+        with self.assertRaises(urllib.error.HTTPError) as ctx_rem:
+            self._api("/api/vaults/import-content", {"vault_id": "rem-q2", "content": "# test"})
+        ctx_rem.exception.close()
+        self.assertEqual(ctx_rem.exception.code, 400)
+
+        # Q3: save_llm_compiler_config persists asr_cmd & clears _unsynced_cache under _lock, and L2432 passes self.config_dir
+        (self.v_local_ok / "史料" / "公开" / "meeting.mp3").write_bytes(b"ID3dummy-audio-data")
+        ov_before = self._api("/api/overview?skip_remote_probe=1")
+        loc_before = next(v for v in ov_before["vaults"] if v["id"] == "local-ok")
+        self.assertEqual(loc_before["unsynced_count"], 0)
+
+        saved_llm = self._api("/api/llm/config", {"asr_cmd": "whisper {input} --output_dir {output}"})
+        self.assertEqual(saved_llm["asr_cmd"], "whisper {input} --output_dir {output}")
+        self.assertTrue(saved_llm["asr_ready"])
+
+        ov_after = self._api("/api/overview?skip_remote_probe=1")
+        loc_after = next(v for v in ov_after["vaults"] if v["id"] == "local-ok")
+        self.assertEqual(loc_after["unsynced_count"], 1)
+
+    def test_w2a_shared_preflight_and_local_at_vault_mention(self) -> None:
+        self._connect_remote_as("rem-allow", "rem_pub", "tok_allow")
+        self._api("/api/assistant/config", {"vault_id": "local-ok", "enabled": True})
+        self._api("/api/assistant/config", {"vault_id": "rem-allow", "enabled": True})
+
+        # 1. Local @库名 ("本地规范库" from VaultConfig.name, with CJK chars directly around it) locks to local-ok and skips remote /v1/vaults preflight
+        self.spy_gw.hang_vaults = True
+        self.spy_gw.clear_paths()
+        self.llm.reset(mode="tool_loop", target_vault="local-ok")
+        try:
+            evs = self._agent_ask_sse({
+                "vault_ids": ["local-ok", "rem-allow"],
+                "question": "请帮我查@本地规范库的限流阈值是多少",
+            })
+            self.assertEqual(evs[-1][0], "done")
+            meta_ev = next(p for n, p in evs if n == "meta")
+            self.assertEqual(meta_ev["vault_ids"], ["local-ok"])
+            self.assertEqual(self.spy_gw.paths, [])
+        finally:
+            self.spy_gw.hang_vaults = False
+
+        # 2. Email/token like user@local-ok must NOT trigger @vault mention locking
+        self.llm.reset(mode="tool_loop", target_vault="local-ok")
+        evs_email = self._agent_ask_sse({
+            "vault_ids": ["local-ok", "rem-allow"],
+            "question": "联系 user@local-ok 查询限流阈值",
+        })
+        meta_email = next(p for n, p in evs_email if n == "meta")
+        self.assertEqual(meta_email["vault_ids"], ["local-ok", "rem-allow"])
+
+        # 3. Same-name local vaults disambiguation: enabled filter -> in_req filter -> sensitive pool conflict 403
+        v_dup_ok = self.root / "v_dup_ok"
+        init_vault(v_dup_ok, name="同名研发库", layout="zh")
+        (v_dup_ok / "史料").mkdir(parents=True, exist_ok=True)
+        (v_dup_ok / "史料" / "a.md").write_text("# A\n限流 3500 RPS。\n", encoding="utf-8")
+        sync_vault(v_dup_ok)
+        self._api("/api/vaults/onboard", {
+            "path": str(v_dup_ok),
+            "vault_id": "dup-ok",
+            "storage_mode": "in_place",
+            "auto_compile": False,
+        })
+
+        v_dup_sens = self.root / "v_dup_sens"
+        init_vault(v_dup_sens, name="同名研发库", layout="zh")
+        (v_dup_sens / "史料").mkdir(parents=True, exist_ok=True)
+        (v_dup_sens / "史料" / "b.md").write_text("# B\n秘密。\n", encoding="utf-8")
+        sync_vault(v_dup_sens)
+        self._api("/api/vaults/onboard", {
+            "path": str(v_dup_sens),
+            "vault_id": "dup-sens",
+            "storage_mode": "in_place",
+            "auto_compile": False,
+        })
+        c_ds = json.loads((v_dup_sens / "vault.json").read_text(encoding="utf-8"))
+        c_ds["sensitive"] = True
+        (v_dup_sens / "vault.json").write_text(json.dumps(c_ds), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"WCTX_USER": "local_owner", "WCTX_INTERNAL_MODEL": "1"}):
+            self.state.gateway.upsert_vault("dup-sens", v_dup_sens)
+
+        # 3a. None enabled -> 403
+        with self.assertRaises(urllib.error.HTTPError) as ctx_unauth:
+            self._agent_ask_sse({"vault_ids": ["local-ok"], "question": "查 @同名研发库"})
+        ctx_unauth.exception.close()
+        self.assertEqual(ctx_unauth.exception.code, 403)
+
+        # 3b. Only dup-ok enabled -> locks to dup-ok
+        self._api("/api/assistant/config", {"vault_id": "dup-ok", "enabled": True})
+        self.llm.reset(mode="tool_loop", target_vault="dup-ok")
+        evs_dup1 = self._agent_ask_sse({"vault_ids": ["local-ok", "dup-ok"], "question": "查 @同名研发库"})
+        self.assertEqual(next(p for n, p in evs_dup1 if n == "meta")["vault_ids"], ["dup-ok"])
+
+        # 3c. Both dup-ok and dup-sens enabled; if only dup-ok is in req_vids -> in_req disambiguates to dup-ok
+        self._api("/api/assistant/config", {"vault_id": "dup-sens", "enabled": True})
+        self.llm.reset(mode="tool_loop", target_vault="dup-ok")
+        evs_dup2 = self._agent_ask_sse({"vault_ids": ["local-ok", "dup-ok"], "question": "查 @同名研发库"})
+        self.assertEqual(next(p for n, p in evs_dup2 if n == "meta")["vault_ids"], ["dup-ok"])
+
+        # 3d. Remote vault sharing the same name "同名研发库" alongside enabled dup-sens -> sensitive pool conflict 403 with @vault_id hints
+        with self.state._lock:
+            cd = self.state._load_console_data()
+            for v in cd["vaults"]:
+                if v["id"] == "rem-allow":
+                    v["name"] = "同名研发库"
+            self.state._save_console_data(cd)
+        with self.assertRaises(urllib.error.HTTPError) as ctx_conflict:
+            self._agent_ask_sse({"vault_ids": ["local-ok"], "question": "查 @同名研发库"})
+        err_body = json.loads(ctx_conflict.exception.read().decode("utf-8"))
+        ctx_conflict.exception.close()
+        self.assertEqual(ctx_conflict.exception.code, 403)
+        self.assertIn("@dup-sens", err_body["error"])
+        self.assertIn("@rem-allow", err_body["error"])
+
+    def test_q4_research_plan_isolation_slot_release_and_skip_stage1_passthrough(self) -> None:
+        self._api("/api/assistant/config", {"vault_id": "local-ok", "enabled": True})
+        # 1. Sensitive isolation: cloud LLM + local-sens or local-sens + rem-allow must be rejected with 403
+        with self.assertRaises(urllib.error.HTTPError) as ctx_mix:
+            self._api("/api/assistant/research-plan", {
+                "vault_ids": ["local-sens", "rem-allow"],
+                "question": "敏感混合规划测试",
+            })
+        ctx_mix.exception.close()
+        self.assertEqual(ctx_mix.exception.code, 403)
+        self.assertIsNone(self.state._assistant_sessions._active)
+
+        # 2. Valid research-plan returns sanitized plan, does NOT persist conversation history, and releases slot
+        before_convs = len(self.state.conversations.list_conversations())
+        self.llm.reset(mode="tool_loop", target_vault="local-ok")
+        self.llm.answer_text = json.dumps(
+            {
+                "title": "限流架构深研",
+                "outline": ["一、核心参数", "二、实施建议"],
+                "sub_questions": [{"query": "系统默认限流阈值", "focus_terms": ["限流", "RPS"]}],
+            },
+            ensure_ascii=False,
+        )
+        plan_res = self._api("/api/assistant/research-plan", {
+            "vault_ids": ["local-ok"],
+            "question": "系统默认限流是多少？",
+        })
+        self.assertEqual(plan_res["title"], "限流架构深研")
+        self.assertEqual(plan_res["outline"], ["一、核心参数", "二、实施建议"])
+        self.assertEqual(plan_res["sub_questions"], [{"query": "系统默认限流阈值", "focus_terms": ["限流", "RPS"]}])
+        self.assertEqual(len(self.state.conversations.list_conversations()), before_convs)
+        self.assertIsNone(self.state._assistant_sessions._active)
+
+        # 3. Passing research_plan into /api/assistant/agent-ask (mode=deep_research) skips Stage 1 LLM call
+        self.llm.reset(mode="tool_loop", target_vault="local-ok")
+        self.llm.answer_text = "深研结论：默认限流 3500 RPS [1][99]。"
+        evs = self._agent_ask_sse({
+            "vault_ids": ["local-ok"],
+            "question": "系统默认限流是多少？",
+            "mode": "deep_research",
+            "research_plan": {
+                "title": "自定义深研大纲",
+                "outline": ["一、自定义章节"],
+                "sub_questions": [{"query": "限流阈值", "focus_terms": ["3500"]}],
+            },
+        })
+        # Only 1 LLM call (Stage 3 synthesis) — Stage 1 planning was skipped!
+        self.assertEqual(len(self.llm.requests), 1)
+        deltas = "".join(p.get("text", "") for n, p in evs if n == "delta")
+        self.assertEqual(deltas, "深研结论：默认限流 3500 RPS [1]。")
+        done = next(p for n, p in evs if n == "done")
+        self.assertEqual(done["research_plan"]["title"], "自定义深研大纲")
+        self.assertEqual(done["chars"], len(deltas))
 
 
 if __name__ == "__main__":

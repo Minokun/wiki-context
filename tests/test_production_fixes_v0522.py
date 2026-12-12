@@ -67,34 +67,33 @@ class ProductionFixesV0522Test(unittest.TestCase):
             encoding="utf-8",
         )
         sync_vault(v)
-        svc = KBService(v)
+        with KBService(v) as svc:
+            # 1) Allowlisted host + reachable image -> returns native image block + caption metadata
+            with mock.patch.dict(os.environ, {"WCTX_VISUAL_IMAGE_HOSTS": "10.10.10.96:9000"}):
+                with mock.patch("urllib.request.urlopen", return_value=_FakeHTTPResponse(_PNG_1X1, "image/png")):
+                    res_blocks, is_err = svc.tool_inspect_visual({
+                        "source": "史料/svn/JC24-11重庆27号线/详细技术方案V0.docx",
+                        "asset": "图 65",
+                    })
+            self.assertFalse(is_err, f"Unexpected error: {res_blocks}")
+            self.assertIsInstance(res_blocks, list)
+            img_blocks = [b for b in res_blocks if b.get("type") == "image"]
+            self.assertEqual(len(img_blocks), 1)
+            meta = json.loads(res_blocks[0]["text"])
+            self.assertIn("图 65 高配系统数据流图", meta.get("caption", ""))
 
-        # 1) Allowlisted host + reachable image -> returns native image block + caption metadata
-        with mock.patch.dict(os.environ, {"WCTX_VISUAL_IMAGE_HOSTS": "10.10.10.96:9000"}):
-            with mock.patch("urllib.request.urlopen", return_value=_FakeHTTPResponse(_PNG_1X1, "image/png")):
-                res_blocks, is_err = svc.tool_inspect_visual({
-                    "source": "史料/svn/JC24-11重庆27号线/详细技术方案V0.docx",
-                    "asset": "图 65",
-                })
-        self.assertFalse(is_err, f"Unexpected error: {res_blocks}")
-        self.assertIsInstance(res_blocks, list)
-        img_blocks = [b for b in res_blocks if b.get("type") == "image"]
-        self.assertEqual(len(img_blocks), 1)
-        meta = json.loads(res_blocks[0]["text"])
-        self.assertIn("图 65 高配系统数据流图", meta.get("caption", ""))
-
-        # 2) Unreachable / blocked host -> structured external_images payload without misleading text
-        with mock.patch.dict(os.environ, {"WCTX_VISUAL_IMAGE_HOSTS": "10.10.10.96:9000"}):
-            with mock.patch("urllib.request.urlopen", side_effect=urllib.error.URLError("timeout")):
-                res_err, is_err2 = svc.tool_inspect_visual({
-                    "source": "史料/svn/JC24-11重庆27号线/详细技术方案V0.docx.md",
-                })
-        self.assertTrue(is_err2)
-        txt = json.dumps(res_err, ensure_ascii=False)
-        self.assertIn("http://10.10.10.96:9000/knowledgebase/wiki-image-v1-testflow.png", txt)
-        self.assertIn("图 65 高配系统数据流图", txt)
-        self.assertNotIn("no embedded diagrams", txt.lower())
-        self.assertNotIn("docs_with_visual=0", txt)
+            # 2) Unreachable / blocked host -> structured external_images payload without misleading text
+            with mock.patch.dict(os.environ, {"WCTX_VISUAL_IMAGE_HOSTS": "10.10.10.96:9000"}):
+                with mock.patch("urllib.request.urlopen", side_effect=urllib.error.URLError("timeout")):
+                    res_err, is_err2 = svc.tool_inspect_visual({
+                        "source": "史料/svn/JC24-11重庆27号线/详细技术方案V0.docx.md",
+                    })
+            self.assertTrue(is_err2)
+            txt = json.dumps(res_err, ensure_ascii=False)
+            self.assertIn("http://10.10.10.96:9000/knowledgebase/wiki-image-v1-testflow.png", txt)
+            self.assertIn("图 65 高配系统数据流图", txt)
+            self.assertNotIn("no embedded diagrams", txt.lower())
+            self.assertNotIn("docs_with_visual=0", txt)
 
     # REQ-02: index & wiki_list preserve timestamps/author and support sort_by='recent'
     def test_req02_list_metadata_and_recent_sort(self) -> None:
@@ -116,14 +115,14 @@ class ProductionFixesV0522Test(unittest.TestCase):
             encoding="utf-8",
         )
         sync_vault(v)
-        svc = KBService(v)
-        out = svc.tool_list({"filter": "JC26-04", "sort_by": "recent", "limit": 10})
-        self.assertEqual(out["count"], 2)
-        first = out["docs"][0]
-        self.assertIn("轨道检测装置（装配图）", first["source"])
-        self.assertEqual(first.get("source_author"), "likai")
-        self.assertTrue(str(first.get("source_mtime", "")).startswith("2026-11-25"))
-        self.assertTrue(str(first.get("converted_at", "")).endswith("+08:00"))
+        with KBService(v) as svc:
+            out = svc.tool_list({"filter": "JC26-04", "sort_by": "recent", "limit": 10})
+            self.assertEqual(out["count"], 2)
+            first = out["docs"][0]
+            self.assertIn("轨道检测装置（装配图）", first["source"])
+            self.assertEqual(first.get("source_author"), "likai")
+            self.assertTrue(str(first.get("source_mtime", "")).startswith("2026-11-25"))
+            self.assertTrue(str(first.get("converted_at", "")).endswith("+08:00"))
 
     # REQ-03: default minted token groups = ["reader"], and reader tokens cannot access console admin API
     def test_req03_token_default_least_privilege_reader(self) -> None:
@@ -135,28 +134,32 @@ class ProductionFixesV0522Test(unittest.TestCase):
         self.assertEqual(minted["record"]["groups"], ["reader"])
 
         state = ConsoleState(config_dir=cfg_dir)
-        created = state.create_token(uid="dsh-client-2")
-        self.assertEqual(created["record"]["groups"], ["reader"])
-
-        srv = create_console_server(state, host="127.0.0.1", port=0)
-        port = srv.server_address[1]
         try:
-            import threading
-            t = threading.Thread(target=srv.serve_forever, daemon=True)
-            t.start()
-            req = urllib.request.Request(
-                f"http://127.0.0.1:{port}/api/overview",
-                headers={
-                    "Authorization": f"Bearer {created['token']}",
-                    "X-WCTX-Admin-Token": created["token"],
-                },
-            )
-            with self.assertRaises(urllib.error.HTTPError) as ctx:
-                urllib.request.urlopen(req, timeout=5)
-            self.assertEqual(ctx.exception.code, 403)
+            created = state.create_token(uid="dsh-client-2")
+            self.assertEqual(created["record"]["groups"], ["reader"])
+
+            srv = create_console_server(state, host="127.0.0.1", port=0)
+            port = srv.server_address[1]
+            try:
+                import threading
+                t = threading.Thread(target=srv.serve_forever, daemon=True)
+                t.start()
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/overview",
+                    headers={
+                        "Authorization": f"Bearer {created['token']}",
+                        "X-WCTX-Admin-Token": created["token"],
+                    },
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req, timeout=5)
+                ctx.exception.close()
+                self.assertEqual(ctx.exception.code, 403)
+            finally:
+                srv.shutdown()
+                srv.server_close()
         finally:
-            srv.shutdown()
-            srv.server_close()
+            state.close()
 
     # REQ-04: wiki_list returns total, shown, truncated and supports offset pagination
     def test_req04_list_pagination_total_and_truncated(self) -> None:
@@ -166,26 +169,25 @@ class ProductionFixesV0522Test(unittest.TestCase):
         for i in range(5):
             (base / f"doc_{i:02d}.md").write_text(f"# 轨道巡检文档 {i}\n\n内容 {i}。\n", encoding="utf-8")
         sync_vault(v)
-        svc = KBService(v)
+        with KBService(v) as svc:
+            p1 = svc.tool_list({"filter": "轨道巡检", "limit": 2, "offset": 0})
+            self.assertEqual(p1["total"], 5)
+            self.assertEqual(p1["shown"], 2)
+            self.assertEqual(p1["count"], 2)
+            self.assertTrue(p1["truncated"])
 
-        p1 = svc.tool_list({"filter": "轨道巡检", "limit": 2, "offset": 0})
-        self.assertEqual(p1["total"], 5)
-        self.assertEqual(p1["shown"], 2)
-        self.assertEqual(p1["count"], 2)
-        self.assertTrue(p1["truncated"])
+            p2 = svc.tool_list({"filter": "轨道巡检", "limit": 2, "offset": 2})
+            self.assertEqual(p2["total"], 5)
+            self.assertEqual(p2["shown"], 2)
+            self.assertTrue(p2["truncated"])
 
-        p2 = svc.tool_list({"filter": "轨道巡检", "limit": 2, "offset": 2})
-        self.assertEqual(p2["total"], 5)
-        self.assertEqual(p2["shown"], 2)
-        self.assertTrue(p2["truncated"])
+            p3 = svc.tool_list({"filter": "轨道巡检", "limit": 2, "offset": 4})
+            self.assertEqual(p3["total"], 5)
+            self.assertEqual(p3["shown"], 1)
+            self.assertFalse(p3["truncated"])
 
-        p3 = svc.tool_list({"filter": "轨道巡检", "limit": 2, "offset": 4})
-        self.assertEqual(p3["total"], 5)
-        self.assertEqual(p3["shown"], 1)
-        self.assertFalse(p3["truncated"])
-
-        all_srcs = [d["source"] for p in (p1, p2, p3) for d in p["docs"]]
-        self.assertEqual(len(set(all_srcs)), 5)
+            all_srcs = [d["source"] for p in (p1, p2, p3) for d in p["docs"]]
+            self.assertEqual(len(set(all_srcs)), 5)
 
     # REQ-05: explicit project entity scoping prevents cross-project hijack of [S1]
     def test_req05_project_entity_scoping_prevents_cross_project_hijack(self) -> None:
@@ -209,15 +211,15 @@ class ProductionFixesV0522Test(unittest.TestCase):
             encoding="utf-8",
         )
         sync_vault(v)
-        svc = KBService(v)
-        out = svc.tool_context({
-            "question": "重庆27号线风险项点有哪些",
-            "focus_terms": ["重庆27号线", "风险项点", "风险"],
-        })
-        hits = out.get("primary_hits") or []
-        self.assertTrue(hits, "Expected primary hits for Chongqing Line 27")
-        self.assertIn("JC24-11", hits[0]["source"])
-        self.assertNotIn("JC26-05", hits[0]["source"])
+        with KBService(v) as svc:
+            out = svc.tool_context({
+                "question": "重庆27号线风险项点有哪些",
+                "focus_terms": ["重庆27号线", "风险项点", "风险"],
+            })
+            hits = out.get("primary_hits") or []
+            self.assertTrue(hits, "Expected primary hits for Chongqing Line 27")
+            self.assertIn("JC24-11", hits[0]["source"])
+            self.assertNotIn("JC26-05", hits[0]["source"])
 
     # REQ-06: boundary notes scope failed_sources by project & header surfaces updated_at
     def test_req06_boundary_notes_scoped_failed_sources_and_updated_at(self) -> None:
@@ -229,23 +231,23 @@ class ProductionFixesV0522Test(unittest.TestCase):
             encoding="utf-8",
         )
         sync_vault(v)
-        svc = KBService(v)
-        snap = svc._get_snapshot()
-        # Inject failed_sources belonging to OTHER projects into summary for testing
-        snap.summary["failed_count"] = 2
-        snap.summary["failed_sources"] = [
-            "史料/svn/JC22-06 广州地铁/损坏文件A.pdf",
-            "史料/svn/JC25-03 乌鲁木齐2号/损坏文件B.pdf",
-        ]
-        out = svc.tool_context({
-            "question": "重庆27号线技术方案 9.10 弓网监测系统",
-            "focus_terms": ["重庆27号线", "9.10", "弓网监测系统"],
-        })
-        md = out["context_markdown"]
-        first_line = md.splitlines()[0]
-        self.assertIn('updated_at="', first_line)
-        self.assertIn("+08:00", first_line)
-        self.assertNotIn("全库另有 2 份史料转换失败未入索引", md)
+        with KBService(v) as svc:
+            snap = svc._get_snapshot()
+            # Inject failed_sources belonging to OTHER projects into summary for testing
+            snap.summary["failed_count"] = 2
+            snap.summary["failed_sources"] = [
+                "史料/svn/JC22-06 广州地铁/损坏文件A.pdf",
+                "史料/svn/JC25-03 乌鲁木齐2号/损坏文件B.pdf",
+            ]
+            out = svc.tool_context({
+                "question": "重庆27号线技术方案 9.10 弓网监测系统",
+                "focus_terms": ["重庆27号线", "9.10", "弓网监测系统"],
+            })
+            md = out["context_markdown"]
+            first_line = md.splitlines()[0]
+            self.assertIn('updated_at="', first_line)
+            self.assertIn("+08:00", first_line)
+            self.assertNotIn("全库另有 2 份史料转换失败未入索引", md)
 
     # REQ-07: wiki_read missing mirror returns basename-prioritized suggestions
     def test_req07_read_missing_mirror_basename_suggestions(self) -> None:
@@ -261,32 +263,32 @@ class ProductionFixesV0522Test(unittest.TestCase):
             encoding="utf-8",
         )
         sync_vault(v)
-        svc = KBService(v)
-        res = svc.tool_read({
-            "source": "史料/svn/JC24-11重庆27号线/正式库补充/重庆27带宽计算.docx.md",
-            "start": 1,
-            "end": 60,
-        })
-        self.assertIn("error", res)
-        suggs = res.get("suggestions") or []
-        self.assertTrue(suggs, f"Expected suggestions in {res}")
-        self.assertEqual(suggs[0], "史料/svn/JC24-11重庆27号线/重庆27带宽计算.docx.md")
+        with KBService(v) as svc:
+            res = svc.tool_read({
+                "source": "史料/svn/JC24-11重庆27号线/正式库补充/重庆27带宽计算.docx.md",
+                "start": 1,
+                "end": 60,
+            })
+            self.assertIn("error", res)
+            suggs = res.get("suggestions") or []
+            self.assertTrue(suggs, f"Expected suggestions in {res}")
+            self.assertEqual(suggs[0], "史料/svn/JC24-11重庆27号线/重庆27带宽计算.docx.md")
 
     # REQ-08: MCP tools spec and instructions expose sort_by/offset, markdown visual, and business-friendly guidance
     def test_req08_mcp_instructions_and_tool_schema(self) -> None:
         v = self._make_zh_vault("v_req08")
         sync_vault(v)
-        svc = KBService(v)
-        for slim in (False, True):
-            specs = {t["name"]: t for t in svc.build_tools_spec(slim_remote=slim)}
-            wl_props = specs["wiki_list"]["inputSchema"]["properties"]
-            self.assertIn("sort_by", wl_props)
-            self.assertIn("offset", wl_props)
-            self.assertIn("recent", specs["wiki_list"]["description"])
-            self.assertIn("Markdown", specs["wiki_inspect_visual"]["description"])
-        instr_zh = svc.build_server_instructions(slim_remote=True)
-        self.assertIn("sort_by", instr_zh)
-        self.assertIn("docs_with_visual", instr_zh)
+        with KBService(v) as svc:
+            for slim in (False, True):
+                specs = {t["name"]: t for t in svc.build_tools_spec(slim_remote=slim)}
+                wl_props = specs["wiki_list"]["inputSchema"]["properties"]
+                self.assertIn("sort_by", wl_props)
+                self.assertIn("offset", wl_props)
+                self.assertIn("recent", specs["wiki_list"]["description"])
+                self.assertIn("Markdown", specs["wiki_inspect_visual"]["description"])
+            instr_zh = svc.build_server_instructions(slim_remote=True)
+            self.assertIn("sort_by", instr_zh)
+            self.assertIn("docs_with_visual", instr_zh)
 
 
 if __name__ == "__main__":

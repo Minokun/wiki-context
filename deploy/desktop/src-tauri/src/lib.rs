@@ -4,9 +4,14 @@ mod watcher;
 
 use serde::Serialize;
 use sidecar::{spawn_watchdog, BootstrapConfig, SidecarState};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_autostart::MacosLauncher;
+use tauri_plugin_dialog::DialogExt;
+
+const MAX_EXPORT_REPORT_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -276,6 +281,204 @@ fn open_directory(path: String) -> Result<(), String> {
         .map_err(|e| format!("无法打开目录 {}: {e}", dir.display()))
 }
 
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_utf8_percent(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn is_windows_reserved_name(stem: &str) -> bool {
+    let head = stem.split('.').next().unwrap_or(stem);
+    let upper = head.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn sanitize_export_filename(raw_name: &str, ext: &str) -> String {
+    let decoded = decode_utf8_percent(raw_name);
+    let mut stem = decoded.trim().to_string();
+    if let Some((base, tail)) = stem.rsplit_once('.') {
+        if tail.eq_ignore_ascii_case("md")
+            || tail.eq_ignore_ascii_case("docx")
+            || tail.eq_ignore_ascii_case(ext)
+        {
+            stem = base.to_string();
+        }
+    }
+
+    let mut cleaned = String::with_capacity(stem.len());
+    let mut prev_dash = false;
+    for ch in stem.chars() {
+        let is_bad = ch.is_control()
+            || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|');
+        let mapped = if is_bad { '-' } else { ch };
+        if mapped == '-' {
+            if !prev_dash {
+                cleaned.push('-');
+            }
+            prev_dash = true;
+        } else {
+            cleaned.push(mapped);
+            prev_dash = false;
+        }
+    }
+
+    let trimmed = cleaned.trim_matches(|c: char| matches!(c, '.' | '-' | '_' | ' '));
+    let prefixed = if !trimmed.is_empty() && is_windows_reserved_name(trimmed) {
+        format!("report-{trimmed}")
+    } else {
+        trimmed.to_string()
+    };
+    let truncated: String = prefixed.chars().take(60).collect();
+    let final_stem = truncated.trim_matches(|c: char| matches!(c, '.' | '-' | '_' | ' '));
+    let base = if final_stem.is_empty() {
+        "research-report"
+    } else {
+        final_stem
+    };
+    format!("{base}.{ext}")
+}
+
+fn finalize_export_dest_path(mut dest_path: PathBuf, ext: &str) -> Result<PathBuf, String> {
+    let has_matching_ext = dest_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.eq_ignore_ascii_case(ext))
+        .unwrap_or(false);
+    if !has_matching_ext {
+        let file_name = dest_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| "无效的保存文件名".to_string())?;
+        dest_path.set_file_name(format!("{file_name}.{ext}"));
+    }
+    if dest_path.exists() {
+        return Err(format!(
+            "目标文件已存在，为避免静默覆盖请重新命名或选择其他路径: {}",
+            dest_path.display()
+        ));
+    }
+    Ok(dest_path)
+}
+
+fn write_export_bytes_no_overwrite(dest_path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest_path)
+        .map_err(|e| format!("无法写入导出文件 {}: {e}", dest_path.display()))?;
+    file.write_all(bytes)
+        .map_err(|e| format!("写入导出文件失败 {}: {e}", dest_path.display()))?;
+    file.flush()
+        .map_err(|e| format!("刷新导出文件失败 {}: {e}", dest_path.display()))
+}
+
+#[tauri::command]
+async fn save_exported_report(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    request: tauri::ipc::Request<'_>,
+) -> Result<Option<String>, String> {
+    let ext = request
+        .headers()
+        .get("x-ext")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext != "md" && ext != "docx" {
+        return Err("不支持的导出格式（仅允许 md 或 docx）".to_string());
+    }
+
+    let raw_bytes = match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => bytes.clone(),
+        _ => return Err("导出请求必须使用原始字节载荷".to_string()),
+    };
+    if raw_bytes.is_empty() || raw_bytes.len() > MAX_EXPORT_REPORT_BYTES {
+        return Err(format!(
+            "导出内容大小超出限制（1 B ~ {} MiB）",
+            MAX_EXPORT_REPORT_BYTES / (1024 * 1024)
+        ));
+    }
+
+    let raw_default_name = request
+        .headers()
+        .get("x-default-name")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let safe_name = sanitize_export_filename(raw_default_name, &ext);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let filter_label = if ext == "docx" {
+            "Word 文档"
+        } else {
+            "Markdown 文档"
+        };
+        let picked = app
+            .dialog()
+            .file()
+            .set_parent(&window)
+            .set_file_name(&safe_name)
+            .add_filter(filter_label, &[ext.as_str()])
+            .blocking_save_file();
+
+        let Some(file_path) = picked else {
+            return Ok(None);
+        };
+        let path = file_path
+            .into_path()
+            .map_err(|e| format!("无法解析保存路径: {e}"))?;
+        let dest_path = finalize_export_dest_path(path, &ext)?;
+        write_export_bytes_no_overwrite(&dest_path, &raw_bytes)?;
+        Ok(Some(dest_path.to_string_lossy().into_owned()))
+    })
+    .await
+    .map_err(|e| format!("保存导出文件任务异常终止: {e}"))?
+}
+
 pub fn run() {
     let sidecar = Arc::new(SidecarState::new());
     let sidecar_setup = Arc::clone(&sidecar);
@@ -296,7 +499,8 @@ pub fn run() {
             prepare_for_update,
             open_citation_window,
             open_ima_auth_window,
-            open_directory
+            open_directory,
+            save_exported_report
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -330,4 +534,64 @@ pub fn run() {
             sidecar_exit.shutdown();
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        decode_utf8_percent, finalize_export_dest_path, sanitize_export_filename,
+        write_export_bytes_no_overwrite,
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn decodes_utf8_percent_and_preserves_invalid_sequences() {
+        assert_eq!(
+            decode_utf8_percent("%E6%B7%B1%E5%BA%A6%E6%8A%A5%E5%91%8A%20v1.md"),
+            "深度报告 v1.md"
+        );
+        assert_eq!(decode_utf8_percent("100%ZZ_ok"), "100%ZZ_ok");
+    }
+
+    #[test]
+    fn sanitizes_filenames_windows_reserved_and_utf8_truncation() {
+        assert_eq!(
+            sanitize_export_filename("%E4%B8%AD%E6%96%87/\\:*?\"<>|\n报告.md", "md"),
+            "中文-报告.md"
+        );
+        assert_eq!(sanitize_export_filename("CON.docx", "docx"), "report-CON.docx");
+        assert_eq!(sanitize_export_filename("nul", "md"), "report-nul.md");
+        assert_eq!(sanitize_export_filename("LPT1.foo", "md"), "report-LPT1.foo.md");
+        assert_eq!(sanitize_export_filename("...___---...", "docx"), "research-report.docx");
+
+        let long_cn = "研".repeat(80);
+        let out = sanitize_export_filename(&long_cn, "md");
+        assert_eq!(out, format!("{}.md", "研".repeat(60)));
+    }
+
+    #[test]
+    fn appends_extension_and_refuses_to_overwrite_existing_file() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("wctx-export-test-{nanos}"));
+        std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+
+        let candidate = tmp_dir.join("report-v1");
+        let resolved = finalize_export_dest_path(candidate, "docx").expect("new path");
+        assert_eq!(resolved, tmp_dir.join("report-v1.docx"));
+
+        write_export_bytes_no_overwrite(&resolved, b"hello").expect("write");
+        let dup_err = finalize_export_dest_path(tmp_dir.join("report-v1"), "docx")
+            .expect_err("must reject existing completed path");
+        assert!(dup_err.contains("已存在"));
+
+        let write_err = write_export_bytes_no_overwrite(&resolved, b"overwrite")
+            .expect_err("create_new must refuse overwrite");
+        assert!(write_err.contains("无法写入导出文件"));
+        assert_eq!(std::fs::read(&resolved).expect("read"), b"hello");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }

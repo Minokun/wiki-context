@@ -16,15 +16,19 @@ import hmac
 import ipaddress
 import json
 import os
+import select
+import socket
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
+from . import __version__
 from .context import PrefixACLPolicy, Principal
 from .mcp_server import KBService, handle_jsonrpc_message
+from .telemetry import apply_secret_scrub
 from .time_utils import iso_shanghai, parse_iso_shanghai
 
 if TYPE_CHECKING:
@@ -32,6 +36,31 @@ if TYPE_CHECKING:
 
 MAX_HTTP_BODY_BYTES = 1 * 1024 * 1024
 VALID_LLM_EGRESS_POLICIES = frozenset({"allow", "only_local", "forbid"})
+VALID_TOKEN_SCOPES = frozenset({"kb:context", "kb:ask", "kb:remote_proxy"})
+DEFAULT_FILE_TOKEN_SCOPES: tuple[str, ...] = ("kb:context",)
+DEFAULT_ENV_TOKEN_SCOPES: tuple[str, ...] = ("kb:context", "kb:ask")
+
+
+def normalize_token_scopes(
+    raw: Any,
+    *,
+    default: tuple[str, ...] = DEFAULT_FILE_TOKEN_SCOPES,
+) -> tuple[str, ...]:
+    """Normalize token capability scopes; preserves `default` only when `raw is None`."""
+    if raw is None:
+        return default
+    if isinstance(raw, str):
+        items: list[Any] = [part for part in raw.split(",")]
+    elif isinstance(raw, (list, tuple, set, frozenset)):
+        items = list(raw)
+    else:
+        return ()
+    out: list[str] = []
+    for item in items:
+        sc = str(item or "").strip()
+        if sc in VALID_TOKEN_SCOPES and sc not in out:
+            out.append(sc)
+    return tuple(out)
 
 
 def normalize_llm_egress_policy(raw: Any) -> str:
@@ -223,10 +252,11 @@ class TokenRegistry:
 
     def __init__(self, *, env_tokens: str = "", token_file: Path | str | None = None):
         self._env_entries: list[tuple[str, Principal, float | None, bool]] = []
+        self._env_meta: dict[str, dict[str, Any]] = {}
         self._file_path = Path(token_file).expanduser().resolve() if token_file else None
         self._file_mtime_ns: int | None = None
         self._file_entries: list[tuple[str, Principal, float | None, bool]] = []
-        self._token_meta: dict[str, dict[str, str]] = {}
+        self._token_meta: dict[str, dict[str, Any]] = {}
         self._file_acl: dict[str, dict[str, list[str]]] = {}
         self._file_ip_policy: dict[str, Any] = normalize_ip_policy(None)
         self._allowed_ip_nets: tuple[ipaddress._BaseNetwork, ...] = ()
@@ -247,7 +277,12 @@ class TokenRegistry:
             uid_clean = uid_part.strip()
             sec_clean = secret.strip()
             if uid_clean and sec_clean:
-                self._env_entries.append((_sha256_hex(sec_clean), Principal(uid=uid_clean, groups=("all",)), None, False))
+                tok_sha = _sha256_hex(sec_clean)
+                self._env_entries.append((tok_sha, Principal(uid=uid_clean, groups=("all",)), None, False))
+                self._env_meta[tok_sha] = {
+                    "llm_egress_policy": "",
+                    "scopes": DEFAULT_ENV_TOKEN_SCOPES,
+                }
 
         self._reload_file_if_needed()
 
@@ -267,7 +302,7 @@ class TokenRegistry:
                 return
 
             entries: list[tuple[str, Principal, float | None, bool]] = []
-            token_meta: dict[str, dict[str, str]] = {}
+            token_meta: dict[str, dict[str, Any]] = {}
             tokens_list = data.get("tokens") if isinstance(data, dict) else data
             if isinstance(tokens_list, list):
                 for row in tokens_list:
@@ -279,15 +314,19 @@ class TokenRegistry:
                     disabled = bool(row.get("disabled") is True)
                     groups = tuple(str(g) for g in (row.get("groups") or ["all"]))
                     raw_av = row.get("allowed_vaults")
-                    if isinstance(raw_av, list) and raw_av:
-                        allowed_vaults = tuple(str(v).strip() for v in raw_av if str(v).strip()) or ("*",)
-                    else:
+                    if isinstance(raw_av, list):
+                        cleaned_av = tuple(str(v).strip() for v in raw_av if str(v).strip())
+                        allowed_vaults = cleaned_av if cleaned_av else ()
+                    elif raw_av is None:
                         allowed_vaults = ("*",)
+                    else:
+                        allowed_vaults = ()
                     tok_sha = str(row.get("token_sha256") or "").strip().lower()
                     if not tok_sha and row.get("token"):
                         tok_sha = _sha256_hex(str(row["token"]))
                     exp_epoch = parse_expires_epoch(row.get("expires_at"))
                     egress_pol = normalize_llm_egress_policy(row.get("llm_egress_policy"))
+                    scopes = normalize_token_scopes(row.get("scopes"), default=DEFAULT_FILE_TOKEN_SCOPES)
                     if len(tok_sha) == 64:
                         entries.append((
                             tok_sha,
@@ -295,7 +334,7 @@ class TokenRegistry:
                             exp_epoch,
                             disabled,
                         ))
-                        token_meta.setdefault(tok_sha, {"llm_egress_policy": egress_pol})
+                        token_meta.setdefault(tok_sha, {"llm_egress_policy": egress_pol, "scopes": scopes})
 
             acl_cfg = data.get("acl") if isinstance(data, dict) and isinstance(data.get("acl"), dict) else {}
             ip_pol = normalize_ip_policy(data.get("ip_policy") if isinstance(data, dict) else None)
@@ -404,6 +443,29 @@ class TokenRegistry:
             meta = self._token_meta.get(cand_hash)
             return str(meta.get("llm_egress_policy") or "") if isinstance(meta, dict) else ""
 
+    def get_token_scopes(self, auth_header: str) -> tuple[str, ...]:
+        """Return declared capability scopes for the Bearer token."""
+        if not auth_header or not auth_header.lower().startswith("bearer "):
+            return ()
+        raw_token = auth_header[7:].strip()
+        if not raw_token:
+            return ()
+        self._reload_file_if_needed()
+        cand_hash = _sha256_hex(raw_token)
+        with self._lock:
+            for digest, _, _, _ in self._env_entries:
+                if hmac.compare_digest(cand_hash, digest):
+                    meta = self._env_meta.get(digest)
+                    sc = meta.get("scopes") if isinstance(meta, dict) else None
+                    return tuple(sc) if isinstance(sc, tuple) else DEFAULT_ENV_TOKEN_SCOPES
+            meta = self._token_meta.get(cand_hash)
+            if isinstance(meta, dict) and isinstance(meta.get("scopes"), tuple):
+                return meta["scopes"]
+            return DEFAULT_FILE_TOKEN_SCOPES
+
+    def token_has_scope(self, auth_header: str, scope: str) -> bool:
+        return scope in self.get_token_scopes(auth_header)
+
     def authenticate(self, auth_header: str) -> Principal | None:
         return self.authenticate_with_reason(auth_header)[0]
 
@@ -421,6 +483,7 @@ class MultiVaultGateway:
         instance_id: str = "",
         fp: str = "",
         on_redeem_pairing: Callable[[str, str, str], dict[str, Any]] | None = None,
+        ask_manager: Any = None,
     ):
         if not vault_map and not allow_empty_vaults:
             raise ValueError("At least one vault must be configured for MultiVaultGateway")
@@ -429,6 +492,7 @@ class MultiVaultGateway:
         self.instance_id = instance_id
         self.fp = fp
         self.on_redeem_pairing = on_redeem_pairing
+        self.ask_manager = ask_manager
         self._lock = threading.RLock()
         self.services: dict[str, KBService] = {}
         self.default_vault_id: str = ""
@@ -479,6 +543,11 @@ class MultiVaultGateway:
         return False
 
     def close(self) -> None:
+        if self.ask_manager is not None:
+            try:
+                self.ask_manager.close()
+            except Exception:
+                pass
         with self._lock:
             svcs = list(self.services.values())
             self.services.clear()
@@ -539,6 +608,56 @@ class GatewayRoutesMixin:
             self.end_headers()  # type: ignore[attr-defined]
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             self.close_connection = True
+
+    def _is_client_closed(self) -> bool:
+        try:
+            conn = getattr(self, "connection", None)
+            if conn is None:
+                return False
+            r, _, _ = select.select([conn], [], [], 0.0)
+            if r:
+                peek = conn.recv(1, socket.MSG_PEEK)
+                if peek == b"":
+                    return True
+        except OSError:
+            return True
+        return False
+
+    def _send_sse_headers(self) -> None:
+        self.send_response(200)  # type: ignore[attr-defined]
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")  # type: ignore[attr-defined]
+        self.send_header("Cache-Control", "no-cache, no-transform")  # type: ignore[attr-defined]
+        self.send_header("X-Accel-Buffering", "no")  # type: ignore[attr-defined]
+        self.send_header("Connection", "close")  # type: ignore[attr-defined]
+        self.end_headers()  # type: ignore[attr-defined]
+        try:
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)  # type: ignore[attr-defined]
+        except OSError:
+            pass
+        self.close_connection = True
+
+    def _write_sse_event(self, seq_id: int, ev_name: str, payload: dict[str, Any] | None) -> None:
+        if ev_name == "ping":
+            self.wfile.write(b": ping\n\n")  # type: ignore[attr-defined]
+            self.wfile.flush()  # type: ignore[attr-defined]
+            return
+        data_s = json.dumps(payload or {}, ensure_ascii=False)
+        raw = f"id: {seq_id}\nevent: {ev_name}\ndata: {data_s}\n\n".encode("utf-8")
+        self.wfile.write(raw)  # type: ignore[attr-defined]
+        self.wfile.flush()  # type: ignore[attr-defined]
+
+    def _require_scope(self, auth_header: str, scope: str, *, spoken_hint: str = "") -> bool:
+        if self.gateway.tokens.token_has_scope(auth_header, scope):
+            return True
+        self._send_json(
+            403,
+            {
+                "code": "SCOPE_REQUIRED",
+                "error": f"Token lacks required scope '{scope}'",
+                "spoken_hint": spoken_hint or "当前令牌没有此操作权限。",
+            },
+        )
+        return False
 
     def _client_ip(self) -> str:
         addr = getattr(self, "client_address", None)
@@ -703,13 +822,16 @@ class GatewayRoutesMixin:
             user = self._require_auth(path=path)
             if user is None:
                 return True
-            tok_pol = self.gateway.tokens.get_token_llm_egress_policy(self.headers.get("Authorization") or "")
+            auth_hdr = self.headers.get("Authorization") or ""  # type: ignore[attr-defined]
+            tok_pol = self.gateway.tokens.get_token_llm_egress_policy(auth_hdr)
+            tok_scopes = list(self.gateway.tokens.get_token_scopes(auth_hdr))
             self._send_json(
                 200,
                 {
                     "uid": user.uid,
                     "groups": list(user.groups),
                     "allowed_vaults": list(user.allowed_vaults),
+                    "scopes": tok_scopes,
                     "llm_egress_policy": tok_pol or "undeclared",
                 },
             )
@@ -749,9 +871,164 @@ class GatewayRoutesMixin:
             self._send_json(200, {"default": eff_def, "vaults": visible})
             return True
 
+        if path == "/v1/capabilities":
+            user = self._require_auth(path=path)
+            if user is None:
+                return True
+            auth_hdr = self.headers.get("Authorization") or ""  # type: ignore[attr-defined]
+            tok_pol = self.gateway.tokens.get_token_llm_egress_policy(auth_hdr)
+            tok_scopes = list(self.gateway.tokens.get_token_scopes(auth_hdr))
+            has_remote = "kb:remote_proxy" in tok_scopes
+            has_ask = "kb:ask" in tok_scopes
+            mgr = getattr(self.gateway, "ask_manager", None)
+            if mgr is not None:
+                ask_ready, _ = mgr.is_ask_ready()
+                vaults = mgr.list_visible_vaults(
+                    user,
+                    token_egress_policy=tok_pol,
+                    has_remote_scope=has_remote,
+                )
+                limits = {
+                    "max_ask_inflight": mgr.max_inflight,
+                    "default_sync_deadline_ms": 6000,
+                    "job_ttl_sec": int(mgr.job_ttl_sec),
+                    "max_jobs_per_principal": mgr.max_jobs_per_principal,
+                }
+            else:
+                ask_ready = False
+                limits = {
+                    "max_ask_inflight": 0,
+                    "default_sync_deadline_ms": 6000,
+                    "job_ttl_sec": 600,
+                    "max_jobs_per_principal": 0,
+                }
+                with self.gateway._lock:
+                    items = list(self.gateway.services.items())
+                vaults = []
+                for vid, svc in items:
+                    if not user.can_access_vault(vid):
+                        continue
+                    st = svc.tool_status()
+                    is_sens = bool(svc.cfg.sensitive)
+                    eff_egress = resolve_effective_llm_egress(tok_pol, vault_sensitive=is_sens)
+                    dp_raw = getattr(svc.cfg, "domain_profile", None)
+                    vaults.append({
+                        "id": vid,
+                        "name": svc.cfg.name,
+                        "kind": "local",
+                        "layout": svc.cfg.layout,
+                        "docs": st["docs"],
+                        "sections": st["sections"],
+                        "generation_id": st["generation_id"],
+                        "sensitive": is_sens,
+                        "llm_egress": eff_egress,
+                        "domain_profile": dict(dp_raw) if isinstance(dp_raw, dict) else {},
+                        "supports_search": True,
+                    })
+            self._send_json(
+                200,
+                {
+                    "protocol_version": "1.0",
+                    "engine_version": __version__,
+                    "instance_id": self.gateway.instance_id,
+                    "fp": self.gateway.fp,
+                    "features": {
+                        "context": True,
+                        "multi_vault_context": mgr is not None,
+                        "ask": bool(mgr is not None and has_ask),
+                        "ask_ready": bool(ask_ready and has_ask),
+                        "jobs": bool(mgr is not None and has_ask),
+                        "async_handoff": bool(mgr is not None and has_ask),
+                        "remote_proxy": bool(mgr is not None and has_remote),
+                        "thinking_modes": ["auto", "fast", "think", "deep"],
+                        "voice_profile": True,
+                    },
+                    "limits": limits,
+                    "principal": {
+                        "uid": user.uid,
+                        "groups": list(user.groups),
+                        "allowed_vaults": list(user.allowed_vaults),
+                        "scopes": tok_scopes,
+                        "llm_egress_policy": tok_pol or "undeclared",
+                    },
+                    "vaults": vaults,
+                },
+            )
+            return True
+
+        if path.startswith("/v1/jobs/"):
+            user = self._require_auth(path=path)
+            if user is None:
+                return True
+            auth_hdr = self.headers.get("Authorization") or ""  # type: ignore[attr-defined]
+            if not self._require_scope(auth_hdr, "kb:ask"):
+                return True
+            mgr = getattr(self.gateway, "ask_manager", None)
+            if mgr is None:
+                self._send_json(404, {"error": "Job API is not enabled on this gateway"})
+                return True
+            rest = path[len("/v1/jobs/") :]
+            if rest.endswith("/events"):
+                job_id = rest[: -len("/events")].strip("/")
+                job = mgr.get_job(job_id, owner_uid=user.uid) if job_id else None
+                if job is None:
+                    self._send_json(404, {"code": "JOB_NOT_FOUND", "error": f"Unknown job '{job_id}'"})
+                    return True
+                qs = parse_qs(urlparse(getattr(self, "path", "")).query)
+                raw_last_id = (
+                    self.headers.get("Last-Event-ID")  # type: ignore[attr-defined]
+                    or (qs.get("after_seq", ["0"])[0])
+                    or "0"
+                )
+                try:
+                    after_seq = max(0, int(str(raw_last_id).strip()))
+                except ValueError:
+                    after_seq = 0
+                try:
+                    self._send_sse_headers()
+                    for seq_id, ev_name, payload in job.iter_events(
+                        after_seq=after_seq,
+                        ping_interval=1.0,
+                        check_closed=self._is_client_closed,
+                    ):
+                        self._write_sse_event(seq_id, ev_name, payload)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    self.close_connection = True
+                return True
+            job_id = rest.strip("/")
+            if "/" in job_id or not job_id:
+                return False
+            job = mgr.get_job(job_id, owner_uid=user.uid)
+            if job is None:
+                self._send_json(404, {"code": "JOB_NOT_FOUND", "error": f"Unknown job '{job_id}'"})
+                return True
+            self._send_json(200, job.snapshot())
+            return True
+
         return False
 
     def try_gateway_delete(self, path: str) -> bool:
+        if path.startswith("/v1/jobs/"):
+            user = self._require_auth(path=path)
+            if user is None:
+                return True
+            auth_hdr = self.headers.get("Authorization") or ""  # type: ignore[attr-defined]
+            if not self._require_scope(auth_hdr, "kb:ask"):
+                return True
+            mgr = getattr(self.gateway, "ask_manager", None)
+            if mgr is None:
+                self._send_json(404, {"error": "Job API is not enabled on this gateway"})
+                return True
+            job_id = path[len("/v1/jobs/") :].strip("/")
+            if "/" in job_id or not job_id:
+                return False
+            job = mgr.cancel_job(job_id, owner_uid=user.uid)
+            if job is None:
+                self._send_json(404, {"code": "JOB_NOT_FOUND", "error": f"Unknown job '{job_id}'"})
+                return True
+            self._send_json(200, {"job_id": job.job_id, "status": job.status})
+            return True
+
         is_mcp, vid, _ = self._match_mcp_route(path)
         if is_mcp:
             user = self._require_auth(vault_id=vid, path=path)
@@ -806,12 +1083,157 @@ class GatewayRoutesMixin:
             return True
 
         is_mcp, mcp_vid, mcp_svc = self._match_mcp_route(path)
-        if not is_mcp and path not in {"/v1/context", "/v1/read", "/v1/search"}:
+        if not is_mcp and path not in {"/v1/context", "/v1/read", "/v1/search", "/v1/ask"}:
             return False
 
         client_ip = self._client_ip()
         user = self._require_auth(vault_id=mcp_vid, path=path)
         if user is None:
+            return True
+        auth_hdr = self.headers.get("Authorization") or ""  # type: ignore[attr-defined]
+
+        if path == "/v1/ask":
+            if not self._require_scope(auth_hdr, "kb:ask", spoken_hint="当前令牌没有知识库问答权限。"):
+                return True
+            mgr = getattr(self.gateway, "ask_manager", None)
+            if mgr is None:
+                self._send_json(
+                    501,
+                    {
+                        "code": "ASK_UNAVAILABLE",
+                        "error": "Q&A engine is not enabled on this gateway",
+                        "spoken_hint": "当前网关未启用知识库问答功能。",
+                    },
+                )
+                return True
+            body, err = self._read_json_body()
+            if err is not None or not isinstance(body, dict):
+                self._send_json(
+                    400,
+                    {"code": "INVALID_REQUEST", "error": err or "JSON object body required", "spoken_hint": "请求格式不正确。"},
+                )
+                return True
+            tok_pol = self.gateway.tokens.get_token_llm_egress_policy(auth_hdr)
+            has_remote = self.gateway.tokens.token_has_scope(auth_hdr, "kb:remote_proxy")
+            status_code, started_obj = mgr.start_ask_job(
+                principal=user,
+                token_egress_policy=tok_pol,
+                has_remote_scope=has_remote,
+                body=body,
+                client_ip=client_ip,
+            )
+            if status_code != 200:
+                self._send_json(status_code, started_obj)
+                return True
+
+            job = started_obj
+            lat_budget = body.get("latency_budget") if isinstance(body.get("latency_budget"), dict) else {}
+            raw_deadline = lat_budget.get("sync_deadline_ms")
+            try:
+                sync_deadline_ms = (
+                    max(10, min(60000, int(raw_deadline)))
+                    if raw_deadline is not None and not isinstance(raw_deadline, bool)
+                    else 6000
+                )
+            except (TypeError, ValueError):
+                sync_deadline_ms = 6000
+            allow_handoff = bool(lat_budget.get("allow_async_handoff", True))
+            accept_hdr = (self.headers.get("Accept") or "").lower()  # type: ignore[attr-defined]
+            want_sse = ("text/event-stream" in accept_hdr) or (body.get("stream") is True)
+            deep_handoff = bool(job.effective_mode == "deep" and allow_handoff and 15000 > sync_deadline_ms)
+            handoff_payload = {
+                "job_id": job.job_id,
+                "status": "running",
+                "topic": job.topic,
+                "poll_url": f"/v1/jobs/{job.job_id}",
+                "stream_url": f"/v1/jobs/{job.job_id}/events",
+                "spoken_hint": "这个问题需要仔细核对资料，我查好了再主动告诉你。",
+            }
+
+            if want_sse:
+                try:
+                    self._send_sse_headers()
+                    cursor = 0
+                    # Emit initial ack event (and any immediate events) before checking deep handoff
+                    for seq_id, ev_name, payload in job.iter_events(
+                        after_seq=0,
+                        ping_interval=1.0,
+                        deadline_at=job.created_at + (sync_deadline_ms / 1000.0),
+                        check_closed=self._is_client_closed,
+                    ):
+                        if ev_name == "_deadline":
+                            if allow_handoff:
+                                self._write_sse_event(cursor, "handoff", {**handoff_payload, "last_seq": cursor})
+                            else:
+                                job.cancel(reason="timeout")
+                                self._write_sse_event(
+                                    cursor,
+                                    "error",
+                                    {
+                                        "job_id": job.job_id,
+                                        "code": "TIMEOUT",
+                                        "error": "同步问答超时",
+                                        "retryable": True,
+                                        "spoken_hint": "等太久了，先不查了。",
+                                    },
+                                )
+                            return True
+                        if ev_name == "ping":
+                            self._write_sse_event(0, "ping", None)
+                            continue
+                        cursor = max(cursor, seq_id)
+                        self._write_sse_event(seq_id, ev_name, payload)
+                        if ev_name == "ack" and deep_handoff:
+                            self._write_sse_event(cursor, "handoff", {**handoff_payload, "last_seq": cursor})
+                            return True
+                        if ev_name in {"done", "error"}:
+                            return True
+                    if self._is_client_closed() and job.status == "running":
+                        job.cancel(reason="client_disconnected")
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    self.close_connection = True
+                    if job.status == "running":
+                        job.cancel(reason="client_disconnected")
+                return True
+
+            # Non-streaming JSON mode
+            if deep_handoff:
+                self._send_json(202, handoff_payload)
+                return True
+            deadline_at = job.created_at + (sync_deadline_ms / 1000.0)
+            with job._cond:
+                while job.status == "running":
+                    rem = deadline_at - time.monotonic()
+                    if rem <= 0:
+                        break
+                    job._cond.wait(timeout=min(0.1, rem))
+                cur_status = job.status
+                cur_res = dict(job.result) if job.result is not None else None
+                cur_err = dict(job.error) if job.error is not None else None
+            if cur_status == "done" and cur_res is not None:
+                self._send_json(200, cur_res)
+                return True
+            if cur_status in {"failed", "cancelled"} and cur_err is not None:
+                http_err = 504 if cur_err.get("code") == "TIMEOUT" else (409 if cur_status == "cancelled" else 502)
+                self._send_json(http_err, cur_err)
+                return True
+            if allow_handoff:
+                self._send_json(202, handoff_payload)
+            else:
+                job.cancel(reason="timeout")
+                self._send_json(
+                    504,
+                    {
+                        "job_id": job.job_id,
+                        "code": "TIMEOUT",
+                        "error": "同步问答超时",
+                        "retryable": True,
+                        "spoken_hint": "等太久了，先不查了。",
+                    },
+                )
+            return True
+
+        if not self._require_scope(auth_hdr, "kb:context"):
             return True
 
         if is_mcp:
@@ -854,20 +1276,86 @@ class GatewayRoutesMixin:
             return True
         body = dict(body)
         body.pop("user", None)
+        tok_pol = self.gateway.tokens.get_token_llm_egress_policy(auth_hdr)
+        has_remote = self.gateway.tokens.token_has_scope(auth_hdr, "kb:remote_proxy")
+        mgr = getattr(self.gateway, "ask_manager", None)
+
+        if path == "/v1/context" and "vaults" in body and mgr is not None:
+            t_call0 = time.perf_counter()
+            status, out = mgr.multi_vault_context(
+                body.get("vaults"),
+                body,
+                principal=user,
+                has_remote_scope=has_remote,
+                token_egress_policy=tok_pol,
+            )
+            if self.gateway.telemetry is not None:
+                omit_q = bool(body.get("omit_query")) or bool(out.get("sensitive"))
+                self.gateway.telemetry.record({
+                    "client": "http",
+                    "mode": "http_multi",
+                    "principal_uid": user.uid,
+                    "vault_id": ",".join(out.get("vaults") or []) if isinstance(out.get("vaults"), list) else "multi",
+                    "tool": "wiki_context",
+                    "query": "" if omit_q else str(body.get("question") or ""),
+                    "omit_query": omit_q,
+                    "elapsed_ms": float(out.get("elapsed_ms") or round((time.perf_counter() - t_call0) * 1000.0, 2)),
+                    "wiki_count": int(out.get("wiki_count") or 0),
+                    "primary_count": int(out.get("primary_count") or 0),
+                    "memory_count": int(out.get("memory_count") or 0),
+                    "acl_filtered_count": int(out.get("acl_filtered_count") or 0),
+                    "is_error": status >= 400,
+                    "error_text": str(out.get("error") or "")[:300],
+                    "client_ip": client_ip,
+                })
+            self._send_json(status, out)
+            return True
+
         req_vid = str(body.pop("vault", "") or "").strip() or None
         vid, svc = self.gateway.resolve_vault_and_service(req_vid)
+        if svc is None and path == "/v1/context" and req_vid and mgr is not None:
+            t_call0 = time.perf_counter()
+            status, out = mgr.proxy_remote_context(
+                req_vid,
+                body,
+                principal=user,
+                has_remote_scope=has_remote,
+                token_egress_policy=tok_pol,
+            )
+            if status != 404 and self.gateway.telemetry is not None:
+                omit_q = bool(body.get("omit_query"))
+                self.gateway.telemetry.record({
+                    "client": "http",
+                    "mode": "http_remote_proxy",
+                    "principal_uid": user.uid,
+                    "vault_id": req_vid,
+                    "tool": "wiki_context",
+                    "query": "" if omit_q else str(body.get("question") or ""),
+                    "omit_query": omit_q,
+                    "elapsed_ms": float(out.get("elapsed_ms") or round((time.perf_counter() - t_call0) * 1000.0, 2)),
+                    "wiki_count": int(out.get("wiki_count") or 0),
+                    "primary_count": int(out.get("primary_count") or 0),
+                    "memory_count": int(out.get("memory_count") or 0),
+                    "acl_filtered_count": int(out.get("acl_filtered_count") or 0),
+                    "is_error": status >= 400,
+                    "error_text": str(out.get("error") or "")[:300],
+                    "client_ip": client_ip,
+                })
+            self._send_json(status, out)
+            return True
         if svc is None:
             self._send_json(404, {"error": f"Unknown vault '{req_vid}'"})
             return True
         if not user.can_access_vault(vid):
             self._send_json(403, {"error": f"Access denied to vault '{vid}'"})
             return True
-        tok_pol = self.gateway.tokens.get_token_llm_egress_policy(self.headers.get("Authorization") or "")
         eff_egress = resolve_effective_llm_egress(tok_pol, vault_sensitive=bool(svc.cfg.sensitive))
         req_omit_q = bool(body.get("omit_query")) or (eff_egress == "only_local")
         t_call0 = time.perf_counter()
         if path == "/v1/context":
             out = svc.tool_context(body, principal=user)
+            if isinstance(out, dict) and isinstance(out.get("context_markdown"), str):
+                out["context_markdown"] = apply_secret_scrub(out["context_markdown"])
             tool_name = "wiki_context"
         elif path == "/v1/search":
             out = svc.tool_search(body, principal=user)

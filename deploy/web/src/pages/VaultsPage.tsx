@@ -10,6 +10,7 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
+  FileText,
   FolderInput,
   FolderOpen,
   FolderTree,
@@ -43,6 +44,8 @@ import {
 } from "../platform/adapter";
 import type {
   AsyncJobRecord,
+  ImaStubItem,
+  ImportContentResponse,
   LlmCompilerStatus,
   LogStatsResponse,
   MemoryDreamReport,
@@ -180,6 +183,17 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
   const [importUrlOverwrite, setImportUrlOverwrite] = useState(false);
   const [importUrlSubmitting, setImportUrlSubmitting] = useState(false);
   const [importUrlResult, setImportUrlResult] = useState<Awaited<ReturnType<typeof api.importVaultUrls>> | null>(null);
+  const [importContentOpen, setImportContentOpen] = useState(false);
+  const [importContentRaw, setImportContentRaw] = useState("");
+  const [importContentTitle, setImportContentTitle] = useState("");
+  const [importContentUrl, setImportContentUrl] = useState("");
+  const [importContentFormat, setImportContentFormat] = useState<"auto" | "html" | "markdown">("auto");
+  const [importContentFolder, setImportContentFolder] = useState("");
+  const [importContentOverwrite, setImportContentOverwrite] = useState(false);
+  const [importContentSubmitting, setImportContentSubmitting] = useState(false);
+  const [importContentResult, setImportContentResult] = useState<ImportContentResponse | null>(null);
+  const [imaStubState, setImaStubState] = useState<Record<string, { count: number; items: ImaStubItem[] }>>({});
+  const [imaStubsExpanded, setImaStubsExpanded] = useState(false);
   const [imaModalOpen, setImaModalOpen] = useState(false);
 
   // Onboarding state
@@ -717,10 +731,31 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
             return nxt;
           });
           if (st.status === "done") {
-            const cjob = (st.result as { compile_job?: AsyncJobRecord } | undefined)?.compile_job;
+            const resObj = st.result as
+              | {
+                  compile_job?: AsyncJobRecord;
+                  ima_sync?: { stub_count?: number; stub_items?: ImaStubItem[] };
+                }
+              | undefined;
+            const cjob = resObj?.compile_job;
+            const imaSync = resObj?.ima_sync;
+            if (imaSync && typeof imaSync.stub_count === "number") {
+              setImaStubState((prev) => ({
+                ...prev,
+                [vid]: {
+                  count: imaSync.stub_count || 0,
+                  items: Array.isArray(imaSync.stub_items) ? imaSync.stub_items : [],
+                },
+              }));
+            }
             if (cjob?.job_id && cjob.status === "running") {
               onTrackCompileJob(vid, cjob);
               onToast("info", "已扫描到文档更新，正在后台整理并刷新索引");
+            } else if ((imaSync?.stub_count || 0) > 0) {
+              onToast(
+                "info",
+                `同步完成（其中 ${imaSync?.stub_count} 篇条目在 ima 仅开放摘要，已存为元数据存根）`,
+              );
             } else {
               onToast("success", "文档与搜索索引更新完成");
             }
@@ -1324,6 +1359,60 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                 </div>
               </div>
 
+              {/* Q1: Collapsible IMA stub-only items list */}
+              {activeVault.source_type === "ima" && (() => {
+                const liveStub = imaStubState[activeVault.id];
+                const stubCount = liveStub ? liveStub.count : (activeVault.ima_stub_count ?? 0);
+                const stubItems = liveStub ? liveStub.items : (activeVault.ima_stub_items ?? []);
+                if (stubCount <= 0) return null;
+                return (
+                  <div className="border-t border-[var(--border-subtle)] bg-amber-50/60 px-4 py-2.5 text-xs dark:bg-amber-950/25">
+                    <button
+                      type="button"
+                      onClick={() => setImaStubsExpanded((v) => !v)}
+                      className="flex w-full items-center justify-between gap-2 text-left font-semibold text-amber-900 dark:text-amber-200"
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        <ShieldAlert className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
+                        <span>
+                          其中 {stubCount} 篇 ima 条目无法导出全文（仅保留元数据存根，不触发自动轮询）
+                        </span>
+                      </span>
+                      <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                        {imaStubsExpanded ? "收起明细" : "查看明细"}
+                        {imaStubsExpanded ? (
+                          <ChevronDown className="h-3.5 w-3.5" />
+                        ) : (
+                          <ChevronRight className="h-3.5 w-3.5" />
+                        )}
+                      </span>
+                    </button>
+                    {imaStubsExpanded && (
+                      <div className="mt-2 max-h-44 space-y-1 overflow-y-auto rounded-lg border border-amber-200/80 bg-[var(--bg-surface)] p-2.5 dark:border-amber-800/60">
+                        {stubItems.map((stItem) => (
+                          <div
+                            key={stItem.media_id}
+                            className="flex items-center justify-between gap-3 rounded px-2 py-1 text-[11px] hover:bg-[var(--bg-subtle)]"
+                          >
+                            <span className="truncate font-medium text-[var(--ink-primary)]">
+                              {stItem.title || stItem.media_id}
+                            </span>
+                            <span className="shrink-0 truncate font-mono text-[10px] text-[var(--ink-muted)]">
+                              {stItem.rel_path || stItem.media_id}
+                            </span>
+                          </div>
+                        ))}
+                        {stubCount > stubItems.length && (
+                          <div className="px-2 pt-1 text-[10px] text-[var(--ink-muted)]">
+                            仅展示前 {stubItems.length} 条（共 {stubCount} 条存根）
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
               {/* Cross-Vault Call Share Bar (only when multiple vaults have queries) */}
               {vaults.length > 1 && (stats?.total_calls ?? 0) > 0 && (
                 <div className="border-t border-[var(--border-subtle)] bg-[var(--chart-plot-bg)] px-4 py-2.5">
@@ -1397,17 +1486,30 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
 
             <div className="flex flex-wrap items-center gap-2">
               {activeVault && activeVault.kind !== "remote" && activeVault.source_type !== "ima" && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setImportUrlResult(null);
-                    setImportUrlOpen(true);
-                  }}
-                  title="批量粘贴网页或微信公众号链接，自动提取正文转 Markdown 并去重入库"
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-semibold text-[var(--ink-primary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
-                >
-                  <Globe className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" /> 粘贴链接入库
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setImportUrlResult(null);
+                      setImportUrlOpen(true);
+                    }}
+                    title="批量粘贴网页或微信公众号链接，自动提取正文转 Markdown 并去重入库"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-semibold text-[var(--ink-primary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                  >
+                    <Globe className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" /> 粘贴链接入库
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setImportContentResult(null);
+                      setImportContentOpen(true);
+                    }}
+                    title="直接粘贴网页 HTML 源码或 Markdown 正文安全清洗入库"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-semibold text-[var(--ink-primary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                  >
+                    <FileText className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" /> 粘贴内容入库
+                  </button>
+                </>
               )}
               <button
                 type="button"
@@ -3136,6 +3238,190 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
         }}
         onToast={onToast}
       />
+
+      {importContentOpen && activeVault && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px]">
+          <div className="flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] shadow-2xl">
+            <div className="flex items-center justify-between border-b border-[var(--border-default)] px-5 py-3.5">
+              <div className="flex items-center gap-2">
+                <FileText className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+                <div>
+                  <h3 className="text-sm font-bold text-[var(--ink-primary)]">粘贴 HTML / Markdown 内容入库</h3>
+                  <p className="text-[11px] text-[var(--ink-muted)]">
+                    目标知识库：{activeVault.name} · 自动清洗危险标签与脚本并按正文哈希去重（不改写原文件夹）
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setImportContentOpen(false)}
+                className="rounded-lg p-1 text-[var(--ink-muted)] hover:bg-[var(--bg-muted)] hover:text-[var(--ink-primary)]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!importContentRaw.trim()) {
+                  onToast("error", "请粘贴需要入库的 HTML 或 Markdown 正文");
+                  return;
+                }
+                setImportContentSubmitting(true);
+                setImportContentResult(null);
+                try {
+                  const res = await api.importVaultContent({
+                    vault_id: activeVault.id,
+                    content: importContentRaw,
+                    source_url: importContentUrl.trim(),
+                    title: importContentTitle.trim(),
+                    content_format: importContentFormat,
+                    folder: importContentFolder.trim(),
+                    overwrite: importContentOverwrite,
+                  });
+                  setImportContentResult(res);
+                  if (res.imported_count > 0) {
+                    onToast("success", `已安全入库「${res.title}」（${res.chars ?? 0} 字）`);
+                    void onRefresh();
+                  } else {
+                    onToast("info", res.reason || "相同内容已入库（自动去重跳过）");
+                  }
+                } catch (err) {
+                  onToast("error", err instanceof Error ? err.message : String(err));
+                } finally {
+                  setImportContentSubmitting(false);
+                }
+              }}
+              className="flex-1 space-y-3.5 overflow-y-auto px-5 py-4"
+            >
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <div>
+                  <label className="mb-1 block text-xs font-semibold text-[var(--ink-secondary)]">
+                    标题（可选）
+                  </label>
+                  <input
+                    type="text"
+                    value={importContentTitle}
+                    onChange={(e) => setImportContentTitle(e.target.value)}
+                    placeholder="留空则自动提取"
+                    className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-subtle)] px-3 py-1.5 text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:border-[var(--accent)] focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-semibold text-[var(--ink-secondary)]">
+                    内容格式
+                  </label>
+                  <select
+                    value={importContentFormat}
+                    onChange={(e) =>
+                      setImportContentFormat(e.target.value as "auto" | "html" | "markdown")
+                    }
+                    className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-subtle)] px-3 py-1.5 text-xs text-[var(--ink-primary)]"
+                  >
+                    <option value="auto">自动识别（推荐）</option>
+                    <option value="markdown">Markdown</option>
+                    <option value="html">HTML 片段 / 网页源码</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-semibold text-[var(--ink-secondary)]">
+                    保存子目录（可选）
+                  </label>
+                  <input
+                    type="text"
+                    value={importContentFolder}
+                    onChange={(e) => setImportContentFolder(e.target.value)}
+                    placeholder="留空默认存入 网页剪藏"
+                    className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-subtle)] px-3 py-1.5 text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:border-[var(--accent)] focus:outline-none"
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-xs font-semibold text-[var(--ink-secondary)]">
+                    来源链接（可选）
+                  </label>
+                  <input
+                    type="text"
+                    value={importContentUrl}
+                    onChange={(e) => setImportContentUrl(e.target.value)}
+                    placeholder="https://..."
+                    className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-subtle)] px-3 py-1.5 font-mono text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:border-[var(--accent)] focus:outline-none"
+                  />
+                </div>
+                <div className="flex items-end pb-1">
+                  <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-[var(--ink-secondary)]">
+                    <input
+                      type="checkbox"
+                      checked={importContentOverwrite}
+                      onChange={(e) => setImportContentOverwrite(e.target.checked)}
+                      className="rounded border-[var(--border-strong)]"
+                    />
+                    若正文或来源链接已存在则覆盖更新
+                  </label>
+                </div>
+              </div>
+              <div>
+                <label className="mb-1.5 block text-xs font-semibold text-[var(--ink-secondary)]">
+                  粘贴 HTML 或 Markdown 正文
+                </label>
+                <textarea
+                  rows={8}
+                  value={importContentRaw}
+                  onChange={(e) => setImportContentRaw(e.target.value)}
+                  placeholder={"粘贴网页 HTML 源码（如需要登录才能查看的文档）或 Markdown 笔记正文..."}
+                  className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-subtle)] p-3 font-mono text-xs leading-relaxed text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:border-[var(--accent)] focus:outline-none"
+                />
+              </div>
+              {importContentResult && (
+                <div className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-subtle)] p-3 text-xs">
+                  <div className="flex items-center justify-between gap-2 font-semibold text-[var(--ink-primary)]">
+                    <span className="truncate">{importContentResult.title}</span>
+                    <span
+                      className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                        importContentResult.status === "imported"
+                          ? "bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300"
+                          : "bg-amber-100 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300"
+                      }`}
+                    >
+                      {importContentResult.status === "imported" ? "已入库" : "已去重跳过"}
+                    </span>
+                  </div>
+                  <div className="mt-1 truncate font-mono text-[11px] text-[var(--ink-muted)]">
+                    {importContentResult.rel_path} · 格式 {importContentResult.content_format}
+                    {importContentResult.chars ? ` · ${importContentResult.chars} 字` : ""}
+                    {importContentResult.reason ? ` · ${importContentResult.reason}` : ""}
+                  </div>
+                </div>
+              )}
+              <div className="flex items-center justify-end gap-2 border-t border-[var(--border-subtle)] pt-3">
+                <button
+                  type="button"
+                  onClick={() => setImportContentOpen(false)}
+                  className="rounded-lg border border-[var(--border-strong)] px-3.5 py-2 text-xs font-semibold text-[var(--ink-secondary)] hover:bg-[var(--bg-muted)]"
+                >
+                  关闭
+                </button>
+                <button
+                  type="submit"
+                  disabled={importContentSubmitting || !importContentRaw.trim()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-4 py-2 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
+                >
+                  {importContentSubmitting ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" /> 清洗入库中...
+                    </>
+                  ) : (
+                    <>
+                      <FileText className="h-3.5 w-3.5" /> 确认安全入库
+                    </>
+                  )}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       {importUrlOpen && activeVault && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px]">

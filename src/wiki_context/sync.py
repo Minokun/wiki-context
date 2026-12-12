@@ -165,6 +165,20 @@ class CommandOCRProvider:
             )
 
 
+def resolve_asr_cmd_from_console_config(config_dir: Path | str) -> str:
+    """Resolve optional ASR command template from ``~/.wiki-context/console.json``."""
+    console_p = Path(config_dir).expanduser().resolve() / "console.json"
+    if not console_p.is_file():
+        return ""
+    try:
+        loaded = json.loads(console_p.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict) and isinstance(loaded.get("llm_compiler"), dict):
+            return str(loaded["llm_compiler"].get("asr_cmd") or "").strip()
+    except (OSError, ValueError):
+        pass
+    return ""
+
+
 class HttpVLMProvider:
     """Zero-SDK OpenAI / Anthropic Vision captioner (`WCTX_VLM_MODEL` or console config)."""
 
@@ -485,13 +499,15 @@ def sync_vault(
 
     console_vlm: HttpVLMProvider | None = None
     console_ocr_cmd = ""
+    console_asr_cmd = ""
     if config_dir is not None:
         console_vlm, console_ocr_cmd = HttpVLMProvider.resolve_from_console_config(config_dir)
+        console_asr_cmd = resolve_asr_cmd_from_console_config(config_dir)
 
     cmd_str = (ocr_cmd or os.environ.get("WCTX_OCR_CMD") or console_ocr_cmd or "").strip()
     ocr = ocr_provider or (CommandOCRProvider(cmd_str, method_name="cmd-ocr") if cmd_str else None)
 
-    asr_str = (asr_cmd or os.environ.get("WCTX_ASR_CMD") or "").strip()
+    asr_str = (asr_cmd or os.environ.get("WCTX_ASR_CMD") or console_asr_cmd or "").strip()
     asr = CommandOCRProvider(asr_str, method_name="cmd-asr") if asr_str else None
 
     vlm = vlm_provider or HttpVLMProvider.from_env() or console_vlm
@@ -958,9 +974,19 @@ def sync_vault(
         return out
 
 
-def detect_unsynced_sources(vault: Path | str, *, max_sample: int = 10) -> dict[str, Any]:
+def detect_unsynced_sources(
+    vault: Path | str,
+    *,
+    max_sample: int = 10,
+    has_asr: bool | None = None,
+    config_dir: Path | str | None = None,
+) -> dict[str, Any]:
     """Lightweight read-only scanner comparing raw sources against ``mirrors/.manifest.json``."""
     cfg = VaultConfig.load(vault)
+    eff_has_asr = has_asr
+    if eff_has_asr is None and config_dir is not None:
+        if os.environ.get("WCTX_ASR_CMD", "").strip() or resolve_asr_cmd_from_console_config(config_dir):
+            eff_has_asr = True
     manifest_path = cfg.mirrors_root / ".manifest.json"
     manifest: dict[str, Any] = {}
     if manifest_path.is_file():
@@ -1005,7 +1031,7 @@ def detect_unsynced_sources(vault: Path | str, *, max_sample: int = 10) -> dict[
                     rel = f"{mount_name}/{sub_rel}" if mount_name else sub_rel
                     if exclude_pats and is_excluded_source(f"{cfg.source_prefix}{rel}", exclude_pats):
                         continue
-                    if source_skip_reason(p, rel, cfg=cfg, explicit=False) is not None:
+                    if source_skip_reason(p, rel, cfg=cfg, explicit=False, has_asr=eff_has_asr) is not None:
                         continue
                     candidates.append((p, rel))
                     root_candidate_counts[mount_name] = root_candidate_counts.get(mount_name, 0) + 1

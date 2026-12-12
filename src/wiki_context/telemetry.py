@@ -19,6 +19,8 @@ import re
 import sqlite3
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -161,7 +163,85 @@ SECRET_PATTERNS = (
         ),
         r"\1[REDACTED_SECRET]",
     ),
+    (
+        # Exact 40-hex EVM wallet address (does not match 64-hex SHA-256 digests)
+        re.compile(r"\b0x[a-fA-F0-9]{40}\b"),
+        "[REDACTED_WALLET_ADDR]",
+    ),
+    (
+        # Labeled PIN code: `PIN码：5216`, `pin: 123456`
+        re.compile(
+            r"(?i)((?:pin\s*码|pin码|pin\s*code|交易密码|取款密码|解锁密码|支付密码|安全码)"
+            r"[\s*_`]*[:：=]?[\s*_`]*)(\d{4,8})\b"
+        ),
+        r"\1[REDACTED_PIN]",
+    ),
+    (
+        # Labeled 12-24 word mnemonic / seed phrase
+        re.compile(
+            r"(?i)((?:助记词|恢复短语|种子短语|钱包短语|seed\s*phrase|recovery\s*phrase|mnemonic(?:\s*phrase)?)"
+            r"[\s*_`]*[:：=\n][\s*_`]*)([a-z]{3,12}(?:[\s,，、/]+[a-z]{3,12}){11,23})\b"
+        ),
+        r"\1[REDACTED_MNEMONIC]",
+    ),
 )
+
+_MNEMONIC_PROSE_STOPWORDS = frozenset({
+    "the", "and", "for", "that", "with", "this", "from", "are", "was", "were",
+    "have", "has", "not", "but", "you", "your", "can", "will", "should", "when",
+    "where", "which", "what", "into", "about",
+})
+_MNEMONIC_LINE_NUM_ONLY_RE = re.compile(r"^\d{1,2}[.)]$")
+_MNEMONIC_WORD_WITH_NUM_RE = re.compile(r"^(?:\d{1,2}[.)])?([a-z]{3,10})$")
+
+
+def _scrub_unlabeled_mnemonic_lines(text: str) -> str:
+    """Redact standalone lines composed strictly of 12/15/18/24 lowercase mnemonic words."""
+    if not text or " " not in text:
+        return text
+    lines = text.splitlines(keepends=True)
+    changed = False
+    out_lines: list[str] = []
+    for raw_line in lines:
+        nl = ""
+        body = raw_line
+        if body.endswith("\r\n"):
+            nl = "\r\n"
+            body = body[:-2]
+        elif body.endswith("\n"):
+            nl = "\n"
+            body = body[:-1]
+
+        stripped = re.sub(r"^[\s>*-]+", "", body).strip()
+        if (
+            not stripped
+            or any(c.isupper() for c in stripped)
+            or any(c in stripped for c in "?!;:=")
+            or "://" in stripped
+        ):
+            out_lines.append(raw_line)
+            continue
+
+        raw_parts = [p for p in re.split(r"[\s,，、/]+", stripped) if p]
+        words: list[str] = []
+        valid_shape = True
+        for part in raw_parts:
+            if _MNEMONIC_LINE_NUM_ONLY_RE.match(part):
+                continue
+            m = _MNEMONIC_WORD_WITH_NUM_RE.match(part)
+            if not m:
+                valid_shape = False
+                break
+            words.append(m.group(1))
+
+        if valid_shape and len(words) in {12, 15, 18, 24}:
+            stop_hits = sum(1 for w in words if w in _MNEMONIC_PROSE_STOPWORDS)
+            if (stop_hits / len(words)) < 0.25:
+                changed = True
+                out_lines.append("[REDACTED_MNEMONIC]" + nl)
+                continue
+        out_lines.append(raw_line)
+    return "".join(out_lines) if changed else text
 
 
 def apply_secret_scrub(text: str) -> str:
@@ -170,7 +250,7 @@ def apply_secret_scrub(text: str) -> str:
     out = str(text)
     for pat, repl in SECRET_PATTERNS:
         out = pat.sub(repl, out)
-    return out
+    return _scrub_unlabeled_mnemonic_lines(out)
 
 
 def scrub_telemetry_text(text: str) -> str:
@@ -211,67 +291,71 @@ def _open_wal_connection(db_path: Path) -> sqlite3.Connection:
         except OSError:
             pass
     con = sqlite3.connect(str(db_path), timeout=3.0, check_same_thread=False)
-    con.execute("PRAGMA journal_mode=WAL")
-    con.execute("PRAGMA synchronous=NORMAL")
-    con.execute("PRAGMA busy_timeout=3000")
-    con.execute("PRAGMA wal_autocheckpoint=1000")
-    con.execute(
-        """
-        CREATE TABLE IF NOT EXISTS mcp_invocations (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            ts TEXT NOT NULL,
-            ts_epoch REAL NOT NULL,
-            client TEXT NOT NULL,
-            mode TEXT NOT NULL,
-            principal_uid TEXT NOT NULL,
-            vault_id TEXT NOT NULL,
-            tool TEXT NOT NULL,
-            query_redacted TEXT NOT NULL,
-            route TEXT NOT NULL,
-            elapsed_ms REAL NOT NULL,
-            wiki_count INTEGER NOT NULL,
-            primary_count INTEGER NOT NULL,
-            memory_count INTEGER NOT NULL,
-            acl_filtered_count INTEGER NOT NULL,
-            missing_concepts_json TEXT NOT NULL,
-            hit_sources_json TEXT NOT NULL,
-            is_error INTEGER NOT NULL,
-            error_text TEXT NOT NULL
+    try:
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("PRAGMA synchronous=NORMAL")
+        con.execute("PRAGMA busy_timeout=3000")
+        con.execute("PRAGMA wal_autocheckpoint=1000")
+        con.execute(
+            """
+            CREATE TABLE IF NOT EXISTS mcp_invocations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                ts_epoch REAL NOT NULL,
+                client TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                principal_uid TEXT NOT NULL,
+                vault_id TEXT NOT NULL,
+                tool TEXT NOT NULL,
+                query_redacted TEXT NOT NULL,
+                route TEXT NOT NULL,
+                elapsed_ms REAL NOT NULL,
+                wiki_count INTEGER NOT NULL,
+                primary_count INTEGER NOT NULL,
+                memory_count INTEGER NOT NULL,
+                acl_filtered_count INTEGER NOT NULL,
+                missing_concepts_json TEXT NOT NULL,
+                hit_sources_json TEXT NOT NULL,
+                is_error INTEGER NOT NULL,
+                error_text TEXT NOT NULL
+            )
+            """
         )
-        """
-    )
-    con.execute("CREATE INDEX IF NOT EXISTS idx_inv_ts ON mcp_invocations(ts_epoch DESC)")
-    con.execute("CREATE INDEX IF NOT EXISTS idx_inv_vault ON mcp_invocations(vault_id, id DESC)")
-    con.execute("CREATE INDEX IF NOT EXISTS idx_inv_client ON mcp_invocations(client, id DESC)")
-    existing_cols = {str(r[1]) for r in con.execute("PRAGMA table_info(mcp_invocations)").fetchall()}
-    if "focus_terms_json" not in existing_cols:
-        con.execute("ALTER TABLE mcp_invocations ADD COLUMN focus_terms_json TEXT NOT NULL DEFAULT '[]'")
-    if "expanded_terms_json" not in existing_cols:
-        con.execute("ALTER TABLE mcp_invocations ADD COLUMN expanded_terms_json TEXT NOT NULL DEFAULT '[]'")
-    if "client_ip" not in existing_cols:
-        con.execute("ALTER TABLE mcp_invocations ADD COLUMN client_ip TEXT NOT NULL DEFAULT ''")
-    con.execute(
-        """
-        CREATE TABLE IF NOT EXISTS ip_clients (
-            ip TEXT PRIMARY KEY,
-            first_seen_ts TEXT NOT NULL,
-            first_seen_epoch REAL NOT NULL,
-            last_seen_ts TEXT NOT NULL,
-            last_seen_epoch REAL NOT NULL,
-            request_count INTEGER NOT NULL DEFAULT 0,
-            blocked_count INTEGER NOT NULL DEFAULT 0,
-            last_uid TEXT NOT NULL DEFAULT '',
-            last_vault_id TEXT NOT NULL DEFAULT '',
-            last_client TEXT NOT NULL DEFAULT '',
-            last_path TEXT NOT NULL DEFAULT '',
-            last_status TEXT NOT NULL DEFAULT 'allowed'
+        con.execute("CREATE INDEX IF NOT EXISTS idx_inv_ts ON mcp_invocations(ts_epoch DESC)")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_inv_vault ON mcp_invocations(vault_id, id DESC)")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_inv_client ON mcp_invocations(client, id DESC)")
+        existing_cols = {str(r[1]) for r in con.execute("PRAGMA table_info(mcp_invocations)").fetchall()}
+        if "focus_terms_json" not in existing_cols:
+            con.execute("ALTER TABLE mcp_invocations ADD COLUMN focus_terms_json TEXT NOT NULL DEFAULT '[]'")
+        if "expanded_terms_json" not in existing_cols:
+            con.execute("ALTER TABLE mcp_invocations ADD COLUMN expanded_terms_json TEXT NOT NULL DEFAULT '[]'")
+        if "client_ip" not in existing_cols:
+            con.execute("ALTER TABLE mcp_invocations ADD COLUMN client_ip TEXT NOT NULL DEFAULT ''")
+        con.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ip_clients (
+                ip TEXT PRIMARY KEY,
+                first_seen_ts TEXT NOT NULL,
+                first_seen_epoch REAL NOT NULL,
+                last_seen_ts TEXT NOT NULL,
+                last_seen_epoch REAL NOT NULL,
+                request_count INTEGER NOT NULL DEFAULT 0,
+                blocked_count INTEGER NOT NULL DEFAULT 0,
+                last_uid TEXT NOT NULL DEFAULT '',
+                last_vault_id TEXT NOT NULL DEFAULT '',
+                last_client TEXT NOT NULL DEFAULT '',
+                last_path TEXT NOT NULL DEFAULT '',
+                last_status TEXT NOT NULL DEFAULT 'allowed'
+            )
+            """
         )
-        """
-    )
-    con.execute("CREATE INDEX IF NOT EXISTS idx_ip_clients_last_seen ON ip_clients(last_seen_epoch DESC)")
-    con.commit()
-    _ensure_private_file(db_path)
-    return con
+        con.execute("CREATE INDEX IF NOT EXISTS idx_ip_clients_last_seen ON ip_clients(last_seen_epoch DESC)")
+        con.commit()
+        _ensure_private_file(db_path)
+        return con
+    except Exception:
+        con.close()
+        raise
 
 
 _INSERT_SQL = """
@@ -326,8 +410,8 @@ class TelemetryStore:
             return
 
         # Ensure schema exists upfront
-        init_con = _open_wal_connection(self.db_path)
-        init_con.close()
+        with closing(_open_wal_connection(self.db_path)):
+            pass
 
         if self.async_writer:
             self._writer_thread = threading.Thread(
@@ -400,6 +484,12 @@ class TelemetryStore:
             json.dumps(expanded_terms, ensure_ascii=False),
             client_ip,
         )
+
+    def __enter__(self) -> TelemetryStore:
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
 
     @staticmethod
     def _build_ip_row(
@@ -615,6 +705,12 @@ class TelemetryStore:
                     pass
                 self._direct_con = None
 
+    def __enter__(self) -> TelemetryStore:
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
+
     @staticmethod
     def _row_to_dict(r: tuple[Any, ...]) -> dict[str, Any]:
         try:
@@ -658,10 +754,14 @@ class TelemetryStore:
             "client_ip": str(r[21]) if len(r) > 21 and r[21] else "",
         }
 
-    def _open_ro(self) -> sqlite3.Connection:
+    @contextmanager
+    def _open_ro(self) -> Iterator[sqlite3.Connection]:
         con = sqlite3.connect(str(self.db_path), timeout=3.0, check_same_thread=False)
-        con.execute("PRAGMA busy_timeout=3000")
-        return con
+        try:
+            con.execute("PRAGMA busy_timeout=3000")
+            yield con
+        finally:
+            con.close()
 
     def list_invocations(
         self,
@@ -713,21 +813,17 @@ class TelemetryStore:
             f"FROM mcp_invocations WHERE {' AND '.join(clauses)} ORDER BY id DESC LIMIT ?"
         )
         params.append(lim)
-        con = self._open_ro()
-        try:
+        with self._open_ro() as con:
             rows = [self._row_to_dict(r) for r in con.execute(sql, params).fetchall()]
             max_id_row = con.execute("SELECT COALESCE(MAX(id), 0) FROM mcp_invocations").fetchone()
             latest_id = int(max_id_row[0]) if max_id_row else 0
-        finally:
-            con.close()
         next_cursor = rows[-1]["id"] if len(rows) == lim else None
         return {"items": rows, "latest_id": latest_id, "next_before_id": next_cursor}
 
     def tail_after(self, after_id: int, *, limit: int = 50) -> list[dict[str, Any]]:
         if not self.enabled:
             return []
-        con = self._open_ro()
-        try:
+        with self._open_ro() as con:
             rows = con.execute(
                 "SELECT id, ts, ts_epoch, client, mode, principal_uid, vault_id, tool, "
                 "query_redacted, route, elapsed_ms, wiki_count, primary_count, memory_count, "
@@ -737,18 +833,13 @@ class TelemetryStore:
                 (int(after_id), max(1, min(int(limit), 200))),
             ).fetchall()
             return [self._row_to_dict(r) for r in rows]
-        finally:
-            con.close()
 
     def latest_id(self) -> int:
         if not self.enabled:
             return 0
-        con = self._open_ro()
-        try:
+        with self._open_ro() as con:
             row = con.execute("SELECT COALESCE(MAX(id), 0) FROM mcp_invocations").fetchone()
             return int(row[0]) if row else 0
-        finally:
-            con.close()
 
     def stats(self, *, hours: int = 24) -> dict[str, Any]:
         hrs = max(1, min(int(hours), 24 * 30))
@@ -756,16 +847,13 @@ class TelemetryStore:
         if not self.enabled:
             rows = []
         else:
-            con = self._open_ro()
-            try:
+            with self._open_ro() as con:
                 rows = con.execute(
                     "SELECT ts_epoch, client, mode, vault_id, tool, elapsed_ms, wiki_count, primary_count, "
                     "acl_filtered_count, missing_concepts_json, is_error "
                     "FROM mcp_invocations WHERE ts_epoch >= ? ORDER BY id DESC",
                     (since,),
                 ).fetchall()
-            finally:
-                con.close()
 
         total = len(rows)
         errors = 0
@@ -873,18 +961,16 @@ class TelemetryStore:
         if not self.enabled:
             return []
         lim = max(1, min(int(limit), 500))
-        con = self._open_ro()
         try:
-            rows = con.execute(
-                "SELECT ip, first_seen_ts, first_seen_epoch, last_seen_ts, last_seen_epoch, "
-                "request_count, blocked_count, last_uid, last_vault_id, last_client, last_path, last_status "
-                "FROM ip_clients ORDER BY last_seen_epoch DESC LIMIT ?",
-                (lim,),
-            ).fetchall()
+            with self._open_ro() as con:
+                rows = con.execute(
+                    "SELECT ip, first_seen_ts, first_seen_epoch, last_seen_ts, last_seen_epoch, "
+                    "request_count, blocked_count, last_uid, last_vault_id, last_client, last_path, last_status "
+                    "FROM ip_clients ORDER BY last_seen_epoch DESC LIMIT ?",
+                    (lim,),
+                ).fetchall()
         except sqlite3.Error:
             return []
-        finally:
-            con.close()
         return [
             {
                 "ip": str(r[0]),
@@ -908,22 +994,16 @@ class TelemetryStore:
         if not self.enabled or not clean_ip:
             return False
         with self._write_lock:
-            con = sqlite3.connect(str(self.db_path), timeout=3.0, check_same_thread=False)
-            try:
+            with closing(sqlite3.connect(str(self.db_path), timeout=3.0, check_same_thread=False)) as con:
                 cur = con.execute("DELETE FROM ip_clients WHERE ip = ?", (clean_ip,))
                 con.commit()
                 return bool(cur.rowcount and cur.rowcount > 0)
-            finally:
-                con.close()
 
     def clear(self) -> int:
         if not self.enabled:
             return 0
         with self._write_lock:
-            con = sqlite3.connect(str(self.db_path), timeout=3.0, check_same_thread=False)
-            try:
+            with closing(sqlite3.connect(str(self.db_path), timeout=3.0, check_same_thread=False)) as con:
                 cur = con.execute("DELETE FROM mcp_invocations")
                 con.commit()
                 return int(cur.rowcount or 0)
-            finally:
-                con.close()

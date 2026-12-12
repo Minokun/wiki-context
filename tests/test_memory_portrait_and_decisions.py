@@ -177,10 +177,9 @@ class MemoryPortraitAndDecisionsTests(unittest.TestCase):
 
         # Older v1 SQLite lacking rejected_options_json still reads cleanly & migrates via ALTER TABLE
         db_p = svc.engine._db_path
-        con = sqlite3.connect(str(db_p))
-        cols = {str(r[1]) for r in con.execute("PRAGMA table_info('memories')").fetchall()}
-        self.assertIn("rejected_options_json", cols)
-        con.close()
+        with contextlib.closing(sqlite3.connect(str(db_p))) as con:
+            cols = {str(r[1]) for r in con.execute("PRAGMA table_info('memories')").fetchall()}
+            self.assertIn("rejected_options_json", cols)
 
 
 if __name__ == "__main__":

@@ -21,12 +21,13 @@ import re
 import shutil
 import sqlite3
 import threading
+import time
 import urllib.error
 import urllib.request
 import zlib
 from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Protocol
@@ -758,8 +759,7 @@ def refresh_wiki_fts_sqlite(prev_db_path: Path, db_path: Path, wiki_rows: list[d
     tmp_db.unlink(missing_ok=True)
     shutil.copy2(prev_db_path, tmp_db)
 
-    con = sqlite3.connect(str(tmp_db))
-    try:
+    with closing(sqlite3.connect(str(tmp_db))) as con:
         con.executescript(
             """
             PRAGMA journal_mode = OFF;
@@ -773,8 +773,6 @@ def refresh_wiki_fts_sqlite(prev_db_path: Path, db_path: Path, wiki_rows: list[d
         )
         _populate_wiki_tables(con, wiki_rows)
         con.commit()
-    finally:
-        con.close()
 
     replace_with_retry(tmp_db, db_path)
 
@@ -792,8 +790,7 @@ def build_fts_sqlite(
     tmp_db = db_path.with_name(f".{db_path.name}.tmp-{os.getpid()}")
     tmp_db.unlink(missing_ok=True)
 
-    con = sqlite3.connect(str(tmp_db))
-    try:
+    with closing(sqlite3.connect(str(tmp_db))) as con:
         con.executescript(
             """
             PRAGMA journal_mode = OFF;
@@ -947,8 +944,6 @@ def build_fts_sqlite(
         # Populate Layer-3 Wiki units
         _populate_wiki_tables(con, wiki_rows)
         con.commit()
-    finally:
-        con.close()
 
     replace_with_retry(tmp_db, db_path)
 
@@ -996,7 +991,9 @@ class BM25Index:
         self._has_doc_edges = False
         self._con_pool: queue.LifoQueue[sqlite3.Connection] = queue.LifoQueue(maxsize=self.MAX_READ_POOL_SIZE)
         self._all_cons: set[sqlite3.Connection] = set()
+        self._borrowed_cons: set[sqlite3.Connection] = set()
         self._con_lock = threading.Lock()
+        self._con_cond = threading.Condition(self._con_lock)
         self._closed = False
 
         # Thread-safe memory-bounded decoded unit stats cache & vocab df cache for SQLite backend
@@ -1042,21 +1039,40 @@ class BM25Index:
             raise IndexUnavailableError("SQLite index is closed or unavailable")
         try:
             con = self._con_pool.get_nowait()
+            with self._con_lock:
+                if self._closed:
+                    self._all_cons.discard(con)
+                    close_rejected = True
+                else:
+                    self._borrowed_cons.add(con)
+                    close_rejected = False
+            if close_rejected:
+                try:
+                    con.close()
+                except sqlite3.Error:
+                    pass
+                raise IndexUnavailableError("SQLite index has been closed")
         except queue.Empty:
             con = self._open_sqlite_con()
             with self._con_lock:
                 if self._closed:
-                    try:
-                        con.close()
-                    except sqlite3.Error:
-                        pass
-                    raise IndexUnavailableError("SQLite index has been closed")
-                self._all_cons.add(con)
+                    close_rejected = True
+                else:
+                    self._all_cons.add(con)
+                    self._borrowed_cons.add(con)
+                    close_rejected = False
+            if close_rejected:
+                try:
+                    con.close()
+                except sqlite3.Error:
+                    pass
+                raise IndexUnavailableError("SQLite index has been closed")
         try:
             yield con
         finally:
             should_close = False
             with self._con_lock:
+                self._borrowed_cons.discard(con)
                 if self._closed:
                     self._all_cons.discard(con)
                     should_close = True
@@ -1066,17 +1082,36 @@ class BM25Index:
                     except queue.Full:
                         self._all_cons.discard(con)
                         should_close = True
+                self._con_cond.notify_all()
             if should_close:
                 try:
                     con.close()
                 except sqlite3.Error:
                     pass
 
+    def wait_borrowed(self, timeout: float = 0.5) -> bool:
+        """Wait for any currently borrowed SQLite read connections to be returned and closed."""
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        with self._con_cond:
+            while self._borrowed_cons:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._con_cond.wait(timeout=remaining)
+            return True
+
     def close(self) -> None:
+        idle_cons: list[sqlite3.Connection] = []
         with self._con_lock:
             self._closed = True
-            cons = list(self._all_cons)
-            self._all_cons.clear()
+            while True:
+                try:
+                    con = self._con_pool.get_nowait()
+                except queue.Empty:
+                    break
+                self._all_cons.discard(con)
+                idle_cons.append(con)
+            self._con_cond.notify_all()
         with self._unit_cache_lock:
             self._unit_cache.clear()
             self._unit_cache_bytes = 0
@@ -1084,16 +1119,17 @@ class BM25Index:
             self._doc_meta_cache.clear()
             self._doc_edges_cache.clear()
             self._source_stems = None
-        while True:
-            try:
-                self._con_pool.get_nowait()
-            except queue.Empty:
-                break
-        for c in cons:
+        for c in idle_cons:
             try:
                 c.close()
             except sqlite3.Error:
                 pass
+
+    def __enter__(self) -> BM25Index:
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
 
     def _put_cached_units(
         self, items: list[tuple[int, tuple, dict[str, float], set[str], int]]
@@ -1242,7 +1278,7 @@ class BM25Index:
                     self._n_sources_cached = int(meta_map.get("n_sources", "0")) or n_u
                     w_meta = dict(con.execute("SELECT key, value FROM wiki_meta").fetchall())
                     n_w = int(w_meta.get("n_units", "0"))
-            except IndexUnavailableError:
+            except Exception:
                 self.close()
                 raise
             if n_u <= 0 and n_w <= 0:
