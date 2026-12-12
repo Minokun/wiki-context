@@ -148,12 +148,44 @@ def _build_diagnostics(
     }
 
 
+_SYNTH_DOMAIN_PROFILES: dict[str, dict[str, Any]] = {
+    "eng-docs": {
+        "domain": "工程架构与接口设计规范",
+        "entity_hints": ["API网关限流", "NVMM边缘推理", "Idempotency-Key", "大屏排版"],
+        "query_tips": "优先查询 eng-docs 架构与接口参数规范",
+        "exclusion_hint": "不含算法实验与运维告警",
+    },
+    "ai-research": {
+        "domain": "算法研发与评测笔记",
+        "entity_hints": ["QSPI圆形屏", "MoE视觉微调", "SHA-256 pHash去重", "量子化消融"],
+        "query_tips": "优先查询 ai-research 模型实验与硬件驱动评测",
+        "exclusion_hint": "不含接口规范与线上运维",
+    },
+    "ops-handbook": {
+        "domain": "线上运维与故障手册",
+        "entity_hints": ["发布回滚", "监控告警", "故障排查", "备份恢复"],
+        "query_tips": "优先查询 ops-handbook 运维变更与故障处置",
+        "exclusion_hint": "不含算法研发与架构设计",
+    },
+}
+
+
+def _enrich_synth_domain_profiles(vault_paths: dict[str, Path]) -> None:
+    from wiki_context.config import save_domain_profile
+
+    for vid, vp in vault_paths.items():
+        prof = _SYNTH_DOMAIN_PROFILES.get(vid)
+        if prof:
+            save_domain_profile(vp, prof)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="RSI Diagnostics JSON evaluator for v0.6.1 Wave 3-B")
     parser.add_argument("--dataset", required=True)
     parser.add_argument("--expected-count", type=int, default=0)
     parser.add_argument("--mode", choices=("fast", "deep_research"), default="fast")
     parser.add_argument("--runs", type=int, default=1)
+    parser.add_argument("--synth-vaults", action="store_true", help="Build aligned temp vaults while using live LLM")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
@@ -174,6 +206,7 @@ def main() -> int:
             if args.dry_run:
                 tmp_ctx = tempfile.TemporaryDirectory()
                 vault_paths = ev._build_dry_run_vaults(Path(tmp_ctx.name), questions)
+                _enrich_synth_domain_profiles(vault_paths)
                 q_lookup: dict[str, dict[str, Any]] = {}
                 for q in questions:
                     q_lookup[q["question"]] = q
@@ -198,6 +231,10 @@ def main() -> int:
                 }
             else:
                 vault_paths, real_rt = ev._load_live_config()
+                if args.synth_vaults:
+                    tmp_ctx = tempfile.TemporaryDirectory()
+                    vault_paths = ev._build_dry_run_vaults(Path(tmp_ctx.name), questions)
+                    _enrich_synth_domain_profiles(vault_paths)
                 if len(vault_paths) < 3:
                     raise RuntimeError(f"Expected >=3 local vaults, found {list(vault_paths.keys())}")
                 proxy_srv, proxy_root = ev._start_metering_proxy(
