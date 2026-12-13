@@ -1065,6 +1065,68 @@ class AgentLoopTests(unittest.TestCase):
         self.assertIn("[个人信息] 知识库/AI与开发平台账号.md", asst_msgs[0])
         self.assertIn("L20-L45", asst_msgs[0])
 
+    def test_critic_cleanup_prompts_status_note_and_codeblock_eval_exemption(self) -> None:
+        import importlib.util
+        from wiki_context.assistant import build_messages
+
+        plain_sys, _ = build_messages(question="测试", evidence_text="[1] 出处: a.md\n内容")
+        agent_sys = build_agent_system_prompt(_sample_catalog())
+        self.assertNotIn("禁用代码块", plain_sys)
+        self.assertNotIn("禁用代码块", agent_sys)
+
+        mid_note = assistant_mod._build_runtime_status_note(
+            round_idx=2,
+            max_rounds=5,
+            total_tool_calls=2,
+            max_tool_calls=8,
+            collected_evidence_tokens=400,
+            evidence_token_cap=12_000,
+            valid_cites=[1, 2],
+            queried_vaults=["vault_a"],
+        )
+        self.assertIn("第2/5轮", mid_note)
+        self.assertIn("余6次调用", mid_note)
+        self.assertIn("已查:vault_a", mid_note)
+        self.assertIn("已有证据[1..2](2条)", mid_note)
+        for static_phrase in ("禁用代码块", "加粗伪标题", "表格行"):
+            self.assertNotIn(static_phrase, mid_note)
+
+        final_note = assistant_mod._build_runtime_status_note(
+            round_idx=5,
+            max_rounds=5,
+            total_tool_calls=5,
+            max_tool_calls=8,
+            collected_evidence_tokens=400,
+            evidence_token_cap=12_000,
+            valid_cites=[1],
+            queried_vaults=["vault_a"],
+        )
+        self.assertIn("本轮严禁再调工具", final_note)
+        for static_phrase in ("禁用代码块", "加粗伪标题", "表格行"):
+            self.assertNotIn(static_phrase, final_note)
+
+        eval_path = Path(__file__).resolve().parents[1] / "examples" / "benchmark" / "eval_assistant_v0524.py"
+        spec = importlib.util.spec_from_file_location("eval_assistant_v0524_test", str(eval_path))
+        self.assertIsNotNone(spec)
+        assert spec is not None and spec.loader is not None
+        eval_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(eval_mod)
+
+        sample_md = (
+            "## 配置示例\n"
+            "第一条结论已启用缓存 [1]。\n"
+            "```yaml\n"
+            "cache_enabled: true\n"
+            "ttl_seconds: 300\n"
+            "```\n"
+            "第二条结论包含超时阈值 [2]。\n"
+        )
+        lines = eval_mod._iter_substantive_cite_lines(sample_md)
+        self.assertEqual(
+            lines,
+            ["第一条结论已启用缓存 [1]。", "第二条结论包含超时阈值 [2]。"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

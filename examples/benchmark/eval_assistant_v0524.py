@@ -96,6 +96,28 @@ def _is_substantive_cite_line(line: str) -> bool:
     return True
 
 
+def _iter_substantive_cite_lines(answer: str) -> list[str]:
+    """Return substantive Markdown lines requiring [n], excluding fenced code blocks and table headers."""
+    raw_lines = str(answer or "").splitlines()
+    lines: list[str] = []
+    in_code_block = False
+    for idx, raw_ln in enumerate(raw_lines):
+        if raw_ln.strip().startswith("```"):
+            in_code_block = not in_code_block
+            continue
+        if in_code_block:
+            continue
+        if (
+            raw_ln.strip().startswith("|")
+            and idx + 1 < len(raw_lines)
+            and _TABLE_SEP_RE.match(raw_lines[idx + 1].strip())
+        ):
+            continue
+        if _is_substantive_cite_line(raw_ln):
+            lines.append(raw_ln)
+    return lines
+
+
 def _compute_inline_cite_stats(
     questions_by_id: dict[str, dict[str, Any]],
     agent_runs: list[dict[str, Any]],
@@ -119,16 +141,7 @@ def _compute_inline_cite_stats(
                 for c in (turn.get("citations") or [])
                 if isinstance(c, dict) and c.get("n") is not None
             }
-            raw_lines = str(turn.get("answer") or "").splitlines()
-            for idx, raw_ln in enumerate(raw_lines):
-                if (
-                    raw_ln.strip().startswith("|")
-                    and idx + 1 < len(raw_lines)
-                    and _TABLE_SEP_RE.match(raw_lines[idx + 1].strip())
-                ):
-                    continue
-                if not _is_substantive_cite_line(raw_ln):
-                    continue
+            for raw_ln in _iter_substantive_cite_lines(turn.get("answer") or ""):
                 total_lines += 1
                 if is_sv:
                     sv_total += 1

@@ -29,17 +29,8 @@ def _count_unreferenced_lines(ev: Any, turn: dict[str, Any]) -> int:
         for c in (turn.get("citations") or [])
         if isinstance(c, dict) and c.get("n") is not None
     }
-    raw_lines = str(turn.get("answer") or "").splitlines()
     unreferenced = 0
-    for idx, raw_ln in enumerate(raw_lines):
-        if (
-            raw_ln.strip().startswith("|")
-            and idx + 1 < len(raw_lines)
-            and ev._TABLE_SEP_RE.match(raw_lines[idx + 1].strip())
-        ):
-            continue
-        if not ev._is_substantive_cite_line(raw_ln):
-            continue
+    for raw_ln in ev._iter_substantive_cite_lines(turn.get("answer") or ""):
         cites = [int(m.group(1)) for m in ev._CITE_TAG_RE.finditer(raw_ln)]
         if not cites or not all(cn in valid_cites for cn in cites):
             unreferenced += 1
