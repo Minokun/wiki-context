@@ -592,6 +592,8 @@ class DevicePairRequestManager:
         self._rate_hits: dict[str, list[float]] = {}
         self._storage_path = Path(storage_path).expanduser().resolve() if storage_path else None
         self._lock_path = (self._storage_path.parent / ".state.lock") if self._storage_path else None
+        if self._storage_path is not None and self._storage_path.is_file():
+            self._with_store(lambda _items, _now: (None, False))
 
     def _load_locked(self) -> dict[str, dict[str, Any]]:
         if self._storage_path is None:
@@ -620,19 +622,26 @@ class DevicePairRequestManager:
 
     def _purge_expired(self, items: dict[str, dict[str, Any]], now: float) -> bool:
         dead: list[str] = []
+        dirty = False
         for k, v in items.items():
             if not isinstance(v, dict):
                 dead.append(k)
                 continue
+            status = str(v.get("status") or "")
             exp = float(v.get("expires_at") or 0)
-            # Keep terminal/approved records for a brief grace period or expire unapproved ones
-            if exp <= now and v.get("status") != "approved":
-                dead.append(k)
-            elif exp + 60 <= now:
+            if status == "approved":
+                approved_at = float(v.get("approved_at") or v.get("created_at") or 0)
+                if now >= approved_at + 60.0 and v.get("token"):
+                    v["token"] = ""
+                    dirty = True
+                if now >= approved_at + 120.0:
+                    dead.append(k)
+            elif exp <= now:
                 dead.append(k)
         for k in dead:
             items.pop(k, None)
-        return bool(dead)
+            dirty = True
+        return dirty
 
     def _with_store(self, fn: Callable[[dict[str, dict[str, Any]], float], Any]) -> Any:
         now = time.time()
@@ -679,11 +688,29 @@ class DevicePairRequestManager:
             hits.append(now_mono)
             self._rate_hits[clean_ip] = hits
 
+        def _evict_priority(kv: tuple[str, dict[str, Any]]) -> tuple[int, float] | None:
+            rec = kv[1]
+            st = str(rec.get("status") or "")
+            created = float(rec.get("created_at") or 0)
+            if st == "rejected":
+                return (0, created)
+            if st == "approved":
+                if rec.get("token"):
+                    return None
+                return (1, created)
+            return (2, created)
+
         def _op(items: dict[str, dict[str, Any]], now: float):
-            if len(items) >= self.MAX_ACTIVE_REQUESTS:
-                oldest = sorted(items.items(), key=lambda kv: float(kv[1].get("created_at") or 0))
-                if oldest:
-                    items.pop(oldest[0][0], None)
+            while len(items) >= self.MAX_ACTIVE_REQUESTS:
+                evictable = [
+                    (prio, rid)
+                    for rid, rec in items.items()
+                    if (prio := _evict_priority((rid, rec))) is not None
+                ]
+                if not evictable:
+                    raise RuntimeError("Too many active approved pairing requests; try again shortly")
+                evictable.sort(key=lambda pair: pair[0])
+                items.pop(evictable[0][1], None)
             existing_codes = {str(v.get("verify_code") or "") for v in items.values()}
             verify_code = f"{secrets.randbelow(1_000_000):06d}"
             while verify_code in existing_codes:

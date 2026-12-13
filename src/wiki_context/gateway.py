@@ -18,6 +18,7 @@ import json
 import os
 import select
 import socket
+import sqlite3
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1004,9 +1005,6 @@ class GatewayRoutesMixin:
                 return True
             req_id = path[len("/v1/pair/status/"):].strip("/")
             poll_secret = str(self.headers.get("X-Wctx-Poll-Secret") or "").strip()  # type: ignore[attr-defined]
-            if not poll_secret:
-                parsed = urlparse(self.path)  # type: ignore[attr-defined]
-                poll_secret = (parse_qs(parsed.query).get("poll_secret") or [""])[0]
             try:
                 st_res = pair_mgr.poll_status(req_id, poll_secret)
             except KeyError as exc:
@@ -1070,31 +1068,6 @@ class GatewayRoutesMixin:
         return False
 
     def try_gateway_delete(self, path: str) -> bool:
-        if path.startswith("/v1/pair/status/"):
-            client_ip = self._client_ip()
-            if not _is_lan_client_ip(client_ip):
-                self._send_json(403, {"error": f"Forbidden: pairing status only allowed from LAN (got '{client_ip}')"})
-                return True
-            pair_mgr = getattr(self.gateway, "pair_request_manager", None)
-            if pair_mgr is None:
-                self._send_json(404, {"error": "Device pairing request API is not enabled"})
-                return True
-            req_id = path[len("/v1/pair/status/"):].strip("/")
-            poll_secret = str(self.headers.get("X-Wctx-Poll-Secret") or "").strip()  # type: ignore[attr-defined]
-            if not poll_secret:
-                parsed = urlparse(self.path)  # type: ignore[attr-defined]
-                poll_secret = (parse_qs(parsed.query).get("poll_secret") or [""])[0]
-            try:
-                st_res = pair_mgr.poll_status(req_id, poll_secret)
-            except KeyError as exc:
-                self._send_json(404, {"error": str(exc)})
-                return True
-            except PermissionError as exc:
-                self._send_json(403, {"error": str(exc)})
-                return True
-            self._send_json(200, st_res)
-            return True
-
         if path.startswith("/v1/jobs/"):
             user = self._require_auth(path=path)
             if user is None:
@@ -1235,10 +1208,13 @@ class GatewayRoutesMixin:
             need_scope = "memory:read" if path == "/v1/memory/recall" else "memory:write"
             if not self._require_scope(auth_hdr, need_scope, spoken_hint="当前令牌没有本地记忆权限。"):
                 return True
-            from .memory import is_incognito_active
+            from .memory import is_incognito_active, is_project_private
             from .gateway_ask import sanitize_for_speech
 
-            if is_incognito_active():
+            mem_root = getattr(mem_engine, "root_dir", None)
+            if mem_root is None:
+                mem_root = getattr(mem_engine, "memory_root", None)
+            if is_incognito_active(memory_root=mem_root):
                 self._send_json(
                     403,
                     {
@@ -1252,17 +1228,35 @@ class GatewayRoutesMixin:
             if err is not None or not isinstance(body, dict):
                 self._send_json(400, {"error": err or "JSON object body required"})
                 return True
+            cfg_dir_for_privacy = mem_root.parent if isinstance(mem_root, Path) else None
             if path == "/v1/memory/recall":
                 q = str(body.get("query") or "").strip()
                 scope = str(body.get("scope") or "auto").strip().lower() or "auto"
+                if scope not in {"auto", "global", "project"}:
+                    scope = "auto"
                 try:
                     limit = max(1, min(int(body.get("limit") or 5), 8))
                 except (TypeError, ValueError):
                     limit = 5
-                hits = mem_engine.recall(query=q, scope=scope, limit=limit, record_access=True)
+                try:
+                    hits = mem_engine.recall(
+                        query=q,
+                        scope=scope,
+                        limit=limit * 2,
+                        record_access=False,
+                    )
+                except (OSError, sqlite3.Error, ValueError) as exc:
+                    self._send_json(500, {"error": f"Memory recall failed: {exc}"})
+                    return True
                 items_out: list[dict[str, Any]] = []
                 speech_parts: list[str] = []
                 for note, score in hits:
+                    if (
+                        note.scope == "project"
+                        and note.project
+                        and is_project_private(note.project, config_dir=cfg_dir_for_privacy)
+                    ):
+                        continue
                     clean_txt = apply_secret_scrub(str(note.text or ""))
                     spoken = sanitize_for_speech(clean_txt, max_chars=90)
                     if spoken and spoken not in speech_parts:
@@ -1275,6 +1269,8 @@ class GatewayRoutesMixin:
                         "score": round(float(score), 3),
                         "updated_at": str(getattr(note, "updated_at", "") or note.created_at or ""),
                     })
+                    if len(items_out) >= limit:
+                        break
                 summary_speech = sanitize_for_speech("；".join(speech_parts[:3]), max_chars=170)
                 if not summary_speech:
                     summary_speech = "本地记忆里暂时没找到相关的记录。"
@@ -1303,18 +1299,29 @@ class GatewayRoutesMixin:
             if not raw_text:
                 self._send_json(400, {"error": "text is required"})
                 return True
+            raw_tags = body.get("tags")
+            if raw_tags is not None and not isinstance(raw_tags, list):
+                self._send_json(400, {"error": "tags must be a list of strings"})
+                return True
             clean_save_text = apply_secret_scrub(raw_text)[:1200]
             kind = str(body.get("kind") or "fact").strip().lower() or "fact"
             if kind not in {"profile", "preference", "rule", "decision", "fact", "procedure", "episode", "pin"}:
                 kind = "fact"
-            tags = [str(t).strip()[:32] for t in (body.get("tags") or []) if str(t).strip()][:8]
-            note, _save_meta = mem_engine.save(
-                clean_save_text,
-                kind=kind,
-                scope="global",
-                tags=tags,
-                author=user.uid,
-            )
+            tags = [str(t).strip()[:32] for t in (raw_tags or []) if str(t).strip()][:8]
+            try:
+                note, _save_meta = mem_engine.save(
+                    clean_save_text,
+                    kind=kind,
+                    scope="global",
+                    tags=tags,
+                    author=user.uid,
+                )
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
+                return True
+            except (OSError, sqlite3.Error) as exc:
+                self._send_json(500, {"error": f"Memory save failed: {exc}"})
+                return True
             if self.gateway.telemetry is not None:
                 self.gateway.telemetry.record({
                     "client": "http",

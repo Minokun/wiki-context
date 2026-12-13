@@ -815,15 +815,16 @@ def _mint_token_into_file(
     if not uid_clean:
         raise ValueError("令牌身份标识 (uid) 不能为空")
     grp_clean = [str(g).strip() for g in (groups or ["reader"]) if str(g).strip()] or ["reader"]
+    exp_norm = normalize_expires_at(expires_at)
+    egress_norm = normalize_llm_egress_policy(llm_egress_policy)
+    scopes_norm = list(normalize_token_scopes(scopes, default=DEFAULT_FILE_TOKEN_SCOPES))
+    needs_vaults = any(sc in {"kb:context", "kb:ask", "kb:remote_proxy"} for sc in scopes_norm)
     if allowed_vaults is None:
         av_clean = ["*"]
     else:
         av_clean = [str(v).strip() for v in allowed_vaults if str(v).strip()]
-        if not av_clean:
+        if not av_clean and needs_vaults:
             raise ValueError("至少需要指定一个授权知识库")
-    exp_norm = normalize_expires_at(expires_at)
-    egress_norm = normalize_llm_egress_policy(llm_egress_policy)
-    scopes_norm = list(normalize_token_scopes(scopes, default=DEFAULT_FILE_TOKEN_SCOPES))
 
     raw_secret = f"wctx_{secrets.token_urlsafe(24)}"
     tok_id = f"tok_{secrets.token_hex(5)}"
@@ -5572,6 +5573,16 @@ class ConsoleState:
         needs_vaults = any(sc in {"kb:context", "kb:ask"} for sc in norm_scopes)
         if needs_vaults and not vaults_list:
             raise ValueError("启用知识库访问时请至少选择一个授权知识库")
+        with self._lock:
+            valid_vault_ids = set(self.gateway.services.keys())
+            for vrow in (self._load_console_data().get("vaults") or []):
+                if isinstance(vrow, dict) and vrow.get("kind") != "remote":
+                    vid = str(vrow.get("id") or "").strip()
+                    if vid:
+                        valid_vault_ids.add(vid)
+        invalid_vaults = [v for v in vaults_list if v == "*" or v not in valid_vault_ids]
+        if invalid_vaults:
+            raise ValueError(f"包含无效或未就绪的知识库: {', '.join(invalid_vaults)}")
 
         dev_name = str(match.get("device_name") or match.get("device_id") or "EVA S31").strip()
         uid_slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", dev_name.lower()).strip("-") or "device"
@@ -5584,15 +5595,22 @@ class ConsoleState:
             scopes=norm_scopes,
         )
         rec = minted["record"]
-        approved = self.pair_requests.approve(
-            match["request_id"],
-            token=str(minted["token"]),
-            token_id=str(rec.get("id") or ""),
-            allowed_vaults=vaults_list,
-            scopes=norm_scopes,
-            host_name=socket.gethostname(),
-            fp=self.fp,
-        )
+        tok_id = str(rec.get("id") or "")
+        try:
+            approved = self.pair_requests.approve(
+                match["request_id"],
+                token=str(minted["token"]),
+                token_id=tok_id,
+                allowed_vaults=vaults_list,
+                scopes=norm_scopes,
+                host_name=socket.gethostname(),
+                fp=self.fp,
+            )
+        except Exception:
+            if tok_id:
+                self.delete_token(tok_id)
+                self.token_registry.force_reload()
+            raise
         return {"ok": True, **approved}
 
     def reject_device_pair_request(self, request_id_or_code: str) -> dict[str, Any]:
@@ -5717,8 +5735,16 @@ class ConsoleState:
                     if groups is not None:
                         r["groups"] = [str(g).strip() for g in groups if str(g).strip()] or ["all"]
                     if allowed_vaults is not None:
+                        eff_scopes = (
+                            scopes_norm
+                            if scopes_norm is not None
+                            else list(normalize_token_scopes(r.get("scopes"), default=DEFAULT_FILE_TOKEN_SCOPES))
+                        )
+                        needs_vaults = any(
+                            sc in {"kb:context", "kb:ask", "kb:remote_proxy"} for sc in eff_scopes
+                        )
                         cleaned_av = [str(v).strip() for v in allowed_vaults if str(v).strip()]
-                        if not cleaned_av:
+                        if not cleaned_av and needs_vaults:
                             raise ValueError("至少需要指定一个授权知识库")
                         r["allowed_vaults"] = cleaned_av
                     if scopes_norm is not None:
@@ -8953,9 +8979,44 @@ _DEVICE_PAIR_APPROVAL_HTML = """<!doctype html>
 </div>
 <script>
 let csrf = '';
+const selState = new Map();
+let knownVaultIds = [];
 const esc = s => String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function syncState(reqs, vaults) {
+  knownVaultIds = vaults.map(v => String(v.id));
+  const activeIds = new Set(reqs.map(r => r.request_id));
+  for (const id of Array.from(selState.keys())) {
+    if (!activeIds.has(id)) selState.delete(id);
+  }
+  for (const req of reqs) {
+    if (!selState.has(req.request_id)) {
+      selState.set(req.request_id, {
+        vaults: new Set(knownVaultIds),
+        scopes: new Set(req.requested_scopes || ['kb:context','kb:ask','memory:read','memory:write'])
+      });
+    }
+  }
+}
 async function boot(){
   const r = await fetch('/api/bootstrap'); const d = await r.json(); csrf = d.csrf_token || '';
+  const root = document.getElementById('list');
+  root.addEventListener('change', (ev) => {
+    const t = ev.target;
+    if (!(t instanceof HTMLInputElement)) return;
+    const rid = t.dataset.reqId;
+    const st = rid && selState.get(rid);
+    if (!st) return;
+    const bucket = t.dataset.kind === 'vault' ? st.vaults : st.scopes;
+    if (t.checked) bucket.add(t.value); else bucket.delete(t.value);
+  });
+  root.addEventListener('click', (ev) => {
+    const btn = ev.target instanceof Element ? ev.target.closest('button[data-action]') : null;
+    if (!btn) return;
+    const rid = btn.getAttribute('data-req-id') || '';
+    const act = btn.getAttribute('data-action');
+    if (act === 'approve') void approveReq(rid);
+    else if (act === 'reject') void rejectReq(rid);
+  });
   await refresh();
   setInterval(refresh, 2000);
 }
@@ -8965,44 +9026,53 @@ async function refresh(){
   const root = document.getElementById('list');
   const reqs = d.requests || [];
   const vaults = d.vaults || [];
+  syncState(reqs, vaults);
   if (!reqs.length){ root.className='empty'; root.textContent='暂无待审批的设备请求（请在手表「设置 → 本地知识库」点击发现并选择本机）'; return; }
   root.className='';
-  root.innerHTML = reqs.map(req => `
+  root.innerHTML = reqs.map(req => {
+    const st = selState.get(req.request_id);
+    return `
     <div class="card" id="c-${esc(req.request_id)}">
       <div style="font-weight:600">${esc(req.device_name)} <span style="color:#7a8ca5;font-weight:400">(${esc(req.client_ip)}) · ${req.expires_in}s 后过期</span></div>
       <div class="code">${esc(req.verify_code.slice(0,3)+' '+req.verify_code.slice(3))}</div>
       <div style="font-size:12px;color:#8da2bd;margin-top:8px">授权知识库：</div>
       <div class="row">
-        ${vaults.length ? vaults.map(v=>`<label class="chk"><input type="checkbox" name="v-${esc(req.request_id)}" value="${esc(v.id)}" checked />${esc(v.name || v.id)}${v.sensitive?' (敏感/本地模型)':''}</label>`).join('') : '<span style="font-size:12px;color:#fbbf24">当前无已就绪本地库，可先仅授权本地记忆</span>'}
+        ${vaults.length ? vaults.map(v=>`<label class="chk"><input type="checkbox" data-kind="vault" data-req-id="${esc(req.request_id)}" value="${esc(v.id)}" ${st.vaults.has(v.id)?'checked':''} />${esc(v.name || v.id)}${v.sensitive?' (敏感/本地模型)':''}</label>`).join('') : '<span style="font-size:12px;color:#fbbf24">当前无已就绪本地库，可先仅授权本地记忆</span>'}
       </div>
       <div style="font-size:12px;color:#8da2bd">授权能力：</div>
       <div class="row">
-        <label class="chk"><input type="checkbox" name="s-${esc(req.request_id)}" value="kb:context" checked />知识库检索</label>
-        <label class="chk"><input type="checkbox" name="s-${esc(req.request_id)}" value="kb:ask" checked />知识库问答</label>
-        <label class="chk"><input type="checkbox" name="s-${esc(req.request_id)}" value="memory:read" checked />读取本地记忆</label>
-        <label class="chk"><input type="checkbox" name="s-${esc(req.request_id)}" value="memory:write" checked />写入本地记忆</label>
+        <label class="chk"><input type="checkbox" data-kind="scope" data-req-id="${esc(req.request_id)}" value="kb:context" ${st.scopes.has('kb:context')?'checked':''} />知识库检索</label>
+        <label class="chk"><input type="checkbox" data-kind="scope" data-req-id="${esc(req.request_id)}" value="kb:ask" ${st.scopes.has('kb:ask')?'checked':''} />知识库问答</label>
+        <label class="chk"><input type="checkbox" data-kind="scope" data-req-id="${esc(req.request_id)}" value="memory:read" ${st.scopes.has('memory:read')?'checked':''} />读取本地记忆</label>
+        <label class="chk"><input type="checkbox" data-kind="scope" data-req-id="${esc(req.request_id)}" value="memory:write" ${st.scopes.has('memory:write')?'checked':''} />写入本地记忆</label>
       </div>
       <div class="btns">
-        <button class="ok" onclick="approveReq('${esc(req.request_id)}')">允许连接</button>
-        <button class="no" onclick="rejectReq('${esc(req.request_id)}')">拒绝</button>
+        <button class="ok" data-action="approve" data-req-id="${esc(req.request_id)}">允许连接</button>
+        <button class="no" data-action="reject" data-req-id="${esc(req.request_id)}">拒绝</button>
       </div>
-    </div>`).join('');
+    </div>`;
+  }).join('');
 }
 async function approveReq(id){
-  const vs = Array.from(document.querySelectorAll(`input[name="v-${id}"]:checked`)).map(x=>x.value);
-  const ss = Array.from(document.querySelectorAll(`input[name="s-${id}"]:checked`)).map(x=>x.value);
+  const st = selState.get(id);
+  const vs = st ? Array.from(st.vaults) : [];
+  const ss = st ? Array.from(st.scopes) : [];
   const r = await fetch(`/api/network/pair-requests/${encodeURIComponent(id)}/approve`, {
     method:'POST', headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},
     body: JSON.stringify({allowed_vaults: vs, scopes: ss})
   });
   const d = await r.json();
   if (!r.ok) { alert(d.error || '审批失败'); return; }
+  selState.delete(id);
   await refresh();
 }
 async function rejectReq(id){
-  await fetch(`/api/network/pair-requests/${encodeURIComponent(id)}/reject`, {
+  const r = await fetch(`/api/network/pair-requests/${encodeURIComponent(id)}/reject`, {
     method:'POST', headers:{'Content-Type':'application/json','X-CSRF-Token':csrf}, body:'{}'
   });
+  const d = await r.json();
+  if (!r.ok) { alert(d.error || '拒绝失败'); return; }
+  selState.delete(id);
   await refresh();
 }
 boot();
