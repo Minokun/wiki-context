@@ -1,6 +1,7 @@
 """Tests for gateway LLM egress policies, sensitive iron law, omit_query propagation, and console CRUD."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sqlite3
@@ -227,7 +228,7 @@ class GatewayLlmEgressTest(unittest.TestCase):
                 self.assertEqual(st_read, 200)
 
                 tel.flush()
-                with sqlite3.connect(tel_db) as con:
+                with contextlib.closing(sqlite3.connect(tel_db)) as con:
                     rows = con.execute(
                         "SELECT vault_id, tool, query_redacted, focus_terms_json, missing_concepts_json, hit_sources_json, primary_count "
                         "FROM mcp_invocations ORDER BY id ASC"
@@ -246,6 +247,7 @@ class GatewayLlmEgressTest(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
                 gw.close()
+                tel.close()
 
     def test_console_token_and_pairing_llm_egress_lifecycle(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -255,39 +257,41 @@ class GatewayLlmEgressTest(unittest.TestCase):
             cfg_dir.mkdir()
             home_dir.mkdir()
             state = ConsoleState(config_dir=cfg_dir, client_home=home_dir, enable_watcher=False)
+            try:
+                created = state.create_token(
+                    uid="alice",
+                    label="Alice",
+                    groups=["all"],
+                    llm_egress_policy="only_local",
+                )
+                tok_id = created["record"]["id"]
+                self.assertEqual(created["record"]["llm_egress_policy"], "only_local")
+                listed = {r["id"]: r for r in state.list_tokens_public()}
+                self.assertEqual(listed[tok_id]["llm_egress_policy"], "only_local")
 
-            created = state.create_token(
-                uid="alice",
-                label="Alice",
-                groups=["all"],
-                llm_egress_policy="only_local",
-            )
-            tok_id = created["record"]["id"]
-            self.assertEqual(created["record"]["llm_egress_policy"], "only_local")
-            listed = {r["id"]: r for r in state.list_tokens_public()}
-            self.assertEqual(listed[tok_id]["llm_egress_policy"], "only_local")
+                self.assertTrue(state.update_token(tok_id, llm_egress_policy="allow"))
+                listed = {r["id"]: r for r in state.list_tokens_public()}
+                self.assertEqual(listed[tok_id]["llm_egress_policy"], "allow")
 
-            self.assertTrue(state.update_token(tok_id, llm_egress_policy="allow"))
-            listed = {r["id"]: r for r in state.list_tokens_public()}
-            self.assertEqual(listed[tok_id]["llm_egress_policy"], "allow")
+                # Clearing back to undeclared ("")
+                self.assertTrue(state.update_token(tok_id, llm_egress_policy=""))
+                listed = {r["id"]: r for r in state.list_tokens_public()}
+                self.assertEqual(listed[tok_id]["llm_egress_policy"], "")
 
-            # Clearing back to undeclared ("")
-            self.assertTrue(state.update_token(tok_id, llm_egress_policy=""))
-            listed = {r["id"]: r for r in state.list_tokens_public()}
-            self.assertEqual(listed[tok_id]["llm_egress_policy"], "")
-
-            ticket = state.create_pairing_ticket(
-                allowed_vaults=["*"],
-                groups=["all"],
-                llm_egress_policy="forbid",
-                auto_start_gateway=False,
-                allow_loopback=True,
-            )
-            parsed = decode_pairing_code(ticket["code"], allow_loopback=True)
-            redeemed = state.redeem_pairing_ticket(parsed["otp_id"], parsed["otp_secret"], client_label="MacBook")
-            self.assertEqual(redeemed["record"]["llm_egress_policy"], "forbid")
-            listed = {r["id"]: r for r in state.list_tokens_public()}
-            self.assertEqual(listed[redeemed["record"]["id"]]["llm_egress_policy"], "forbid")
+                ticket = state.create_pairing_ticket(
+                    allowed_vaults=["*"],
+                    groups=["all"],
+                    llm_egress_policy="forbid",
+                    auto_start_gateway=False,
+                    allow_loopback=True,
+                )
+                parsed = decode_pairing_code(ticket["code"], allow_loopback=True)
+                redeemed = state.redeem_pairing_ticket(parsed["otp_id"], parsed["otp_secret"], client_label="MacBook")
+                self.assertEqual(redeemed["record"]["llm_egress_policy"], "forbid")
+                listed = {r["id"]: r for r in state.list_tokens_public()}
+                self.assertEqual(listed[redeemed["record"]["id"]]["llm_egress_policy"], "forbid")
+            finally:
+                state.close()
 
 
 if __name__ == "__main__":

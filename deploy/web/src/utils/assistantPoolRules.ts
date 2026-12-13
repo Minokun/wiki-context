@@ -7,6 +7,15 @@ export interface VaultPoolEntry {
   sensitive: boolean;
   llm_egress: "allow" | "only_local" | "forbid" | "undeclared" | "";
   authorized: boolean;
+  probe_pending?: boolean;
+  boot_eligible?: boolean;
+}
+
+/** True when a vault is authorized or in pre-selected fast-boot placeholder state while remote probe runs. */
+export function isVaultPoolSelectable(
+  v: Pick<VaultPoolEntry, "authorized" | "probe_pending" | "boot_eligible">,
+): boolean {
+  return Boolean(v.authorized || (v.probe_pending && v.boot_eligible));
 }
 
 export interface VaultPoolItemStatus {
@@ -75,18 +84,42 @@ export interface AssistantConfigCheckInput {
   error?: string;
   config?: {
     llm_ready?: boolean;
-    vaults?: Record<string, { authorized?: boolean }>;
+    remote_probe_skipped?: boolean;
+    vaults?: Record<string, { authorized?: boolean; boot_eligible?: boolean }>;
   } | null;
 }
 
-/** True when assistant API is supported, not forbidden, LLM is ready, and at least one vault is authorized. */
+/** True when assistant API is supported, not forbidden, LLM is ready, and at least one vault is authorized or boot-eligible. */
 export function shouldDefaultToAskTab(res: AssistantConfigCheckInput | null | undefined): boolean {
   return Boolean(
     res?.supported &&
       !res?.forbidden &&
       res?.config?.llm_ready &&
-      Object.values(res?.config?.vaults || {}).some((v) => Boolean(v?.authorized)),
+      Object.values(res?.config?.vaults || {}).some((v) =>
+        Boolean(v?.authorized || (res?.config?.remote_probe_skipped && v?.boot_eligible)),
+      ),
   );
+}
+
+/** Resolve boot or background-calibration tab without ever reversing "ask" -> "vaults". */
+export function resolveBootOrCalibrationTab<
+  T extends "ask" | "vaults" | "memory" | "network" | "access" | "workbench",
+>(params: {
+  currentTab: T;
+  userNavigated: boolean;
+  isInitialBoot: boolean;
+  configRes: AssistantConfigCheckInput | null | undefined;
+}): T {
+  const { currentTab, userNavigated, isInitialBoot, configRes } = params;
+  if (userNavigated) return currentTab;
+  const askReady = shouldDefaultToAskTab(configRes);
+  if (isInitialBoot) {
+    return (askReady ? "ask" : "vaults") as T;
+  }
+  if (currentTab === "vaults" && askReady) {
+    return "ask" as T;
+  }
+  return currentTab;
 }
 
 /** Format 0-based jump payload location (pageNum + 1 or Lstart-end), never truthy-checking pageNum=0. */
@@ -119,12 +152,12 @@ export function computeVaultSelectionState(
     byId.set(v.id, v);
   }
 
-  // Keep authorized selected vaults, filtering out invalid/unauthorized ones.
+  // Keep selectable (authorized or boot-eligible pending) vaults, filtering out invalid/unauthorized ones.
   // Also ensure the active selection itself stays internally consistent with pool rules.
   const candidateSelected: VaultPoolEntry[] = [];
   for (const id of selectedIds) {
     const v = byId.get(id);
-    if (!v || !v.authorized) continue;
+    if (!v || !isVaultPoolSelectable(v)) continue;
     if (isPersisted && isVaultSensitivePool(v)) continue;
     candidateSelected.push(v);
   }
@@ -158,7 +191,7 @@ export function computeVaultSelectionState(
     let disabled = false;
     let disabledReason = "";
 
-    if (!v.authorized) {
+    if (!isVaultPoolSelectable(v)) {
       disabled = true;
       disabledReason = v.llm_egress === "forbid" ? "提供方禁止外发 (forbid)" : "未授权开启";
     } else if (isPersisted && sensPool) {
@@ -194,9 +227,9 @@ export function computeVaultSelectionState(
   };
 }
 
-/** Pick default selected authorized vaults respecting cross-pool isolation (prefers normal pool when available). */
+/** Pick default selected authorized (or boot-eligible pending) vaults respecting cross-pool isolation. */
 export function pickDefaultSelectedVaults(vaults: VaultPoolEntry[]): string[] {
-  const authorized = vaults.filter((v) => v.authorized);
+  const authorized = vaults.filter((v) => isVaultPoolSelectable(v));
   if (authorized.length === 0) return [];
   const normalPool = authorized.filter((v) => !isVaultSensitivePool(v));
   if (normalPool.length > 0) {
@@ -348,7 +381,7 @@ export function extractAtMentionQuery(text: string, cursorPos: number): AtMentio
 /** Filter authorized vaults matching `@query` by name or id (prefix matches first). */
 export function filterMentionVaults<T extends VaultPoolEntry>(vaults: T[], query: string): T[] {
   const q = query.trim().toLowerCase();
-  const authVaults = vaults.filter((v) => v.authorized);
+  const authVaults = vaults.filter((v) => isVaultPoolSelectable(v));
   if (!q) return authVaults;
   const scored: { v: T; rank: number }[] = [];
   for (const v of authVaults) {
@@ -372,7 +405,7 @@ export function applyVaultMentionSelection(
   options?: { isPersistedConversation?: boolean },
 ): { nextSelectedIds: string[]; blockedReason?: string } {
   const target = vaults.find((v) => v.id === targetVaultId);
-  if (!target || !target.authorized) {
+  if (!target || !isVaultPoolSelectable(target)) {
     return { nextSelectedIds: currentSelectedIds, blockedReason: "该知识库未授权" };
   }
   const isPersisted = Boolean(options?.isPersistedConversation);
@@ -451,4 +484,98 @@ export function formatVaultRoutingTooltip(info: VaultRoutingTooltipInput): strin
   if (manual) lines.push(`补充说明：${manual}`);
 
   return lines.join("\n");
+}
+
+const FORCED_INCOMPLETE_SIGNALS = [
+  "知识库中未找到",
+  "不足以回答",
+  "未能",
+  "未完整",
+  "证据不足",
+];
+
+/**
+ * Show "带证据转入深研" only when retrieval_mode === "agent_forced" AND citations exist
+ * AND either the answer was truncated or hit an incomplete/refusal signal (#57).
+ */
+export function shouldOfferDeepResearchEscalation(turn: {
+  retrieval_mode?: string;
+  citations?: unknown[];
+  answer?: string;
+  streaming?: boolean;
+  meta?: { retrieval_mode?: string; truncated?: boolean };
+}): boolean {
+  if (turn.streaming) return false;
+  const rmode = (turn.retrieval_mode || turn.meta?.retrieval_mode || "").trim();
+  if (rmode !== "agent_forced") return false;
+  if (!Array.isArray(turn.citations) || turn.citations.length === 0) return false;
+  if (turn.meta?.truncated) return true;
+  const ans = String(turn.answer || "");
+  return FORCED_INCOMPLETE_SIGNALS.some((sig) => ans.includes(sig));
+}
+
+export interface ExtractedResearchPlan {
+  title: string;
+  outline: string[];
+  sub_questions: { query: string; focus_terms?: string[] }[];
+}
+
+/** Extract editable Deep Research plan from turn meta or Stage 1 research_plan tool step. */
+export function extractTurnResearchPlan(turn: {
+  question?: string;
+  toolSteps?: ToolStepLike[];
+  meta?: {
+    research_plan?: {
+      title?: string;
+      outline?: string[];
+      sub_questions?: string[];
+    };
+  };
+}): ExtractedResearchPlan | null {
+  const metaPlan = turn.meta?.research_plan;
+  const stepPlan = (turn.toolSteps || []).find(
+    (s) => s.tool === "research_plan" && s.status === "done" && s.args,
+  )?.args;
+  const rawTitle = String(metaPlan?.title || stepPlan?.title || "").trim();
+  const rawOutline = Array.isArray(metaPlan?.outline)
+    ? metaPlan.outline
+    : Array.isArray(stepPlan?.outline)
+      ? (stepPlan.outline as unknown[])
+      : [];
+  const rawSqs = Array.isArray(metaPlan?.sub_questions)
+    ? metaPlan.sub_questions
+    : Array.isArray(stepPlan?.sub_questions)
+      ? (stepPlan.sub_questions as unknown[])
+      : [];
+  const outline = rawOutline.map((x) => String(x || "").trim()).filter(Boolean).slice(0, 12);
+  const sub_questions = rawSqs
+    .map((x) => {
+      if (typeof x === "string") {
+        const q = x.trim();
+        return q ? { query: q } : null;
+      }
+      if (x && typeof x === "object") {
+        const obj = x as { query?: unknown; focus_terms?: unknown };
+        const q = String(obj.query || "").trim();
+        const ft = Array.isArray(obj.focus_terms)
+          ? obj.focus_terms.map((t) => String(t || "").trim()).filter(Boolean).slice(0, 8)
+          : undefined;
+        return q ? { query: q, ...(ft && ft.length ? { focus_terms: ft } : {}) } : null;
+      }
+      return null;
+    })
+    .filter((x): x is { query: string; focus_terms?: string[] } => x !== null)
+    .slice(0, 6);
+
+  if (!rawTitle && outline.length === 0 && sub_questions.length === 0) {
+    return null;
+  }
+  return {
+    title: rawTitle || `${String(turn.question || "").trim().slice(0, 24)} 深度研究报告`,
+    outline: outline.length > 0 ? outline : ["一、执行摘要", "二、核心事实与机制分析", "三、关键结论与建议"],
+    sub_questions:
+      sub_questions.length > 0
+        ? sub_questions
+        : [{ query: String(turn.question || "").trim() || "深度研究" }],
+  };
 }

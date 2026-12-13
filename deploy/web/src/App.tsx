@@ -1,16 +1,9 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import { api, subscribeLogStream } from "./api/client";
 import { AgentConfigModal } from "./components/AgentConfigModal";
 import { ToastHost, type ToastItem } from "./components/ToastHost";
 import { UpdateModal } from "./components/UpdateModal";
 import { AppShell, type WorkspaceTab } from "./layouts/AppShell";
-import { AccessPage } from "./pages/AccessPage";
-import { AskHomePage } from "./pages/AskHomePage";
-import { CitationViewerPage } from "./pages/CitationViewerPage";
-import { MemoryPage } from "./pages/MemoryPage";
-import { NetworkPage } from "./pages/NetworkPage";
-import { VaultsPage } from "./pages/VaultsPage";
-import { WorkbenchPage } from "./pages/WorkbenchPage";
 import {
   checkForAppUpdate,
   getBootstrapConfig,
@@ -18,8 +11,9 @@ import {
   type UpdateProgress,
 } from "./platform/adapter";
 import { ThemeProvider } from "./theme";
-import { shouldDefaultToAskTab } from "./utils/assistantPoolRules";
+import { resolveBootOrCalibrationTab } from "./utils/assistantPoolRules";
 import type {
+  AssistantConfigResponse,
   AsyncJobRecord,
   LogInvocation,
   LogStatsResponse,
@@ -28,8 +22,61 @@ import type {
   WorkbenchJumpPayload,
 } from "./types";
 
+const AskHomePage = lazy(() =>
+  import("./pages/AskHomePage").then((m) => ({ default: m.AskHomePage })),
+);
+const AccessPage = lazy(() =>
+  import("./pages/AccessPage").then((m) => ({ default: m.AccessPage })),
+);
+const CitationViewerPage = lazy(() =>
+  import("./pages/CitationViewerPage").then((m) => ({ default: m.CitationViewerPage })),
+);
+const MemoryPage = lazy(() =>
+  import("./pages/MemoryPage").then((m) => ({ default: m.MemoryPage })),
+);
+const NetworkPage = lazy(() =>
+  import("./pages/NetworkPage").then((m) => ({ default: m.NetworkPage })),
+);
+const VaultsPage = lazy(() =>
+  import("./pages/VaultsPage").then((m) => ({ default: m.VaultsPage })),
+);
+const WorkbenchPage = lazy(() =>
+  import("./pages/WorkbenchPage").then((m) => ({ default: m.WorkbenchPage })),
+);
+
+const BOOT_TAB_HINT_KEY = "wctx.boot_tab_hint";
+
+function readBootTabHint(): WorkspaceTab {
+  try {
+    const saved =
+      typeof window !== "undefined" ? window.localStorage.getItem(BOOT_TAB_HINT_KEY) : null;
+    if (saved === "ask" || saved === "vaults") return saved;
+  } catch {
+    // ignore storage access errors
+  }
+  return "vaults";
+}
+
+function writeBootTabHint(tab: WorkspaceTab): void {
+  if (tab !== "ask" && tab !== "vaults") return;
+  try {
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem(BOOT_TAB_HINT_KEY, tab);
+    }
+  } catch {
+    // ignore storage access errors
+  }
+}
+
+const PageSuspenseFallback: React.FC = () => (
+  <div className="flex flex-1 items-center justify-center bg-[var(--bg-app)] p-6">
+    <div className="h-4 w-32 animate-pulse rounded bg-[var(--bg-muted)]" />
+  </div>
+);
+
 const AppInner: React.FC = () => {
-  const [tab, setTab] = useState<WorkspaceTab>("vaults");
+  const [tab, setTab] = useState<WorkspaceTab>(() => readBootTabHint());
+  const [bootResolved, setBootResolved] = useState(false);
   const [mode, setMode] = useState<RuntimeMode>("web");
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [stats, setStats] = useState<LogStatsResponse | null>(null);
@@ -39,6 +86,12 @@ const AppInner: React.FC = () => {
   const [bootError, setBootError] = useState("");
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
+  // Single source of truth for Assistant config (controlled by AppInner)
+  const [assistantConfig, setAssistantConfig] = useState<AssistantConfigResponse | null>(null);
+  const [assistantSupported, setAssistantSupported] = useState(true);
+  const [assistantForbiddenReason, setAssistantForbiddenReason] = useState("");
+  const [configLoading, setConfigLoading] = useState(true);
+
   // Active Vault, Global Agent Modal & Cross-Pane Deep Links
   const [activeVaultId, setActiveVaultId] = useState("");
   const [agentModalOpen, setAgentModalOpen] = useState(false);
@@ -47,8 +100,14 @@ const AppInner: React.FC = () => {
   const [focusPairSignal, setFocusPairSignal] = useState(0);
   const [assistantRefreshSignal, setAssistantRefreshSignal] = useState(0);
   const [pendingJump, setPendingJump] = useState<WorkbenchJumpPayload | null>(null);
-  const defaultTabAppliedRef = useRef(false);
+  const bootDecidedRef = useRef(false);
   const userNavigatedRef = useRef(false);
+  const tabRef = useRef<WorkspaceTab>(tab);
+  tabRef.current = tab;
+  const configGenRef = useRef(0);
+  const configAbortRef = useRef<AbortController | null>(null);
+  const assistantConfigRef = useRef<AssistantConfigResponse | null>(assistantConfig);
+  assistantConfigRef.current = assistantConfig;
   const [compileJobs, setCompileJobs] = useState<Record<string, AsyncJobRecord>>({});
   const [availableUpdate, setAvailableUpdate] = useState<AppUpdateHandle | null>(null);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
@@ -83,70 +142,224 @@ const AppInner: React.FC = () => {
     }
   }, []);
 
+  const applyAssistantConfigResult = useCallback(
+    (res: {
+      supported: boolean;
+      forbidden?: boolean;
+      error?: string;
+      config: AssistantConfigResponse | null;
+    }) => {
+      setAssistantSupported(res.supported);
+      if (res.forbidden) {
+        setAssistantForbiddenReason(res.error || "内置问答当前不可用");
+        setAssistantConfig(null);
+      } else {
+        setAssistantForbiddenReason("");
+        setAssistantConfig(res.config);
+      }
+      setConfigLoading(false);
+    },
+    [],
+  );
+
+  const applyDirectAssistantConfig = useCallback((cfg: AssistantConfigResponse) => {
+    configGenRef.current += 1;
+    configAbortRef.current?.abort();
+    configAbortRef.current = null;
+    setAssistantSupported(true);
+    setAssistantForbiddenReason("");
+    setAssistantConfig(cfg);
+    setConfigLoading(false);
+  }, []);
+
+  const refreshAssistantConfig = useCallback(
+    async (opts?: {
+      skipRemoteProbe?: boolean;
+      timeoutMs?: number;
+      isBoot?: boolean;
+      allowCalibrationTabPromote?: boolean;
+    }) => {
+      configGenRef.current += 1;
+      const myGen = configGenRef.current;
+      configAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      configAbortRef.current = ctrl;
+      if (!opts?.isBoot && !assistantConfigRef.current) {
+        setConfigLoading(true);
+      }
+      try {
+        const res = await api.getAssistantConfig({
+          skipRemoteProbe: opts?.skipRemoteProbe,
+          timeoutMs: opts?.timeoutMs,
+          signal: ctrl.signal,
+        });
+        if (myGen !== configGenRef.current) return null;
+        applyAssistantConfigResult(res);
+        if (opts?.isBoot && !bootDecidedRef.current) {
+          bootDecidedRef.current = true;
+          const nextTab = resolveBootOrCalibrationTab({
+            currentTab: tabRef.current,
+            userNavigated: userNavigatedRef.current,
+            isInitialBoot: true,
+            configRes: res,
+          });
+          setTab(nextTab);
+          writeBootTabHint(nextTab);
+          setBootResolved(true);
+        } else if (opts?.allowCalibrationTabPromote) {
+          const nextTab = resolveBootOrCalibrationTab({
+            currentTab: tabRef.current,
+            userNavigated: userNavigatedRef.current,
+            isInitialBoot: false,
+            configRes: res,
+          });
+          if (nextTab !== tabRef.current) {
+            setTab(nextTab);
+            writeBootTabHint(nextTab);
+          }
+        }
+        return { res, gen: myGen };
+      } catch {
+        if (myGen !== configGenRef.current) return null;
+        setConfigLoading(false);
+        if (opts?.isBoot && !bootDecidedRef.current) {
+          bootDecidedRef.current = true;
+          const nextTab = resolveBootOrCalibrationTab({
+            currentTab: tabRef.current,
+            userNavigated: userNavigatedRef.current,
+            isInitialBoot: true,
+            configRes: null,
+          });
+          setTab(nextTab);
+          setBootResolved(true);
+        }
+        return { res: null, gen: myGen };
+      }
+    },
+    [applyAssistantConfigResult],
+  );
+
+  const applyOverviewSnapshot = useCallback((ov: OverviewResponse) => {
+    setOverview(ov);
+    if (ov.vaults.length > 0) {
+      setActiveVaultId((prev) =>
+        prev && ov.vaults.some((v) => v.id === prev) ? prev : ov.vaults[0].id,
+      );
+    }
+    setCompileJobs((prev) => {
+      const next = { ...prev };
+      let changed = false;
+      for (const v of ov.vaults) {
+        if (v.compile_job?.status === "running") {
+          const cur = next[v.id];
+          const incomingDone = v.compile_job.progress?.done ?? 0;
+          const curDone = cur?.progress?.done ?? -1;
+          if (!cur || cur.job_id !== v.compile_job.job_id || incomingDone >= curDone) {
+            next[v.id] = v.compile_job;
+            changed = true;
+          }
+        }
+      }
+      return changed ? next : prev;
+    });
+    setBootError("");
+  }, []);
+
   const refresh = useCallback(async () => {
     setLoading(true);
     try {
       const [ov, st] = await Promise.all([
         api.overview(),
         api.logsStats(24).catch(() => null),
+        refreshAssistantConfig(),
       ]);
-      setOverview(ov);
+      applyOverviewSnapshot(ov);
       if (st) setStats(st);
-      if (ov.vaults.length > 0) {
-        setActiveVaultId((prev) =>
-          prev && ov.vaults.some((v) => v.id === prev) ? prev : ov.vaults[0].id,
-        );
-      }
-      setCompileJobs((prev) => {
-        const next = { ...prev };
-        let changed = false;
-        for (const v of ov.vaults) {
-          if (v.compile_job?.status === "running") {
-            const cur = next[v.id];
-            const incomingDone = v.compile_job.progress?.done ?? 0;
-            const curDone = cur?.progress?.done ?? -1;
-            if (!cur || cur.job_id !== v.compile_job.job_id || incomingDone >= curDone) {
-              next[v.id] = v.compile_job;
-              changed = true;
-            }
-          }
-        }
-        return changed ? next : prev;
-      });
-      setBootError("");
       setAssistantRefreshSignal((n) => n + 1);
-      if (!defaultTabAppliedRef.current) {
-        defaultTabAppliedRef.current = true;
-        void api
-          .getAssistantConfig()
-          .catch(() => null)
-          .then((res) => {
-            if (!userNavigatedRef.current && shouldDefaultToAskTab(res)) {
-              setTab("ask");
-            }
-          });
-      }
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       setBootError(msg);
       pushToast("error", msg);
     } finally {
       setLoading(false);
+      setBootResolved(true);
     }
-  }, [pushToast]);
+  }, [applyOverviewSnapshot, pushToast, refreshAssistantConfig]);
 
   useEffect(() => {
+    let disposed = false;
     void (async () => {
       try {
         const boot = await getBootstrapConfig();
+        if (disposed) return;
         setMode(boot.mode);
-        await refresh();
+
+        const fastConfigPromise = refreshAssistantConfig({
+          skipRemoteProbe: true,
+          timeoutMs: 900,
+          isBoot: true,
+        }).then((outcome) => {
+          if (disposed || !outcome) return;
+          const { res, gen } = outcome;
+          const needsCalibration =
+            !res ||
+            Boolean(res.config?.remote_probe_skipped) ||
+            Object.values(res.config?.vaults || {}).some((v) => v.probe_pending);
+          if (needsCalibration && gen === configGenRef.current) {
+            void refreshAssistantConfig({ allowCalibrationTabPromote: true });
+          }
+        });
+
+        const fastOverviewPromise = api
+          .overview({ skipRemoteProbe: true })
+          .then((ov) => {
+            if (disposed) return;
+            applyOverviewSnapshot(ov);
+            setLoading(false);
+            const hasRemoteOrPending = ov.vaults.some(
+              (v) => v.probe_pending || v.kind === "remote",
+            );
+            if (hasRemoteOrPending) {
+              void api
+                .overview()
+                .then((fullOv) => {
+                  if (!disposed) applyOverviewSnapshot(fullOv);
+                })
+                .catch(() => {});
+            }
+          })
+          .catch((e) => {
+            if (disposed) return;
+            const msg = e instanceof Error ? e.message : String(e);
+            setBootError(msg);
+            pushToast("error", msg);
+            setLoading(false);
+            setBootResolved(true);
+          });
+
+        const fastStatsPromise = api
+          .logsStats(24)
+          .then((st) => {
+            if (!disposed) setStats(st);
+          })
+          .catch(() => {});
+
+        await Promise.all([fastConfigPromise, fastOverviewPromise, fastStatsPromise]);
       } catch (e) {
+        if (disposed) return;
         setBootError(e instanceof Error ? e.message : String(e));
         setLoading(false);
+        setConfigLoading(false);
+        setBootResolved(true);
       }
     })();
-  }, [refresh]);
+    return () => {
+      disposed = true;
+      configGenRef.current += 1;
+      configAbortRef.current?.abort();
+      configAbortRef.current = null;
+    };
+  }, [applyOverviewSnapshot, pushToast, refreshAssistantConfig]);
 
   // Subscribe to real-time SSE telemetry stream once at root
   useEffect(() => {
@@ -173,7 +386,7 @@ const AppInner: React.FC = () => {
     if (!hasHydratingVault) return;
     const iv = setInterval(() => {
       void api
-        .overview()
+        .overview({ skipRemoteProbe: true })
         .then((ov) => setOverview(ov))
         .catch(() => {});
     }, 1500);
@@ -344,6 +557,7 @@ const AppInner: React.FC = () => {
   const handleTabChange = useCallback((next: WorkspaceTab) => {
     userNavigatedRef.current = true;
     setTab(next);
+    writeBootTabHint(next);
   }, []);
 
   const handleSelectVault = (vid: string) => {
@@ -440,6 +654,21 @@ const AppInner: React.FC = () => {
     }
   };
 
+  if (!bootResolved && !bootError) {
+    return (
+      <div className="flex h-screen w-screen flex-col overflow-hidden bg-[var(--bg-app)] text-[var(--ink-primary)]">
+        <header className="flex h-12 shrink-0 items-center justify-between border-b border-[var(--border-default)] bg-[var(--bg-toolbar)] px-4">
+          <div className="h-5 w-28 animate-pulse rounded bg-[var(--bg-muted)]" />
+          <div className="h-7 w-72 animate-pulse rounded-lg bg-[var(--bg-muted)]" />
+          <div className="h-7 w-24 animate-pulse rounded-lg bg-[var(--bg-muted)]" />
+        </header>
+        <div className="flex flex-1 items-center justify-center p-6">
+          <div className="h-4 w-40 animate-pulse rounded bg-[var(--bg-muted)]" />
+        </div>
+      </div>
+    );
+  }
+
   if (bootError && !overview) {
     return (
       <div className="flex h-screen w-screen flex-col items-center justify-center bg-[var(--bg-app)] p-6 text-center text-[var(--ink-primary)]">
@@ -492,96 +721,106 @@ const AppInner: React.FC = () => {
         }}
         hideSourceRail={tab === "ask"}
       >
-        <div className={tab === "ask" ? "flex min-h-0 flex-1 overflow-hidden" : "hidden"}>
-          <AskHomePage
-            visible={tab === "ask"}
-            refreshSignal={assistantRefreshSignal}
-            onOpenAgentConfig={() => setAgentModalOpen(true)}
-            onOpenVaultsPage={() => handleTabChange("vaults")}
-            onJumpWorkbenchCitation={handleJumpWorkbenchCitation}
-            onToast={pushToast}
-          />
-        </div>
+        <Suspense fallback={<PageSuspenseFallback />}>
+          <div className={tab === "ask" ? "flex min-h-0 flex-1 overflow-hidden" : "hidden"}>
+            <AskHomePage
+              visible={tab === "ask"}
+              refreshSignal={assistantRefreshSignal}
+              assistantConfig={assistantConfig}
+              assistantSupported={assistantSupported}
+              assistantForbiddenReason={assistantForbiddenReason}
+              configLoading={configLoading}
+              onRefreshConfig={async () => {
+                await refreshAssistantConfig();
+              }}
+              onApplyAssistantConfig={applyDirectAssistantConfig}
+              onOpenAgentConfig={() => setAgentModalOpen(true)}
+              onOpenVaultsPage={() => handleTabChange("vaults")}
+              onJumpWorkbenchCitation={handleJumpWorkbenchCitation}
+              onToast={pushToast}
+            />
+          </div>
 
-        {tab === "workbench" && (
-          <WorkbenchPage
-            vaults={overview?.vaults || []}
-            activeVaultId={activeVaultId}
-            onSelectVault={handleSelectVault}
-            tokens={overview?.tokens || []}
-            acl={overview?.acl || {}}
-            stats={stats}
-            logs={logs}
-            sseConnected={sseConnected}
-            onRefreshStats={() => void refreshStats()}
-            onClearLogs={handleClearLogs}
-            externalQuery={externalQuery}
-            onConsumeExternalQuery={() => setExternalQuery("")}
-            jumpPayload={pendingJump}
-            onConsumeJumpPayload={handleConsumeJumpPayload}
-            onToast={pushToast}
-          />
-        )}
+          {tab === "workbench" && (
+            <WorkbenchPage
+              vaults={overview?.vaults || []}
+              activeVaultId={activeVaultId}
+              onSelectVault={handleSelectVault}
+              tokens={overview?.tokens || []}
+              acl={overview?.acl || {}}
+              stats={stats}
+              logs={logs}
+              sseConnected={sseConnected}
+              onRefreshStats={() => void refreshStats()}
+              onClearLogs={handleClearLogs}
+              externalQuery={externalQuery}
+              onConsumeExternalQuery={() => setExternalQuery("")}
+              jumpPayload={pendingJump}
+              onConsumeJumpPayload={handleConsumeJumpPayload}
+              onToast={pushToast}
+            />
+          )}
 
-        {tab === "vaults" && (
-          <VaultsPage
-            vaults={overview?.vaults || []}
-            vaultsDir={overview?.vaults_dir}
-            activeVaultId={activeVaultId}
-            onSelectVault={handleSelectVault}
-            llmCompiler={overview?.llm_compiler || null}
-            stats={stats}
-            compileJobs={compileJobs}
-            onTrackCompileJob={handleTrackCompileJob}
-            openOnboardSignal={openOnboardSignal}
-            onOpenAgentConfig={() => setAgentModalOpen(true)}
-            onRefresh={() => refresh()}
-            onToast={pushToast}
-            onOpenPlayground={(vid, q) => handleJumpWorkbench(vid, q || "")}
-            onOpenMemoryPage={() => handleTabChange("memory")}
-          />
-        )}
+          {tab === "vaults" && (
+            <VaultsPage
+              vaults={overview?.vaults || []}
+              vaultsDir={overview?.vaults_dir}
+              activeVaultId={activeVaultId}
+              onSelectVault={handleSelectVault}
+              llmCompiler={overview?.llm_compiler || null}
+              stats={stats}
+              compileJobs={compileJobs}
+              onTrackCompileJob={handleTrackCompileJob}
+              openOnboardSignal={openOnboardSignal}
+              onOpenAgentConfig={() => setAgentModalOpen(true)}
+              onRefresh={() => refresh()}
+              onToast={pushToast}
+              onOpenPlayground={(vid, q) => handleJumpWorkbench(vid, q || "")}
+              onOpenMemoryPage={() => handleTabChange("memory")}
+            />
+          )}
 
-        {tab === "memory" && (
-          <MemoryPage
-            vaults={overview?.vaults || []}
-            clients={overview?.clients || []}
-            llmCompiler={overview?.llm_compiler || null}
-            memoryMcpEnabled={Boolean(overview?.memory_mcp_enabled)}
-            onOpenAgentConfig={() => setAgentModalOpen(true)}
-            onRefresh={() => void refresh()}
-            onToast={pushToast}
-          />
-        )}
+          {tab === "memory" && (
+            <MemoryPage
+              vaults={overview?.vaults || []}
+              clients={overview?.clients || []}
+              llmCompiler={overview?.llm_compiler || null}
+              memoryMcpEnabled={Boolean(overview?.memory_mcp_enabled)}
+              onOpenAgentConfig={() => setAgentModalOpen(true)}
+              onRefresh={() => void refresh()}
+              onToast={pushToast}
+            />
+          )}
 
-        {tab === "access" && (
-          <AccessPage
-            vaults={overview?.vaults || []}
-            tokens={overview?.tokens || []}
-            acl={overview?.acl || {}}
-            lan={overview?.lan_gateway || null}
-            gatewayBaseUrl={overview?.gateway_base_url || ""}
-            onRefresh={() => void refresh()}
-            onToast={pushToast}
-          />
-        )}
+          {tab === "access" && (
+            <AccessPage
+              vaults={overview?.vaults || []}
+              tokens={overview?.tokens || []}
+              acl={overview?.acl || {}}
+              lan={overview?.lan_gateway || null}
+              gatewayBaseUrl={overview?.gateway_base_url || ""}
+              onRefresh={() => void refresh()}
+              onToast={pushToast}
+            />
+          )}
 
-        {tab === "network" && (
-          <NetworkPage
-            lan={overview?.lan_gateway || null}
-            vaults={overview?.vaults || []}
-            clients={overview?.clients || []}
-            tokens={overview?.tokens || []}
-            acl={overview?.acl || {}}
-            gatewayBaseUrl={overview?.gateway_base_url || ""}
-            stats={stats}
-            memoryMcpEnabled={Boolean(overview?.memory_mcp_enabled)}
-            mcpEngineStatus={overview?.mcp_engine_status || null}
-            focusPairSignal={focusPairSignal}
-            onRefresh={() => void refresh()}
-            onToast={pushToast}
-          />
-        )}
+          {tab === "network" && (
+            <NetworkPage
+              lan={overview?.lan_gateway || null}
+              vaults={overview?.vaults || []}
+              clients={overview?.clients || []}
+              tokens={overview?.tokens || []}
+              acl={overview?.acl || {}}
+              gatewayBaseUrl={overview?.gateway_base_url || ""}
+              stats={stats}
+              memoryMcpEnabled={Boolean(overview?.memory_mcp_enabled)}
+              mcpEngineStatus={overview?.mcp_engine_status || null}
+              focusPairSignal={focusPairSignal}
+              onRefresh={() => void refresh()}
+              onToast={pushToast}
+            />
+          )}
+        </Suspense>
       </AppShell>
 
       <AgentConfigModal
@@ -617,7 +856,9 @@ export const App: React.FC = () => {
 
   return (
     <ThemeProvider>
-      {isCitationView ? <CitationViewerPage /> : <AppInner />}
+      <Suspense fallback={<PageSuspenseFallback />}>
+        {isCitationView ? <CitationViewerPage /> : <AppInner />}
+      </Suspense>
     </ThemeProvider>
   );
 };

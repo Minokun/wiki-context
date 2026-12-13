@@ -371,10 +371,12 @@ class MemoryHarvesterTests(unittest.TestCase):
         th.start()
         base = f"http://127.0.0.1:{port}"
         try:
-            html = urllib.request.urlopen(f"{base}/", timeout=5).read().decode("utf-8")
+            with urllib.request.urlopen(f"{base}/", timeout=5) as r_html:
+                html = r_html.read().decode("utf-8")
             self.assertIn("记忆采集盲评", html)
 
-            data = json.loads(urllib.request.urlopen(f"{base}/api/candidates", timeout=5).read())
+            with urllib.request.urlopen(f"{base}/api/candidates", timeout=5) as r_cand:
+                data = json.loads(r_cand.read())
             self.assertEqual(len(data["candidates"]), 2)
 
             def post(payload: dict, headers: dict | None = None) -> tuple[int, dict]:
@@ -388,7 +390,10 @@ class MemoryHarvesterTests(unittest.TestCase):
                     with urllib.request.urlopen(req, timeout=5) as resp:
                         return resp.status, json.loads(resp.read())
                 except urllib.error.HTTPError as err:
-                    return err.code, json.loads(err.read())
+                    try:
+                        return err.code, json.loads(err.read())
+                    finally:
+                        err.close()
 
             st1, r1 = post({"candidate_id": "eval-001", "label": "A", "note": "好"})
             self.assertEqual(st1, 200)

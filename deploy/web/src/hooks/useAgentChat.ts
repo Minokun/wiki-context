@@ -6,9 +6,11 @@ import type {
   AgentTurn,
   AssistantConfigResponse,
   CitationReadResponse,
+  ResearchPlan,
 } from "../types";
 import {
   computeVaultSelectionState,
+  isVaultPoolSelectable,
   pickDefaultSelectedVaults,
   type VaultPoolEntry,
 } from "../utils/assistantPoolRules";
@@ -18,14 +20,23 @@ export function makeCitationKey(cit: Pick<AgentCitation, "vault_id" | "source" |
 }
 
 export function useAgentChat(options: {
+  assistantConfig: AssistantConfigResponse | null;
+  assistantSupported: boolean;
+  assistantForbiddenReason: string;
+  configLoading: boolean;
+  onRefreshConfig: () => Promise<void>;
+  onApplyAssistantConfig: (cfg: AssistantConfigResponse) => void;
   onToast: (kind: "success" | "error" | "info", msg: string) => void;
 }) {
-  const { onToast } = options;
-
-  const [assistantConfig, setAssistantConfig] = useState<AssistantConfigResponse | null>(null);
-  const [assistantSupported, setAssistantSupported] = useState(true);
-  const [assistantForbiddenReason, setAssistantForbiddenReason] = useState("");
-  const [configLoading, setConfigLoading] = useState(true);
+  const {
+    assistantConfig,
+    assistantSupported,
+    assistantForbiddenReason,
+    configLoading,
+    onRefreshConfig,
+    onApplyAssistantConfig,
+    onToast,
+  } = options;
 
   const [historyList, setHistoryList] = useState<AgentConversationSummary[]>([]);
   const [historyQuery, setHistoryQueryState] = useState("");
@@ -36,6 +47,13 @@ export function useAgentChat(options: {
 
   const [turns, setTurns] = useState<AgentTurn[]>([]);
   const [askMode, setAskMode] = useState<"fast" | "deep_research">("fast");
+  const [planBeforeSearch, setPlanBeforeSearch] = useState(false);
+  const [planning, setPlanning] = useState(false);
+  const [pendingPlan, setPendingPlan] = useState<{
+    question: string;
+    plan: ResearchPlan;
+    excludedVaults: { id: string; name: string; error: string }[];
+  } | null>(null);
   const [selectedVaultIds, setSelectedVaultIds] = useState<string[]>([]);
   const [streaming, setStreaming] = useState(false);
   const [streamingConvId, setStreamingConvId] = useState("");
@@ -46,6 +64,7 @@ export function useAgentChat(options: {
   >({});
 
   const abortRef = useRef<AbortController | null>(null);
+  const planAbortRef = useRef<AbortController | null>(null);
   const seqRef = useRef(0);
   const turnsRef = useRef<AgentTurn[]>(turns);
   turnsRef.current = turns;
@@ -62,6 +81,8 @@ export function useAgentChat(options: {
       sensitive: Boolean(info.sensitive),
       llm_egress: (info.llm_egress || (info.sensitive ? "only_local" : "allow")) as VaultPoolEntry["llm_egress"],
       authorized: Boolean(info.authorized),
+      probe_pending: Boolean(info.probe_pending),
+      boot_eligible: Boolean(info.boot_eligible),
     }));
   }, [assistantConfig]);
 
@@ -105,57 +126,33 @@ export function useAgentChat(options: {
     [refreshHistory],
   );
 
-  const refreshConfig = useCallback(async () => {
-    setConfigLoading(true);
-    try {
-      const res = await api.getAssistantConfig();
-      setAssistantSupported(res.supported);
-      if (res.forbidden) {
-        setAssistantForbiddenReason(res.error || "内置问答当前不可用");
-        setAssistantConfig(null);
-      } else {
-        setAssistantForbiddenReason("");
-        setAssistantConfig(res.config);
-        if (res.config) {
-          const entries: VaultPoolEntry[] = Object.entries(res.config.vaults || {}).map(([id, info]) => ({
-            id,
-            name: String(info.name || id),
-            kind: info.kind === "remote" ? "remote" : "local",
-            sensitive: Boolean(info.sensitive),
-            llm_egress: (info.llm_egress || (info.sensitive ? "only_local" : "allow")) as VaultPoolEntry["llm_egress"],
-            authorized: Boolean(info.authorized),
-          }));
-          setSelectedVaultIds((prev) => {
-            if (!userTouchedSelectionRef.current && prev.length === 0) {
-              return pickDefaultSelectedVaults(entries);
-            }
-            const nextState = computeVaultSelectionState(entries, prev, {
-              isPersistedConversation: isPersistedConv,
-            });
-            if (nextState.validSelectedIds.length === 0 && !userTouchedSelectionRef.current) {
-              return pickDefaultSelectedVaults(entries);
-            }
-            return nextState.validSelectedIds;
-          });
-        }
+  useEffect(() => {
+    if (!assistantConfig) return;
+    setSelectedVaultIds((prev) => {
+      if (!userTouchedSelectionRef.current && prev.length === 0) {
+        return pickDefaultSelectedVaults(poolEntries);
       }
-    } catch {
-      // non-fatal during transient refresh
-    } finally {
-      setConfigLoading(false);
-    }
-  }, [isPersistedConv]);
+      const nextState = computeVaultSelectionState(poolEntries, prev, {
+        isPersistedConversation: isPersistedConv,
+      });
+      if (nextState.validSelectedIds.length === 0 && !userTouchedSelectionRef.current) {
+        return pickDefaultSelectedVaults(poolEntries);
+      }
+      return nextState.validSelectedIds;
+    });
+  }, [assistantConfig, poolEntries, isPersistedConv]);
 
   useEffect(() => {
-    void refreshConfig();
     void refreshHistory();
-  }, [refreshConfig, refreshHistory]);
+  }, [refreshHistory]);
 
   useEffect(() => {
     return () => {
       seqRef.current += 1;
       abortRef.current?.abort();
       abortRef.current = null;
+      planAbortRef.current?.abort();
+      planAbortRef.current = null;
     };
   }, []);
 
@@ -179,6 +176,10 @@ export function useAgentChat(options: {
       seqRef.current += 1;
       abortRef.current?.abort();
       abortRef.current = null;
+      planAbortRef.current?.abort();
+      planAbortRef.current = null;
+      setPlanning(false);
+      setPendingPlan(null);
       setStreaming(false);
       setStreamingConvId("");
       setActiveConvId("");
@@ -205,6 +206,10 @@ export function useAgentChat(options: {
         seqRef.current += 1;
         abortRef.current?.abort();
         abortRef.current = null;
+        planAbortRef.current?.abort();
+        planAbortRef.current = null;
+        setPlanning(false);
+        setPendingPlan(null);
         setStreaming(false);
         setStreamingConvId("");
         setActiveConvId(detail.id);
@@ -236,7 +241,7 @@ export function useAgentChat(options: {
         }));
         setTurns(mappedTurns);
 
-        const authorizedIds = new Set(poolEntries.filter((v) => v.authorized).map((v) => v.id));
+        const authorizedIds = new Set(poolEntries.filter((v) => isVaultPoolSelectable(v)).map((v) => v.id));
         const restored = (detail.vault_ids || []).filter((id) => authorizedIds.has(id));
         const safeState = computeVaultSelectionState(
           poolEntries,
@@ -278,7 +283,7 @@ export function useAgentChat(options: {
     async (payload: Parameters<typeof api.updateAssistantLlm>[0]): Promise<boolean> => {
       try {
         const cfg = await api.updateAssistantLlm(payload);
-        setAssistantConfig(cfg);
+        onApplyAssistantConfig(cfg);
         onToast("success", payload.mode === "custom" ? "已保存问答专用模型" : "已切换为继承编译模型");
         return true;
       } catch (e) {
@@ -286,7 +291,7 @@ export function useAgentChat(options: {
         return false;
       }
     },
-    [onToast],
+    [onApplyAssistantConfig, onToast],
   );
 
   const selectVaultIdsDirectly = useCallback((nextIds: string[]) => {
@@ -314,7 +319,7 @@ export function useAgentChat(options: {
     async (vaultId: string, enabled: boolean) => {
       try {
         const cfg = await api.setAssistantVault(vaultId, enabled);
-        setAssistantConfig(cfg);
+        onApplyAssistantConfig(cfg);
         if (enabled) {
           setSelectedVaultIds((prev) => {
             if (prev.includes(vaultId)) return prev;
@@ -325,6 +330,8 @@ export function useAgentChat(options: {
               sensitive: Boolean(info.sensitive),
               llm_egress: (info.llm_egress || (info.sensitive ? "only_local" : "allow")) as VaultPoolEntry["llm_egress"],
               authorized: Boolean(info.authorized),
+              probe_pending: Boolean(info.probe_pending),
+              boot_eligible: Boolean(info.boot_eligible),
             }));
             const nextState = computeVaultSelectionState(entries, [...prev, vaultId], {
               isPersistedConversation: isPersistedConv,
@@ -338,14 +345,14 @@ export function useAgentChat(options: {
         throw e;
       }
     },
-    [isPersistedConv, onToast],
+    [isPersistedConv, onApplyAssistantConfig, onToast],
   );
 
   const confirmRemoteVault = useCallback(
     async (vaultId: string) => {
       try {
         const cfg = await api.confirmRemoteVault(vaultId, true, true);
-        setAssistantConfig(cfg);
+        onApplyAssistantConfig(cfg);
         setSelectedVaultIds((prev) => {
           if (prev.includes(vaultId)) return prev;
           const entries: VaultPoolEntry[] = Object.entries(cfg.vaults || {}).map(([id, info]) => ({
@@ -355,6 +362,8 @@ export function useAgentChat(options: {
             sensitive: Boolean(info.sensitive),
             llm_egress: (info.llm_egress || (info.sensitive ? "only_local" : "allow")) as VaultPoolEntry["llm_egress"],
             authorized: Boolean(info.authorized),
+            probe_pending: Boolean(info.probe_pending),
+            boot_eligible: Boolean(info.boot_eligible),
           }));
           return computeVaultSelectionState(entries, [...prev, vaultId], {
             isPersistedConversation: isPersistedConv,
@@ -366,41 +375,94 @@ export function useAgentChat(options: {
         throw e;
       }
     },
-    [isPersistedConv, onToast],
+    [isPersistedConv, onApplyAssistantConfig, onToast],
   );
 
   const saveRemoteDescription = useCallback(
     async (vaultId: string, description: string) => {
       try {
         await api.saveRemoteDescription(vaultId, description);
-        await refreshConfig();
+        await onRefreshConfig();
         onToast("success", "已保存远端库描述");
       } catch (e) {
         onToast("error", e instanceof Error ? e.message : String(e));
         throw e;
       }
     },
-    [onToast, refreshConfig],
+    [onRefreshConfig, onToast],
   );
 
   const resetToolCache = useCallback(async () => {
     try {
       await api.resetAssistantToolCache();
-      await refreshConfig();
+      await onRefreshConfig();
       onToast("info", "已清除工具支持降级缓存，下次提问将重新探测");
     } catch (e) {
       onToast("error", e instanceof Error ? e.message : String(e));
     }
-  }, [onToast, refreshConfig]);
+  }, [onRefreshConfig, onToast]);
 
   const stopStreaming = useCallback(() => {
     seqRef.current += 1;
     abortRef.current?.abort();
     abortRef.current = null;
+    planAbortRef.current?.abort();
+    planAbortRef.current = null;
+    setPlanning(false);
     setStreaming(false);
     setStreamingConvId("");
     setTurns((prev) => prev.map((t) => (t.streaming ? { ...t, streaming: false, thinking: false } : t)));
   }, []);
+
+  const cancelPendingPlan = useCallback(() => {
+    planAbortRef.current?.abort();
+    planAbortRef.current = null;
+    setPlanning(false);
+    setPendingPlan(null);
+  }, []);
+
+  const requestResearchPlan = useCallback(
+    async (rawQuestion: string): Promise<boolean> => {
+      const q = rawQuestion.trim();
+      const vids = poolSelection.validSelectedIds;
+      if (!q || vids.length === 0) return false;
+
+      planAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      planAbortRef.current = ctrl;
+      setPlanning(true);
+      try {
+        const res = await api.generateResearchPlan(
+          { vault_ids: vids, question: q },
+          { signal: ctrl.signal },
+        );
+        if (planAbortRef.current !== ctrl) return false;
+        setPendingPlan({
+          question: q,
+          plan: {
+            title: res.title,
+            outline: res.outline,
+            sub_questions: res.sub_questions,
+          },
+          excludedVaults: res.excluded_vaults || [],
+        });
+        return true;
+      } catch (err) {
+        const isAbort =
+          ctrl.signal.aborted || (err instanceof DOMException && err.name === "AbortError");
+        if (!isAbort) {
+          onToast("error", err instanceof Error ? err.message : String(err));
+        }
+        return false;
+      } finally {
+        if (planAbortRef.current === ctrl) {
+          planAbortRef.current = null;
+          setPlanning(false);
+        }
+      }
+    },
+    [onToast, poolSelection.validSelectedIds],
+  );
 
   const readCitation = useCallback(async (cit: AgentCitation) => {
     const key = makeCitationKey(cit);
@@ -424,7 +486,11 @@ export function useAgentChat(options: {
   }, []);
 
   const sendQuestion = useCallback(
-    async (rawQuestion: string, modeOverride?: "fast" | "deep_research") => {
+    async (
+      rawQuestion: string,
+      modeOverride?: "fast" | "deep_research",
+      researchPlanOverride?: ResearchPlan,
+    ) => {
       const q = rawQuestion.trim();
       const vids = poolSelection.validSelectedIds;
       const effMode = modeOverride || askMode;
@@ -433,6 +499,11 @@ export function useAgentChat(options: {
         onToast("error", "当前模型与历史对话不一致，请新建对话或切回原模型");
         return;
       }
+
+      planAbortRef.current?.abort();
+      planAbortRef.current = null;
+      setPlanning(false);
+      setPendingPlan(null);
 
       seqRef.current += 1;
       const mySeq = seqRef.current;
@@ -483,6 +554,9 @@ export function useAgentChat(options: {
             vault_ids: vids,
             question: q,
             mode: effMode,
+            ...(effMode === "deep_research" && researchPlanOverride
+              ? { research_plan: researchPlanOverride }
+              : {}),
             ...(activeConvIdRef.current ? { conv_id: activeConvIdRef.current } : {}),
             ...(poolSelection.isIncognito || !activeConvIdRef.current ? { history: historyPayload } : {}),
           },
@@ -627,7 +701,7 @@ export function useAgentChat(options: {
           if (resolvedConvId) {
             void refreshHistory();
           }
-          void refreshConfig();
+          void onRefreshConfig();
         }
       }
     },
@@ -635,10 +709,10 @@ export function useAgentChat(options: {
       askMode,
       assistantConfig,
       isReadOnlyModelMismatch,
+      onRefreshConfig,
       onToast,
       poolSelection.isIncognito,
       poolSelection.validSelectedIds,
-      refreshConfig,
       refreshHistory,
     ],
   );
@@ -659,6 +733,13 @@ export function useAgentChat(options: {
     turns,
     askMode,
     setAskMode,
+    planBeforeSearch,
+    setPlanBeforeSearch,
+    planning,
+    pendingPlan,
+    setPendingPlan,
+    requestResearchPlan,
+    cancelPendingPlan,
     poolEntries,
     poolSelection,
     selectedVaultIds: poolSelection.validSelectedIds,
@@ -668,7 +749,7 @@ export function useAgentChat(options: {
     activeCitationKey,
     citationReads,
     setActiveCitationKey,
-    refreshConfig,
+    refreshConfig: onRefreshConfig,
     refreshHistory,
     toggleVault,
     selectVaultIdsDirectly,

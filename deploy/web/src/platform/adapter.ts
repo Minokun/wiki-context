@@ -359,3 +359,51 @@ export async function openImaAuthWindow(
   return { mode: "web", unlisten: () => {} };
 }
 
+export const MAX_EXPORT_REPORT_BYTES = 16 * 1024 * 1024;
+
+export interface SaveExportedFileResult {
+  saved: boolean;
+  cancelled?: boolean;
+  path?: string;
+}
+
+export async function saveExportedFile(
+  blob: Blob,
+  filename: string,
+  format: "md" | "docx",
+): Promise<SaveExportedFileResult> {
+  if (isTauriRuntime()) {
+    if (blob.size <= 0) {
+      throw new Error("导出内容为空，无法保存");
+    }
+    if (blob.size > MAX_EXPORT_REPORT_BYTES) {
+      throw new Error("导出文件超过 16 MiB 上限，无法保存");
+    }
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    const { invoke } = await import("@tauri-apps/api/core");
+    const savedPath = await invoke<string | null>("save_exported_report", bytes, {
+      headers: {
+        "x-default-name": encodeURIComponent(filename),
+        "x-ext": format,
+      },
+    });
+    if (!savedPath) {
+      return { saved: false, cancelled: true };
+    }
+    return { saved: true, path: savedPath };
+  }
+
+  if (typeof document === "undefined") {
+    return { saved: false };
+  }
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 2000);
+  return { saved: true };
+}
+

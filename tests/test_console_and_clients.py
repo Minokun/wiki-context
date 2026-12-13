@@ -1172,7 +1172,10 @@ class TestConsoleAndClients(unittest.TestCase):
                     with urllib.request.urlopen(req, timeout=10) as resp:
                         return resp.status, json.loads(resp.read().decode("utf-8"))
                 except urllib.error.HTTPError as err:
-                    return err.code, json.loads(err.read().decode("utf-8"))
+                    try:
+                        return err.code, json.loads(err.read().decode("utf-8"))
+                    finally:
+                        err.close()
 
             # B has a local vault + connected remote vault
             local_dir = self.root / "b-local-upd"

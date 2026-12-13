@@ -8,6 +8,7 @@ the stdio loop and killed the process, so the client saw "MCP connection closed"
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -54,13 +55,10 @@ def _publish_legacy_generation(vault: Path) -> str:
     legacy_id = "gen-20990101T000000-legacy00"
     dst = root / legacy_id
     shutil.copytree(src_gen, dst)
-    con = sqlite3.connect(dst / "bm25.sqlite")
-    try:
+    with contextlib.closing(sqlite3.connect(dst / "bm25.sqlite")) as con:
         con.execute("ALTER TABLE units DROP COLUMN body_toks_z")
         con.execute("ALTER TABLE units ADD COLUMN fn_toks BLOB")
         con.commit()
-    finally:
-        con.close()
     summary = json.loads((dst / "summary.json").read_text(encoding="utf-8"))
     summary.update({"schema_version": 3, "policy_version": 2, "generation_id": legacy_id})
     summary.pop("generator", None)

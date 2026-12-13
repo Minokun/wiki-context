@@ -85,6 +85,8 @@ export interface LlmCompilerStatus {
   vlm_key_optional?: boolean;
   ocr_cmd?: string;
   ocr_ready?: boolean;
+  asr_cmd?: string;
+  asr_ready?: boolean;
   presets: LlmProviderPreset[];
 }
 
@@ -158,6 +160,7 @@ export interface VaultInfo {
   remote_uid?: string;
   remote_groups?: string[];
   online_error?: string;
+  probe_pending?: boolean;
   instance_id?: string;
   sensitive?: boolean;
   llm_egress?: LlmEgressPolicy | "undeclared";
@@ -165,6 +168,8 @@ export interface VaultInfo {
   source_type?: "local" | "ima" | string;
   ima_kb_id?: string;
   ima_last_synced_at?: string;
+  ima_stub_count?: number;
+  ima_stub_items?: ImaStubItem[];
 }
 
 export type LlmEgressPolicy = "" | "allow" | "only_local" | "forbid";
@@ -540,6 +545,8 @@ export interface AssistantVaultAuth {
   needs_undeclared_confirm?: boolean;
   online?: boolean;
   online_error?: string;
+  probe_pending?: boolean;
+  boot_eligible?: boolean;
   blocked_reason: string;
   authorized_base_url: string;
   authorized_model: string;
@@ -562,6 +569,7 @@ export interface AssistantConfigResponse {
   key_optional?: boolean;
   is_local_llm: boolean;
   tool_support_degraded?: boolean;
+  remote_probe_skipped?: boolean;
   vaults: Record<string, AssistantVaultAuth>;
 }
 
@@ -620,6 +628,23 @@ export interface AgentToolStep {
   reason?: string;
 }
 
+export interface ResearchPlanSubQuestion {
+  query: string;
+  focus_terms?: string[];
+}
+
+export interface ResearchPlan {
+  title: string;
+  outline: string[];
+  sub_questions: ResearchPlanSubQuestion[];
+}
+
+export interface ResearchPlanResponse extends ResearchPlan {
+  vault_ids: string[];
+  excluded_vaults: { id: string; name: string; error: string }[];
+  incognito: boolean;
+}
+
 export interface AgentTurn {
   id: string;
   turn_id?: string;
@@ -644,6 +669,13 @@ export interface AgentTurn {
     turn_id?: string;
     incognito?: boolean;
     excluded_vaults?: { id: string; name: string; error: string }[];
+    evidence_truncated?: boolean;
+    evidence_kept_count?: number;
+    research_plan?: {
+      title?: string;
+      outline?: string[];
+      sub_questions?: string[];
+    };
   };
 }
 
@@ -667,6 +699,23 @@ export interface ImportUrlResponse {
   error_count: number;
   target_folder: string;
   items: ImportUrlResultItem[];
+}
+
+export interface ImportContentResponse {
+  ok: boolean;
+  vault_id: string;
+  status: "imported" | "skipped_duplicate" | string;
+  imported_count: number;
+  skipped_count: number;
+  title: string;
+  rel_path: string;
+  target_folder: string;
+  content_format: "html" | "markdown" | string;
+  content_hash: string;
+  source_url_hash?: string;
+  normalized_url?: string;
+  chars?: number;
+  reason?: string;
 }
 
 export interface AgentConversationSummary {
@@ -726,6 +775,12 @@ export interface WorkbenchJumpPayload {
   lineStart: number | null;
   lineEnd: number | null;
   pageNum: number | null;
+}
+
+export interface ImaStubItem {
+  media_id: string;
+  title: string;
+  rel_path: string;
 }
 
 export interface ImaKbItem {

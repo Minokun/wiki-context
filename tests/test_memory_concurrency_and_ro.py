@@ -147,42 +147,41 @@ class MemoryConcurrencyAndReadOnlyTests(unittest.TestCase):
             eng_sig, _ = MemoryEngine(root, flat_layout=False)._compute_disk_signature()
 
             db_path = idx_dir / "memory.sqlite"
-            con = sqlite3.connect(str(db_path))
-            con.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-            con.execute(
-                "CREATE TABLE memories ("
-                "id TEXT PRIMARY KEY, file_path TEXT NOT NULL, file_mtime_ns INTEGER NOT NULL, "
-                "kind TEXT NOT NULL, scope TEXT NOT NULL, project TEXT NOT NULL DEFAULT '', "
-                "agent TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, pinned INTEGER NOT NULL DEFAULT 0, "
-                "importance REAL NOT NULL DEFAULT 0.7, author TEXT NOT NULL DEFAULT '', "
-                "created_at TEXT NOT NULL, updated_at TEXT NOT NULL, valid_from TEXT NOT NULL DEFAULT '', "
-                "valid_until TEXT NOT NULL DEFAULT '', expires_at TEXT NOT NULL DEFAULT '', "
-                "supersedes TEXT NOT NULL DEFAULT '', superseded_by TEXT NOT NULL DEFAULT '', "
-                "consolidated_into TEXT NOT NULL DEFAULT '', why TEXT NOT NULL DEFAULT '', "
-                "triggers_json TEXT NOT NULL DEFAULT '[]', entities_json TEXT NOT NULL DEFAULT '[]', "
-                "tags_json TEXT NOT NULL DEFAULT '[]', related_sources_json TEXT NOT NULL DEFAULT '[]', "
-                "text TEXT NOT NULL, tokens_json TEXT NOT NULL DEFAULT '[]', "
-                "access_count INTEGER NOT NULL DEFAULT 0, last_accessed_at TEXT NOT NULL DEFAULT '')"
-            )
-            con.execute(
-                "CREATE VIRTUAL TABLE fts_memories USING fts5(id UNINDEXED, triggers, entities, tags, body, tokenize='ascii')"
-            )
-            st = md_path.stat()
-            con.execute(
-                "INSERT INTO memories(id, file_path, file_mtime_ns, kind, scope, status, pinned, importance, "
-                "author, created_at, updated_at, text, access_count) "
-                "VALUES (?, ?, ?, 'rule', 'global', 'active', 1, 0.9, 'agent', '2026-12-01T01:02:03Z', "
-                "'2026-12-01T01:02:03Z', 'Old schema_version=1 rule body.', 7)",
-                ("mem-20261201-010203-old111", "global/mem-20261201-010203-old111.md", int(st.st_mtime_ns)),
-            )
-            con.execute(
-                "INSERT INTO fts_memories(id, triggers, entities, tags, body) VALUES (?, '', '', '', ?)",
-                ("mem-20261201-010203-old111", "old schema version rule body"),
-            )
-            con.execute("INSERT INTO meta(key, value) VALUES ('schema_version', '1')")
-            con.execute("INSERT INTO meta(key, value) VALUES ('last_sync_sig', ?)", (eng_sig,))
-            con.commit()
-            con.close()
+            with contextlib.closing(sqlite3.connect(str(db_path))) as con:
+                con.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+                con.execute(
+                    "CREATE TABLE memories ("
+                    "id TEXT PRIMARY KEY, file_path TEXT NOT NULL, file_mtime_ns INTEGER NOT NULL, "
+                    "kind TEXT NOT NULL, scope TEXT NOT NULL, project TEXT NOT NULL DEFAULT '', "
+                    "agent TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, pinned INTEGER NOT NULL DEFAULT 0, "
+                    "importance REAL NOT NULL DEFAULT 0.7, author TEXT NOT NULL DEFAULT '', "
+                    "created_at TEXT NOT NULL, updated_at TEXT NOT NULL, valid_from TEXT NOT NULL DEFAULT '', "
+                    "valid_until TEXT NOT NULL DEFAULT '', expires_at TEXT NOT NULL DEFAULT '', "
+                    "supersedes TEXT NOT NULL DEFAULT '', superseded_by TEXT NOT NULL DEFAULT '', "
+                    "consolidated_into TEXT NOT NULL DEFAULT '', why TEXT NOT NULL DEFAULT '', "
+                    "triggers_json TEXT NOT NULL DEFAULT '[]', entities_json TEXT NOT NULL DEFAULT '[]', "
+                    "tags_json TEXT NOT NULL DEFAULT '[]', related_sources_json TEXT NOT NULL DEFAULT '[]', "
+                    "text TEXT NOT NULL, tokens_json TEXT NOT NULL DEFAULT '[]', "
+                    "access_count INTEGER NOT NULL DEFAULT 0, last_accessed_at TEXT NOT NULL DEFAULT '')"
+                )
+                con.execute(
+                    "CREATE VIRTUAL TABLE fts_memories USING fts5(id UNINDEXED, triggers, entities, tags, body, tokenize='ascii')"
+                )
+                st = md_path.stat()
+                con.execute(
+                    "INSERT INTO memories(id, file_path, file_mtime_ns, kind, scope, status, pinned, importance, "
+                    "author, created_at, updated_at, text, access_count) "
+                    "VALUES (?, ?, ?, 'rule', 'global', 'active', 1, 0.9, 'agent', '2026-12-01T01:02:03Z', "
+                    "'2026-12-01T01:02:03Z', 'Old schema_version=1 rule body.', 7)",
+                    ("mem-20261201-010203-old111", "global/mem-20261201-010203-old111.md", int(st.st_mtime_ns)),
+                )
+                con.execute(
+                    "INSERT INTO fts_memories(id, triggers, entities, tags, body) VALUES (?, '', '', '', ?)",
+                    ("mem-20261201-010203-old111", "old schema version rule body"),
+                )
+                con.execute("INSERT INTO meta(key, value) VALUES ('schema_version', '1')")
+                con.execute("INSERT INTO meta(key, value) VALUES ('last_sync_sig', ?)", (eng_sig,))
+                con.commit()
 
             # Read path must succeed on old v1 schema via _connect_ro without upgrading or bumping
             eng = MemoryEngine(root, flat_layout=False)
@@ -192,13 +191,12 @@ class MemoryConcurrencyAndReadOnlyTests(unittest.TestCase):
 
             # Write path upgrades columns via ALTER TABLE cleanly & retains access_count=7
             eng.save("New v1 companion fact", kind="fact", scope="global")
-            con2 = sqlite3.connect(str(db_path))
-            cols = {str(r[1]) for r in con2.execute("PRAGMA table_info('memories')").fetchall()}
-            ver = con2.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
-            acc = con2.execute(
-                "SELECT access_count FROM memories WHERE id='mem-20261201-010203-old111'"
-            ).fetchone()
-            con2.close()
+            with contextlib.closing(sqlite3.connect(str(db_path))) as con2:
+                cols = {str(r[1]) for r in con2.execute("PRAGMA table_info('memories')").fetchall()}
+                ver = con2.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+                acc = con2.execute(
+                    "SELECT access_count FROM memories WHERE id='mem-20261201-010203-old111'"
+                ).fetchone()
             self.assertIn("trust_tier", cols)
             self.assertIn("extra_fm_json", cols)
             self.assertEqual(ver[0], "1")

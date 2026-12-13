@@ -4,6 +4,7 @@ Markdown fallback parser, cross-sensitive-pool isolation, and dual-side telemetr
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 import sys
@@ -318,80 +319,78 @@ class AssistantToolsTests(unittest.TestCase):
             tmp = Path(td)
             db_path = tmp / "telemetry.sqlite"
             audit_path = tmp / "audit.jsonl"
-            store = TelemetryStore(db_path=db_path, async_writer=False, enabled=True)
+            with TelemetryStore(db_path=db_path, async_writer=False, enabled=True) as store:
+                # Direct TelemetryStore omit_query=True wipes missing_concepts & hit_sources too
+                store.record(
+                    {
+                        "vault_id": "v1",
+                        "tool": "wiki_context",
+                        "query": "SECRET_QUERY",
+                        "omit_query": True,
+                        "focus_terms": ["SECRET_TERM"],
+                        "expanded_terms": ["SECRET_EXP"],
+                        "missing_concepts": ["SECRET_MISSING"],
+                        "hit_sources": ["secret/path/contract.md"],
+                        "wiki_count": 1,
+                        "primary_count": 2,
+                    }
+                )
+                store.record(
+                    {
+                        "vault_id": "v2",
+                        "tool": "wiki_context",
+                        "query": "NORMAL_QUERY",
+                        "omit_query": False,
+                        "focus_terms": ["NORM_TERM"],
+                        "missing_concepts": ["NORM_MISS"],
+                        "hit_sources": ["public/doc.md"],
+                        "primary_count": 1,
+                    }
+                )
 
-            # Direct TelemetryStore omit_query=True wipes missing_concepts & hit_sources too
-            store.record(
-                {
-                    "vault_id": "v1",
-                    "tool": "wiki_context",
-                    "query": "SECRET_QUERY",
-                    "omit_query": True,
-                    "focus_terms": ["SECRET_TERM"],
-                    "expanded_terms": ["SECRET_EXP"],
-                    "missing_concepts": ["SECRET_MISSING"],
-                    "hit_sources": ["secret/path/contract.md"],
-                    "wiki_count": 1,
-                    "primary_count": 2,
-                }
-            )
-            store.record(
-                {
-                    "vault_id": "v2",
-                    "tool": "wiki_context",
-                    "query": "NORMAL_QUERY",
-                    "omit_query": False,
-                    "focus_terms": ["NORM_TERM"],
-                    "missing_concepts": ["NORM_MISS"],
-                    "hit_sources": ["public/doc.md"],
-                    "primary_count": 1,
-                }
-            )
+                with contextlib.closing(sqlite3.connect(db_path)) as con:
+                    rows = con.execute(
+                        "SELECT vault_id, query_redacted, missing_concepts_json, hit_sources_json, focus_terms_json, primary_count FROM mcp_invocations ORDER BY id"
+                    ).fetchall()
 
-            con = sqlite3.connect(db_path)
-            rows = con.execute(
-                "SELECT vault_id, query_redacted, missing_concepts_json, hit_sources_json, focus_terms_json, primary_count FROM mcp_invocations ORDER BY id"
-            ).fetchall()
-            con.close()
+                self.assertEqual(rows[0][0], "v1")
+                self.assertEqual(rows[0][1], "")
+                self.assertEqual(json.loads(rows[0][2]), [])
+                self.assertEqual(json.loads(rows[0][3]), [])
+                self.assertEqual(json.loads(rows[0][4]), [])
+                self.assertEqual(rows[0][5], 2)
 
-            self.assertEqual(rows[0][0], "v1")
-            self.assertEqual(rows[0][1], "")
-            self.assertEqual(json.loads(rows[0][2]), [])
-            self.assertEqual(json.loads(rows[0][3]), [])
-            self.assertEqual(json.loads(rows[0][4]), [])
-            self.assertEqual(rows[0][5], 2)
+                self.assertEqual(rows[1][0], "v2")
+                self.assertEqual(rows[1][1], "NORMAL_QUERY")
+                self.assertEqual(json.loads(rows[1][2]), ["NORM_MISS"])
+                self.assertEqual(json.loads(rows[1][3]), ["public/doc.md"])
 
-            self.assertEqual(rows[1][0], "v2")
-            self.assertEqual(rows[1][1], "NORMAL_QUERY")
-            self.assertEqual(json.loads(rows[1][2]), ["NORM_MISS"])
-            self.assertEqual(json.loads(rows[1][3]), ["public/doc.md"])
+                # KBService._record_telemetry + _write_audit respect sensitive & omit_query
+                svc = KBService.__new__(KBService)
+                svc.cfg = SimpleNamespace(name="gw_vault", sensitive=False)
+                svc.telemetry = store
+                svc.telemetry_vault_id = "gw_vault"
+                svc.telemetry_mode = "http"
+                svc.client_name = "cli"
+                svc._audit_log = str(audit_path)
+                svc._audit_lock = threading.Lock()
 
-            # KBService._record_telemetry + _write_audit respect sensitive & omit_query
-            svc = KBService.__new__(KBService)
-            svc.cfg = SimpleNamespace(name="gw_vault", sensitive=False)
-            svc.telemetry = store
-            svc.telemetry_vault_id = "gw_vault"
-            svc.telemetry_mode = "http"
-            svc.client_name = "cli"
-            svc._audit_log = str(audit_path)
-            svc._audit_lock = threading.Lock()
+                p = Principal(uid="alice")
+                args_omit = {"question": "SENSITIVE_Q", "focus_terms": ["SENSITIVE_FT"], "omit_query": True}
+                out_sample = {"primary_hits": [{"source": "secret/file.md"}], "missing_concepts": ["SENSITIVE_MC"]}
+                svc._write_audit("alice", "wiki_context", args_omit, out_sample, 12.0)
+                svc._record_telemetry(principal=p, tool="wiki_context", args=args_omit, out=out_sample, elapsed_ms=12.0, is_err=False, is_remote=True)
 
-            p = Principal(uid="alice")
-            args_omit = {"question": "SENSITIVE_Q", "focus_terms": ["SENSITIVE_FT"], "omit_query": True}
-            out_sample = {"primary_hits": [{"source": "secret/file.md"}], "missing_concepts": ["SENSITIVE_MC"]}
-            svc._write_audit("alice", "wiki_context", args_omit, out_sample, 12.0)
-            svc._record_telemetry(principal=p, tool="wiki_context", args=args_omit, out=out_sample, elapsed_ms=12.0, is_err=False, is_remote=True)
+                # Also check cfg.sensitive=True even without args["omit_query"]
+                svc.cfg = SimpleNamespace(name="sens_vault", sensitive=True)
+                args_plain = {"question": "LOCAL_SENS_Q"}
+                svc._write_audit("alice", "wiki_context", args_plain, out_sample, 8.0)
 
-            # Also check cfg.sensitive=True even without args["omit_query"]
-            svc.cfg = SimpleNamespace(name="sens_vault", sensitive=True)
-            args_plain = {"question": "LOCAL_SENS_Q"}
-            svc._write_audit("alice", "wiki_context", args_plain, out_sample, 8.0)
-
-            audit_lines = [json.loads(line) for line in audit_path.read_text(encoding="utf-8").splitlines()]
-            self.assertEqual(len(audit_lines), 2)
-            for rec in audit_lines:
-                self.assertEqual(rec["query"], "")
-                self.assertEqual(rec["missing_concepts"], [])
+                audit_lines = [json.loads(line) for line in audit_path.read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(len(audit_lines), 2)
+                for rec in audit_lines:
+                    self.assertEqual(rec["query"], "")
+                    self.assertEqual(rec["missing_concepts"], [])
 
     def test_end_to_end_agent_answer_with_executor(self) -> None:
         llm = _MiniLLMServer()
@@ -564,6 +563,81 @@ class AssistantToolsTests(unittest.TestCase):
         res_404 = executor.execute("kb_search", {"vault": "rem_legacy", "query": "test"}, tok)
         self.assertIn("kb_context", res_404["tool_text"])
         self.assertEqual(res_404["hits_count"], 0)
+
+    def test_markdown_fallback_strict_other_matches_and_read_candidates_none_safe(self) -> None:
+        md = """## 二、 一手史料原文证据
+### [S1] 史料/长文.md | 核心章节 | L1-L20 (本节 L1-L150) | 继续深读: wiki_read(source="史料/长文.md", start=21, end=80)
+> 📄 文档头信息 (摘自本文 L1-L5，可据以比对来源/日期；数值与条款以正文为准): v2.0
+> 📍 本文其他命中位置: L85-L92 (阈值); L125-L132 (参数, 复核)
+首段正文。
+
+### [S2] 史料/手册.pdf | Page 2 | Read more: wiki_read(source="史料/手册.pdf", page_num=1)
+第2页正文。
+"""
+        parsed = parse_context_markdown_fallback(md)
+        s1, s2 = parsed["primary_hits"]
+        self.assertIsNone(s1["score"])
+        self.assertTrue(s1["windowed"])
+        self.assertEqual(s1["read_more"], {"source": "史料/长文.md", "start": 21, "end": 80})
+        # Strictly extracted from > 📍, NOT > 📄 L1-L5
+        self.assertEqual(
+            s1["other_matches"],
+            [{"start": 85, "end": 92}, {"start": 125, "end": 132}],
+        )
+        self.assertTrue(s2["windowed"])
+        self.assertEqual(s2["page_num"], 1)
+        self.assertEqual(s2["read_more"], {"source": "史料/手册.pdf", "page_num": 1})
+        self.assertEqual(s2["other_matches"], [])
+
+        pool = EvidencePool()
+
+        def local_ctx(vid: str, q: str, ft: list[str] | None, max_tok: int) -> dict[str, Any]:
+            return {
+                "primary_hits": [
+                    {
+                        "source": "补充/mem-ignore.md",
+                        "line_start": 1,
+                        "line_end": 5,
+                        "windowed": True,
+                        "score": 99.0,
+                        "read_more": {"source": "补充/mem-ignore.md", "start": 6, "end": 20},
+                        "content": "记忆",
+                    },
+                    {
+                        "source": "doc_none.md",
+                        "line_start": 1,
+                        "line_end": 15,
+                        "windowed": True,
+                        "score": None,
+                        "read_more": {"source": "doc_none.md", "start": 16, "end": 60},
+                        "content": "无分值",
+                    },
+                    {
+                        "source": "doc_scored.md",
+                        "line_start": 1,
+                        "line_end": 15,
+                        "windowed": True,
+                        "score": 12.5,
+                        "other_matches": [{"start": 110, "end": 120}],
+                        "read_more": {"source": "doc_scored.md", "start": 16, "end": 60},
+                        "content": "有分值",
+                    },
+                ]
+            }
+
+        executor = AgentToolExecutor(
+            pool=pool,
+            vault_meta={"v_loc": {"id": "v_loc", "name": "本地库", "kind": "local", "sensitive": False}},
+            local_context_fn=local_ctx,
+        )
+        res = executor.execute("kb_context", {"vault": "v_loc", "question": "测试"}, CancelToken())
+        cands = res.get("read_candidates") or []
+        self.assertFalse(any(c["source"].startswith("补充/") for c in cands))
+        self.assertEqual(cands[0]["source"], "doc_scored.md")
+        self.assertEqual(cands[0]["kind"], "other_match")
+        self.assertEqual(cands[0]["start"], 110)
+        self.assertEqual(cands[-1]["source"], "doc_none.md")
+        self.assertIsNone(cands[-1]["score"])
 
 
 if __name__ == "__main__":

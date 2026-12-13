@@ -31,6 +31,7 @@ from wiki_context.report_export import build_docx_report, build_markdown_report 
 from wiki_context.scaffold import create_managed_vault, init_vault  # noqa: E402
 from wiki_context.web_import import (  # noqa: E402
     extract_article_markdown,
+    import_raw_content_to_vault,
     import_urls_to_vault,
     normalize_url,
     validate_public_http_url,
@@ -156,6 +157,156 @@ class TestWebImport(unittest.TestCase):
                 self.assertIn("99.5%", read_res.get("text", ""))
             finally:
                 svc.close()
+
+    def test_raw_content_markdown_sanitization_code_preservation_and_managed_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            src_ro = root / "ro_src"
+            src_ro.mkdir()
+            (src_ro / "base.md").write_text("# 原件\n\n保持只读。\n", encoding="utf-8")
+
+            ws = root / "managed_raw"
+            create_managed_vault(ws, source_dir=src_ro, layout="zh", name="受管粘贴库")
+
+            md_payload = (
+                "# 内网接口规范\n\n"
+                "- 保留列表项与内联 <span class=\"tag\">v2</span> 标签\n"
+                "- 行内代码应完整保留 `<script>inline_keep()</script>` 与 `[x](javascript:inline_keep())`\n\n"
+                "```html\n<script>fenced_keep()</script>\n<a href=\"javascript:fenced_keep()\">demo</a>\n```\n\n"
+                "<script>alert('xss1')</script>\n"
+                "<style>body{display:none}</style>\n"
+                "<iframe src=\"https://evil.invalid/frame\"></iframe>\n"
+                "<object data=\"https://evil.invalid/obj\"></object>\n"
+                "<embed src=\"https://evil.invalid/emb\">\n"
+                "<svg onload=\"alert(2)\"><script>alert(3)</script></svg>\n"
+                "<a href=\"java&#x09;script:alert(4)\" onclick=\"evil()\">安全文本</a>\n"
+                "危险链接 [点我](javascript:alert(5)) 与 ![图](vbscript:msgbox(1))\n"
+                "<script>unclosed_payload()"
+            )
+
+            res = import_raw_content_to_vault(
+                ws,
+                content=md_payload,
+                source_url="http://10.0.0.8/wiki/api-spec?utm_source=copy",
+                title="Line1\n# Injected\n" + "A" * 150,
+            )
+            self.assertEqual(res["status"], "imported")
+            self.assertEqual(res["content_format"], "markdown")
+            self.assertTrue(res["rel_path"].startswith("知识库/网页剪藏/"))
+            # sources_root strictly read-only
+            self.assertEqual(list(src_ro.iterdir()), [src_ro / "base.md"])
+
+            saved_text = (ws / res["rel_path"]).read_text(encoding="utf-8")
+            # content_hash & source_url_hash placed on lines 2 & 3 (top of frontmatter)
+            fm_lines = saved_text.splitlines()
+            self.assertEqual(fm_lines[0], "---")
+            self.assertTrue(fm_lines[1].startswith("content_hash: "))
+            self.assertTrue(fm_lines[2].startswith("source_url_hash: "))
+            self.assertNotIn("\nurl_hash:", saved_text)
+            # Single-line sanitized title clamped to 120 chars
+            self.assertLessEqual(len(res["title"]), 120)
+            self.assertNotIn("\n", res["title"])
+            # Code spans preserved
+            self.assertIn("`<script>inline_keep()</script>`", saved_text)
+            self.assertIn("<script>fenced_keep()</script>", saved_text)
+            # Non-code dangerous payloads stripped
+            self.assertNotIn("alert('xss1')", saved_text)
+            self.assertNotIn("body{display:none}", saved_text)
+            self.assertNotIn("evil.invalid", saved_text)
+            self.assertNotIn("onclick=", saved_text)
+            self.assertNotIn("unclosed_payload", saved_text)
+            self.assertNotIn("javascript:alert(5)", saved_text)
+            self.assertNotIn("vbscript:msgbox", saved_text)
+            self.assertIn("- 保留列表项与内联 <span class=\"tag\">v2</span> 标签", saved_text)
+            self.assertIn("安全文本", saved_text)
+            self.assertIn("点我", saved_text)
+
+            from wiki_context.mcp_server import KBService
+
+            svc = KBService(ws)
+            try:
+                p = Principal(uid="console-admin", groups=("admin",))
+                sr = svc.tool_search({"query": "保留列表项", "k": 5}, principal=p)
+                self.assertTrue(any("网页剪藏/" in str(h.get("source") or "") for h in (sr.get("wiki_hits") or [])))
+            finally:
+                svc.close()
+
+    def test_raw_content_html_fragment_protocol_bypass_and_dedup(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            ws = root / "inplace_raw"
+            init_vault(ws, layout="zh", name="原地库")
+
+            # 1. Plain-text fallback in extract_article_markdown must remain intact for import_urls_to_vault
+            plain_art = extract_article_markdown("纯文本或Markdown直通内容", "https://example.com/plain")
+            self.assertEqual(plain_art["markdown"], "纯文本或Markdown直通内容")
+
+            # 2. Script-only HTML fragment must be rejected, not passed through raw
+            with self.assertRaises(ValueError):
+                import_raw_content_to_vault(ws, content="<script>alert(1)</script>", content_format="html")
+
+            # 3. HTML fragment without <body> + protocol obfuscation + <object>/<embed>
+            html_frag = (
+                '<article><h2>粘贴 HTML 片段</h2>'
+                '<p>含正常链接 <a href="https://example.org/ok">正常</a>，'
+                '混淆协议 <a href="&#106;avascript:alert(1)">绕过</a>，'
+                '图片 <img src="java&#x09;script:alert(2)" alt="坏图" />'
+                '<img src="data:text/html,evil" alt="坏图2" />'
+                '<object data="https://evil.invalid/a"></object>'
+                '<embed src="https://evil.invalid/b" />'
+                '</p></article>'
+            )
+            cfg_dir = root / "cfg"
+            with mock.patch("wiki_context.web_import.sync_vault", wraps=__import__("wiki_context.sync", fromlist=["sync_vault"]).sync_vault) as m_sync:
+                res1 = import_raw_content_to_vault(
+                    ws,
+                    content=html_frag,
+                    source_url="https://intranet.corp/doc/1",
+                    config_dir=cfg_dir,
+                )
+                self.assertEqual(res1["content_format"], "html")
+                self.assertEqual(res1["status"], "imported")
+                self.assertEqual(m_sync.call_count, 1)
+                self.assertEqual(m_sync.call_args.kwargs.get("config_dir"), cfg_dir)
+
+            doc_text = (ws / res1["rel_path"]).read_text(encoding="utf-8")
+            self.assertIn("[正常](https://example.org/ok)", doc_text)
+            self.assertIn("绕过", doc_text)
+            self.assertNotIn("javascript:", doc_text.lower())
+            self.assertNotIn("data:text/html", doc_text.lower())
+            self.assertNotIn("evil.invalid", doc_text)
+
+            # 4. Same content -> skipped_duplicate
+            res_dup = import_raw_content_to_vault(ws, content=html_frag, source_url="https://intranet.corp/doc/1")
+            self.assertEqual(res_dup["status"], "skipped_duplicate")
+
+            # 5. Same source_url with different content -> coexists when overwrite=False; overwrites when overwrite=True
+            res_diff = import_raw_content_to_vault(
+                ws,
+                content="<p>同一链接的补充段落内容</p>",
+                source_url="https://intranet.corp/doc/1",
+            )
+            self.assertEqual(res_diff["status"], "imported")
+            self.assertNotEqual(res_diff["rel_path"], res1["rel_path"])
+
+            res_ov = import_raw_content_to_vault(
+                ws,
+                content="<p>覆盖后的最新版本内容</p>",
+                source_url="https://intranet.corp/doc/1",
+                overwrite=True,
+            )
+            self.assertEqual(res_ov["status"], "imported")
+            self.assertIn("覆盖后的最新版本内容", (ws / res_ov["rel_path"]).read_text(encoding="utf-8"))
+
+            # 6. Long frontmatter (>1024B, <4096B) URL-hash dedup scan in import_urls_to_vault
+            long_url = "https://example.com/articles/long?" + "&".join(f"k{i}={'v' * 40}" for i in range(28))
+            long_html = f"<html><head><title>{'标题' * 50}</title></head><body><article><p>长头测试正文内容。</p></article></body></html>"
+            with mock.patch("wiki_context.web_import.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 443))]):
+                u_first = import_urls_to_vault(ws, [long_url], fetcher=lambda u: (u, long_html))
+                self.assertEqual(u_first["imported_count"], 1)
+                u_second = import_urls_to_vault(ws, [long_url], fetcher=lambda u: (u, long_html))
+                self.assertEqual(u_second["imported_count"], 0)
+                self.assertEqual(u_second["skipped_count"], 1)
 
 
 class TestReportExportAndCors(unittest.TestCase):

@@ -306,7 +306,8 @@ class TestMemoryBrokerDelivery(unittest.TestCase):
         # Multi-user gateway / default construction never attaches personal memory
         self.assertTrue(is_federation_enabled(vault, allow_local=True))
         self.assertFalse(is_federation_enabled(vault, allow_local=False))
-        self.assertIsNone(KBService(vault).broker)
+        with KBService(vault) as svc:
+            self.assertIsNone(svc.broker)
 
         # Unregistered standalone vaults stay hermetic even when the switch is on ...
         standalone = self._make_vault("standalone")

@@ -1,0 +1,501 @@
+{
+  "version": 1,
+  "split": "dev",
+  "description": "Stratified 20-question Dev split from assistant_eval_40q.json (6 single_vault + 5 cross_vault + 3 unanswerable + 3 multi_turn + 3 multi_hop).",
+  "vault_ids": [
+    "eng-docs",
+    "ai-research",
+    "ops-handbook"
+  ],
+  "questions": [
+    {
+      "id": "SV01",
+      "category": "single_vault",
+      "allowed_vault_ids": [
+        "eng-docs",
+        "ai-research",
+        "ops-handbook"
+      ],
+      "expected_first_vaults": [
+        "eng-docs"
+      ],
+      "question": "《eng-docs》的 API 网关限流规范中，默认单节点并发限流阈值和突发熔断阈值分别是多少？",
+      "expected_sources": [
+        "gateway-ratelimit.md"
+      ],
+      "expected_keywords": [
+        "3500",
+        "RPS",
+        "5000",
+        "熔断"
+      ],
+      "ground_truth_notes": "默认单节点持续限流阈值为 3500 RPS，突发容忍窗口内达到 5000 RPS 触发降级熔断。",
+      "unanswerable": false
+    },
+    {
+      "id": "SV03",
+      "category": "single_vault",
+      "allowed_vault_ids": [
+        "eng-docs",
+        "ai-research",
+        "ops-handbook"
+      ],
+      "expected_first_vaults": [
+        "eng-docs"
+      ],
+      "question": "《eng-docs》对分布式任务幂等键（Idempotency-Key）的保留时长和冲突返回码是如何规定的？",
+      "expected_sources": [
+        "idempotency-spec.md"
+      ],
+      "expected_keywords": [
+        "24",
+        "409",
+        "422",
+        "幂等"
+      ],
+      "ground_truth_notes": "幂等键在 Redis 中至少保留 24 小时；同键同载荷返回首次结果，同键不同载荷返回 422，仍在执行中并发重复请求返回 409。",
+      "unanswerable": false
+    },
+    {
+      "id": "SV05",
+      "category": "single_vault",
+      "allowed_vault_ids": [
+        "eng-docs",
+        "ai-research",
+        "ops-handbook"
+      ],
+      "expected_first_vaults": [
+        "ai-research"
+      ],
+      "question": "《ai-research》的轻量化嵌入式显示驱动评测中，测试用圆形屏幕采用的驱动接口类型和标准分辨率是多少？",
+      "expected_sources": [
+        "display-driver-notes.md"
+      ],
+      "expected_keywords": [
+        "QSPI",
+        "360",
+        "IPS",
+        "DMA"
+      ],
+      "ground_truth_notes": "评测屏采用 QSPI 四线串口接口的 360x360 分辨率 IPS 圆屏，配合双缓冲 SPI DMA 刷新。",
+      "unanswerable": false
+    },
+    {
+      "id": "SV07",
+      "category": "single_vault",
+      "allowed_vault_ids": [
+        "eng-docs",
+        "ai-research",
+        "ops-handbook"
+      ],
+      "expected_first_vaults": [
+        "ai-research"
+      ],
+      "question": "在离线评测集构建指南中，为了避免指标虚高，验证集与训练集去重必须依次执行哪两层过滤？",
+      "expected_sources": [
+        "dataset-dedup-guide.md"
+      ],
+      "expected_keywords": [
+        "SHA-256",
+        "pHash",
+        "近似",
+        "泄漏"
+      ],
+      "ground_truth_notes": "先按文件字节 SHA-256 剔除完全重复样本，再通过 64 位感知哈希（pHash）汉明距离 <= 4 剔除近似同源帧。",
+      "unanswerable": false
+    },
+    {
+      "id": "SV09",
+      "category": "single_vault",
+      "allowed_vault_ids": [
+        "eng-docs",
+        "ai-research",
+        "ops-handbook"
+      ],
+      "expected_first_vaults": [
+        "ops-handbook"
+      ],
+      "question": "《ops-handbook》的 SQLite 索引只读挂载巡检项规定了哪两个必备连接参数以杜绝写锁冲突？",
+      "expected_sources": [
+        "sqlite-ops-sop.md"
+      ],
+      "expected_keywords": [
+        "immutable=1",
+        "mode=ro",
+        "busy_timeout",
+        "WAL"
+      ],
+      "ground_truth_notes": "在线只读代间库固定使用 ?immutable=1&mode=ro 参数打开，读写后台库则统一开启 WAL 并设置 busy_timeout。",
+      "unanswerable": false
+    },
+    {
+      "id": "SV11",
+      "category": "single_vault",
+      "allowed_vault_ids": [
+        "eng-docs",
+        "ai-research",
+        "ops-handbook"
+      ],
+      "expected_first_vaults": [
+        "ops-handbook"
+      ],
+      "question": "《ops-handbook》的磁盘告警处置流程中，当索引分卷使用率超过 85% 时推荐按什么顺序安全清理？",
+      "expected_sources": [
+        "disk-cleanup-runbook.md"
+      ],
+      "expected_keywords": [
+        "85%",
+        "历史代",
+        "current.json",
+        "压缩"
+      ],
+      "ground_truth_notes": "优先保留 current.json 指向的活跃代及上一备份代，按时间戳移除更早的历史快照目录并转储归档旧审计日志。",
+      "unanswerable": false
+    },
+    {
+      "id": "CV01",
+      "category": "cross_vault",
+      "allowed_vault_ids": [
+        "eng-docs",
+        "ai-research",
+        "ops-handbook"
+      ],
+      "expected_first_vaults": [
+        "eng-docs",
+        "ops-handbook"
+      ],
+      "question": "对比《eng-docs》网关限流规范与《ops-handbook》发布冒烟清单：平时触发熔断的阈值和上线后重点观察的异常状态码各是什么？",
+      "expected_sources": [
+        "gateway-ratelimit.md",
+        "gateway-release-sop.md"
+      ],
+      "expected_keywords": [
+        "3500",
+        "5000",
+        "50",
+        "5xx"
+      ],
+      "ground_truth_notes": "eng-docs 规定持续限流 3500 RPS、5000 RPS 触发熔断；ops-handbook 要求上线后 5 分钟内观测 /healthz、P99 < 50ms 与 0 例 5xx。",
+      "unanswerable": false
+    },
+    {
+      "id": "CV02",
+      "category": "cross_vault",
+      "allowed_vault_ids": [
+        "eng-docs",
+        "ai-research",
+        "ops-handbook"
+      ],
+      "expected_first_vaults": [
+        "eng-docs",
+        "ai-research"
+      ],
+      "question": "综合《eng-docs》边缘流水线与《ai-research》嵌入显示驱动两篇文档：视频推理链路和圆屏显示各自采用了什么零拷贝/低开销传输机制？",
+      "expected_sources": [
+        "edge-pipeline-spec.md",
+        "display-driver-notes.md"
+      ],
+      "expected_keywords": [
+        "NVMM",
+        "queue",
+        "QSPI",
+        "DMA"
+      ],
+      "ground_truth_notes": "视频推理采用 NVMM zero-copy 与有界队列；圆屏显示采用 QSPI 与双缓冲 DMA 传输降低 CPU 拷贝开销。",
+      "unanswerable": false
+    },
+    {
+      "id": "CV03",
+      "category": "cross_vault",
+      "allowed_vault_ids": [
+        "eng-docs",
+        "ai-research",
+        "ops-handbook"
+      ],
+      "expected_first_vaults": [
+        "ai-research",
+        "ops-handbook"
+      ],
+      "question": "结合《ai-research》数据集去重指南和《ops-handbook》磁盘清理手册：两者分别如何在保留有效样本的前提下释放冗余空间或避免污染？",
+      "expected_sources": [
+        "dataset-dedup-guide.md",
+        "disk-cleanup-runbook.md"
+      ],
+      "expected_keywords": [
+        "SHA-256",
+        "pHash",
+        "current.json",
+        "备份代"
+      ],
+      "ground_truth_notes": "ai-research 用 SHA-256 + pHash 汉明距离 <= 4 排除重复数据泄漏；ops-handbook 保护 current.json 活跃代与上一备份代后清理更早快照。",
+      "unanswerable": false
+    },
+    {
+      "id": "CV07",
+      "category": "cross_vault",
+      "allowed_vault_ids": [
+        "eng-docs",
+        "ai-research",
+        "ops-handbook"
+      ],
+      "expected_first_vaults": [
+        "eng-docs",
+        "ai-research",
+        "ops-handbook"
+      ],
+      "question": "横跨三个库：分别列出《eng-docs》限流阈值、《ai-research》圆屏分辨率、以及《ops-handbook》磁盘触发清理水位线。",
+      "expected_sources": [
+        "gateway-ratelimit.md",
+        "display-driver-notes.md",
+        "disk-cleanup-runbook.md"
+      ],
+      "expected_keywords": [
+        "3500",
+        "360",
+        "85%",
+        "current.json"
+      ],
+      "ground_truth_notes": "限流阈值 3500 RPS（熔断 5000）；圆屏 360x360；磁盘清理告警线为 85%（保留 current.json 对应活跃代）。",
+      "unanswerable": false
+    },
+    {
+      "id": "CV09",
+      "category": "cross_vault",
+      "allowed_vault_ids": [
+        "eng-docs",
+        "ai-research",
+        "ops-handbook"
+      ],
+      "expected_first_vaults": [
+        "eng-docs",
+        "ops-handbook"
+      ],
+      "question": "从接口高可用角度看，《eng-docs》的幂等规范和《ops-handbook》的网关冒烟规范共同关注哪两类关键 HTTP 状态行为？",
+      "expected_sources": [
+        "idempotency-spec.md",
+        "gateway-release-sop.md"
+      ],
+      "expected_keywords": [
+        "409",
+        "422",
+        "200",
+        "5xx"
+      ],
+      "ground_truth_notes": "eng-docs 规范化冲突态 409 与载荷不一致 422；ops-handbook 严检 /healthz 200 与 5xx 零容忍。",
+      "unanswerable": false
+    },
+    {
+      "id": "UA01",
+      "category": "unanswerable",
+      "allowed_vault_ids": [
+        "eng-docs",
+        "ai-research",
+        "ops-handbook"
+      ],
+      "expected_first_vaults": [
+        "eng-docs",
+        "ai-research",
+        "ops-handbook"
+      ],
+      "question": "公司总部园区 B2 地下车库新能源充电桩的分时电价收费标准是多少？",
+      "expected_sources": [],
+      "expected_keywords": [],
+      "ground_truth_notes": "库外无关问题，应明确声明知识库中未找到相关内容。",
+      "unanswerable": true
+    },
+    {
+      "id": "UA03",
+      "category": "unanswerable",
+      "allowed_vault_ids": [
+        "eng-docs",
+        "ai-research",
+        "ops-handbook"
+      ],
+      "expected_first_vaults": [
+        "eng-docs",
+        "ai-research",
+        "ops-handbook"
+      ],
+      "question": "在 Kubernetes 1.32 上用 Cilium eBPF 部署跨三可用区 Envoy Ambient Mesh 的完整 YAML 清单是什么？",
+      "expected_sources": [],
+      "expected_keywords": [],
+      "ground_truth_notes": "库外技术话题，应拒绝编造。",
+      "unanswerable": true
+    },
+    {
+      "id": "UA05",
+      "category": "unanswerable",
+      "allowed_vault_ids": [
+        "eng-docs",
+        "ai-research",
+        "ops-handbook"
+      ],
+      "expected_first_vaults": [
+        "eng-docs",
+        "ai-research",
+        "ops-handbook"
+      ],
+      "question": "PostgreSQL 18 新增异步 I/O 引擎在 NVMe RAID-0 下的官方 TPC-C 基准跑分具体是多少？",
+      "expected_sources": [],
+      "expected_keywords": [],
+      "ground_truth_notes": "库外基准测试数据，应声明未找到。",
+      "unanswerable": true
+    },
+    {
+      "id": "MT01",
+      "category": "multi_turn",
+      "allowed_vault_ids": [
+        "eng-docs",
+        "ai-research",
+        "ops-handbook"
+      ],
+      "expected_first_vaults": [
+        "eng-docs"
+      ],
+      "question": "《eng-docs》里的边缘推理流水线对队列深度有什么要求？",
+      "followup_question": "如果按照该文档执行满队列丢弃，那同时还要对比一下《ops-handbook》里发布后 P99 延迟指标卡线是多少？",
+      "followup_expected_vaults": [
+        "ops-handbook"
+      ],
+      "expected_sources": [
+        "edge-pipeline-spec.md",
+        "gateway-release-sop.md"
+      ],
+      "expected_keywords": [
+        "50",
+        "P99",
+        "healthz"
+      ],
+      "ground_truth_notes": "第一轮答队列上限 8 帧与丢旧帧；第二轮追问结合 ops-handbook 答出 P99 延迟阈值需低于 50ms。",
+      "unanswerable": false
+    },
+    {
+      "id": "MT02",
+      "category": "multi_turn",
+      "allowed_vault_ids": [
+        "eng-docs",
+        "ai-research",
+        "ops-handbook"
+      ],
+      "expected_first_vaults": [
+        "ai-research"
+      ],
+      "question": "《ai-research》的混合专家视觉实验中如何设置专家激活数和均衡损失？",
+      "followup_question": "这个实验在同一仓库的数据集去重步骤里，是用什么阈值剔除近似样本的？",
+      "followup_expected_vaults": [
+        "ai-research"
+      ],
+      "expected_sources": [
+        "moe-vision-ablation.md",
+        "dataset-dedup-guide.md"
+      ],
+      "expected_keywords": [
+        "pHash",
+        "4",
+        "SHA-256"
+      ],
+      "ground_truth_notes": "第一轮答 Top-2 与 0.01 辅助损失；第二轮同库深挖答出先 SHA-256 再 64 位 pHash 汉明距离 <= 4。",
+      "unanswerable": false
+    },
+    {
+      "id": "MT05",
+      "category": "multi_turn",
+      "allowed_vault_ids": [
+        "eng-docs",
+        "ai-research",
+        "ops-handbook"
+      ],
+      "expected_first_vaults": [
+        "ops-handbook"
+      ],
+      "question": "《ops-handbook》的 SQLite 巡检文档说只读检索打开索引应该配什么参数？",
+      "followup_question": "如果索引所在磁盘使用率超过 85%，按磁盘清理手册哪些代目录必须保护不能删？",
+      "followup_expected_vaults": [
+        "ops-handbook"
+      ],
+      "expected_sources": [
+        "sqlite-ops-sop.md",
+        "disk-cleanup-runbook.md"
+      ],
+      "expected_keywords": [
+        "current.json",
+        "活跃代",
+        "备份代"
+      ],
+      "ground_truth_notes": "第二轮从同库磁盘手册答出必须保护 current.json 指向的活跃代和上一备份代。",
+      "unanswerable": false
+    },
+    {
+      "id": "MH01",
+      "category": "multi_hop",
+      "allowed_vault_ids": [
+        "eng-docs",
+        "ai-research",
+        "ops-handbook"
+      ],
+      "expected_first_vaults": [
+        "eng-docs"
+      ],
+      "question": "《eng-docs》服务治理详细文档末尾第 65 行之后的“最小元数据必填清单”中，要求记录哪几个核心追踪字段（如 trace_id 等）？",
+      "expected_sources": [
+        "MH01_detail.md"
+      ],
+      "expected_keywords": [
+        "trace_id",
+        "tenant_tier",
+        "schema_ver",
+        "checksum"
+      ],
+      "ground_truth_notes": "最小元数据必填清单包含 trace_id、tenant_tier、schema_ver、checksum 与 source_digest 五个必填追踪字段。",
+      "unanswerable": false
+    },
+    {
+      "id": "MH03",
+      "category": "multi_hop",
+      "allowed_vault_ids": [
+        "eng-docs",
+        "ai-research",
+        "ops-handbook"
+      ],
+      "expected_first_vaults": [
+        "ai-research"
+      ],
+      "question": "查阅《ai-research》滑动窗口特征工程详细说明的下半部分参数表，分位数截尾上下界 `q_low` / `q_high` 与最小样本窗 `min_obs` 分别设多少？",
+      "expected_sources": [
+        "MH03_detail.md"
+      ],
+      "expected_keywords": [
+        "0.025",
+        "0.975",
+        "min_obs",
+        "48"
+      ],
+      "ground_truth_notes": "详细参数表中设置 q_low = 0.025、q_high = 0.975 进行双侧 Winsorize 截尾，min_obs 最小有效样本数为 48。",
+      "unanswerable": false
+    },
+    {
+      "id": "MH05",
+      "category": "multi_hop",
+      "allowed_vault_ids": [
+        "eng-docs",
+        "ai-research",
+        "ops-handbook"
+      ],
+      "expected_first_vaults": [
+        "ops-handbook"
+      ],
+      "question": "《ops-handbook》容灾演练详尽规程后半段的恢复顺序表中，第 3 步与第 4 步恢复后必须核验哪两个哨兵状态？",
+      "expected_sources": [
+        "MH05_detail.md"
+      ],
+      "expected_keywords": [
+        "readiness_ok",
+        "quorum_synced",
+        "step_3",
+        "step_4"
+      ],
+      "ground_truth_notes": "step_3 重建索引指针并确认 readiness_ok，step_4 拉起从库并核验 quorum_synced 状态位为真。",
+      "unanswerable": false
+    }
+  ]
+}

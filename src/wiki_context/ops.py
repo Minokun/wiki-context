@@ -467,16 +467,19 @@ def run_doctor(
     tokens_file = cfg_dir / "tokens.json"
 
     vault_count = 0
+    cdata: dict[str, Any] = {}
     if console_file.is_file():
         try:
-            cdata = json.loads(console_file.read_text(encoding="utf-8"))
-            vault_count = len(
-                [
-                    v
-                    for v in (cdata.get("vaults") or [])
-                    if isinstance(v, dict) and (v.get("path") or v.get("gateway_url"))
-                ]
-            )
+            loaded_c = json.loads(console_file.read_text(encoding="utf-8"))
+            if isinstance(loaded_c, dict):
+                cdata = loaded_c
+                vault_count = len(
+                    [
+                        v
+                        for v in (cdata.get("vaults") or [])
+                        if isinstance(v, dict) and (v.get("path") or v.get("gateway_url"))
+                    ]
+                )
         except (OSError, ValueError):
             pass
 
@@ -494,8 +497,11 @@ def run_doctor(
     pdftotext_path = resolve_external_tool("pdftotext")
     pdftoppm_path = resolve_external_tool("pdftoppm")
     tailscale_path = resolve_external_tool("tailscale")
-    ocr_cmd = (os.environ.get("WCTX_OCR_CMD") or "").strip()
-    asr_cmd = (os.environ.get("WCTX_ASR_CMD") or "").strip()
+    llm_compiler_cfg = cdata.get("llm_compiler") if isinstance(cdata.get("llm_compiler"), dict) else {}
+    console_ocr_cmd = str(llm_compiler_cfg.get("ocr_cmd") or "").strip()
+    console_asr_cmd = str(llm_compiler_cfg.get("asr_cmd") or "").strip()
+    ocr_cmd = (os.environ.get("WCTX_OCR_CMD") or console_ocr_cmd or "").strip()
+    asr_cmd = (os.environ.get("WCTX_ASR_CMD") or console_asr_cmd or "").strip()
     vlm_key_set = bool((os.environ.get("WCTX_VLM_API_KEY") or os.environ.get("OPENAI_API_KEY") or "").strip())
 
     tls_info = describe_trust_store()

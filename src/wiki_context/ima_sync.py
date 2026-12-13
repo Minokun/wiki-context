@@ -115,6 +115,7 @@ def _format_note_markdown(
     media_type: int | str,
     source_url: str = "",
     updated_at: str = "",
+    sync_quality: str = "",
 ) -> str:
     yaml_title = str(title or "未命名笔记").replace('"', '\\"')
     fm = [
@@ -125,6 +126,8 @@ def _format_note_markdown(
         f'ima_kb_id: "{str(kb_id).replace(chr(34), "")}"',
         f"ima_media_type: {media_type}",
     ]
+    if sync_quality:
+        fm.append(f'sync_quality: "{str(sync_quality).replace(chr(34), "")}"')
     if source_url:
         fm.append(f'source_url: "{str(source_url).replace(chr(34), "")}"')
     if updated_at:
@@ -496,6 +499,8 @@ def sync_ima_kb_to_vault(
     synced = 0
     unchanged = 0
     failed = 0
+    stub_count = 0
+    stub_items: list[dict[str, Any]] = []
     errors: list[str] = []
 
     for idx, item in enumerate(remote_items, start=1):
@@ -525,11 +530,20 @@ def sync_ima_kb_to_vault(
                 next_state[media_id] = prev
                 used_rel_paths.add(old_rel)
                 unchanged += 1
+                if prev.get("is_stub"):
+                    stub_count += 1
+                    if len(stub_items) < 20:
+                        stub_items.append({
+                            "media_id": media_id,
+                            "title": title,
+                            "rel_path": old_rel,
+                        })
                 continue
 
         try:
             raw_bytes: bytes | None = None
             ext = ".md"
+            is_stub = False
             note_id = _extract_note_id(item)
             media_info: dict[str, Any] | None = None
 
@@ -576,6 +590,7 @@ def sync_ima_kb_to_vault(
                     raw_bytes = dl_bytes
                 else:
                     # Graceful metadata stub if neither download URL nor note content is exposed
+                    is_stub = True
                     abstract = str(item.get("abstract") or item.get("summary") or item.get("highlight_content") or "").strip()
                     md = _format_note_markdown(
                         title=title,
@@ -585,6 +600,7 @@ def sync_ima_kb_to_vault(
                         media_type=mt,
                         source_url=source_url,
                         updated_at=update_time,
+                        sync_quality="stub_only",
                     )
                     raw_bytes = md.encode("utf-8")
                     ext = ".md"
@@ -623,7 +639,7 @@ def sync_ima_kb_to_vault(
                         pass
 
             used_rel_paths.add(candidate_rel)
-            next_state[media_id] = {
+            state_entry: dict[str, Any] = {
                 "rel_path": candidate_rel,
                 "update_time": update_time,
                 "content_hash": content_hash,
@@ -631,6 +647,16 @@ def sync_ima_kb_to_vault(
                 "title": title,
                 "folder_path": folder_path,
             }
+            if is_stub:
+                state_entry["is_stub"] = True
+                stub_count += 1
+                if len(stub_items) < 20:
+                    stub_items.append({
+                        "media_id": media_id,
+                        "title": title,
+                        "rel_path": candidate_rel,
+                    })
+            next_state[media_id] = state_entry
         except Exception as exc:
             failed += 1
             errors.append(f"{title}: {exc}")
@@ -639,6 +665,14 @@ def sync_ima_kb_to_vault(
                 next_state[media_id] = prev
                 if prev.get("rel_path"):
                     used_rel_paths.add(str(prev["rel_path"]))
+                if prev.get("is_stub"):
+                    stub_count += 1
+                    if len(stub_items) < 20:
+                        stub_items.append({
+                            "media_id": media_id,
+                            "title": str(prev.get("title") or title),
+                            "rel_path": str(prev.get("rel_path") or ""),
+                        })
 
     # Remove mirror files that were deleted in ima
     removed = 0
@@ -684,6 +718,8 @@ def sync_ima_kb_to_vault(
         "unchanged": unchanged,
         "removed": removed,
         "failed": failed,
+        "stub_count": stub_count,
+        "stub_items": stub_items[:20],
         "errors": errors[:10],
         "synced_at": synced_at,
         "vault_sync": vault_sync,

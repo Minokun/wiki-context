@@ -7,6 +7,7 @@ and legacy gateway Markdown fallback parsing.
 
 from __future__ import annotations
 
+import math
 import re
 import threading
 import time
@@ -57,6 +58,8 @@ _CALLOUT_SKIP_PREFIXES = (
 _RM_START_RE = re.compile(r"start\s*=\s*(\d+)")
 _RM_END_RE = re.compile(r"end\s*=\s*(\d+)")
 _RM_PAGE_RE = re.compile(r"page_num\s*=\s*(\d+)")
+_RM_SOURCE_RE = re.compile(r'source\s*=\s*"([^"]+)"')
+_OTHER_MATCH_LOC_RE = re.compile(r"(?<![A-Za-z0-9_])L(\d+)-L(\d+)")
 
 
 def validate_sensitive_pool_selection(selected_vaults: list[dict[str, Any]]) -> dict[str, Any]:
@@ -178,19 +181,29 @@ def _parse_primary_header(rest: str) -> dict[str, Any]:
     line_start: int | None = None
     line_end: int | None = None
     page_num: int | None = None
+    windowed = False
+    read_more: dict[str, Any] | None = None
+    rm_source = ""
+    rm_start: int | None = None
+    rm_end: int | None = None
+    rm_page: int | None = None
 
     rm_m = _READ_MORE_TAIL_RE.search(core)
     if rm_m:
+        windowed = True
         rm_args = rm_m.group(1)
         core = core[: rm_m.start()].rstrip()
+        src_m = _RM_SOURCE_RE.search(rm_args)
+        if src_m:
+            rm_source = src_m.group(1).strip()
         sm = _RM_START_RE.search(rm_args)
         em = _RM_END_RE.search(rm_args)
         pm = _RM_PAGE_RE.search(rm_args)
         if sm and em:
-            # Read-more window is adjacent; keep only if header itself lacks location.
-            _rm_s, _rm_e = int(sm.group(1)), int(em.group(1))
+            rm_start, rm_end = int(sm.group(1)), int(em.group(1))
         elif pm:
-            _rm_p = int(pm.group(1))
+            # Context markdown read_more tail emits 0-based page_num=... directly.
+            rm_page = max(0, int(pm.group(1)))
 
     while True:
         tm = _PROV_TAG_TAIL_RE.search(core)
@@ -217,12 +230,22 @@ def _parse_primary_header(rest: str) -> dict[str, Any]:
     else:
         source, heading = core, ""
 
+    clean_source = source.strip()
+    if windowed:
+        eff_rm_src = rm_source or clean_source
+        if rm_start is not None and rm_end is not None:
+            read_more = {"source": eff_rm_src, "start": rm_start, "end": rm_end}
+        elif rm_page is not None:
+            read_more = {"source": eff_rm_src, "page_num": rm_page}
+
     return {
-        "source": source.strip(),
+        "source": clean_source,
         "heading": heading.strip(),
         "line_start": line_start,
         "line_end": line_end,
         "page_num": page_num,
+        "windowed": windowed,
+        "read_more": read_more,
     }
 
 
@@ -301,6 +324,10 @@ def parse_context_markdown_fallback(markdown: str) -> dict[str, list[dict[str, A
                 "line_start": hdr["line_start"],
                 "line_end": hdr["line_end"],
                 "page_num": hdr["page_num"],
+                "score": None,
+                "windowed": bool(hdr.get("windowed")),
+                "read_more": hdr.get("read_more"),
+                "other_matches": [],
                 "errata_pins": [],
                 "content": "",
             }
@@ -336,6 +363,14 @@ def parse_context_markdown_fallback(markdown: str) -> dict[str, list[dict[str, A
             em = _ERRATA_LINE_RE.match(line)
             if em:
                 current_item["errata_pins"].append({"id": "", "author": "", "text": em.group(2).strip()})
+                continue
+            if line.startswith("> 📍"):
+                if current_kind == "primary":
+                    for om_m in _OTHER_MATCH_LOC_RE.finditer(line):
+                        s_ln = int(om_m.group(1))
+                        e_ln = int(om_m.group(2))
+                        if s_ln <= e_ln:
+                            current_item["other_matches"].append({"start": s_ln, "end": e_ln})
                 continue
             if line.startswith(_CALLOUT_SKIP_PREFIXES):
                 continue
@@ -796,6 +831,7 @@ class AgentToolExecutor:
                 "folded_summary": f"[kb_context] {vault_id}: 0 hits",
                 "hits_count": 0,
                 "citations": [],
+                "read_candidates": [],
                 "added_tokens": 20,
             }
 
@@ -812,12 +848,117 @@ class AgentToolExecutor:
             )
             fold_refs.append(f"[{cit['n']}] {vault_id}:{cit['source']} {loc}".strip())
 
+        read_candidates: list[dict[str, Any]] = []
+        seen_cands: set[tuple[str, str, int | None, int | None, int | None]] = set()
+        for item in norm.get("primary_hits") or []:
+            if not isinstance(item, dict):
+                continue
+            src = str(item.get("source") or "").strip()
+            if not src or src.startswith("补充/"):
+                continue
+            if not item.get("windowed"):
+                continue
+            rm = item.get("read_more") if isinstance(item.get("read_more"), dict) else None
+            oms = item.get("other_matches") if isinstance(item.get("other_matches"), list) else []
+            if not rm and not oms:
+                continue
+
+            raw_score = item.get("score")
+            score_val: float | None = None
+            if isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool):
+                f_sc = float(raw_score)
+                if math.isfinite(f_sc):
+                    score_val = f_sc
+
+            for om in oms:
+                if not isinstance(om, dict):
+                    continue
+                try:
+                    om_s = int(om["start"]) if om.get("start") is not None else None
+                    om_e = int(om["end"]) if om.get("end") is not None else None
+                except (TypeError, ValueError):
+                    continue
+                if om_s is None or om_e is None or om_s < 1 or om_e < om_s:
+                    continue
+                key = (vault_id, src, om_s, om_e, None)
+                if key in seen_cands:
+                    continue
+                seen_cands.add(key)
+                read_candidates.append(
+                    {
+                        "vault_id": vault_id,
+                        "source": src,
+                        "start": om_s,
+                        "end": om_e,
+                        "page_num": None,
+                        "score": score_val,
+                        "kind": "other_match",
+                    }
+                )
+
+            if rm:
+                rm_src = str(rm.get("source") or src).strip()
+                if rm_src and not rm_src.startswith("补充/"):
+                    if rm.get("page_num") is not None:
+                        try:
+                            rm_p = max(0, int(rm["page_num"]))
+                        except (TypeError, ValueError):
+                            rm_p = None
+                        if rm_p is not None:
+                            key = (vault_id, rm_src, None, None, rm_p)
+                            if key not in seen_cands:
+                                seen_cands.add(key)
+                                read_candidates.append(
+                                    {
+                                        "vault_id": vault_id,
+                                        "source": rm_src,
+                                        "start": None,
+                                        "end": None,
+                                        "page_num": rm_p,
+                                        "score": score_val,
+                                        "kind": "read_more",
+                                    }
+                                )
+                    elif rm.get("start") is not None and rm.get("end") is not None:
+                        try:
+                            rm_s = max(1, int(rm["start"]))
+                            rm_e = max(rm_s, int(rm["end"]))
+                        except (TypeError, ValueError):
+                            rm_s, rm_e = None, None
+                        if rm_s is not None and rm_e is not None:
+                            key = (vault_id, rm_src, rm_s, rm_e, None)
+                            if key not in seen_cands:
+                                seen_cands.add(key)
+                                read_candidates.append(
+                                    {
+                                        "vault_id": vault_id,
+                                        "source": rm_src,
+                                        "start": rm_s,
+                                        "end": rm_e,
+                                        "page_num": None,
+                                        "score": score_val,
+                                        "kind": "read_more",
+                                    }
+                                )
+
+        def _cand_sort_key(c: dict[str, Any]) -> tuple[int, float, int]:
+            sc = c.get("score")
+            has_sc = 1 if isinstance(sc, (int, float)) and not isinstance(sc, bool) else 0
+            return (
+                has_sc,
+                float(sc) if has_sc else 0.0,
+                1 if c.get("kind") == "other_match" else 0,
+            )
+
+        read_candidates.sort(key=_cand_sort_key, reverse=True)
+
         tool_text = "\n\n".join(blocks)
         return {
             "tool_text": tool_text,
             "folded_summary": "已入证据池（需重看请调 kb_read）：" + "；".join(fold_refs[:8]),
             "hits_count": len(cits_out),
             "citations": cits_out,
+            "read_candidates": read_candidates,
             "added_tokens": estimate_tokens(tool_text),
         }
 

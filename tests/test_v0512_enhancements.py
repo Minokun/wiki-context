@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sqlite3
@@ -242,12 +243,9 @@ class TestStage0AndV0512Enhancements(unittest.TestCase):
         idx_root = vault / "mirrors" / ".index"
         cur = json.loads((idx_root / "current.json").read_text(encoding="utf-8"))
         gen_dir = idx_root / cur["generation_id"]
-        con = sqlite3.connect(gen_dir / "bm25.sqlite")
-        try:
+        with contextlib.closing(sqlite3.connect(gen_dir / "bm25.sqlite")) as con:
             con.execute("DROP TABLE doc_meta")
             con.commit()
-        finally:
-            con.close()
         for sp in (gen_dir / "summary.json", idx_root / "summary.json"):
             s = json.loads(sp.read_text(encoding="utf-8"))
             s["schema_version"] = 1

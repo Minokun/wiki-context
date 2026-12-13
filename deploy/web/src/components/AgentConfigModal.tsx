@@ -95,6 +95,7 @@ export const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
   const [vlmModel, setVlmModel] = useState(llmCompiler?.vlm_model || "");
   const [vlmApiKeyInput, setVlmApiKeyInput] = useState("");
   const [ocrCmd, setOcrCmd] = useState(llmCompiler?.ocr_cmd || "");
+  const [asrCmd, setAsrCmd] = useState(llmCompiler?.asr_cmd || "");
   const [showVisionOcr, setShowVisionOcr] = useState(false);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
@@ -123,6 +124,7 @@ export const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
     setVlmModel(llmCompiler.vlm_model || "");
     setVlmApiKeyInput("");
     setOcrCmd(llmCompiler.ocr_cmd || "");
+    setAsrCmd(llmCompiler.asr_cmd || "");
     setShowVisionOcr(false);
     setApiKeyInput("");
     setTestResult(null);
@@ -175,6 +177,7 @@ export const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
         vlm_model: vlmModel.trim(),
         ...(vlmApiKeyInput.trim() ? { vlm_api_key: vlmApiKeyInput.trim() } : {}),
         ocr_cmd: ocrCmd.trim(),
+        asr_cmd: asrCmd.trim(),
       });
       setApiKeyInput("");
       setVlmApiKeyInput("");
@@ -258,6 +261,7 @@ export const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
           vlm_model: vlmModel.trim(),
           ...(vlmApiKeyInput.trim() ? { vlm_api_key: vlmApiKeyInput.trim() } : {}),
           ocr_cmd: ocrCmd.trim(),
+          asr_cmd: asrCmd.trim(),
         });
         setApiKeyInput("");
         setVlmApiKeyInput("");
@@ -444,8 +448,8 @@ export const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
                     <ChevronRight className="h-3.5 w-3.5" />
                   )}
                   {supportsVision
-                    ? "本地 OCR / 独立视觉模型设置（可选）"
-                    : "单独配置多模态视觉模型 (VLM) / 本地 OCR（可选）"}
+                    ? "本地 OCR / 语音转写 / 独立视觉模型设置（可选）"
+                    : "单独配置多模态视觉模型 (VLM) / 本地 OCR / 语音转写（可选）"}
                 </span>
                 <span className="flex flex-wrap items-center gap-1.5">
                   {supportsVision ? (
@@ -460,6 +464,11 @@ export const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
                   {(ocrCmd.trim() || llmCompiler?.ocr_ready) && (
                     <span className="rounded bg-sky-100 px-1.5 py-0.5 text-[10px] font-semibold text-sky-800 dark:bg-sky-950/60 dark:text-sky-300">
                       OCR 已配
+                    </span>
+                  )}
+                  {(asrCmd.trim() || llmCompiler?.asr_ready) && (
+                    <span className="rounded bg-violet-100 px-1.5 py-0.5 text-[10px] font-semibold text-violet-800 dark:bg-violet-950/60 dark:text-violet-300">
+                      ASR 已配
                     </span>
                   )}
                 </span>
@@ -566,6 +575,22 @@ export const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
                       value={ocrCmd}
                       onChange={(e) => setOcrCmd(e.target.value)}
                       placeholder="例如: mineru -p {input} -o {output}（支持 {input} / {output} 占位符）"
+                      className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-xs text-[var(--ink-primary)] focus:border-[var(--accent)] focus:outline-none"
+                    />
+                  </div>
+
+                  {/* C. External Local ASR Command */}
+                  <div className="space-y-1.5 border-t border-[var(--border-default)] pt-3">
+                    <div className="font-bold text-[var(--ink-primary)]">
+                      C. 外部本地音频转写 ASR 命令（可选）
+                    </div>
+                    <p className="text-[11px] text-[var(--ink-muted)]">
+                      专用于音频文件（mp3 / wav / m4a 等）离线转写为文本的本地工具（如 Whisper CLI），支持 {"{input}"} / {"{output}"} 占位符。
+                    </p>
+                    <input
+                      value={asrCmd}
+                      onChange={(e) => setAsrCmd(e.target.value)}
+                      placeholder="例如: whisper {input} --output_format txt --output_dir {output}"
                       className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-xs text-[var(--ink-primary)] focus:border-[var(--accent)] focus:outline-none"
                     />
                   </div>

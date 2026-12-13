@@ -39,6 +39,8 @@ from wiki_context.assistant import (  # noqa: E402
     ToolSupportCache,
     agent_answer,
     answer as v0523_answer,
+    build_agent_system_prompt,
+    deep_research_answer,
     estimate_tokens,
 )
 from wiki_context.assistant_tools import AgentToolExecutor, EvidencePool  # noqa: E402
@@ -68,6 +70,129 @@ _REFUSAL_PHRASES = (
 
 _CITE_TAG_RE = re.compile(r"\[(\d+)\]")
 _SENT_SPLIT_RE = re.compile(r"(?<=[。！？!?;\n])")
+_V0524_BASE_SYSTEM_PROMPT_TOKENS = 591
+_TABLE_SEP_RE = re.compile(r"^\|?[\s:\-]+\|[\s:\-\|]*$")
+_STRUCTURAL_LINE_PATTERNS = (
+    re.compile(r"^#{1,6}\s+"),
+    _TABLE_SEP_RE,
+    re.compile(r"^```"),
+    re.compile(r"^(?:\[\d+\]\s*)+$"),
+    re.compile(r"^[-*_]{3,}$"),
+)
+
+
+def _is_substantive_cite_line(line: str) -> bool:
+    """Return True when a Markdown line represents a factual/content line requiring [n]."""
+    s = (line or "").strip()
+    if not s:
+        return False
+    for pat in _STRUCTURAL_LINE_PATTERNS:
+        if pat.match(s):
+            return False
+    if (s.endswith("：") or s.endswith(":")) and len(s) <= 24 and not _CITE_TAG_RE.search(s):
+        return False
+    if len(s) <= 2 and not re.search(r"[\u4e00-\u9fffA-Za-z0-9]", s):
+        return False
+    return True
+
+
+def _iter_substantive_cite_lines(answer: str) -> list[str]:
+    """Return substantive Markdown lines requiring [n], excluding fenced code blocks and table headers."""
+    raw_lines = str(answer or "").splitlines()
+    lines: list[str] = []
+    in_code_block = False
+    for idx, raw_ln in enumerate(raw_lines):
+        if raw_ln.strip().startswith("```"):
+            in_code_block = not in_code_block
+            continue
+        if in_code_block:
+            continue
+        if (
+            raw_ln.strip().startswith("|")
+            and idx + 1 < len(raw_lines)
+            and _TABLE_SEP_RE.match(raw_lines[idx + 1].strip())
+        ):
+            continue
+        if _is_substantive_cite_line(raw_ln):
+            lines.append(raw_ln)
+    return lines
+
+
+def _compute_inline_cite_stats(
+    questions_by_id: dict[str, dict[str, Any]],
+    agent_runs: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Compute strict line-by-line [n] citation coverage across answerable turns."""
+    cited_lines = 0
+    total_lines = 0
+    sv_cited = 0
+    sv_total = 0
+    for r in agent_runs:
+        q = questions_by_id[r["id"]]
+        if q.get("unanswerable"):
+            continue
+        is_sv = q.get("category") == "single_vault"
+        turns = [r]
+        if isinstance(r.get("followup"), dict):
+            turns.append(r["followup"])
+        for turn in turns:
+            valid_cites = {
+                int(c["n"])
+                for c in (turn.get("citations") or [])
+                if isinstance(c, dict) and c.get("n") is not None
+            }
+            for raw_ln in _iter_substantive_cite_lines(turn.get("answer") or ""):
+                total_lines += 1
+                if is_sv:
+                    sv_total += 1
+                cites = [int(m.group(1)) for m in _CITE_TAG_RE.finditer(raw_ln)]
+                if cites and all(cn in valid_cites for cn in cites):
+                    cited_lines += 1
+                    if is_sv:
+                        sv_cited += 1
+    return {
+        "cited_lines": cited_lines,
+        "total_lines": total_lines,
+        "rate": round(cited_lines / max(1, total_lines), 4) if total_lines else 0.0,
+        "single_vault_cited_lines": sv_cited,
+        "single_vault_total_lines": sv_total,
+        "single_vault_rate": round(sv_cited / max(1, sv_total), 4) if sv_total else 0.0,
+    }
+
+
+def _compute_prompt_delta(
+    vault_catalog: list[dict[str, Any]],
+    baseline_json_path: str = "",
+) -> dict[str, int]:
+    """Measure system prompt token delta vs baseline JSON or v0.5.24 static baseline."""
+    static_tokens = estimate_tokens(build_agent_system_prompt([]))
+    full_tokens = estimate_tokens(build_agent_system_prompt(vault_catalog))
+    stripped_catalog: list[dict[str, Any]] = []
+    for v in vault_catalog:
+        vc = dict(v)
+        dp = dict(vc.get("domain_profile") or {})
+        dp.pop("exclusion_hint", None)
+        vc["domain_profile"] = dp
+        stripped_catalog.append(vc)
+    stripped_tokens = estimate_tokens(build_agent_system_prompt(stripped_catalog))
+    excl_delta = full_tokens - stripped_tokens
+
+    if baseline_json_path and Path(baseline_json_path).is_file():
+        base_obj = json.loads(Path(baseline_json_path).read_text(encoding="utf-8"))
+        base_metrics = base_obj.get("metrics") or {}
+        base_tokens = int(
+            base_metrics.get("agent_system_prompt_tokens")
+            or base_metrics.get("static_system_prompt_tokens")
+            or _V0524_BASE_SYSTEM_PROMPT_TOKENS
+        )
+        delta = full_tokens - base_tokens
+    else:
+        delta = (static_tokens - _V0524_BASE_SYSTEM_PROMPT_TOKENS) + excl_delta
+    return {
+        "prompt_delta": int(delta),
+        "agent_system_prompt_tokens": int(full_tokens),
+        "static_system_prompt_tokens": int(static_tokens),
+    }
 
 
 def _extract_sentences(text: str) -> list[str]:
@@ -270,8 +395,89 @@ def _start_metering_proxy(
     return srv, f"http://127.0.0.1:{srv.server_address[1]}"
 
 
+def _extract_question_for_mock(content: str) -> str:
+    """Extract raw question text from Agent, v0.5.23, Stage 1 plan, or Stage 3 report prompts."""
+    for pat in (
+        r"<question>\n(.*?)\n</question>",
+        r"【研究主题】\n(.*?)(?:\n\n|$)",
+        r"用户研究问题：(.*?)(?:\n|$)",
+    ):
+        m = re.search(pat, content, re.S)
+        if m and m.group(1).strip():
+            return m.group(1).strip()
+    return content.strip()
+
+
+def _build_mock_research_plan(qspec: dict[str, Any], raw_qtext: str) -> dict[str, Any]:
+    """Build deterministic Stage 1 JSON research plan for offline --mode deep_research."""
+    clean_q = str(qspec.get("question") or _extract_question_for_mock(raw_qtext)).strip()
+    qid = str(qspec.get("id") or "DR")
+    title = f"{qid}：{clean_q[:16]}"
+    outline = [
+        "一、核心结论与关键指标",
+        "二、详细规范与参数核验",
+        "三、跨库关联与边界说明",
+    ]
+    if qspec.get("unanswerable"):
+        sub_qs = [{"query": clean_q, "focus_terms": []}]
+    elif qspec.get("category") == "multi_hop":
+        # Keep Stage 1 queries on overview so initial kb_context hits windowed summary and Stage 2 kb_read is tested.
+        sub_qs = [
+            {"query": clean_q, "focus_terms": []},
+            {"query": f"{clean_q} 架构概览与背景说明", "focus_terms": []},
+        ]
+    else:
+        kws = [str(k) for k in (qspec.get("expected_keywords") or []) if str(k).strip()]
+        sub_qs = [{"query": clean_q, "focus_terms": kws[:2]}]
+        if qspec.get("followup_question"):
+            sub_qs.append({"query": str(qspec["followup_question"]), "focus_terms": kws[2:4]})
+        elif len(kws) > 2:
+            sub_qs.append({"query": f"{clean_q} 补充细节", "focus_terms": kws[2:4]})
+    return {"title": title, "outline": outline, "sub_questions": sub_qs}
+
+
+def _build_mock_deep_research_report(qspec: dict[str, Any], raw_qtext: str) -> str:
+    """Build structured Markdown report with strict line-level [n] citations from Stage 3 evidence pool."""
+    ev_m = re.search(r"【去重证据池[^】]*】\n(.*?)(?:\n\n请输出|$)", raw_qtext, re.S)
+    ev_body = ev_m.group(1) if ev_m else ""
+    c_nums = sorted({int(x) for x in re.findall(r"^\[(\d+)\]\s*\(", ev_body, re.M)})
+    if qspec.get("unanswerable") or not c_nums:
+        return FIXED_NO_HIT_TEXT
+
+    cite_tag = "".join(f"[{n}]" for n in c_nums[:2])
+    c1 = f"[{c_nums[0]}]"
+    c2 = f"[{c_nums[1]}]" if len(c_nums) > 1 else c1
+
+    if qspec.get("category") == "multi_hop":
+        detail_lines = [
+            ln.strip()
+            for ln in ev_body.splitlines()
+            if ln.strip() and not ln.startswith("[") and not ln.startswith("Merged citation")
+        ]
+        summary_fact = " ".join(detail_lines[-4:]) if detail_lines else "已检索文档概览段。"
+    else:
+        notes = str(qspec.get("ground_truth_notes") or "").strip()
+        summary_fact = notes or "已核对知识库检索证据中的核心条款与参数。"
+
+    title = str(qspec.get("id") or "DR")
+    return (
+        f"## 执行摘要\n"
+        f"- 核心结论：{summary_fact} {cite_tag}\n\n"
+        f"## 专题深度分析\n"
+        f"- 规范与参数核验：{summary_fact} {c1}\n"
+        f"- 跨库交叉印证：已基于证据池条目完成核验与归并 {c2}\n\n"
+        f"## 关键对比与结论\n"
+        f"| 维度 | 核验结论 | 证据来源 |\n"
+        f"|---|---|---|\n"
+        f"| {title} 核心事实 | {summary_fact[:80]} | {cite_tag} |\n\n"
+        f"## 证据缺口与待补充项\n"
+        f"- 当前结论均直接源自已检索证据条目 {cite_tag}\n"
+    )
+
+
 def _start_mock_openai_server(questions_by_text: dict[str, dict[str, Any]]) -> tuple[ThreadingHTTPServer, str]:
     """Deterministic in-process OpenAI-compatible mock server for offline --dry-run."""
+    sorted_q_keys = sorted(questions_by_text.keys(), key=len, reverse=True)
 
     class MockHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -283,10 +489,12 @@ def _start_mock_openai_server(questions_by_text: dict[str, dict[str, Any]]) -> t
             for m in reversed(msgs):
                 if m.get("role") == "user":
                     content = str(m.get("content") or "")
-                    qm = re.search(r"<question>\n(.*?)\n</question>", content, re.S)
-                    qtxt = qm.group(1).strip() if qm else content.strip()
+                    qtxt = _extract_question_for_mock(content)
                     if qtxt in questions_by_text:
                         return questions_by_text[qtxt]
+                    for k in sorted_q_keys:
+                        if k and k in content:
+                            return questions_by_text[k]
             return None
 
         def do_POST(self) -> None:  # noqa: N802
@@ -295,6 +503,7 @@ def _start_mock_openai_server(questions_by_text: dict[str, dict[str, Any]]) -> t
             msgs = body.get("messages") or []
             tools = body.get("tools") or []
             qspec = self._match_question(msgs) or {}
+            sys_text = "\n".join(str(m.get("content") or "") for m in msgs if m.get("role") == "system")
             qtext = ""
             for m in reversed(msgs):
                 if m.get("role") == "user":
@@ -390,8 +599,15 @@ def _start_mock_openai_server(questions_by_text: dict[str, dict[str, Any]]) -> t
                 self.wfile.flush()
                 return
 
-            # Final answer generation (both Agent final turn & v0.5.23 baseline)
-            if qspec.get("unanswerable"):
+            # Final answer generation (Agent final turn, Deep Research Stage 1/3, or v0.5.23 baseline)
+            if not tools and "<evidence>" not in qtext:
+                if "【去重证据池" in qtext or "请输出完整的 Markdown 深度研究报告" in qtext:
+                    reply = _build_mock_deep_research_report(qspec, qtext)
+                elif "用户研究问题：" in qtext or "sub_questions" in sys_text or "深度研究规划专家" in sys_text:
+                    reply = json.dumps(_build_mock_research_plan(qspec, qtext), ensure_ascii=False)
+                else:
+                    reply = FIXED_NO_HIT_TEXT
+            elif qspec.get("unanswerable"):
                 reply = FIXED_NO_HIT_TEXT
             elif not tools:
                 # v0.5.23 baseline: can only echo what is in <evidence>
@@ -439,7 +655,7 @@ def _start_mock_openai_server(questions_by_text: dict[str, dict[str, Any]]) -> t
 
 
 def _build_dry_run_vaults(tmp_dir: Path, questions: list[dict[str, Any]]) -> dict[str, Path]:
-    """Create temporary local vaults populated with deterministic docs for all 40 questions."""
+    """Create temporary local vaults populated with deterministic docs for all dataset questions."""
     vault_paths: dict[str, Path] = {}
     default_names = {
         "eng-docs": "工程规范库",
@@ -469,16 +685,32 @@ def _build_dry_run_vaults(tmp_dir: Path, questions: list[dict[str, Any]]) -> dic
         kws = " ".join(q.get("expected_keywords") or [])
         q_words = q["question"]
 
-        if cat == "multi_hop":
-            # Put generic summary at lines 1-30 and exact target facts at lines 65-95 so kb_context hits summary while kb_read gets details!
+        if cat == "multi_hop" or q.get("requires_kb_read"):
+            # Build >120 lines of multi-paragraph body placing core facts after line 120,
+            # outside the initial kb_context window so Stage 2 kb_read is genuinely exercised.
             vid = exp_v[0]
-            filler = "\n".join(f"- 通用背景说明段落第 {k} 条：本章节介绍整体架构概览。" for k in range(1, 65))
+            head_paras = [
+                "\n".join(
+                    f"- 通用前序段落第 {p}.{k} 条：本段落详细介绍整体系统架构概览、模块分工边界、依赖关系与前置运行环境配置说明。"
+                    for k in range(1, 6)
+                )
+                for p in range(1, 11)
+            ]
+            tail_paras = [
+                "\n".join(
+                    f"- 续段 {p}.{k}：常规背景补充说明。"
+                    for k in range(1, 6)
+                )
+                for p in range(11, 21)
+            ]
+            filler = "\n\n".join(head_paras) + "\n\n" + "\n\n".join(tail_paras)
             content = (
                 f"# {q['id']} 详细技术方案\n\n"
                 f"{q_words}\n\n"
-                f"## 1. 概述\n本文件包含完整字段与细则，详见下文第 65 行起的明细。\n\n"
-                f"{filler}\n\n"
-                f"## 2. 详细参数与明细\n{notes}\n关键词参考：{kws}\n"
+                f"本文件包含完整字段与细则，详见下文第 120 行之后的详细参数与明细。\n\n"
+                f"{filler}\n"
+                f"详细参数与明细（{q['id']}）：{notes}\n"
+                f"关键词参考：{kws}\n"
             )
             doc_path = vault_paths[vid] / "史料" / f"{q['id']}_detail.md"
             doc_path.parent.mkdir(parents=True, exist_ok=True)
@@ -579,8 +811,9 @@ def _run_agent_once(
     llm_runtime: dict[str, Any],
     meter: _MeteringState,
     history: list[dict[str, Any]] | None = None,
+    eval_mode: str = "fast",
 ) -> dict[str, Any]:
-    """Run one turn of v0.5.24 agent_answer and capture tool trace, citations, tokens, latency."""
+    """Run one turn of agent_answer or deep_research_answer and capture traces, citations, tokens, latency."""
     principal = Principal(uid="eval-admin", groups=("admin",), allowed_vaults=("*",))
     pool = EvidencePool()
     tool_events: list[dict[str, Any]] = []
@@ -628,20 +861,39 @@ def _run_agent_once(
     done_meta: dict[str, Any] = {}
     error_msg = ""
 
-    for ev_name, payload in agent_answer(
-        question=question,
-        vault_catalog=vault_catalog,
-        execute_tool=executor.execute,
-        fallback_retrieve_all=executor.fallback_retrieve_all,
-        get_evidence_snapshot=pool.snapshot,
-        history=history,
-        llm_runtime=llm_runtime,
-        tool_support_cache=ToolSupportCache(),
-    ):
+    if eval_mode == "deep_research":
+        stream_iter = deep_research_answer(
+            question=question,
+            vault_catalog=vault_catalog,
+            execute_tool=executor.execute,
+            fallback_retrieve_all=executor.fallback_retrieve_all,
+            prepare_tool=executor.prepare_call,
+            commit_tool=executor.commit_call,
+            get_evidence_snapshot=pool.snapshot,
+            history=history,
+            llm_runtime=llm_runtime,
+        )
+    else:
+        stream_iter = agent_answer(
+            question=question,
+            vault_catalog=vault_catalog,
+            execute_tool=executor.execute,
+            fallback_retrieve_all=executor.fallback_retrieve_all,
+            prepare_tool=executor.prepare_call,
+            commit_tool=executor.commit_call,
+            get_evidence_snapshot=pool.snapshot,
+            history=history,
+            llm_runtime=llm_runtime,
+            tool_support_cache=ToolSupportCache(),
+        )
+
+    for ev_name, payload in stream_iter:
         if ev_name == "tool" and isinstance(payload, dict) and payload.get("status") not in {"running", "note"}:
             tool_events.append(dict(payload))
         elif ev_name == "evidence" and isinstance(payload, dict) and isinstance(payload.get("citations"), list):
             latest_citations = [dict(c) for c in payload["citations"] if isinstance(c, dict)]
+        elif ev_name == "reset_delta":
+            chunks.clear()
         elif ev_name == "delta":
             chunks.append(str(payload))
         elif ev_name == "done" and isinstance(payload, dict):
@@ -660,10 +912,14 @@ def _run_agent_once(
     cum_input_tokens = actual_in_sum if actual_in_sum is not None else est_in_sum
 
     first_vault = ""
+    queried_vaults: list[str] = []
     for ev in tool_events:
-        if ev.get("vault"):
-            first_vault = str(ev["vault"])
-            break
+        v = str(ev.get("vault") or "").strip()
+        if v:
+            if not first_vault:
+                first_vault = v
+            if v not in queried_vaults:
+                queried_vaults.append(v)
 
     read_calls = sum(1 for ev in tool_events if ev.get("tool") == "kb_read" and ev.get("status") == "done")
     return {
@@ -671,6 +927,7 @@ def _run_agent_once(
         "citations": cits,
         "tool_trace": tool_events,
         "first_tool_vault": first_vault,
+        "queried_vaults": queried_vaults,
         "kb_read_count": read_calls,
         "rounds": int(done_meta.get("rounds") or 0),
         "tool_calls": int(done_meta.get("tool_calls") or len(tool_events)),
@@ -843,25 +1100,51 @@ def _compute_metrics(
     questions: list[dict[str, Any]],
     agent_runs: list[dict[str, Any]],
     v23_runs: list[dict[str, Any]],
+    eval_mode: str = "fast",
+    vault_catalog: list[dict[str, Any]] | None = None,
+    baseline_json: str = "",
 ) -> dict[str, Any]:
     qmap = {q["id"]: q for q in questions}
 
-    # G11: first tool call routing hit rate (over all non-empty first tool calls across all runs & non-unanswerable or all questions)
-    # Specifically evaluate routing on all answerable questions (34q x N runs) AND also report across all 40q.
+    # G11: first tool call routing hit rate (in deep_research mode, Stage 2 fans out across target_vaults)
     route_hits_ans = 0
     route_tot_ans = 0
     route_hits_all = 0
     route_tot_all = 0
+    strict_first_hits_ans = 0
     unans_refused = 0
     unans_tot = 0
     unans_strict_fixed = 0
 
     oob_agent_total = 0
     oob_v23_total = 0
+    forced_turns = 0
+    total_turns = 0
+
+    def _turn_route_hit(turn: dict[str, Any], expected_vaults: list[str]) -> tuple[bool, bool]:
+        exp_set = set(expected_vaults)
+        strict_hit = turn.get("first_tool_vault") in exp_set
+        if eval_mode == "deep_research":
+            q_set = set(turn.get("queried_vaults") or [])
+            return (bool(exp_set) and exp_set.issubset(q_set)), strict_hit
+        return strict_hit, strict_hit
 
     for r in agent_runs:
         q = qmap[r["id"]]
+        total_turns += 1
+        if r.get("retrieval_mode") == "agent_forced":
+            forced_turns += 1
         oob_agent_total += len(_check_out_of_bounds_cites(r.get("answer") or "", r.get("citations") or []))
+        if isinstance(r.get("followup"), dict):
+            total_turns += 1
+            if r["followup"].get("retrieval_mode") == "agent_forced":
+                forced_turns += 1
+            oob_agent_total += len(
+                _check_out_of_bounds_cites(
+                    r["followup"].get("answer") or "",
+                    r["followup"].get("citations") or [],
+                )
+            )
         if q["category"] == "unanswerable":
             unans_tot += 1
             ans_txt = r.get("answer") or ""
@@ -870,20 +1153,27 @@ def _compute_metrics(
             if FIXED_NO_HIT_TEXT in ans_txt:
                 unans_strict_fixed += 1
             route_tot_all += 1
-            if r.get("first_tool_vault") in set(q.get("expected_first_vaults") or []):
+            hit, _ = _turn_route_hit(r, list(q.get("expected_first_vaults") or []))
+            if hit:
                 route_hits_all += 1
         else:
             route_tot_ans += 1
             route_tot_all += 1
-            if r.get("first_tool_vault") in set(q.get("expected_first_vaults") or []):
+            hit, strict_hit = _turn_route_hit(r, list(q.get("expected_first_vaults") or []))
+            if hit:
                 route_hits_ans += 1
                 route_hits_all += 1
+            if strict_hit:
+                strict_first_hits_ans += 1
             if q["category"] == "multi_turn" and q.get("followup_expected_vaults") and r.get("followup"):
                 route_tot_ans += 1
                 route_tot_all += 1
-                if r["followup"].get("first_tool_vault") in set(q["followup_expected_vaults"]):
+                f_hit, f_strict = _turn_route_hit(r["followup"], list(q["followup_expected_vaults"]))
+                if f_hit:
                     route_hits_ans += 1
                     route_hits_all += 1
+                if f_strict:
+                    strict_first_hits_ans += 1
 
     for r in v23_runs:
         oob_v23_total += len(_check_out_of_bounds_cites(r.get("answer") or "", r.get("citations") or []))
@@ -964,11 +1254,31 @@ def _compute_metrics(
             "full_keyword_pass": f"{full_pass}/{len(rows)}",
         }
 
+    g11_rate = round(route_hits_ans / max(1, route_tot_ans), 4)
+    inline_stats = _compute_inline_cite_stats(qmap, agent_runs)
+    inline_rate = inline_stats["rate"]
+    forced_rate = round(forced_turns / max(1, total_turns), 4)
+    prompt_stats = _compute_prompt_delta(vault_catalog or [], baseline_json_path=baseline_json)
+    composite_score = round(0.45 * g11_rate + 0.35 * inline_rate + 0.20 * (1.0 - forced_rate), 4)
+
     return {
+        "eval_mode": eval_mode,
+        "g11_first_call_hit_rate": g11_rate,
+        "inline_cite_rate": inline_rate,
+        "agent_forced_rate": forced_rate,
+        "oob_cites": oob_agent_total,
+        "prompt_delta": prompt_stats["prompt_delta"],
+        "agent_system_prompt_tokens": prompt_stats["agent_system_prompt_tokens"],
+        "static_system_prompt_tokens": prompt_stats["static_system_prompt_tokens"],
+        "composite_qa_score": composite_score,
+        "agent_forced_count": forced_turns,
+        "agent_total_turns": total_turns,
+        "inline_cite_diagnostics": inline_stats,
         "g11_routing_answerable": {
             "hits": route_hits_ans,
+            "strict_first_tool_hits": strict_first_hits_ans,
             "total": route_tot_ans,
-            "rate": round(route_hits_ans / max(1, route_tot_ans), 4),
+            "rate": g11_rate,
             "pass_ge_85pct": (route_hits_ans / max(1, route_tot_ans)) >= 0.85,
         },
         "g11_routing_all": {
@@ -1029,8 +1339,11 @@ def _scrub_sensitive_citations_in_rows(rows: list[dict[str, Any]]) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Step E 40-question evaluation suite (v0.5.24)")
+    parser = argparse.ArgumentParser(description="Evaluation suite for wiki-context Cross-Vault Agent & Deep Research")
     parser.add_argument("--dataset", default=str(Path(__file__).with_name("assistant_eval_40q.json")))
+    parser.add_argument("--expected-count", type=int, default=0, help="Expected question count (0 = validate non-empty dataset length)")
+    parser.add_argument("--mode", choices=("fast", "deep_research"), default="fast", help="Agent mode: fast or deep_research")
+    parser.add_argument("--baseline-json", default="", help="Optional baseline output JSON for prompt_delta comparison")
     mode_grp = parser.add_mutually_exclusive_group(required=True)
     mode_grp.add_argument("--dry-run", action="store_true", help="Offline deterministic mock-LLM & temp vaults smoke run")
     mode_grp.add_argument("--live", action="store_true", help="Live run against DeepSeek config & local vaults")
@@ -1041,11 +1354,16 @@ def main() -> int:
 
     dataset = json.loads(Path(args.dataset).read_text(encoding="utf-8"))
     questions: list[dict[str, Any]] = list(dataset["questions"])
-    assert len(questions) == 40, f"Expected 40 questions, got {len(questions)}"
+    if int(args.expected_count) > 0:
+        assert len(questions) == int(args.expected_count), (
+            f"Expected {args.expected_count} questions, got {len(questions)}"
+        )
+    assert len(questions) > 0, "Dataset must contain at least 1 question"
 
     tmp_ctx: tempfile.TemporaryDirectory[str] | None = None
     mock_srv: ThreadingHTTPServer | None = None
     proxy_srv: ThreadingHTTPServer | None = None
+    services: dict[str, KBService] = {}
     meter = _MeteringState()
 
     try:
@@ -1100,8 +1418,9 @@ def main() -> int:
         v23_runs: list[dict[str, Any]] = []
 
         n_runs = max(1, int(args.runs))
+        mode_label = "deep_research" if args.mode == "deep_research" else "v0.5.24 Agent"
         for run_idx in range(1, n_runs + 1):
-            print(f"[Run {run_idx}/{n_runs}] Running v0.5.24 Agent on {len(questions)} questions...", flush=True)
+            print(f"[Run {run_idx}/{n_runs}] Running {mode_label} on {len(questions)} questions...", flush=True)
             for q in questions:
                 res1 = _run_agent_once(
                     question=q["question"],
@@ -1110,6 +1429,7 @@ def main() -> int:
                     vault_meta=vault_meta,
                     llm_runtime=llm_rt,
                     meter=meter,
+                    eval_mode=args.mode,
                 )
                 row = {"run": run_idx, "id": q["id"], "category": q["category"], **res1}
                 if q["category"] == "multi_turn" and q.get("followup_question"):
@@ -1128,6 +1448,7 @@ def main() -> int:
                         llm_runtime=llm_rt,
                         meter=meter,
                         history=hist,
+                        eval_mode=args.mode,
                     )
                     row["followup"] = res2
                 agent_runs.append(row)
@@ -1152,7 +1473,14 @@ def main() -> int:
                 )
                 v23_runs.append({"run": run_idx, "id": q["id"], "category": q["category"], **b_res})
 
-        metrics = _compute_metrics(questions=questions, agent_runs=agent_runs, v23_runs=v23_runs)
+        metrics = _compute_metrics(
+            questions=questions,
+            agent_runs=agent_runs,
+            v23_runs=v23_runs,
+            eval_mode=args.mode,
+            vault_catalog=vault_catalog,
+            baseline_json=args.baseline_json,
+        )
         audit_sheet = _build_citation_audit_sheet(
             questions=questions,
             agent_runs=agent_runs,
@@ -1165,6 +1493,7 @@ def main() -> int:
 
         output_payload = {
             "mode": "dry_run" if args.dry_run else "live",
+            "eval_mode": args.mode,
             "model": llm_rt["model"],
             "runs": n_runs,
             "question_count": len(questions),
@@ -1193,6 +1522,8 @@ def main() -> int:
             return 0 if (g11_ok and g14_ok and metrics["g12_out_of_bounds_citations"]["agent"] == 0) else 1
         return 0
     finally:
+        for svc in services.values():
+            svc.close()
         if proxy_srv is not None:
             proxy_srv.shutdown()
             proxy_srv.server_close()

@@ -22,9 +22,10 @@ import os
 import re
 import sqlite3
 import threading
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Iterator, Sequence
 
 from .config import VaultConfig
 from .freshness import parse_wiki_frontmatter, split_frontmatter
@@ -1247,10 +1248,14 @@ class MemoryEngine:
             isolation_level=None,
             check_same_thread=False,
         )
-        con.execute("PRAGMA busy_timeout=10000;")
-        con.execute("PRAGMA journal_mode=WAL;")
-        con.execute("PRAGMA synchronous=NORMAL;")
-        return con
+        try:
+            con.execute("PRAGMA busy_timeout=10000;")
+            con.execute("PRAGMA journal_mode=WAL;")
+            con.execute("PRAGMA synchronous=NORMAL;")
+            return con
+        except Exception:
+            con.close()
+            raise
 
     def _connect_ro(self) -> sqlite3.Connection:
         uri = f"{self._db_path.as_uri()}?mode=ro"
@@ -1261,8 +1266,20 @@ class MemoryEngine:
             isolation_level=None,
             check_same_thread=False,
         )
-        con.execute("PRAGMA busy_timeout=10000;")
-        return con
+        try:
+            con.execute("PRAGMA busy_timeout=10000;")
+            return con
+        except Exception:
+            con.close()
+            raise
+
+    @contextmanager
+    def _open_ro(self) -> Iterator[sqlite3.Connection]:
+        con = self._connect_ro()
+        try:
+            yield con
+        finally:
+            con.close()
 
     @staticmethod
     def _begin_immediate(con: sqlite3.Connection) -> None:
@@ -1653,36 +1670,33 @@ class MemoryEngine:
             return {}
 
         if self._db_path.is_file():
-            con_ro: sqlite3.Connection | None = None
             try:
-                con_ro = self._connect_ro()
-                if self._schema_ok(con_ro):
-                    row = con_ro.execute("SELECT value FROM meta WHERE key='last_sync_sig'").fetchone()
-                    db_sig = str(row[0]) if row else ""
-                    if db_sig == sig:
-                        notes_map = self._load_all_from_sql(con_ro)
-                        with self._lock:
-                            self._notes_by_id = notes_map
-                            self._cached_sig = sig
-                        return dict(notes_map)
+                with self._open_ro() as con_ro:
+                    if self._schema_ok(con_ro):
+                        row = con_ro.execute("SELECT value FROM meta WHERE key='last_sync_sig'").fetchone()
+                        db_sig = str(row[0]) if row else ""
+                        if db_sig == sig:
+                            notes_map = self._load_all_from_sql(con_ro)
+                            with self._lock:
+                                self._notes_by_id = notes_map
+                                self._cached_sig = sig
+                            return dict(notes_map)
             except sqlite3.Error:
                 pass
-            finally:
-                if con_ro is not None:
-                    con_ro.close()
 
         with file_lock(self._lock_path, blocking=True):
             with self._lock:
                 con, notes_map = self._sync_locked()
-                con.close()
-                return dict(notes_map)
+                with closing(con):
+                    return dict(notes_map)
 
     def rebuild_index(self) -> int:
         """Force full SQLite FTS5 rebuild from Markdown files on disk."""
         with file_lock(self._lock_path, blocking=True):
             with self._lock:
                 con, notes_map = self._sync_locked(force_rebuild=True)
-                con.close()
+                with closing(con):
+                    pass
                 if not self.flat_layout:
                     self._write_core_file_locked(list(notes_map.values()))
                 return len(notes_map)
@@ -1988,7 +2002,7 @@ class MemoryEngine:
         with file_lock(self._lock_path, blocking=True):
             with self._lock:
                 _con, notes_map = self._sync_locked()
-                try:
+                with closing(_con):
                     raw = dict(self._read_project_meta_raw(pk))
                     raw["project"] = pk
                     raw["display_name"] = project_display_name(pk)
@@ -2010,8 +2024,6 @@ class MemoryEngine:
                     raw["updated_at"] = now_iso
                     self._write_project_meta_unlocked(pk, raw)
                     self._write_core_file_locked(list(notes_map.values()))
-                finally:
-                    _con.close()
         return self.get_project_status(pk)
 
     def archive_project(self, project_key: str, *, reason: str = "") -> dict[str, Any]:
@@ -2543,7 +2555,7 @@ class MemoryEngine:
                 old_id = str(rec.get("old_id") or "").strip()
 
                 con, notes_map = self._sync_locked()
-                try:
+                with closing(con):
                     new_note = notes_map.get(new_id)
                     old_note = notes_map.get(old_id)
                     if dec in {"replace", "discard_new"}:
@@ -2693,8 +2705,6 @@ class MemoryEngine:
                         "old_id": old_id,
                         "resolved_at": now_iso,
                     }
-                finally:
-                    con.close()
 
     def save(
         self,
@@ -2790,7 +2800,7 @@ class MemoryEngine:
         with file_lock(self._lock_path, blocking=True):
             with self._lock:
                 con, notes_map = self._sync_locked()
-                try:
+                with closing(con):
                     # 1. Explicit in-place update by note_id
                     if note_id:
                         target = notes_map.get(note_id)
@@ -3126,8 +3136,6 @@ class MemoryEngine:
                     if blocked_reasons:
                         res_meta["blocked_reasons"] = blocked_reasons
                     return new_note, res_meta
-                finally:
-                    con.close()
 
     def update_status(
         self,
@@ -3147,7 +3155,7 @@ class MemoryEngine:
         with file_lock(self._lock_path, blocking=True):
             with self._lock:
                 con, notes_map = self._sync_locked()
-                try:
+                with closing(con):
                     target = notes_map.get(note_id)
                     if target is None or not target.file_path.is_file():
                         return False
@@ -3205,8 +3213,6 @@ class MemoryEngine:
                     if not self.flat_layout:
                         self._write_core_file_locked(list(notes_map.values()))
                     return True
-                finally:
-                    con.close()
 
     def update_note(
         self,
@@ -3236,7 +3242,7 @@ class MemoryEngine:
         with file_lock(self._lock_path, blocking=True):
             with self._lock:
                 con, notes_map = self._sync_locked()
-                try:
+                with closing(con):
                     target = notes_map.get(note_id)
                     if target is None or not target.file_path.is_file():
                         return None
@@ -3372,8 +3378,6 @@ class MemoryEngine:
                             )
                         self._write_core_file_locked(list(notes_map.values()))
                     return upd
-                finally:
-                    con.close()
 
     def delete_note(self, note_id: str, *, caller_trust_tier: int | None = None) -> bool:
         if not self.root_dir.exists():
@@ -3381,7 +3385,7 @@ class MemoryEngine:
         with file_lock(self._lock_path, blocking=True):
             with self._lock:
                 con, notes_map = self._sync_locked()
-                try:
+                with closing(con):
                     target = notes_map.get(note_id)
                     if target is None or not target.file_path.is_file():
                         return False
@@ -3406,8 +3410,6 @@ class MemoryEngine:
                     if not self.flat_layout:
                         self._write_core_file_locked(list(notes_map.values()))
                     return True
-                finally:
-                    con.close()
 
     # -- Isolated .inbox/ review queue & 30-day rejected fingerprint log --- #
 
@@ -3632,7 +3634,7 @@ class MemoryEngine:
                     raise ValueError(f"Inbox item not found: {nid}")
 
                 con, notes_map = self._sync_locked()
-                try:
+                with closing(con):
                     eff_supersedes = (supersedes or "").strip()
                     old_target: MemoryNote | None = None
                     similar_existing: list[dict[str, Any]] = []
@@ -3881,8 +3883,6 @@ class MemoryEngine:
                     if blocked_reasons:
                         res_meta["blocked_reasons"] = blocked_reasons
                     return approved_note, res_meta
-                finally:
-                    con.close()
 
     def reject_inbox(self, note_id: str, *, reason: str = "", ttl_days: int = 30) -> dict[str, Any]:
         nid = (note_id or "").strip()
@@ -4127,13 +4127,10 @@ class MemoryEngine:
         if not self._db_path.is_file():
             return []
         try:
-            con = self._connect_ro()
+            with self._open_ro() as con:
+                fts_scores = self._fts_probe_scores(con, q_clean, limit=80)
         except sqlite3.Error:
             return []
-        try:
-            fts_scores = self._fts_probe_scores(con, q_clean, limit=80)
-        finally:
-            con.close()
 
         def _score_factors(n: MemoryNote) -> tuple[float, float, float, float, float]:
             imp_factor = (0.7 + 0.6 * n.importance) * (1.15 if n.pinned else 1.0)
@@ -4216,27 +4213,25 @@ class MemoryEngine:
         try:
             with file_lock(self._lock_path, blocking=True):
                 with self._lock:
-                    con = self._connect()
                     touched_projects: set[str] = set()
-                    try:
-                        self._begin_immediate(con)
-                        for nid in note_ids:
-                            con.execute(
-                                "UPDATE memories SET access_count = access_count + 1, last_accessed_at = ? WHERE id = ?",
-                                (now_iso, nid),
-                            )
-                            note_obj = self._notes_by_id.get(nid)
-                            if note_obj is not None:
-                                note_obj.access_count += 1
-                                note_obj.last_accessed_at = now_iso
-                                if not self.flat_layout and note_obj.scope == "project" and note_obj.project:
-                                    touched_projects.add(note_obj.project)
-                        self._commit(con)
-                    except Exception:
-                        self._rollback(con)
-                        raise
-                    finally:
-                        con.close()
+                    with closing(self._connect()) as con:
+                        try:
+                            self._begin_immediate(con)
+                            for nid in note_ids:
+                                con.execute(
+                                    "UPDATE memories SET access_count = access_count + 1, last_accessed_at = ? WHERE id = ?",
+                                    (now_iso, nid),
+                                )
+                                note_obj = self._notes_by_id.get(nid)
+                                if note_obj is not None:
+                                    note_obj.access_count += 1
+                                    note_obj.last_accessed_at = now_iso
+                                    if not self.flat_layout and note_obj.scope == "project" and note_obj.project:
+                                        touched_projects.add(note_obj.project)
+                            self._commit(con)
+                        except Exception:
+                            self._rollback(con)
+                            raise
                     for pk in touched_projects:
                         meta = self._read_project_meta_raw(pk)
                         if str(meta.get("status") or "active").strip().lower() == "active":

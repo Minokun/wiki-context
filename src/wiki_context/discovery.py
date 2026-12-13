@@ -184,9 +184,10 @@ class PairingManager:
         instance_id: str,
         fp: str,
         urls: list[str],
-        allowed_vaults: list[str],
+        allowed_vaults: list[str] | None,
         groups: list[str],
         llm_egress_policy: str = "",
+        scopes: list[str] | None = None,
         ttl_sec: int = DEFAULT_PAIRING_TTL_SEC,
         allow_loopback: bool = False,
     ) -> dict[str, Any]:
@@ -195,11 +196,25 @@ class PairingManager:
         otp_id = f"otp_{secrets.token_hex(4)}"
         otp_secret = secrets.token_urlsafe(18)
         exp = int(time.time()) + ttl
-        allowed_list = list(allowed_vaults) or ["*"]
+        if allowed_vaults is None:
+            allowed_list = ["*"]
+        else:
+            allowed_list = [str(x).strip() for x in allowed_vaults if str(x).strip()]
+            if not allowed_list:
+                raise ValueError("allowed_vaults 不能为空，请至少选择一个授权知识库")
         groups_list = list(groups) or ["reader"]
         norm_egress = str(llm_egress_policy or "").strip().lower()
         if norm_egress not in {"allow", "only_local", "forbid"}:
             norm_egress = ""
+        valid_scopes = {"kb:context", "kb:ask", "kb:remote_proxy", "memory:read", "memory:write"}
+        if scopes is None:
+            scopes_list = ["kb:context"]
+        else:
+            scopes_list = []
+            for s in scopes:
+                sc = str(s or "").strip()
+                if sc in valid_scopes and sc not in scopes_list:
+                    scopes_list.append(sc)
 
         with self._lock:
             if self._storage_path is not None and self._lock_path is not None:
@@ -213,6 +228,7 @@ class PairingManager:
                         "allowed_vaults": allowed_list,
                         "groups": groups_list,
                         "llm_egress_policy": norm_egress,
+                        "scopes": scopes_list,
                         "attempts": 0,
                     }
                     self._save_file_tickets_locked(tickets)
@@ -224,6 +240,7 @@ class PairingManager:
                     "allowed_vaults": allowed_list,
                     "groups": groups_list,
                     "llm_egress_policy": norm_egress,
+                    "scopes": scopes_list,
                     "attempts": 0,
                 }
 
@@ -274,6 +291,7 @@ class PairingManager:
                     "allowed_vaults": list(mem_rec["allowed_vaults"]),
                     "groups": list(mem_rec["groups"]),
                     "llm_egress_policy": str(mem_rec.get("llm_egress_policy") or ""),
+                    "scopes": list(mem_rec.get("scopes") or ["kb:context"]),
                 }
 
             self._storage_path.parent.mkdir(parents=True, exist_ok=True)
@@ -303,6 +321,7 @@ class PairingManager:
                     "allowed_vaults": list(rec.get("allowed_vaults") or ["*"]),
                     "groups": list(rec.get("groups") or ["reader"]),
                     "llm_egress_policy": str(rec.get("llm_egress_policy") or ""),
+                    "scopes": list(rec.get("scopes") or ["kb:context"]),
                 }
 
 
@@ -432,11 +451,13 @@ class LanDiscoveryResponder:
         fp: str,
         host_label: str,
         get_gateway_port: Callable[[], int | None],
+        get_capabilities: Callable[[], list[str]] | None = None,
     ):
         self.instance_id = instance_id
         self.fp = fp
         self.host_label = host_label
         self.get_gateway_port = get_gateway_port
+        self.get_capabilities = get_capabilities
         self._stop = threading.Event()
         self._sock: socket.socket | None = None
         self._thread: threading.Thread | None = None
@@ -472,13 +493,24 @@ class LanDiscoveryResponder:
             gw_port = self.get_gateway_port()
             if not gw_port:
                 continue
+            caps_list = ["context"]
+            if self.get_capabilities is not None:
+                try:
+                    raw_caps = self.get_capabilities() or []
+                    cleaned = [str(c).strip() for c in raw_caps if str(c).strip()]
+                    if cleaned:
+                        caps_list = cleaned
+                except Exception:
+                    pass
             reply = json.dumps({
                 "v": 1,
+                "protocol_version": "1.0",
                 "instance_id": self.instance_id,
                 "fp": self.fp,
                 "host": self.host_label,
                 "gateway_port": int(gw_port),
                 "version": __version__,
+                "capabilities": caps_list,
             }, ensure_ascii=False).encode("utf-8")
             try:
                 self._sock.sendto(reply, addr)
@@ -543,3 +575,295 @@ def probe_lan_udp(*, timeout: float = 0.65, self_instance_id: str = "") -> list[
     finally:
         sock.close()
     return list(found.values())
+
+
+class DevicePairRequestManager:
+    """Thread-safe (+ optional file-backed) LAN device pairing request queue with 6-digit codes."""
+
+    DEFAULT_TTL_SEC = 120
+    RATE_WINDOW_SEC = 60.0
+    MAX_REQ_PER_IP_PER_WINDOW = 8
+    MAX_ACTIVE_REQUESTS = 20
+
+    def __init__(self, *, storage_path: Path | str | None = None, ttl_sec: int = DEFAULT_TTL_SEC) -> None:
+        self._lock = threading.Lock()
+        self._ttl_sec = max(30, min(int(ttl_sec), 600))
+        self._requests: dict[str, dict[str, Any]] = {}
+        self._rate_hits: dict[str, list[float]] = {}
+        self._storage_path = Path(storage_path).expanduser().resolve() if storage_path else None
+        self._lock_path = (self._storage_path.parent / ".state.lock") if self._storage_path else None
+        if self._storage_path is not None and self._storage_path.is_file():
+            self._with_store(lambda _items, _now: (None, False))
+
+    def _load_locked(self) -> dict[str, dict[str, Any]]:
+        if self._storage_path is None:
+            return self._requests
+        if not self._storage_path.is_file():
+            return {}
+        try:
+            raw = json.loads(self._storage_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        items = raw.get("requests") if isinstance(raw, dict) else None
+        if not isinstance(items, dict):
+            return {}
+        return {str(k): dict(v) for k, v in items.items() if isinstance(v, dict)}
+
+    def _save_locked(self, items: dict[str, dict[str, Any]]) -> None:
+        if self._storage_path is None:
+            self._requests = items
+            return
+        self._storage_path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(
+            self._storage_path,
+            {"version": 1, "requests": items},
+            private_mode=True,
+        )
+
+    def _purge_expired(self, items: dict[str, dict[str, Any]], now: float) -> bool:
+        dead: list[str] = []
+        dirty = False
+        for k, v in items.items():
+            if not isinstance(v, dict):
+                dead.append(k)
+                continue
+            status = str(v.get("status") or "")
+            exp = float(v.get("expires_at") or 0)
+            if status == "approved":
+                approved_at = float(v.get("approved_at") or v.get("created_at") or 0)
+                if now >= approved_at + 60.0 and v.get("token"):
+                    v["token"] = ""
+                    dirty = True
+                if now >= approved_at + 120.0:
+                    dead.append(k)
+            elif exp <= now:
+                dead.append(k)
+        for k in dead:
+            items.pop(k, None)
+            dirty = True
+        return dirty
+
+    def _with_store(self, fn: Callable[[dict[str, dict[str, Any]], float], Any]) -> Any:
+        now = time.time()
+        with self._lock:
+            if self._storage_path is not None and self._lock_path is not None:
+                self._storage_path.parent.mkdir(parents=True, exist_ok=True)
+                with file_lock(self._lock_path, blocking=True):
+                    items = self._load_locked()
+                    dirty = self._purge_expired(items, now)
+                    res, mut = fn(items, now)
+                    if dirty or mut:
+                        self._save_locked(items)
+                    return res
+            items = self._load_locked()
+            self._purge_expired(items, now)
+            res, _ = fn(items, now)
+            return res
+
+    def create_request(
+        self,
+        *,
+        device_id: str,
+        device_name: str,
+        client_ip: str,
+        requested_scopes: list[str] | None = None,
+    ) -> dict[str, Any]:
+        clean_ip = str(client_ip or "").strip() or "unknown"
+        clean_dev_id = str(device_id or "").strip()[:64] or "eva_device"
+        clean_dev_name = str(device_name or clean_dev_id).strip()[:64] or "EVA S31"
+        req_scopes: list[str] = []
+        allowed_scopes = {"kb:context", "kb:ask", "memory:read", "memory:write"}
+        for s in requested_scopes or ["kb:context", "kb:ask", "memory:read", "memory:write"]:
+            sc = str(s or "").strip()
+            if sc in allowed_scopes and sc not in req_scopes:
+                req_scopes.append(sc)
+        if not req_scopes:
+            req_scopes = ["kb:context", "kb:ask", "memory:read", "memory:write"]
+
+        now_mono = time.monotonic()
+        with self._lock:
+            hits = [t for t in self._rate_hits.get(clean_ip, []) if now_mono - t <= self.RATE_WINDOW_SEC]
+            if len(hits) >= self.MAX_REQ_PER_IP_PER_WINDOW:
+                raise RuntimeError("Too many pairing requests from this device IP; try again in a minute")
+            hits.append(now_mono)
+            self._rate_hits[clean_ip] = hits
+
+        def _evict_priority(kv: tuple[str, dict[str, Any]]) -> tuple[int, float] | None:
+            rec = kv[1]
+            st = str(rec.get("status") or "")
+            created = float(rec.get("created_at") or 0)
+            if st == "rejected":
+                return (0, created)
+            if st == "approved":
+                if rec.get("token"):
+                    return None
+                return (1, created)
+            return (2, created)
+
+        def _op(items: dict[str, dict[str, Any]], now: float):
+            while len(items) >= self.MAX_ACTIVE_REQUESTS:
+                evictable = [
+                    (prio, rid)
+                    for rid, rec in items.items()
+                    if (prio := _evict_priority((rid, rec))) is not None
+                ]
+                if not evictable:
+                    raise RuntimeError("Too many active approved pairing requests; try again shortly")
+                evictable.sort(key=lambda pair: pair[0])
+                items.pop(evictable[0][1], None)
+            existing_codes = {str(v.get("verify_code") or "") for v in items.values()}
+            verify_code = f"{secrets.randbelow(1_000_000):06d}"
+            while verify_code in existing_codes:
+                verify_code = f"{secrets.randbelow(1_000_000):06d}"
+            req_id = f"pr_{secrets.token_hex(8)}"
+            poll_secret = secrets.token_urlsafe(24)
+            expires_at = now + self._ttl_sec
+            items[req_id] = {
+                "request_id": req_id,
+                "device_id": clean_dev_id,
+                "device_name": clean_dev_name,
+                "client_ip": clean_ip,
+                "verify_code": verify_code,
+                "poll_secret_sha256": hashlib.sha256(poll_secret.encode("utf-8")).hexdigest(),
+                "requested_scopes": req_scopes,
+                "status": "pending",
+                "created_at": now,
+                "expires_at": expires_at,
+            }
+            return {
+                "request_id": req_id,
+                "verify_code": verify_code,
+                "poll_secret": poll_secret,
+                "expires_in": self._ttl_sec,
+            }, True
+
+        return self._with_store(_op)
+
+    def poll_status(self, request_id: str, poll_secret: str) -> dict[str, Any]:
+        rid = str(request_id or "").strip()
+        secret = str(poll_secret or "").strip()
+        if not rid or not secret:
+            raise PermissionError("Missing poll secret")
+        submitted_hash = hashlib.sha256(secret.encode("utf-8")).hexdigest()
+
+        def _op(items: dict[str, dict[str, Any]], now: float):
+            rec = items.get(rid)
+            if not isinstance(rec, dict):
+                raise KeyError(f"Unknown or expired pairing request: {rid}")
+            expected_hash = str(rec.get("poll_secret_sha256") or "")
+            if not expected_hash or not hmac.compare_digest(submitted_hash, expected_hash):
+                raise PermissionError("Invalid poll secret")
+            st = str(rec.get("status") or "pending")
+            if st == "approved":
+                raw_tok = str(rec.get("token") or "")
+                payload = {
+                    "status": "approved",
+                    "token": raw_tok,
+                    "token_delivered": not bool(raw_tok),
+                    "token_id": str(rec.get("token_id") or ""),
+                    "allowed_vaults": list(rec.get("allowed_vaults") or []),
+                    "scopes": list(rec.get("scopes") or []),
+                    "host_name": str(rec.get("host_name") or ""),
+                    "fp": str(rec.get("fp") or ""),
+                }
+                # One-shot token delivery: scrub plaintext bearer token after first fetch.
+                if raw_tok:
+                    rec["token"] = ""
+                    return payload, True
+                return payload, False
+            if st == "rejected":
+                return {"status": "rejected"}, False
+            exp = float(rec.get("expires_at") or 0)
+            if exp <= now:
+                items.pop(rid, None)
+                return {"status": "expired"}, True
+            return {"status": "pending", "expires_in": max(1, int(exp - now))}, False
+
+        return self._with_store(_op)
+
+    def list_pending(self) -> list[dict[str, Any]]:
+        def _op(items: dict[str, dict[str, Any]], now: float):
+            out: list[dict[str, Any]] = []
+            for rec in sorted(items.values(), key=lambda r: float(r.get("created_at") or 0), reverse=True):
+                if str(rec.get("status") or "") != "pending":
+                    continue
+                exp = float(rec.get("expires_at") or 0)
+                if exp <= now:
+                    continue
+                out.append({
+                    "request_id": str(rec.get("request_id") or ""),
+                    "device_id": str(rec.get("device_id") or ""),
+                    "device_name": str(rec.get("device_name") or ""),
+                    "client_ip": str(rec.get("client_ip") or ""),
+                    "verify_code": str(rec.get("verify_code") or ""),
+                    "requested_scopes": list(rec.get("requested_scopes") or []),
+                    "created_at": float(rec.get("created_at") or 0),
+                    "expires_in": max(1, int(exp - now)),
+                })
+            return out, False
+
+        return self._with_store(_op)
+
+    def approve(
+        self,
+        request_id_or_code: str,
+        *,
+        token: str,
+        token_id: str,
+        allowed_vaults: list[str],
+        scopes: list[str],
+        host_name: str,
+        fp: str,
+    ) -> dict[str, Any]:
+        target = "".join(str(request_id_or_code or "").split())
+        if not target:
+            raise ValueError("Missing request_id or 6-digit verify_code")
+
+        def _op(items: dict[str, dict[str, Any]], now: float):
+            matched_id = ""
+            for rid, rec in items.items():
+                if not isinstance(rec, dict) or rec.get("status") != "pending":
+                    continue
+                if float(rec.get("expires_at") or 0) <= now:
+                    continue
+                if rid == target or str(rec.get("verify_code") or "") == target:
+                    matched_id = rid
+                    break
+            if not matched_id:
+                raise KeyError(f"No pending pairing request matching '{target}'")
+            rec = items[matched_id]
+            rec["status"] = "approved"
+            rec["token"] = token
+            rec["token_id"] = token_id
+            rec["allowed_vaults"] = list(allowed_vaults)
+            rec["scopes"] = list(scopes)
+            rec["host_name"] = host_name
+            rec["fp"] = fp
+            rec["approved_at"] = now
+            return {
+                "request_id": matched_id,
+                "device_id": str(rec.get("device_id") or ""),
+                "device_name": str(rec.get("device_name") or ""),
+                "token_id": token_id,
+                "allowed_vaults": list(allowed_vaults),
+                "scopes": list(scopes),
+            }, True
+
+        return self._with_store(_op)
+
+    def reject(self, request_id_or_code: str) -> bool:
+        target = "".join(str(request_id_or_code or "").split())
+        if not target:
+            return False
+
+        def _op(items: dict[str, dict[str, Any]], _now: float):
+            for rid, rec in items.items():
+                if not isinstance(rec, dict) or rec.get("status") != "pending":
+                    continue
+                if rid == target or str(rec.get("verify_code") or "") == target:
+                    rec["status"] = "rejected"
+                    return True, True
+            return False, False
+
+        return bool(self._with_store(_op))
+

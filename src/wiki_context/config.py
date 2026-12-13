@@ -389,13 +389,15 @@ def normalize_domain_profile(raw: Any, *, preserve_meta: bool = True) -> dict[st
             if len(entity_hints) >= 6:
                 break
     query_tips = " ".join(str(raw.get("query_tips") or "").split()).strip()[:80]
-    if not domain and not entity_hints and not query_tips:
+    exclusion_hint = " ".join(str(raw.get("exclusion_hint") or "").split()).strip()[:30]
+    if not domain and not entity_hints and not query_tips and not exclusion_hint:
         return {}
 
     out: dict[str, Any] = {
         "domain": domain,
         "entity_hints": entity_hints,
         "query_tips": query_tips,
+        "exclusion_hint": exclusion_hint,
     }
     if preserve_meta:
         src = str(raw.get("source") or "").strip().lower()

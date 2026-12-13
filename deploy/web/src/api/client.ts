@@ -12,6 +12,7 @@ import type {
   DoctorResponse,
   ImaKbItem,
   ImaStatusResponse,
+  ImportContentResponse,
   ImportUrlResponse,
   IpAccessPolicy,
   IpAccessResponse,
@@ -29,6 +30,8 @@ import type {
   MemoryProjectInfo,
   NetworkDiscoveryResponse,
   OverviewResponse,
+  ResearchPlan,
+  ResearchPlanResponse,
   TokenRecord,
 } from "../types";
 
@@ -43,16 +46,100 @@ async function authHeaders(extra?: Record<string, string>): Promise<Record<strin
   return h;
 }
 
-async function requestJson<T>(path: string, body?: unknown): Promise<T> {
+export interface RequestOptions {
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+export interface ProbeRequestOptions extends RequestOptions {
+  skipRemoteProbe?: boolean;
+}
+
+async function fetchWithOptions(
+  url: string,
+  init: RequestInit,
+  options?: RequestOptions,
+): Promise<Response> {
+  const timeoutMs = options?.timeoutMs;
+  const outerSignal = options?.signal;
+  if (!outerSignal && (!timeoutMs || timeoutMs <= 0)) {
+    return fetch(url, init);
+  }
+  const ctrl = new AbortController();
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const onOuterAbort = () => {
+    ctrl.abort(outerSignal?.reason);
+  };
+  if (outerSignal) {
+    if (outerSignal.aborted) {
+      ctrl.abort(outerSignal.reason);
+    } else {
+      outerSignal.addEventListener("abort", onOuterAbort, { once: true });
+    }
+  }
+  if (timeoutMs && timeoutMs > 0) {
+    timer = setTimeout(() => {
+      timedOut = true;
+      ctrl.abort(new Error(`Request timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+  }
+  try {
+    return await fetch(url, { ...init, signal: ctrl.signal });
+  } catch (err) {
+    if (timedOut) {
+      throw new Error(`Request timed out after ${timeoutMs}ms`);
+    }
+    throw err;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    if (outerSignal) outerSignal.removeEventListener("abort", onOuterAbort);
+  }
+}
+
+export function parseContentDispositionFilename(header: string | null): string | null {
+  if (!header) return null;
+  const starMatch = header.match(/filename\*\s*=\s*(?:UTF-8|utf-8)''([^;]+)/i);
+  if (starMatch && starMatch[1]) {
+    const raw = starMatch[1].trim().replace(/^["']|["']$/g, "");
+    try {
+      const decoded = decodeURIComponent(raw).split(/[/\\]/).pop()?.trim();
+      if (decoded) return decoded;
+    } catch {
+      // fall through to quoted filename
+    }
+  }
+  const quotedMatch = header.match(/filename\s*=\s*"([^"]+)"/i);
+  if (quotedMatch && quotedMatch[1]) {
+    const clean = quotedMatch[1].split(/[/\\]/).pop()?.trim();
+    if (clean) return clean;
+  }
+  const plainMatch = header.match(/filename\s*=\s*([^;\s]+)/i);
+  if (plainMatch && plainMatch[1]) {
+    const clean = plainMatch[1].trim().replace(/^["']|["']$/g, "").split(/[/\\]/).pop()?.trim();
+    if (clean) return clean;
+  }
+  return null;
+}
+
+async function requestJson<T>(
+  path: string,
+  body?: unknown,
+  options?: RequestOptions,
+): Promise<T> {
   const boot = await getBootstrapConfig();
   const url = `${boot.baseUrl}${path}`;
   const isPost = body !== undefined;
   const headers = await authHeaders(isPost ? { "Content-Type": "application/json" } : undefined);
-  const resp = await fetch(url, {
-    method: isPost ? "POST" : "GET",
-    headers,
-    body: isPost ? JSON.stringify(body) : undefined,
-  });
+  const resp = await fetchWithOptions(
+    url,
+    {
+      method: isPost ? "POST" : "GET",
+      headers,
+      body: isPost ? JSON.stringify(body) : undefined,
+    },
+    options,
+  );
   const text = await resp.text();
   let parsed: unknown = {};
   try {
@@ -68,7 +155,12 @@ async function requestJson<T>(path: string, body?: unknown): Promise<T> {
 }
 
 export const api = {
-  overview: () => requestJson<OverviewResponse>("/api/overview"),
+  overview: (options?: ProbeRequestOptions) =>
+    requestJson<OverviewResponse>(
+      options?.skipRemoteProbe ? "/api/overview?skip_remote_probe=1" : "/api/overview",
+      undefined,
+      options,
+    ),
   doctor: () => requestJson<DoctorResponse>("/api/doctor"),
 
   // Filesystem browser
@@ -198,6 +290,7 @@ export const api = {
     vlm_api_key?: string;
     clear_vlm_api_key?: boolean;
     ocr_cmd?: string;
+    asr_cmd?: string;
   }) => requestJson<LlmCompilerStatus>("/api/llm/config", payload),
   testLlmConfig: (payload?: {
     provider?: string;
@@ -271,7 +364,7 @@ export const api = {
     max_tokens?: number;
   }) => requestJson<Record<string, unknown>>("/api/playground/inspect", payload),
 
-  getAssistantConfig: async (): Promise<{
+  getAssistantConfig: async (options?: ProbeRequestOptions): Promise<{
     supported: boolean;
     forbidden?: boolean;
     error?: string;
@@ -279,7 +372,12 @@ export const api = {
   }> => {
     const boot = await getBootstrapConfig();
     const headers = await authHeaders();
-    const resp = await fetch(`${boot.baseUrl}/api/assistant/config`, { method: "GET", headers });
+    const qs = options?.skipRemoteProbe ? "?skip_remote_probe=1" : "";
+    const resp = await fetchWithOptions(
+      `${boot.baseUrl}/api/assistant/config${qs}`,
+      { method: "GET", headers },
+      options,
+    );
     if (resp.status === 404) {
       return { supported: false, config: null };
     }
@@ -319,6 +417,33 @@ export const api = {
     }),
   resetAssistantToolCache: () =>
     requestJson<{ cleared: boolean }>("/api/assistant/reset-tool-cache", {}),
+  generateResearchPlan: async (
+    payload: { vault_ids: string[]; question: string },
+    options?: RequestOptions,
+  ): Promise<ResearchPlanResponse> => {
+    const boot = await getBootstrapConfig();
+    const headers = await authHeaders({ "Content-Type": "application/json" });
+    const resp = await fetchWithOptions(
+      `${boot.baseUrl}/api/assistant/research-plan`,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify(payload),
+      },
+      options,
+    );
+    const text = await resp.text();
+    let parsed: unknown = {};
+    try {
+      parsed = text ? JSON.parse(text) : {};
+    } catch {
+      parsed = { error: text || `HTTP ${resp.status}` };
+    }
+    if (!resp.ok) {
+      throw new Error((parsed as { error?: string })?.error || `HTTP ${resp.status}`);
+    }
+    return parsed as ResearchPlanResponse;
+  },
   updateAssistantLlm: (payload: {
     mode: "inherit" | "custom";
     provider?: string;
@@ -438,8 +563,10 @@ export const api = {
     }
     const blob = await resp.blob();
     const ext = payload.format === "docx" ? "docx" : "md";
-    const safe = (payload.title || "深度研究报告").replace(/[\\/:*?"<>|\s]+/g, "-").slice(0, 48) || "research-report";
-    return { blob, filename: `${safe}.${ext}` };
+    const parsedName = parseContentDispositionFilename(resp.headers.get("Content-Disposition"));
+    const safe =
+      (payload.title || "深度研究报告").replace(/[\\/:*?"<>|\s]+/g, "-").slice(0, 60) || "research-report";
+    return { blob, filename: parsedName || `${safe}.${ext}` };
   },
   importVaultUrls: (payload: {
     vault_id: string;
@@ -447,6 +574,15 @@ export const api = {
     folder?: string;
     overwrite?: boolean;
   }) => requestJson<ImportUrlResponse>("/api/vaults/import-url", payload),
+  importVaultContent: (payload: {
+    vault_id: string;
+    content: string;
+    source_url?: string;
+    title?: string;
+    content_format?: "auto" | "html" | "markdown";
+    folder?: string;
+    overwrite?: boolean;
+  }) => requestJson<ImportContentResponse>("/api/vaults/import-content", payload),
 
   // Tencent ima Read-Only Integration
   getImaStatus: () => requestJson<ImaStatusResponse>("/api/integrations/ima/status"),
@@ -967,6 +1103,7 @@ export async function streamAgentAsk(
     vault_ids: string[];
     question: string;
     mode?: "fast" | "deep_research";
+    research_plan?: ResearchPlan;
     conv_id?: string;
     history?: { q: string; a: string; status?: string; error?: string; citations?: AgentCitation[] }[];
   },
@@ -994,6 +1131,13 @@ export async function streamAgentAsk(
         turn_id?: string;
         incognito?: boolean;
         excluded_vaults?: { id: string; name: string; error: string }[];
+        evidence_truncated?: boolean;
+        evidence_kept_count?: number;
+        research_plan?: {
+          title?: string;
+          outline?: string[];
+          sub_questions?: string[];
+        };
       },
     ) => void;
     onError?: (errObj: { code?: string; error: string }) => void;

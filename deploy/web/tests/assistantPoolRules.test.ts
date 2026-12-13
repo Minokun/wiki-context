@@ -5,6 +5,7 @@ import {
   buildWorkbenchJumpPayload,
   computeVaultSelectionState,
   extractAtMentionQuery,
+  extractTurnResearchPlan,
   filterMentionVaults,
   formatCitationLocation,
   formatJumpPayloadLocation,
@@ -12,10 +13,14 @@ import {
   formatVaultRoutingTooltip,
   getRetrievalModeNotice,
   groupCitationsByVault,
+  isVaultPoolSelectable,
   pickDefaultSelectedVaults,
+  resolveBootOrCalibrationTab,
   shouldDefaultToAskTab,
+  shouldOfferDeepResearchEscalation,
   type VaultPoolEntry,
 } from "../src/utils/assistantPoolRules.ts";
+import { MAX_EXPORT_REPORT_BYTES, saveExportedFile } from "../src/platform/adapter.ts";
 
 const LOCAL_NORM: VaultPoolEntry = {
   id: "v-local",
@@ -282,5 +287,240 @@ describe("assistantPoolRules state machine", () => {
     });
     assert.equal(switched.blockedReason, undefined);
     assert.deepEqual(switched.nextSelectedIds, ["v-local-sens"]);
+  });
+
+  it("supports C1 remote_probe_skipped boot_eligible placeholder without ask->vaults reverse flicker", () => {
+    const fastConfigRes = {
+      supported: true,
+      forbidden: false,
+      config: {
+        llm_ready: true,
+        remote_probe_skipped: true,
+        vaults: {
+          "v-rem": { authorized: false, boot_eligible: true },
+        },
+      },
+    };
+    assert.equal(shouldDefaultToAskTab(fastConfigRes), true);
+    assert.equal(
+      shouldDefaultToAskTab({
+        supported: true,
+        forbidden: false,
+        config: {
+          llm_ready: true,
+          remote_probe_skipped: false,
+          vaults: { "v-rem": { authorized: false, boot_eligible: true } },
+        },
+      }),
+      false,
+    );
+
+    const bootTab = resolveBootOrCalibrationTab({
+      currentTab: "vaults",
+      userNavigated: false,
+      isInitialBoot: true,
+      configRes: fastConfigRes,
+    });
+    assert.equal(bootTab, "ask");
+
+    // Background calibration reveals remote vault is offline -> MUST stay on "ask", never flip back to "vaults"
+    const failedFullRes = {
+      supported: true,
+      forbidden: false,
+      config: {
+        llm_ready: true,
+        remote_probe_skipped: false,
+        vaults: { "v-rem": { authorized: false, boot_eligible: true } },
+      },
+    };
+    assert.equal(
+      resolveBootOrCalibrationTab({
+        currentTab: bootTab,
+        userNavigated: false,
+        isInitialBoot: false,
+        configRes: failedFullRes,
+      }),
+      "ask",
+    );
+
+    // If boot timed out to "vaults", calibration can still promote one-way "vaults" -> "ask" unless user navigated
+    assert.equal(
+      resolveBootOrCalibrationTab({
+        currentTab: "vaults",
+        userNavigated: false,
+        isInitialBoot: false,
+        configRes: {
+          supported: true,
+          forbidden: false,
+          config: { llm_ready: true, vaults: { "v-local": { authorized: true } } },
+        },
+      }),
+      "ask",
+    );
+    assert.equal(
+      resolveBootOrCalibrationTab({
+        currentTab: "vaults",
+        userNavigated: true,
+        isInitialBoot: false,
+        configRes: {
+          supported: true,
+          forbidden: false,
+          config: { llm_ready: true, vaults: { "v-local": { authorized: true } } },
+        },
+      }),
+      "vaults",
+    );
+  });
+
+  it("pre-selects probe_pending & boot_eligible remote vaults and drops them once probe fails", () => {
+    const pendingRemote: VaultPoolEntry = {
+      id: "v-rem-pending",
+      name: "远端知识库",
+      kind: "remote",
+      sensitive: false,
+      llm_egress: "allow",
+      authorized: false,
+      probe_pending: true,
+      boot_eligible: true,
+    };
+    assert.equal(isVaultPoolSelectable(pendingRemote), true);
+    assert.deepEqual(pickDefaultSelectedVaults([pendingRemote]), ["v-rem-pending"]);
+
+    const pendingState = computeVaultSelectionState([pendingRemote, LOCAL_SENS], ["v-rem-pending"]);
+    assert.deepEqual(pendingState.validSelectedIds, ["v-rem-pending"]);
+    assert.equal(pendingState.perVault["v-rem-pending"]?.disabled, false);
+    assert.equal(pendingState.perVault["v-local-sens"]?.disabled, true);
+
+    const offlineRemote: VaultPoolEntry = {
+      ...pendingRemote,
+      probe_pending: false,
+      authorized: false,
+    };
+    assert.equal(isVaultPoolSelectable(offlineRemote), false);
+    const offlineState = computeVaultSelectionState([offlineRemote], ["v-rem-pending"]);
+    assert.deepEqual(offlineState.validSelectedIds, []);
+    assert.equal(offlineState.perVault["v-rem-pending"]?.disabled, true);
+  });
+
+  it("handles Web fallback and Tauri payload size guard in saveExportedFile", async () => {
+    const prevWindow = (globalThis as Record<string, unknown>).window;
+    const prevDocument = (globalThis as Record<string, unknown>).document;
+    const prevUrl = (globalThis as Record<string, unknown>).URL;
+    try {
+      let clickedDownload = "";
+      let removed = false;
+      (globalThis as Record<string, unknown>).window = {
+        setTimeout: () => 1,
+      };
+      (globalThis as Record<string, unknown>).URL = {
+        createObjectURL: () => "blob:mock",
+        revokeObjectURL: () => {},
+      };
+      (globalThis as Record<string, unknown>).document = {
+        body: {
+          appendChild: () => {},
+        },
+        createElement: () => ({
+          href: "",
+          download: "",
+          click() {
+            clickedDownload = this.download;
+          },
+          remove() {
+            removed = true;
+          },
+        }),
+      };
+
+      const webRes = await saveExportedFile(new Blob(["# hi"]), "report.md", "md");
+      assert.deepEqual(webRes, { saved: true });
+      assert.equal(clickedDownload, "report.md");
+      assert.equal(removed, true);
+
+      // Tauri size guards reject empty and > 16 MiB blobs
+      (globalThis as Record<string, unknown>).window = {
+        __TAURI_INTERNALS__: {},
+      };
+      await assert.rejects(
+        () => saveExportedFile(new Blob([]), "empty.md", "md"),
+        /为空/,
+      );
+      const tooBig = new Blob([new Uint8Array(MAX_EXPORT_REPORT_BYTES + 1)]);
+      await assert.rejects(
+        () => saveExportedFile(tooBig, "big.docx", "docx"),
+        /16 MiB/,
+      );
+    } finally {
+      (globalThis as Record<string, unknown>).window = prevWindow;
+      (globalThis as Record<string, unknown>).document = prevDocument;
+      (globalThis as Record<string, unknown>).URL = prevUrl;
+    }
+  });
+});
+
+describe("Q4 Deep Research escalation & plan extraction (#57)", () => {
+  it("offers deep research escalation strictly on agent_forced with citations and incomplete/truncated signal", () => {
+    const cit = [{ n: 1, vault_id: "v1", source: "doc.md" }];
+    assert.equal(
+      shouldOfferDeepResearchEscalation({
+        retrieval_mode: "agent_forced",
+        citations: cit,
+        answer: "知识库中未找到足够信息。",
+      }),
+      true,
+    );
+    assert.equal(
+      shouldOfferDeepResearchEscalation({
+        retrieval_mode: "agent_forced",
+        citations: cit,
+        answer: "部分参数如下",
+        meta: { truncated: true },
+      }),
+      true,
+    );
+    // Complete answer with agent_forced does NOT trigger escalation (#57: 7/10 were already complete)
+    assert.equal(
+      shouldOfferDeepResearchEscalation({
+        retrieval_mode: "agent_forced",
+        citations: cit,
+        answer: "系统默认限流为 3500 RPS [1]。",
+        meta: { truncated: false },
+      }),
+      false,
+    );
+    // Zero citations or non-forced modes do NOT trigger
+    assert.equal(
+      shouldOfferDeepResearchEscalation({
+        retrieval_mode: "agent_forced",
+        citations: [],
+        answer: "知识库中未找到相关内容。",
+      }),
+      false,
+    );
+    assert.equal(
+      shouldOfferDeepResearchEscalation({
+        retrieval_mode: "agent",
+        citations: cit,
+        answer: "未能确认完整细节。",
+      }),
+      false,
+    );
+  });
+
+  it("extracts clamped editable research plan from done meta or research_plan tool step", () => {
+    const plan = extractTurnResearchPlan({
+      question: "原始研究主题",
+      meta: {
+        research_plan: {
+          title: "自定义标题",
+          outline: Array.from({ length: 15 }, (_, i) => `节 ${i + 1}`),
+          sub_questions: Array.from({ length: 8 }, (_, i) => `子问题 ${i + 1}`),
+        },
+      },
+    });
+    assert.ok(plan);
+    assert.equal(plan.title, "自定义标题");
+    assert.equal(plan.outline.length, 12);
+    assert.equal(plan.sub_questions.length, 6);
   });
 });

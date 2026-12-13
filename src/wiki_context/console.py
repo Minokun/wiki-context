@@ -51,11 +51,12 @@ from .assistant import (
     agent_answer,
     answer as assistant_answer,
     deep_research_answer,
+    generate_research_plan,
     probe_anthropic_tool_support,
     probe_openai_tool_support,
 )
 from .report_export import build_docx_report, build_markdown_report
-from .web_import import import_urls_to_vault
+from .web_import import import_raw_content_to_vault, import_urls_to_vault
 from .assistant_tools import (
     AgentToolExecutor,
     EvidencePool,
@@ -86,6 +87,7 @@ from .compiler import (
 )
 from .context import AllowAllPolicy, PrefixACLPolicy, Principal, SynonymBook
 from .discovery import (
+    DevicePairRequestManager,
     LanDiscoveryResponder,
     PairingManager,
     compute_host_fingerprint,
@@ -95,6 +97,7 @@ from .discovery import (
     probe_verified_pairing_endpoint,
 )
 from .gateway import (
+    DEFAULT_FILE_TOKEN_SCOPES,
     GatewayRoutesMixin,
     MultiVaultGateway,
     TokenRegistry,
@@ -107,8 +110,10 @@ from .gateway import (
     normalize_ip_policy,
     normalize_ip_rule,
     normalize_llm_egress_policy,
+    normalize_token_scopes,
     resolve_effective_llm_egress,
 )
+from .gateway_ask import GatewayAskManager
 from .freshness import snapshot_wiki_hashes
 from .ima_sync import ImaClient, ImaOpenApiError, _mask_secret, sync_ima_kb_to_vault
 from .lint import lint_vault
@@ -208,6 +213,8 @@ def normalize_gateway_url(raw_url: str) -> str:
 _LAN_IPS_CACHE_LOCK = threading.Lock()
 _LAN_IPS_CACHE: tuple[float, list[dict[str, str]]] | None = None
 _LAN_IPS_CACHE_TTL_SEC = 15.0
+
+MAX_EXPORT_REPORT_BYTES = 16 * 1024 * 1024
 
 _FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
@@ -801,15 +808,23 @@ def _mint_token_into_file(
     allowed_vaults: list[str] | None = None,
     expires_at: str = "",
     llm_egress_policy: str = "",
+    scopes: list[str] | None = None,
 ) -> dict[str, Any]:
     """Atomically append a new SHA-256-hashed Bearer token to ``tokens.json`` under file lock."""
     uid_clean = re.sub(r"[^\w\u4e00-\u9fff.@:-]+", "-", uid.strip()).strip("-")
     if not uid_clean:
         raise ValueError("令牌身份标识 (uid) 不能为空")
     grp_clean = [str(g).strip() for g in (groups or ["reader"]) if str(g).strip()] or ["reader"]
-    av_clean = [str(v).strip() for v in (allowed_vaults or ["*"]) if str(v).strip()] or ["*"]
     exp_norm = normalize_expires_at(expires_at)
     egress_norm = normalize_llm_egress_policy(llm_egress_policy)
+    scopes_norm = list(normalize_token_scopes(scopes, default=DEFAULT_FILE_TOKEN_SCOPES))
+    needs_vaults = any(sc in {"kb:context", "kb:ask", "kb:remote_proxy"} for sc in scopes_norm)
+    if allowed_vaults is None:
+        av_clean = ["*"]
+    else:
+        av_clean = [str(v).strip() for v in allowed_vaults if str(v).strip()]
+        if not av_clean and needs_vaults:
+            raise ValueError("至少需要指定一个授权知识库")
 
     raw_secret = f"wctx_{secrets.token_urlsafe(24)}"
     tok_id = f"tok_{secrets.token_hex(5)}"
@@ -825,6 +840,8 @@ def _mint_token_into_file(
         "disabled": False,
         "created_at": _now_iso(),
     }
+    if scopes is not None:
+        record["scopes"] = scopes_norm
     if exp_norm:
         record["expires_at"] = exp_norm
     if egress_norm:
@@ -890,6 +907,8 @@ def build_standalone_gateway_context(
 
     fp = compute_host_fingerprint(instance_id, host_secret) if (instance_id and host_secret) else ""
     pairing_mgr = PairingManager(storage_path=cfg_dir / "pairing_tickets.json")
+    pair_req_mgr = DevicePairRequestManager(storage_path=cfg_dir / "device_pair_requests.json")
+    memory_engine = MemoryEngine(cfg_dir / "memory", flat_layout=False, scrub_fn=scrub_secrets)
     telemetry = TelemetryStore(
         db_path=cfg_dir / "telemetry.sqlite",
         async_writer=True,
@@ -908,6 +927,8 @@ def build_standalone_gateway_context(
                 label=f"Paired: {clean_lbl}",
                 groups=grant["groups"],
                 allowed_vaults=grant["allowed_vaults"],
+                llm_egress_policy=str(grant.get("llm_egress_policy") or ""),
+                scopes=list(grant.get("scopes") or ["kb:context"]),
             )
             if registry is not None:
                 registry.force_reload()
@@ -938,11 +959,111 @@ def build_standalone_gateway_context(
                         return resp
             raise first_err
 
+    def _standalone_llm_runtime() -> dict[str, Any]:
+        cdata: dict[str, Any] = {}
+        if console_file.is_file():
+            try:
+                loaded = json.loads(console_file.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    cdata = loaded
+            except (OSError, ValueError):
+                pass
+        sec_path = cfg_dir / "llm_secrets.json"
+        sec: dict[str, Any] = {}
+        if sec_path.is_file():
+            try:
+                loaded_s = json.loads(sec_path.read_text(encoding="utf-8"))
+                if isinstance(loaded_s, dict):
+                    sec = loaded_s
+            except (OSError, ValueError):
+                pass
+        preset_map = {p["id"]: p for p in LLM_PROVIDER_PRESETS}
+        comp_cfg = cdata.get("llm_compiler") if isinstance(cdata.get("llm_compiler"), dict) else {}
+        asst_cfg = (cdata.get("assistant") or {}).get("llm") if isinstance(cdata.get("assistant"), dict) else {}
+        use_custom = isinstance(asst_cfg, dict) and str(asst_cfg.get("mode") or "").strip().lower() == "custom"
+        cfg = asst_cfg if use_custom else comp_cfg
+        provider = str(cfg.get("provider") or "deepseek").strip().lower()
+        if provider not in preset_map:
+            provider = "custom"
+        preset = preset_map[provider]
+        protocol = str(cfg.get("protocol") or preset["protocol"] or "openai").strip().lower()
+        if protocol not in {"openai", "anthropic"}:
+            protocol = "openai"
+        base_url = str(cfg.get("base_url") or preset["base_url"] or "").strip().rstrip("/")
+        model = str(cfg.get("model") or preset["model"] or "").strip()
+        max_tokens = max(256, min(16384, int(cfg.get("max_tokens") or 4096)))
+        disable_thinking = bool(cfg.get("disable_thinking", provider == "local"))
+        comp_base = str(comp_cfg.get("base_url") or preset_map.get(str(comp_cfg.get("provider") or "deepseek"), preset)["base_url"] or "").strip().rstrip("/")
+        saved_comp_key = str(sec.get("api_key") or "").strip()
+        saved_asst_key = str(sec.get("assistant_api_key") or "").strip()
+        env_key = resolve_llm_api_key(base_url, protocol=protocol) if base_url else ""
+        if use_custom:
+            eff_key = saved_asst_key or env_key or (saved_comp_key if base_url and base_url == comp_base else "")
+        else:
+            eff_key = saved_comp_key or env_key
+        key_optional = (provider == "local") or (bool(base_url) and is_local_llm_url(base_url))
+        return {
+            "provider": provider,
+            "protocol": protocol,
+            "base_url": base_url,
+            "model": model,
+            "api_key": eff_key,
+            "max_tokens": max_tokens,
+            "disable_thinking": disable_thinking,
+            "ready": bool(base_url and model and (eff_key or key_optional)),
+        }
+
+    def _standalone_remote_vaults() -> dict[str, dict[str, Any]]:
+        cdata: dict[str, Any] = {}
+        if console_file.is_file():
+            try:
+                loaded = json.loads(console_file.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    cdata = loaded
+            except (OSError, ValueError):
+                pass
+        rem_path = cfg_dir / "remotes.json"
+        creds: dict[str, Any] = {}
+        if rem_path.is_file():
+            try:
+                loaded_r = json.loads(rem_path.read_text(encoding="utf-8"))
+                if isinstance(loaded_r, dict) and isinstance(loaded_r.get("credentials"), dict):
+                    creds = loaded_r["credentials"]
+            except (OSError, ValueError):
+                pass
+        out: dict[str, dict[str, Any]] = {}
+        for item in cdata.get("vaults") or []:
+            if not isinstance(item, dict) or item.get("kind") != "remote":
+                continue
+            vid = str(item.get("id") or "").strip()
+            if not vid:
+                continue
+            out[vid] = {
+                "id": vid,
+                "name": str(item.get("name") or vid),
+                "layout": str(item.get("layout") or "zh"),
+                "gateway_url": str(item.get("gateway_url") or "").strip().rstrip("/"),
+                "remote_vault_id": str(item.get("remote_vault_id") or vid).strip(),
+                "token": str((creds.get(vid) or {}).get("token") or "").strip(),
+                "docs": int(item.get("cached_docs") or 0),
+                "sections": int(item.get("cached_sections") or 0),
+                "sensitive": bool(item.get("cached_sensitive") is True),
+                "llm_egress": str(item.get("cached_llm_egress") or "undeclared"),
+                "domain_profile": dict(item.get("cached_domain_profile") or {}),
+                "manual_description": str(item.get("manual_description") or ""),
+                "supports_search": bool(item.get("supports_search", True)),
+            }
+        return out
+
     return {
         "instance_id": instance_id,
         "fp": fp,
         "on_redeem_pairing": _redeem_fn,
         "telemetry": telemetry,
+        "llm_runtime_provider": _standalone_llm_runtime,
+        "remote_vaults_provider": _standalone_remote_vaults,
+        "pair_request_manager": pair_req_mgr,
+        "memory_engine": memory_engine,
     }
 
 
@@ -1003,6 +1124,7 @@ class ConsoleState:
         self.instance_id = str(init_data.get("instance_id") or "")
         self.fp = compute_host_fingerprint(self.instance_id, str(tok_data.get("host_secret") or ""))
         self.pairing = PairingManager(storage_path=self.config_dir / "pairing_tickets.json")
+        self.pair_requests = DevicePairRequestManager(storage_path=self.config_dir / "device_pair_requests.json")
         self.telemetry = TelemetryStore(
             db_path=self.config_dir / "telemetry.sqlite",
             async_writer=True,
@@ -1043,6 +1165,14 @@ class ConsoleState:
             instance_id=self.instance_id,
             fp=self.fp,
             on_redeem_pairing=self.redeem_pairing_ticket,
+            pair_request_manager=self.pair_requests,
+            memory_engine=self._global_memory_engine(),
+        )
+        self.gateway.ask_manager = GatewayAskManager(
+            self.gateway,
+            llm_runtime_provider=self._resolve_assistant_llm_runtime,
+            remote_vaults_provider=self._get_gateway_remote_vaults,
+            tool_support_cache=self._tool_support_cache,
         )
 
         self._watcher = VaultWatcherManager(
@@ -1324,6 +1454,34 @@ class ConsoleState:
                     target_map[vid] = vp
         self._watcher.set_vaults(target_map)
 
+    def _get_gateway_remote_vaults(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            cdata = self._load_console_data()
+            creds = dict(self._load_remotes_doc().get("credentials") or {})
+        out: dict[str, dict[str, Any]] = {}
+        for item in cdata.get("vaults") or []:
+            if not isinstance(item, dict) or item.get("kind") != "remote":
+                continue
+            vid = str(item.get("id") or "").strip()
+            if not vid:
+                continue
+            out[vid] = {
+                "id": vid,
+                "name": str(item.get("name") or vid),
+                "layout": str(item.get("layout") or "zh"),
+                "gateway_url": str(item.get("gateway_url") or "").strip().rstrip("/"),
+                "remote_vault_id": str(item.get("remote_vault_id") or vid).strip(),
+                "token": str((creds.get(vid) or {}).get("token") or "").strip(),
+                "docs": int(item.get("cached_docs") or 0),
+                "sections": int(item.get("cached_sections") or 0),
+                "sensitive": bool(item.get("cached_sensitive") is True),
+                "llm_egress": str(item.get("cached_llm_egress") or "undeclared"),
+                "domain_profile": dict(item.get("cached_domain_profile") or {}),
+                "manual_description": str(item.get("manual_description") or ""),
+                "supports_search": bool(item.get("supports_search", True)),
+            }
+        return out
+
     def get_remote_token(self, vault_id: str) -> str:
         with self._lock:
             creds = self._load_remotes_doc().get("credentials") or {}
@@ -1434,6 +1592,7 @@ class ConsoleState:
         vlm_base_url = str(cfg.get("vlm_base_url") or "").strip().rstrip("/")
         vlm_model = str(cfg.get("vlm_model") or "").strip()
         ocr_cmd = str(cfg.get("ocr_cmd") or "").strip()
+        asr_cmd = str(cfg.get("asr_cmd") or "").strip()
 
         vlm_eff_base = vlm_base_url or base_url
         vlm_same_endpoint = (not vlm_base_url) or (vlm_base_url == base_url)
@@ -1456,6 +1615,8 @@ class ConsoleState:
 
         ocr_effective_cmd = ocr_cmd or os.environ.get("WCTX_OCR_CMD", "").strip()
         ocr_ready = bool(ocr_effective_cmd)
+        asr_effective_cmd = asr_cmd or os.environ.get("WCTX_ASR_CMD", "").strip()
+        asr_ready = bool(asr_effective_cmd)
 
         return {
             "provider": provider,
@@ -1487,6 +1648,8 @@ class ConsoleState:
             "vlm_key_optional": vlm_key_optional,
             "ocr_cmd": ocr_cmd,
             "ocr_ready": ocr_ready,
+            "asr_cmd": asr_cmd,
+            "asr_ready": asr_ready,
         }
 
     def _resolve_assistant_llm_runtime(self) -> dict[str, Any]:
@@ -1703,6 +1866,11 @@ class ConsoleState:
                     if "ocr_cmd" in payload
                     else (prev.get("ocr_cmd") or "")
                 ).strip()
+                asr_cmd = str(
+                    payload.get("asr_cmd")
+                    if "asr_cmd" in payload
+                    else (prev.get("asr_cmd") or "")
+                ).strip()
 
                 data["llm_compiler"] = {
                     "provider": provider,
@@ -1722,11 +1890,13 @@ class ConsoleState:
                     "vlm_base_url": vlm_base_url,
                     "vlm_model": vlm_model,
                     "ocr_cmd": ocr_cmd,
+                    "asr_cmd": asr_cmd,
                     "updated_at": _now_iso(),
                 }
 
             self._mutate_state(_mut)
             self._compile_plan_cache.clear()
+            self._unsynced_cache.clear()
             self._tool_support_cache.clear()
 
             main_secret_upd: str | None = None
@@ -2004,6 +2174,11 @@ class ConsoleState:
                     fp=self.fp,
                     host_label=socket.gethostname(),
                     get_gateway_port=lambda: self._lan_server.server_address[1] if self._lan_server else None,
+                    get_capabilities=lambda: (
+                        ["context", "ask", "jobs", "memory", "pair_request"]
+                        if self._resolve_assistant_llm_runtime().get("ready")
+                        else ["context", "memory", "pair_request"]
+                    ),
                 )
                 self._udp_responder.start()
 
@@ -2055,7 +2230,12 @@ class ConsoleState:
             self._storage_bytes_cache[vid] = (generation_id, now_m, dict(computed))
         return computed
 
-    def list_vaults_detailed(self, *, refresh_remote: bool = False) -> list[dict[str, Any]]:
+    def list_vaults_detailed(
+        self,
+        *,
+        refresh_remote: bool = False,
+        skip_remote_probe: bool = False,
+    ) -> list[dict[str, Any]]:
         with self._lock:
             cdata = self._load_console_data()
             rows = list(cdata.get("vaults") or [])
@@ -2081,7 +2261,7 @@ class ConsoleState:
             cached = self._remote_probe_cache.get(key)
             if not refresh_remote and cached is not None and (now_m - cached[0]) < self.REMOTE_PROBE_TTL_SEC:
                 probe_cache[key] = (cached[1], cached[2])
-            else:
+            elif not skip_remote_probe:
                 pending_probes[key] = tok
 
         if pending_probes:
@@ -2110,7 +2290,16 @@ class ConsoleState:
                 gw = str(item.get("gateway_url") or "").strip().rstrip("/")
                 rvid = str(item.get("remote_vault_id") or vid).strip()
                 tok = str((creds.get(vid) or {}).get("token") or "").strip()
-                probed, err_msg = probe_cache.get((gw, tok), (None, "未指定网关地址"))
+                probe_pending = False
+                if not gw:
+                    probed, err_msg = None, "未指定网关地址"
+                elif (gw, tok) in probe_cache:
+                    probed, err_msg = probe_cache[(gw, tok)]
+                elif skip_remote_probe:
+                    probed, err_msg = None, ""
+                    probe_pending = True
+                else:
+                    probed, err_msg = None, "未指定网关地址"
                 matched_remote: dict[str, Any] | None = None
                 if probed is not None:
                     matched_remote = next(
@@ -2140,7 +2329,8 @@ class ConsoleState:
                     "added_at": str(item.get("added_at") or ""),
                     "exists": True,
                     "ready": ready,
-                    "online_error": "" if ready else err_msg,
+                    "probe_pending": probe_pending,
+                    "online_error": "" if (ready or probe_pending) else err_msg,
                     "generation_id": str((matched_remote or {}).get("generation_id") or ""),
                     "docs": int((matched_remote or {}).get("docs") if matched_remote else (item.get("cached_docs") or 0)),
                     "source_bytes": int((matched_remote or {}).get("source_bytes") or 0),
@@ -2350,6 +2540,26 @@ class ConsoleState:
                 entry["ima_kb_id"] = str(item.get("ima_kb_id"))
             if item.get("ima_last_synced_at"):
                 entry["ima_last_synced_at"] = str(item.get("ima_last_synced_at"))
+            if item.get("source_type") == "ima":
+                ima_state_file = vpath / ".ima_sync_state.json"
+                if ima_state_file.is_file():
+                    try:
+                        ist = json.loads(ima_state_file.read_text(encoding="utf-8"))
+                        items_map = ist.get("items") if isinstance(ist, dict) else None
+                        if isinstance(items_map, dict):
+                            stubs = [
+                                {
+                                    "media_id": str(mid),
+                                    "title": str(meta.get("title") or mid),
+                                    "rel_path": str(meta.get("rel_path") or ""),
+                                }
+                                for mid, meta in items_map.items()
+                                if isinstance(meta, dict) and meta.get("is_stub")
+                            ]
+                            entry["ima_stub_count"] = len(stubs)
+                            entry["ima_stub_items"] = stubs[:20]
+                    except Exception:
+                        pass
 
             svc = self.gateway.services.get(vid)
             if svc is None and ((cfg.index_root / "current.json").is_file() or (cfg.index_root / "bm25.sqlite").is_file()):
@@ -2429,7 +2639,7 @@ class ConsoleState:
                     if cached_u is not None and (now_u - cached_u[0]) < 3.0:
                         uinfo = cached_u[1]
                     else:
-                        uinfo = detect_unsynced_sources(vpath)
+                        uinfo = detect_unsynced_sources(vpath, config_dir=self.config_dir)
                         with self._lock:
                             self._unsynced_cache[vid] = (time.monotonic(), uinfo)
                     entry["unsynced_count"] = int(uinfo.get("unsynced_count") or 0)
@@ -3031,6 +3241,7 @@ class ConsoleState:
                         "cached_sensitive": bool(rv.get("sensitive") is True),
                         "cached_llm_egress": str(rv.get("llm_egress") or "undeclared"),
                         "cached_domain_profile": dict(rv.get("domain_profile") or {}),
+                        "cached_supports_search": bool(rv.get("supports_search") is True),
                     })
                 else:
                     if rvid not in existing_ids:
@@ -3052,6 +3263,7 @@ class ConsoleState:
                         "cached_sensitive": bool(rv.get("sensitive") is True),
                         "cached_llm_egress": str(rv.get("llm_egress") or "undeclared"),
                         "cached_domain_profile": dict(rv.get("domain_profile") or {}),
+                        "cached_supports_search": bool(rv.get("supports_search") is True),
                         "added_at": _now_iso(),
                     })
                 creds[local_id] = {"token": clean_tok, "updated_at": _now_iso()}
@@ -3132,6 +3344,7 @@ class ConsoleState:
                         "cached_sensitive": bool(matched.get("sensitive") is True),
                         "cached_llm_egress": str(matched.get("llm_egress") or "undeclared"),
                         "cached_domain_profile": dict(matched.get("domain_profile") or {}),
+                        "cached_supports_search": bool(matched.get("supports_search") is True),
                     })
             rem_doc = tx.remotes if isinstance(tx.remotes, dict) else {"version": 2, "credentials": {}, "nodes": {}}
             rem_doc.setdefault("credentials", {})[vault_id] = {"token": new_tok, "updated_at": _now_iso()}
@@ -3235,6 +3448,7 @@ class ConsoleState:
                         "cached_sensitive": bool(matched.get("sensitive") is True),
                         "cached_llm_egress": str(matched.get("llm_egress") or "undeclared"),
                         "cached_domain_profile": dict(matched.get("domain_profile") or {}),
+                        "cached_supports_search": bool(matched.get("supports_search") is True),
                     })
                     changed = True
             tx.save_console = changed
@@ -4037,7 +4251,7 @@ class ConsoleState:
         cfg = data.get("assistant")
         return bool(isinstance(cfg, dict) and cfg.get("disabled") is True)
 
-    def get_assistant_config(self) -> dict[str, Any]:
+    def get_assistant_config(self, *, skip_remote_probe: bool = False) -> dict[str, Any]:
         rt = self._resolve_assistant_llm_runtime()
         cur_base = str(rt.get("base_url") or "").strip().rstrip("/")
         cur_model = str(rt.get("model") or "").strip()
@@ -4058,14 +4272,15 @@ class ConsoleState:
 
         # Live lightweight /v1/vaults preflight per unique remote (gateway_url, token)
         remote_pairs: dict[tuple[str, str], None] = {}
-        for item in data.get("vaults") or []:
-            if not isinstance(item, dict) or item.get("kind") != "remote":
-                continue
-            vid = str(item.get("id") or "").strip()
-            gw = str(item.get("gateway_url") or "").strip().rstrip("/")
-            tok = str((creds.get(vid) or {}).get("token") or "").strip()
-            if gw and tok:
-                remote_pairs.setdefault((gw, tok), None)
+        if not skip_remote_probe:
+            for item in data.get("vaults") or []:
+                if not isinstance(item, dict) or item.get("kind") != "remote":
+                    continue
+                vid = str(item.get("id") or "").strip()
+                gw = str(item.get("gateway_url") or "").strip().rstrip("/")
+                tok = str((creds.get(vid) or {}).get("token") or "").strip()
+                if gw and tok:
+                    remote_pairs.setdefault((gw, tok), None)
 
         live_remote_cache: dict[tuple[str, str], tuple[dict[str, dict[str, Any]] | None, str]] = {}
         if remote_pairs:
@@ -4115,11 +4330,12 @@ class ConsoleState:
                     blocked_reason = "敏感库仅允许本机回环地址的模型（127.0.0.1 / localhost）"
                 elif sensitive and not cur_base:
                     blocked_reason = "敏感库需配置本机回环地址模型后方可启用"
+                local_auth = bool(raw_enabled and not blocked_reason and llm_ready)
                 vaults_out[vid] = {
                     "kind": "local",
                     "name": vname,
                     "enabled": raw_enabled,
-                    "authorized": bool(raw_enabled and not blocked_reason and llm_ready),
+                    "authorized": local_auth,
                     "needs_reconfirm": needs_reconfirm,
                     "sensitive": sensitive,
                     "llm_egress": "only_local" if sensitive else "allow",
@@ -4130,6 +4346,8 @@ class ConsoleState:
                     "needs_undeclared_confirm": False,
                     "online": True,
                     "online_error": "",
+                    "probe_pending": False,
+                    "boot_eligible": local_auth,
                     "blocked_reason": blocked_reason,
                     "authorized_base_url": auth_base,
                     "authorized_model": auth_model,
@@ -4140,11 +4358,17 @@ class ConsoleState:
             rvid = str(item.get("remote_vault_id") or vid).strip()
             tok = str((creds.get(vid) or {}).get("token") or "").strip()
             manual_desc = str(item.get("manual_description") or "")
-            online = False
+            online: bool | None = False
             online_err = ""
+            probe_pending = False
             matched_rv: dict[str, Any] | None = None
             if not gw or not tok:
+                online = False
                 online_err = "缺少远端网关地址或访问令牌"
+            elif skip_remote_probe:
+                online = None
+                probe_pending = True
+                online_err = ""
             else:
                 vmap, probe_err = live_remote_cache.get((gw, tok), (None, "未检测远端网关"))
                 if vmap is not None:
@@ -4175,7 +4399,7 @@ class ConsoleState:
                 )
                 dp_rem = dict(item.get("cached_domain_profile") or {}) if isinstance(item.get("cached_domain_profile"), dict) else {}
                 vname = str(item.get("name") or rvid)
-                supports_search = False
+                supports_search = bool(item.get("cached_supports_search") is True) if probe_pending else False
 
             confirmed = eff_egress != "undeclared" or (
                 vid not in stale_confirm_ids
@@ -4199,14 +4423,15 @@ class ConsoleState:
                     blocked_reason = "该远端库需配置本机回环地址模型后方可启用"
             elif eff_egress == "undeclared" and not confirmed:
                 blocked_reason = "该远端库未声明外发策略 (undeclared)，开启前需确认数据外发风险"
-            elif not online:
+            elif online is False:
                 blocked_reason = online_err
 
+            boot_eligible = bool(raw_enabled and confirmed and not blocked_reason and llm_ready and gw and tok)
             vaults_out[vid] = {
                 "kind": "remote",
                 "name": vname,
                 "enabled": raw_enabled,
-                "authorized": bool(online and raw_enabled and confirmed and not blocked_reason and llm_ready),
+                "authorized": bool((online is True) and raw_enabled and confirmed and not blocked_reason and llm_ready),
                 "needs_reconfirm": needs_reconfirm,
                 "sensitive": is_sens,
                 "llm_egress": eff_egress,
@@ -4217,12 +4442,14 @@ class ConsoleState:
                 "needs_undeclared_confirm": bool(eff_egress == "undeclared" and not confirmed),
                 "online": online,
                 "online_error": online_err,
+                "probe_pending": probe_pending,
+                "boot_eligible": boot_eligible,
                 "blocked_reason": blocked_reason,
                 "authorized_base_url": auth_base,
                 "authorized_model": auth_model,
             }
 
-        if stale_confirm_ids:
+        if stale_confirm_ids and not skip_remote_probe:
             def _prune_stale(tx: _StateTx) -> None:
                 asst_c = tx.console.get("assistant")
                 if not isinstance(asst_c, dict):
@@ -4258,6 +4485,7 @@ class ConsoleState:
             "key_optional": bool(rt.get("key_optional")),
             "is_local_llm": cur_local,
             "tool_support_degraded": self._tool_support_cache.is_unsupported(cur_base, cur_model),
+            "remote_probe_skipped": bool(skip_remote_probe),
             "vaults": vaults_out,
         }
 
@@ -4908,6 +5136,43 @@ class ConsoleState:
         res["vault_id"] = vid
         return res
 
+    def import_vault_content(
+        self,
+        *,
+        vault_id: str,
+        content: str,
+        source_url: str = "",
+        title: str = "",
+        content_format: str = "auto",
+        folder: str = "",
+        overwrite: bool = False,
+    ) -> dict[str, Any]:
+        vid = (vault_id or "").strip()
+        if not vid:
+            raise ValueError("请选择目标本地知识库")
+        rec = self.get_vault_record(vid)
+        if rec.get("kind") == "remote":
+            raise ValueError("远端只读库不支持直接导入剪藏内容，请选择本地知识库")
+        if rec.get("source_type") == "ima":
+            raise ValueError("ima 只读同步库不支持直接导入剪藏内容，请选择本地知识库")
+        vpath = self.get_vault_path(vid)
+        res = import_raw_content_to_vault(
+            vpath,
+            content=content,
+            source_url=source_url,
+            title=title,
+            content_format=content_format,
+            folder=folder,
+            overwrite=overwrite,
+            config_dir=self.config_dir,
+        )
+        if int(res.get("imported_count") or 0) > 0:
+            self.gateway.upsert_vault(vid, vpath)
+            self._compile_plan_cache.pop(vid, None)
+            self._unsynced_cache.pop(vid, None)
+        res["vault_id"] = vid
+        return res
+
     def prepare_assistant_ask(self, vault_id: str) -> tuple[dict[str, Any], VaultConfig, dict[str, Any]]:
         vid = (vault_id or "").strip()
         if not vid:
@@ -5104,6 +5369,7 @@ class ConsoleState:
         allowed_vaults: list[str] | None = None,
         groups: list[str] | None = None,
         llm_egress_policy: str = "",
+        scopes: list[str] | None = None,
         ttl_sec: int = 300,
         auto_start_gateway: bool = True,
         allow_loopback: bool = False,
@@ -5131,7 +5397,12 @@ class ConsoleState:
         if not urls:
             raise ValueError("未检测到可用的局域网或 Tailscale IP 地址，无法生成配对码")
 
-        av = [str(x).strip() for x in (allowed_vaults or ["*"]) if str(x).strip()] or ["*"]
+        if allowed_vaults is None:
+            av = ["*"]
+        else:
+            av = [str(x).strip() for x in allowed_vaults if str(x).strip()]
+            if not av:
+                raise ValueError("至少需要指定一个授权知识库")
         grps = [str(x).strip() for x in (groups or ["reader"]) if str(x).strip()] or ["reader"]
         return self.pairing.create_pairing_code(
             host_label=socket.gethostname(),
@@ -5141,6 +5412,7 @@ class ConsoleState:
             allowed_vaults=av,
             groups=grps,
             llm_egress_policy=normalize_llm_egress_policy(llm_egress_policy),
+            scopes=scopes,
             ttl_sec=ttl_sec,
             allow_loopback=allow_loopback,
         )
@@ -5155,6 +5427,7 @@ class ConsoleState:
             groups=grant["groups"],
             allowed_vaults=grant["allowed_vaults"],
             llm_egress_policy=str(grant.get("llm_egress_policy") or ""),
+            scopes=list(grant.get("scopes") or ["kb:context"]),
         )
         return {
             "token": tok_res["token"],
@@ -5253,6 +5526,96 @@ class ConsoleState:
             "paired_nodes": nodes,
         }
 
+    def list_device_pair_requests(self) -> dict[str, Any]:
+        pending = self.pair_requests.list_pending()
+        vaults_out: list[dict[str, Any]] = []
+        with self._lock:
+            for vid, svc in self.gateway.services.items():
+                vaults_out.append({
+                    "id": vid,
+                    "name": svc.cfg.name,
+                    "sensitive": bool(svc.cfg.sensitive),
+                })
+        return {"requests": pending, "vaults": vaults_out}
+
+    def approve_device_pair_request(
+        self,
+        request_id_or_code: str,
+        *,
+        allowed_vaults: list[str] | None = None,
+        scopes: list[str] | None = None,
+        llm_egress_policy: str = "",
+    ) -> dict[str, Any]:
+        pending = self.pair_requests.list_pending()
+        target = "".join(str(request_id_or_code or "").split())
+        match = next(
+            (r for r in pending if r["request_id"] == target or r["verify_code"] == target),
+            None,
+        )
+        if match is None:
+            raise KeyError(f"未找到待审批的设备配对请求: {target}")
+
+        norm_scopes: list[str] = []
+        valid_scopes = {"kb:context", "kb:ask", "memory:read", "memory:write"}
+        raw_scopes = (
+            scopes
+            if scopes is not None
+            else (match.get("requested_scopes") or ["kb:context", "kb:ask", "memory:read", "memory:write"])
+        )
+        for s in raw_scopes:
+            sc = str(s or "").strip()
+            if sc in valid_scopes and sc not in norm_scopes:
+                norm_scopes.append(sc)
+        if not norm_scopes:
+            raise ValueError("请至少勾选一项授权权限")
+
+        vaults_list = [str(v).strip() for v in (allowed_vaults or []) if str(v).strip()]
+        needs_vaults = any(sc in {"kb:context", "kb:ask"} for sc in norm_scopes)
+        if needs_vaults and not vaults_list:
+            raise ValueError("启用知识库访问时请至少选择一个授权知识库")
+        with self._lock:
+            valid_vault_ids = set(self.gateway.services.keys())
+            for vrow in (self._load_console_data().get("vaults") or []):
+                if isinstance(vrow, dict) and vrow.get("kind") != "remote":
+                    vid = str(vrow.get("id") or "").strip()
+                    if vid:
+                        valid_vault_ids.add(vid)
+        invalid_vaults = [v for v in vaults_list if v == "*" or v not in valid_vault_ids]
+        if invalid_vaults:
+            raise ValueError(f"包含无效或未就绪的知识库: {', '.join(invalid_vaults)}")
+
+        dev_name = str(match.get("device_name") or match.get("device_id") or "EVA S31").strip()
+        uid_slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", dev_name.lower()).strip("-") or "device"
+        minted = self.create_token(
+            uid=f"dev-{uid_slug}-{secrets.token_hex(2)}",
+            label=f"Device: {dev_name}",
+            groups=["reader"],
+            allowed_vaults=vaults_list,
+            llm_egress_policy=llm_egress_policy,
+            scopes=norm_scopes,
+        )
+        rec = minted["record"]
+        tok_id = str(rec.get("id") or "")
+        try:
+            approved = self.pair_requests.approve(
+                match["request_id"],
+                token=str(minted["token"]),
+                token_id=tok_id,
+                allowed_vaults=vaults_list,
+                scopes=norm_scopes,
+                host_name=socket.gethostname(),
+                fp=self.fp,
+            )
+        except Exception:
+            if tok_id:
+                self.delete_token(tok_id)
+                self.token_registry.force_reload()
+            raise
+        return {"ok": True, **approved}
+
+    def reject_device_pair_request(self, request_id_or_code: str) -> dict[str, Any]:
+        return {"ok": self.pair_requests.reject(request_id_or_code)}
+
     # -- Tokens & Role Prefix ACL ------------------------------------------- #
 
     def list_tokens_public(self) -> list[dict[str, Any]]:
@@ -5277,7 +5640,12 @@ class ConsoleState:
                 "uid": str(row.get("uid") or ""),
                 "token_preview": preview,
                 "groups": [str(g) for g in (row.get("groups") or ["all"])],
-                "allowed_vaults": [str(v) for v in (row.get("allowed_vaults") or ["*"])],
+                "allowed_vaults": (
+                    [str(v) for v in row["allowed_vaults"]]
+                    if isinstance(row.get("allowed_vaults"), list)
+                    else ["*"]
+                ),
+                "scopes": list(normalize_token_scopes(row.get("scopes"), default=DEFAULT_FILE_TOKEN_SCOPES)),
                 "disabled": bool(row.get("disabled") is True),
                 "created_at": to_shanghai_iso(str(row.get("created_at") or "")),
                 "expires_at": to_shanghai_iso(exp_str),
@@ -5321,6 +5689,7 @@ class ConsoleState:
         allowed_vaults: list[str] | None = None,
         expires_at: str = "",
         llm_egress_policy: str = "",
+        scopes: list[str] | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             res = _mint_token_into_file(
@@ -5332,6 +5701,7 @@ class ConsoleState:
                 allowed_vaults=allowed_vaults,
                 expires_at=expires_at,
                 llm_egress_policy=llm_egress_policy,
+                scopes=scopes,
             )
         self.token_registry.force_reload()
         return res
@@ -5346,9 +5716,11 @@ class ConsoleState:
         disabled: bool | None = None,
         expires_at: str | None = None,
         llm_egress_policy: str | None = None,
+        scopes: list[str] | None = None,
     ) -> bool:
         exp_norm = normalize_expires_at(expires_at) if expires_at is not None else None
         egress_norm = normalize_llm_egress_policy(llm_egress_policy) if llm_egress_policy is not None else None
+        scopes_norm = list(normalize_token_scopes(scopes, default=DEFAULT_FILE_TOKEN_SCOPES)) if scopes is not None else None
         with self._lock:
             doc = self._load_tokens_doc()
             found = False
@@ -5363,7 +5735,20 @@ class ConsoleState:
                     if groups is not None:
                         r["groups"] = [str(g).strip() for g in groups if str(g).strip()] or ["all"]
                     if allowed_vaults is not None:
-                        r["allowed_vaults"] = [str(v).strip() for v in allowed_vaults if str(v).strip()] or ["*"]
+                        eff_scopes = (
+                            scopes_norm
+                            if scopes_norm is not None
+                            else list(normalize_token_scopes(r.get("scopes"), default=DEFAULT_FILE_TOKEN_SCOPES))
+                        )
+                        needs_vaults = any(
+                            sc in {"kb:context", "kb:ask", "kb:remote_proxy"} for sc in eff_scopes
+                        )
+                        cleaned_av = [str(v).strip() for v in allowed_vaults if str(v).strip()]
+                        if not cleaned_av and needs_vaults:
+                            raise ValueError("至少需要指定一个授权知识库")
+                        r["allowed_vaults"] = cleaned_av
+                    if scopes_norm is not None:
+                        r["scopes"] = scopes_norm
                     if disabled is not None:
                         r["disabled"] = bool(disabled)
                     if exp_norm is not None:
@@ -6429,15 +6814,20 @@ def create_console_server(
                     "error_text": err_txt[:300],
                 })
 
-        def _handle_assistant_agent_ask(self, *, body: dict[str, Any]) -> None:
+        def _prepare_assistant_pool_context(
+            self,
+            body: dict[str, Any],
+            *,
+            register_conv_turn: bool,
+        ) -> dict[str, Any] | None:
             q_str = str(body.get("question") or "").strip()
             if not q_str:
                 self._send_json(400, {"error": "请提供问题"})
-                return
+                return None
             raw_vids = body.get("vault_ids")
             if not isinstance(raw_vids, list) or not raw_vids:
                 self._send_json(400, {"error": "请至少选择一个知识库"})
-                return
+                return None
             req_vids: list[str] = []
             for rv in raw_vids:
                 vs = str(rv or "").strip()
@@ -6445,20 +6835,22 @@ def create_console_server(
                     req_vids.append(vs)
             if not req_vids:
                 self._send_json(400, {"error": "请至少选择一个知识库"})
-                return
+                return None
 
-            req_conv_id = str(body.get("conv_id") or "").strip()
+            req_conv_id = ""
             existing_conv: dict[str, Any] | None = None
-            if req_conv_id:
-                try:
-                    req_conv_id = state.conversations.validate_conv_id(req_conv_id)
-                except ValueError as exc:
-                    self._send_json(400, {"error": str(exc)})
-                    return
-                if state.conversations.is_tombstoned(req_conv_id):
-                    self._send_json(404, {"error": "该对话已被删除，请新建对话"})
-                    return
-                existing_conv = state.conversations.get_conversation(req_conv_id)
+            if register_conv_turn:
+                req_conv_id = str(body.get("conv_id") or "").strip()
+                if req_conv_id:
+                    try:
+                        req_conv_id = state.conversations.validate_conv_id(req_conv_id)
+                    except ValueError as exc:
+                        self._send_json(400, {"error": str(exc)})
+                        return None
+                    if state.conversations.is_tombstoned(req_conv_id):
+                        self._send_json(404, {"error": "该对话已被删除，请新建对话"})
+                        return None
+                    existing_conv = state.conversations.get_conversation(req_conv_id)
 
             rt = state._resolve_assistant_llm_runtime()
             cur_base = str(rt.get("base_url") or "").strip().rstrip("/")
@@ -6466,7 +6858,7 @@ def create_console_server(
             cur_local = is_local_llm_url(cur_base) if cur_base else False
             if not rt.get("ready") or not cur_base or not cur_model:
                 self._send_json(400, {"error": "尚未配置可用的大模型"})
-                return
+                return None
 
             with state._lock:
                 cdata = state._load_console_data()
@@ -6485,26 +6877,118 @@ def create_console_server(
                 if isinstance(v, dict) and str(v.get("id") or "").strip()
             }
 
-            local_specs: list[tuple[str, dict[str, Any], VaultConfig]] = []
+            # Build full @alias -> [vid, ...] map across local VaultConfig.name and remote name
+            alias_to_vids: dict[str, list[str]] = {}
+            loaded_local_cfgs: dict[str, tuple[Path, VaultConfig]] = {}
+
+            def _reg_alias(alias: str, target_vid: str) -> None:
+                key = str(alias or "").strip()
+                if not key:
+                    return
+                bucket = alias_to_vids.setdefault(key, [])
+                if target_vid not in bucket:
+                    bucket.append(target_vid)
+
+            for vid, vrec in vault_rows.items():
+                _reg_alias(vid, vid)
+                if vrec.get("kind") != "remote":
+                    raw_p = str(vrec.get("path") or "").strip()
+                    if not raw_p:
+                        continue
+                    try:
+                        vpath = Path(raw_p).expanduser().resolve()
+                        vcfg = VaultConfig.load(vpath)
+                    except (OSError, ValueError):
+                        continue
+                    loaded_local_cfgs[vid] = (vpath, vcfg)
+                    _reg_alias(str(getattr(vcfg, "name", "") or ""), vid)
+                else:
+                    _reg_alias(str(vrec.get("name") or ""), vid)
+
+            # Parse CJK-safe @vault_name / @vault_id mentions before remote preflight to crop unselected remotes
+            locked_vids: list[str] = []
+            ambiguous_mentions: dict[str, list[str]] = {}
+            sorted_aliases = sorted(alias_to_vids.keys(), key=lambda s: (-len(s), s))
+            if sorted_aliases:
+                mention_pat = re.compile(
+                    r"(?<![A-Za-z0-9_.+-])@("
+                    + "|".join(re.escape(a) for a in sorted_aliases)
+                    + r")(?![A-Za-z0-9_-])"
+                )
+                for m in mention_pat.finditer(q_str):
+                    alias = m.group(1)
+                    cands = alias_to_vids.get(alias) or []
+                    if not cands:
+                        continue
+                    enabled_cands = [
+                        v for v in cands if isinstance(enabled_vaults.get(v), dict)
+                    ]
+                    if not enabled_cands:
+                        self._send_json(403, {"error": f"指定的知识库 '@{alias}' 尚未开启内置问答，请先授权开启"})
+                        return None
+                    in_req = [v for v in enabled_cands if v in req_vids]
+                    chosen = in_req if in_req else enabled_cands
+                    if len(chosen) > 1:
+                        ambiguous_mentions[alias] = list(chosen)
+                        cand_metas: list[dict[str, Any]] = []
+                        for cvid in chosen:
+                            crec = vault_rows[cvid]
+                            if crec.get("kind") != "remote":
+                                lvcfg = loaded_local_cfgs.get(cvid, (None, None))[1]
+                                cand_metas.append({
+                                    "id": cvid,
+                                    "kind": "local",
+                                    "sensitive": bool(getattr(lvcfg, "sensitive", False)) if lvcfg is not None else False,
+                                })
+                            else:
+                                csens = bool(crec.get("cached_sensitive") is True)
+                                cegress = resolve_effective_llm_egress(
+                                    str(crec.get("cached_llm_egress") or ""),
+                                    vault_sensitive=csens,
+                                )
+                                cand_metas.append({
+                                    "id": cvid,
+                                    "kind": "remote",
+                                    "sensitive": csens,
+                                    "llm_egress": cegress,
+                                })
+                        cand_pool = validate_sensitive_pool_selection(cand_metas)
+                        if not cand_pool.get("allowed"):
+                            hints = "、".join(f"@{cv}" for cv in chosen)
+                            self._send_json(
+                                403,
+                                {"error": f"同名知识库 '@{alias}' 触发敏感库隔离冲突，请改用唯一 ID 精确指定（{hints}）：{cand_pool['error']}"},
+                            )
+                            return None
+                    for cvid in chosen:
+                        if cvid not in locked_vids:
+                            locked_vids.append(cvid)
+            if locked_vids:
+                req_vids = locked_vids
+
+            local_specs: list[tuple[str, dict[str, Any], Path, VaultConfig]] = []
             remote_specs: list[tuple[str, dict[str, Any], str, str, str]] = []
 
             for vid in req_vids:
                 vrec = vault_rows.get(vid)
                 if vrec is None:
                     self._send_json(404, {"error": f"未找到知识库 '{vid}'"})
-                    return
+                    return None
                 auth_rec = enabled_vaults.get(vid)
                 if not isinstance(auth_rec, dict):
                     self._send_json(403, {"error": f"知识库 '{vid}' 尚未开启内置问答，请先授权开启"})
-                    return
+                    return None
 
                 if vrec.get("kind") != "remote":
-                    vpath = state.get_vault_path(vid)
-                    vcfg = VaultConfig.load(vpath)
+                    if vid in loaded_local_cfgs:
+                        vpath, vcfg = loaded_local_cfgs[vid]
+                    else:
+                        vpath = state.get_vault_path(vid)
+                        vcfg = VaultConfig.load(vpath)
                     if vcfg.sensitive and not cur_local:
                         self._send_json(403, {"error": "敏感库仅允许本机回环地址的模型（127.0.0.1 / localhost）"})
-                        return
-                    local_specs.append((vid, vrec, vcfg))
+                        return None
+                    local_specs.append((vid, vrec, vpath, vcfg))
                 else:
                     gw = str(vrec.get("gateway_url") or "").strip().rstrip("/")
                     rvid = str(vrec.get("remote_vault_id") or vid).strip()
@@ -6512,14 +6996,14 @@ def create_console_server(
                     remote_specs.append((vid, vrec, gw, rvid, tok))
 
             # Reject local-sensitive + any remote mixing up front without touching remote gateways
-            if any(bool(vcfg.sensitive) for _, _, vcfg in local_specs) and remote_specs:
+            if any(bool(vcfg.sensitive) for _, _, _, vcfg in local_specs) and remote_specs:
                 self._send_json(403, {"error": "本地敏感库严禁与任何远端知识库混合提问"})
-                return
+                return None
 
             cancel_token = state._assistant_sessions.begin()
             slot_active = True
             registered_conv = ""
-            if req_conv_id:
+            if register_conv_turn and req_conv_id:
                 state.conversations.register_active(req_conv_id, cancel_token)
                 registered_conv = req_conv_id
 
@@ -6586,13 +7070,17 @@ def create_console_server(
                 if not cancel_token.is_cancelled:
                     cancel_token.cancel(reason="user")
                 try:
-                    _send_sse_headers()
-                    _write_sse("error", _cancel_error_payload(cancel_token.cancel_reason, state._assistant_total_timeout))
+                    cancel_payload = _cancel_error_payload(cancel_token.cancel_reason, state._assistant_total_timeout)
+                    if register_conv_turn:
+                        _send_sse_headers()
+                        _write_sse("error", cancel_payload)
+                    else:
+                        self._send_json(499, cancel_payload)
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                     pass
                 finally:
                     _cleanup_early()
-                return
+                return None
 
             # Validate remote policies & exclude offline remotes cleanly
             effective_metas: list[dict[str, Any]] = []
@@ -6602,8 +7090,7 @@ def create_console_server(
             vault_catalog: list[dict[str, Any]] = []
             stale_confirm_vids: list[str] = []
 
-            for vid, _vrec, vcfg in local_specs:
-                vpath = state.get_vault_path(vid)
+            for vid, _vrec, vpath, vcfg in local_specs:
                 svc = state.gateway.services.get(vid) or state.gateway.upsert_vault(vid, vpath)
                 local_services[vid] = svc
                 st = svc.tool_status()
@@ -6654,7 +7141,7 @@ def create_console_server(
                         state._mutate_state(_prune_1)
                     _cleanup_early()
                     self._send_json(403, {"error": f"远端库 '{v_label}' 已被提供方声明为禁止外发 (forbid)"})
-                    return
+                    return None
 
                 if (is_sens or eff_egress == "only_local") and not cur_local:
                     if stale_confirm_vids:
@@ -6666,7 +7153,7 @@ def create_console_server(
                         state._mutate_state(_prune_2)
                     _cleanup_early()
                     self._send_json(403, {"error": f"远端库 '{v_label}' 仅允许本机回环地址模型，禁止使用外部大模型"})
-                    return
+                    return None
 
                 if eff_egress == "undeclared" and not _is_undeclared_confirmed(
                     conf_map,
@@ -6678,7 +7165,7 @@ def create_console_server(
                 ):
                     _cleanup_early()
                     self._send_json(403, {"error": f"远端库 '{v_label}' 未声明外发策略 (undeclared)，请先完成安全确认"})
-                    return
+                    return None
 
                 rem_supports_search = bool(matched.get("supports_search") is True)
                 meta = {
@@ -6722,65 +7209,119 @@ def create_console_server(
                 _cleanup_early()
                 err_detail = "; ".join(f"{e['name']}: {e['error']}" for e in excluded_vaults) or "没有可用的知识库"
                 self._send_json(502, {"error": f"所选远端知识库均不可达：{err_detail}"})
-                return
+                return None
 
             pool_check = validate_sensitive_pool_selection(effective_metas)
             if not pool_check.get("allowed"):
                 _cleanup_early()
-                self._send_json(403, {"error": pool_check["error"]})
-                return
+                err_msg = str(pool_check["error"])
+                if ambiguous_mentions:
+                    hint_parts = [
+                        f"'@{al}' ({'、'.join('@' + cv for cv in cvs)})"
+                        for al, cvs in ambiguous_mentions.items()
+                    ]
+                    err_msg = f"{err_msg}（同名库请使用唯一 ID 精确指定：{'；'.join(hint_parts)}）"
+                self._send_json(403, {"error": err_msg})
+                return None
 
             session_is_sensitive = bool(pool_check["session_is_sensitive"])
             force_omit_query = bool(pool_check["force_omit_query"])
-
-            if existing_conv is not None and session_is_sensitive:
-                _cleanup_early()
-                self._send_json(403, {"error": "已落盘的普通对话不可混入敏感或仅本机库，请开启无痕会话"})
-                return
+            effective_vids = [m["id"] for m in effective_metas]
 
             eff_conv_id = ""
             turn_id = ""
-            effective_vids = [m["id"] for m in effective_metas]
-            if not session_is_sensitive:
-                eff_conv_id = req_conv_id or state.conversations.new_conv_id()
-                if eff_conv_id != registered_conv:
-                    state.conversations.register_active(eff_conv_id, cancel_token)
-                    registered_conv = eff_conv_id
-                try:
-                    turn_id = state.conversations.begin_turn(
-                        conv_id=eff_conv_id,
-                        question=q_str,
-                        model_signature={"base_url": cur_base, "model": cur_model},
-                        vault_ids=effective_vids,
-                    )
-                except KeyError:
-                    _cleanup_early()
-                    self._send_json(404, {"error": "该对话已被删除，请新建对话"})
-                    return
-
-            # Build compact history for multi-turn agent continuity (including interrupted/failed turns so "继续" keeps context)
             hist_payload = body.get("history") if isinstance(body.get("history"), list) else None
-            if hist_payload is None and existing_conv is not None:
-                hist_payload = []
-                for t in existing_conv.get("turns") or []:
-                    if not isinstance(t, dict):
-                        continue
-                    t_q = str(t.get("question") or "").strip()
-                    t_a = str(t.get("answer") or "")
-                    t_st = str(t.get("status") or "").strip().lower()
-                    t_err = str(t.get("error") or "").strip()
-                    if not t_q:
-                        continue
-                    if (t_st == "done" and t_a.strip()) or t_st in {"error", "timeout", "cancelled"} or t_err:
-                        hist_payload.append(
-                            {
-                                "q": t_q,
-                                "a": t_a,
-                                "status": t_st or "done",
-                                "error": t_err[:200],
-                                "citations": t.get("citations") or [],
-                            }
+            if register_conv_turn:
+                if existing_conv is not None and session_is_sensitive:
+                    _cleanup_early()
+                    self._send_json(403, {"error": "已落盘的普通对话不可混入敏感或仅本机库，请开启无痕会话"})
+                    return None
+
+                if not session_is_sensitive:
+                    eff_conv_id = req_conv_id or state.conversations.new_conv_id()
+                    if eff_conv_id != registered_conv:
+                        state.conversations.register_active(eff_conv_id, cancel_token)
+                        registered_conv = eff_conv_id
+                    try:
+                        turn_id = state.conversations.begin_turn(
+                            conv_id=eff_conv_id,
+                            question=q_str,
+                            model_signature={"base_url": cur_base, "model": cur_model},
+                            vault_ids=effective_vids,
                         )
+                    except KeyError:
+                        _cleanup_early()
+                        self._send_json(404, {"error": "该对话已被删除，请新建对话"})
+                        return None
+
+                # Build compact history for multi-turn agent continuity (including interrupted/failed turns so "继续" keeps context)
+                if hist_payload is None and existing_conv is not None:
+                    hist_payload = []
+                    for t in existing_conv.get("turns") or []:
+                        if not isinstance(t, dict):
+                            continue
+                        t_q = str(t.get("question") or "").strip()
+                        t_a = str(t.get("answer") or "")
+                        t_st = str(t.get("status") or "").strip().lower()
+                        t_err = str(t.get("error") or "").strip()
+                        if not t_q:
+                            continue
+                        if (t_st == "done" and t_a.strip()) or t_st in {"error", "timeout", "cancelled"} or t_err:
+                            hist_payload.append(
+                                {
+                                    "q": t_q,
+                                    "a": t_a,
+                                    "status": t_st or "done",
+                                    "error": t_err[:200],
+                                    "citations": t.get("citations") or [],
+                                }
+                            )
+
+            return {
+                "q_str": q_str,
+                "rt": rt,
+                "cur_base": cur_base,
+                "cur_model": cur_model,
+                "cancel_token": cancel_token,
+                "cleanup_early": _cleanup_early,
+                "send_sse_headers": _send_sse_headers,
+                "write_sse": _write_sse,
+                "is_client_closed": _is_client_closed,
+                "effective_metas": effective_metas,
+                "effective_vids": effective_vids,
+                "local_services": local_services,
+                "remote_bindings": remote_bindings,
+                "excluded_vaults": excluded_vaults,
+                "vault_catalog": vault_catalog,
+                "session_is_sensitive": session_is_sensitive,
+                "force_omit_query": force_omit_query,
+                "eff_conv_id": eff_conv_id,
+                "turn_id": turn_id,
+                "hist_payload": hist_payload,
+            }
+
+        def _handle_assistant_agent_ask(self, *, body: dict[str, Any]) -> None:
+            ctx = self._prepare_assistant_pool_context(body, register_conv_turn=True)
+            if ctx is None:
+                return
+            q_str = ctx["q_str"]
+            rt = ctx["rt"]
+            cancel_token = ctx["cancel_token"]
+            _cleanup_early = ctx["cleanup_early"]
+            _send_sse_headers = ctx["send_sse_headers"]
+            _write_sse = ctx["write_sse"]
+            _is_client_closed = ctx["is_client_closed"]
+            effective_metas = ctx["effective_metas"]
+            effective_vids = ctx["effective_vids"]
+            local_services = ctx["local_services"]
+            remote_bindings = ctx["remote_bindings"]
+            excluded_vaults = ctx["excluded_vaults"]
+            vault_catalog = ctx["vault_catalog"]
+            session_is_sensitive = ctx["session_is_sensitive"]
+            force_omit_query = ctx["force_omit_query"]
+            eff_conv_id = ctx["eff_conv_id"]
+            turn_id = ctx["turn_id"]
+            hist_payload = ctx["hist_payload"]
 
             pool = EvidencePool()
             tool_trace: list[dict[str, Any]] = []
@@ -6966,6 +7507,7 @@ def create_console_server(
             ask_mode = str(body.get("mode") or "fast").strip().lower()
             if ask_mode not in {"fast", "deep_research"}:
                 ask_mode = "fast"
+            raw_research_plan = body.get("research_plan") if isinstance(body.get("research_plan"), dict) else None
 
             try:
                 _send_sse_headers()
@@ -6988,6 +7530,7 @@ def create_console_server(
                         fallback_retrieve_all=executor.fallback_retrieve_all,
                         get_evidence_snapshot=pool.snapshot,
                         history=hist_payload,
+                        research_plan=raw_research_plan,
                         llm_runtime=rt,
                         cancel_token=cancel_token,
                         check_cancelled=_is_client_closed,
@@ -7109,6 +7652,53 @@ def create_console_server(
                     "error_text": err_txt[:300],
                 })
 
+        def _handle_assistant_research_plan(self, *, body: dict[str, Any]) -> None:
+            ctx = self._prepare_assistant_pool_context(body, register_conv_turn=False)
+            if ctx is None:
+                return
+            cancel_token = ctx["cancel_token"]
+            _cleanup_early = ctx["cleanup_early"]
+            _is_client_closed = ctx["is_client_closed"]
+            try:
+                if cancel_token.is_cancelled or _is_client_closed():
+                    if not cancel_token.is_cancelled:
+                        cancel_token.cancel(reason="user")
+                    self._send_json(
+                        499,
+                        _cancel_error_payload(cancel_token.cancel_reason, state._assistant_total_timeout),
+                    )
+                    return
+                plan = generate_research_plan(
+                    question=ctx["q_str"],
+                    vault_catalog=ctx["vault_catalog"],
+                    llm_runtime=ctx["rt"],
+                    cancel_token=cancel_token,
+                    stream_read_timeout=state._assistant_stream_timeout,
+                    plain_read_timeout=state._assistant_plain_timeout,
+                )
+                self._send_json(
+                    200,
+                    {
+                        "title": plan["title"],
+                        "outline": plan["outline"],
+                        "sub_questions": plan["sub_questions"],
+                        "vault_ids": ctx["effective_vids"],
+                        "excluded_vaults": ctx["excluded_vaults"],
+                        "incognito": ctx["session_is_sensitive"],
+                    },
+                )
+            except AssistantCancelled as exc:
+                self._send_json(
+                    499,
+                    _cancel_error_payload(cancel_token.cancel_reason or str(exc), state._assistant_total_timeout),
+                )
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
+            except Exception as exc:
+                self._send_json(502, {"error": str(exc) or "生成研究规划失败"})
+            finally:
+                _cleanup_early()
+
         def _check_assistant_guard(self) -> bool:
             if state.is_assistant_disabled():
                 self._send_json(404, {"error": "Assistant feature is disabled"})
@@ -7149,8 +7739,8 @@ def create_console_server(
                 c["memory_configured"] = any(s.get("mode") == "memory" for s in cfg_srvs.values())
             return clients
 
-        def _build_overview(self) -> dict[str, Any]:
-            vaults = state.list_vaults_detailed()
+        def _build_overview(self, *, skip_remote_probe: bool = False) -> dict[str, Any]:
+            vaults = state.list_vaults_detailed(skip_remote_probe=skip_remote_probe)
             clients = self._inspect_clients_enriched(vaults)
 
             cmd, base_args = resolve_wctx_command()
@@ -7198,6 +7788,13 @@ def create_console_server(
             if self.try_gateway_get(path):
                 return
 
+            if path == "/pair":
+                if not self._is_allowed_host():
+                    self._send_json(403, {"error": "Disallowed Host header"})
+                    return
+                self._send_html(200, _DEVICE_PAIR_APPROVAL_HTML)
+                return
+
             if path == "/api/logs/stream":
                 self._handle_logs_sse(qs)
                 return
@@ -7209,7 +7806,8 @@ def create_console_server(
                     return
                 try:
                     if path == "/api/overview":
-                        self._send_json(200, self._build_overview())
+                        skip_probe = (qs.get("skip_remote_probe") or ["0"])[0].strip().lower() in {"1", "true", "yes"}
+                        self._send_json(200, self._build_overview(skip_remote_probe=skip_probe))
                         return
                     if path == "/api/doctor":
                         actual_port = self.server.server_address[1]  # type: ignore[attr-defined]
@@ -7242,7 +7840,8 @@ def create_console_server(
                         self._send_json(200, state.get_llm_compiler_status())
                         return
                     if path == "/api/assistant/config":
-                        self._send_json(200, state.get_assistant_config())
+                        skip_probe = (qs.get("skip_remote_probe") or ["0"])[0].strip().lower() in {"1", "true", "yes"}
+                        self._send_json(200, state.get_assistant_config(skip_remote_probe=skip_probe))
                         return
                     if path == "/api/assistant/history/list":
                         lim = int((qs.get("limit") or ["200"])[0] or 200)
@@ -7310,6 +7909,9 @@ def create_console_server(
                     if path == "/api/network/discover":
                         force = (qs.get("refresh") or ["0"])[0] in {"1", "true"}
                         self._send_json(200, state.discover_network(force_refresh=force))
+                        return
+                    if path == "/api/network/pair-requests":
+                        self._send_json(200, state.list_device_pair_requests())
                         return
                     if path == "/api/network/ip-access":
                         self._send_json(200, state.list_ip_access(current_client_ip=self._client_ip()))
@@ -7395,9 +7997,15 @@ def create_console_server(
             if path.startswith("/api/assistant/") and not self._check_assistant_guard():
                 return
 
-            body, err = self._read_json_body(max_bytes=4 * 1024 * 1024)
+            max_body_bytes = MAX_EXPORT_REPORT_BYTES if path == "/api/assistant/export-report" else 4 * 1024 * 1024
+            body, err = self._read_json_body(max_bytes=max_body_bytes)
             if err is not None or not isinstance(body, dict):
-                self._send_json(400, {"error": err or "JSON object body required"})
+                status_code = (
+                    413
+                    if (path == "/api/assistant/export-report" and err and err.startswith("Payload exceeds "))
+                    else 400
+                )
+                self._send_json(status_code, {"error": err or "JSON object body required"})
                 return
 
             try:
@@ -7637,7 +8245,7 @@ def create_console_server(
                     if not r_md:
                         self._send_json(400, {"error": "报告内容为空，无法导出"})
                         return
-                    safe_name = re.sub(r"[\\/:*?\"<>|\s]+", "-", r_title).strip(".-_")[:50] or "research-report"
+                    safe_name = re.sub(r"[\\/:*?\"<>|\s]+", "-", r_title).strip(".-_")[:60] or "research-report"
                     from urllib.parse import quote as _url_quote
                     ext = "docx" if fmt == "docx" else "md"
                     if ext == "docx":
@@ -7646,6 +8254,12 @@ def create_console_server(
                     else:
                         raw_bytes = build_markdown_report(title=r_title, question=r_q, markdown=r_md, citations=cits_list).encode("utf-8")
                         ctype = "text/markdown; charset=utf-8"
+                    if len(raw_bytes) > MAX_EXPORT_REPORT_BYTES:
+                        self._send_json(
+                            413,
+                            {"error": f"导出报告体积超过 {MAX_EXPORT_REPORT_BYTES // (1024 * 1024)} MiB 上限"},
+                        )
+                        return
                     fname = f"{safe_name}.{ext}"
                     self._send_bytes(
                         200,
@@ -7671,6 +8285,19 @@ def create_console_server(
                     res_imp = state.import_vault_urls(
                         vault_id=str(body.get("vault_id") or ""),
                         urls=urls_list,
+                        folder=str(body.get("folder") or ""),
+                        overwrite=bool(body.get("overwrite", False)),
+                    )
+                    self._send_json(200, res_imp)
+                    return
+
+                if path == "/api/vaults/import-content":
+                    res_imp = state.import_vault_content(
+                        vault_id=str(body.get("vault_id") or ""),
+                        content=str(body.get("content") or ""),
+                        source_url=str(body.get("source_url") or ""),
+                        title=str(body.get("title") or ""),
+                        content_format=str(body.get("content_format") or "auto"),
                         folder=str(body.get("folder") or ""),
                         overwrite=bool(body.get("overwrite", False)),
                     )
@@ -7721,6 +8348,10 @@ def create_console_server(
                     self._handle_assistant_agent_ask(body=body)
                     return
 
+                if path == "/api/assistant/research-plan":
+                    self._handle_assistant_research_plan(body=body)
+                    return
+
                 if path == "/api/assistant/ask":
                     vid = str(body.get("vault_id") or "").strip()
                     q_str = str(body.get("question") or "").strip()
@@ -7756,6 +8387,7 @@ def create_console_server(
                         allowed_vaults=body.get("allowed_vaults"),
                         groups=body.get("groups"),
                         llm_egress_policy=str(body.get("llm_egress_policy") or ""),
+                        scopes=body.get("scopes"),
                         ttl_sec=int(body.get("ttl_sec") or 300),
                         auto_start_gateway=bool(body.get("auto_start_gateway", True)),
                         allow_loopback=bool(body.get("allow_loopback", False)),
@@ -7771,6 +8403,23 @@ def create_console_server(
                         sync_clients=bool(body.get("sync_clients", False)),
                         allow_loopback=bool(body.get("allow_loopback", False)),
                     )
+                    self._send_json(200, res)
+                    return
+
+                if path.startswith("/api/network/pair-requests/") and path.endswith("/approve"):
+                    req_id = path[len("/api/network/pair-requests/"):-len("/approve")].strip("/")
+                    res = state.approve_device_pair_request(
+                        req_id,
+                        allowed_vaults=body.get("allowed_vaults"),
+                        scopes=body.get("scopes"),
+                        llm_egress_policy=str(body.get("llm_egress_policy") or ""),
+                    )
+                    self._send_json(200, res)
+                    return
+
+                if path.startswith("/api/network/pair-requests/") and path.endswith("/reject"):
+                    req_id = path[len("/api/network/pair-requests/"):-len("/reject")].strip("/")
+                    res = state.reject_device_pair_request(req_id)
                     self._send_json(200, res)
                     return
 
@@ -7813,6 +8462,7 @@ def create_console_server(
                         allowed_vaults=body.get("allowed_vaults"),
                         expires_at=str(body.get("expires_at") or ""),
                         llm_egress_policy=str(body.get("llm_egress_policy") or ""),
+                        scopes=body.get("scopes"),
                     )
                     self._send_json(200, res)
                     return
@@ -7826,6 +8476,7 @@ def create_console_server(
                         disabled=body.get("disabled"),
                         expires_at=body.get("expires_at") if "expires_at" in body else None,
                         llm_egress_policy=body.get("llm_egress_policy") if "llm_egress_policy" in body else None,
+                        scopes=body.get("scopes") if "scopes" in body else None,
                     )
                     self._send_json(200, {"updated": ok})
                     return
@@ -8296,3 +8947,135 @@ def run_console(
         except Exception:
             pass
     return 0
+
+
+_DEVICE_PAIR_APPROVAL_HTML = """<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Wiki Context · 设备配对授权</title>
+<style>
+  body{margin:0;background:#0b111b;color:#e5eef9;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;padding:24px}
+  .wrap{max-width:720px;margin:0 auto}
+  h1{font-size:20px;margin:0 0 6px}
+  .sub{color:#8da2bd;font-size:13px;margin-bottom:20px}
+  .card{background:#121b2b;border:1px solid #22334d;border-radius:14px;padding:18px;margin-bottom:14px}
+  .code{font-family:ui-monospace,SFMono-Regular,monospace;font-size:30px;font-weight:700;letter-spacing:4px;color:#38bdf8;margin:8px 0}
+  .row{display:flex;gap:14px;flex-wrap:wrap;margin:10px 0}
+  label.chk{display:inline-flex;align-items:center;gap:6px;background:#0d1522;border:1px solid #23354f;padding:6px 10px;border-radius:8px;font-size:13px;cursor:pointer}
+  .btns{display:flex;gap:10px;margin-top:14px}
+  button{border:0;border-radius:9px;padding:9px 16px;font-size:13px;font-weight:600;cursor:pointer}
+  .ok{background:#0ea5e9;color:#04131f}
+  .no{background:#243247;color:#cbd5e1}
+  .empty{color:#7a8ca5;text-align:center;padding:36px 16px;border:1px dashed #24344d;border-radius:14px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>局域网设备配对授权</h1>
+  <div class="sub">请核对 EVA 设备屏幕显示的 6 位验证码，勾选允许访问的知识库和本地记忆后点击「允许连接」。所有查询仅在局域网内直连完成。</div>
+  <div id="list" class="empty">正在等待设备发起配对请求…</div>
+</div>
+<script>
+let csrf = '';
+const selState = new Map();
+let knownVaultIds = [];
+const esc = s => String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function syncState(reqs, vaults) {
+  knownVaultIds = vaults.map(v => String(v.id));
+  const activeIds = new Set(reqs.map(r => r.request_id));
+  for (const id of Array.from(selState.keys())) {
+    if (!activeIds.has(id)) selState.delete(id);
+  }
+  for (const req of reqs) {
+    if (!selState.has(req.request_id)) {
+      selState.set(req.request_id, {
+        vaults: new Set(knownVaultIds),
+        scopes: new Set(req.requested_scopes || ['kb:context','kb:ask','memory:read','memory:write'])
+      });
+    }
+  }
+}
+async function boot(){
+  const r = await fetch('/api/bootstrap'); const d = await r.json(); csrf = d.csrf_token || '';
+  const root = document.getElementById('list');
+  root.addEventListener('change', (ev) => {
+    const t = ev.target;
+    if (!(t instanceof HTMLInputElement)) return;
+    const rid = t.dataset.reqId;
+    const st = rid && selState.get(rid);
+    if (!st) return;
+    const bucket = t.dataset.kind === 'vault' ? st.vaults : st.scopes;
+    if (t.checked) bucket.add(t.value); else bucket.delete(t.value);
+  });
+  root.addEventListener('click', (ev) => {
+    const btn = ev.target instanceof Element ? ev.target.closest('button[data-action]') : null;
+    if (!btn) return;
+    const rid = btn.getAttribute('data-req-id') || '';
+    const act = btn.getAttribute('data-action');
+    if (act === 'approve') void approveReq(rid);
+    else if (act === 'reject') void rejectReq(rid);
+  });
+  await refresh();
+  setInterval(refresh, 2000);
+}
+async function refresh(){
+  const r = await fetch('/api/network/pair-requests', {headers:{'X-CSRF-Token': csrf}});
+  const d = await r.json();
+  const root = document.getElementById('list');
+  const reqs = d.requests || [];
+  const vaults = d.vaults || [];
+  syncState(reqs, vaults);
+  if (!reqs.length){ root.className='empty'; root.textContent='暂无待审批的设备请求（请在手表「设置 → 本地知识库」点击发现并选择本机）'; return; }
+  root.className='';
+  root.innerHTML = reqs.map(req => {
+    const st = selState.get(req.request_id);
+    return `
+    <div class="card" id="c-${esc(req.request_id)}">
+      <div style="font-weight:600">${esc(req.device_name)} <span style="color:#7a8ca5;font-weight:400">(${esc(req.client_ip)}) · ${req.expires_in}s 后过期</span></div>
+      <div class="code">${esc(req.verify_code.slice(0,3)+' '+req.verify_code.slice(3))}</div>
+      <div style="font-size:12px;color:#8da2bd;margin-top:8px">授权知识库：</div>
+      <div class="row">
+        ${vaults.length ? vaults.map(v=>`<label class="chk"><input type="checkbox" data-kind="vault" data-req-id="${esc(req.request_id)}" value="${esc(v.id)}" ${st.vaults.has(v.id)?'checked':''} />${esc(v.name || v.id)}${v.sensitive?' (敏感/本地模型)':''}</label>`).join('') : '<span style="font-size:12px;color:#fbbf24">当前无已就绪本地库，可先仅授权本地记忆</span>'}
+      </div>
+      <div style="font-size:12px;color:#8da2bd">授权能力：</div>
+      <div class="row">
+        <label class="chk"><input type="checkbox" data-kind="scope" data-req-id="${esc(req.request_id)}" value="kb:context" ${st.scopes.has('kb:context')?'checked':''} />知识库检索</label>
+        <label class="chk"><input type="checkbox" data-kind="scope" data-req-id="${esc(req.request_id)}" value="kb:ask" ${st.scopes.has('kb:ask')?'checked':''} />知识库问答</label>
+        <label class="chk"><input type="checkbox" data-kind="scope" data-req-id="${esc(req.request_id)}" value="memory:read" ${st.scopes.has('memory:read')?'checked':''} />读取本地记忆</label>
+        <label class="chk"><input type="checkbox" data-kind="scope" data-req-id="${esc(req.request_id)}" value="memory:write" ${st.scopes.has('memory:write')?'checked':''} />写入本地记忆</label>
+      </div>
+      <div class="btns">
+        <button class="ok" data-action="approve" data-req-id="${esc(req.request_id)}">允许连接</button>
+        <button class="no" data-action="reject" data-req-id="${esc(req.request_id)}">拒绝</button>
+      </div>
+    </div>`;
+  }).join('');
+}
+async function approveReq(id){
+  const st = selState.get(id);
+  const vs = st ? Array.from(st.vaults) : [];
+  const ss = st ? Array.from(st.scopes) : [];
+  const r = await fetch(`/api/network/pair-requests/${encodeURIComponent(id)}/approve`, {
+    method:'POST', headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},
+    body: JSON.stringify({allowed_vaults: vs, scopes: ss})
+  });
+  const d = await r.json();
+  if (!r.ok) { alert(d.error || '审批失败'); return; }
+  selState.delete(id);
+  await refresh();
+}
+async function rejectReq(id){
+  const r = await fetch(`/api/network/pair-requests/${encodeURIComponent(id)}/reject`, {
+    method:'POST', headers:{'Content-Type':'application/json','X-CSRF-Token':csrf}, body:'{}'
+  });
+  const d = await r.json();
+  if (!r.ok) { alert(d.error || '拒绝失败'); return; }
+  selState.delete(id);
+  await refresh();
+}
+boot();
+</script>
+</body>
+</html>"""

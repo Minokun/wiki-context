@@ -224,6 +224,8 @@ _SKIP_TAGS = {
     "noscript",
     "svg",
     "iframe",
+    "object",
+    "embed",
     "nav",
     "header",
     "footer",
@@ -236,6 +238,22 @@ _SKIP_TAGS = {
 }
 
 _VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+
+_DANGEROUS_PROTOCOLS = ("javascript:", "vbscript:", "data:")
+
+
+def _is_dangerous_url(raw_url: str, *, reject_mailto: bool = False, reject_hash: bool = False) -> bool:
+    """Return True when a URL uses a dangerous or disallowed scheme after unescape & control stripping."""
+    cleaned = re.sub(r"[\x00-\x20\x7f]+", "", unescape(raw_url or "")).lower()
+    if not cleaned:
+        return False
+    if cleaned.startswith(_DANGEROUS_PROTOCOLS):
+        return True
+    if reject_mailto and cleaned.startswith("mailto:"):
+        return True
+    if reject_hash and cleaned.startswith("#"):
+        return True
+    return False
 
 
 class _ArticleHTMLParser(HTMLParser):
@@ -408,12 +426,12 @@ class _ArticleHTMLParser(HTMLParser):
             self._emit("*")
         elif tag == "a":
             href = (attrs.get("href") or "").strip()
-            if href and not href.lower().startswith(("javascript:", "mailto:", "#")):
+            if href and not _is_dangerous_url(href, reject_mailto=True, reject_hash=True):
                 abs_href = urllib.parse.urljoin(self.base_url, href)
                 self._link_stack.append((abs_href, []))
         elif tag == "img":
             src = (attrs.get("data-src") or attrs.get("src") or "").strip()
-            if src and not src.lower().startswith("data:"):
+            if src and not _is_dangerous_url(src):
                 abs_src = urllib.parse.urljoin(self.base_url, src)
                 alt = (attrs.get("alt") or "").strip().replace("]", "")
                 self._emit(f"\n\n![{alt}]({abs_src})\n\n" if self._current_cell is None else f"![{alt}]({abs_src})")
@@ -594,11 +612,26 @@ def extract_article_markdown(html: str, url: str) -> dict[str, Any]:
     }
 
 
-def _scan_existing_url_hashes(base_root: Path) -> dict[str, Path]:
-    """Scan existing .md files under base_root for frontmatter `url_hash:` entries."""
-    hashes: dict[str, Path] = {}
+_MAX_FRONTMATTER_SCAN_BYTES = 4096
+
+
+def _read_frontmatter_head(md_file: Path) -> str:
+    """Read YAML frontmatter up to the closing ``---`` line (capped at 4096 bytes)."""
+    try:
+        head = md_file.read_text(encoding="utf-8", errors="ignore")[:_MAX_FRONTMATTER_SCAN_BYTES]
+    except OSError:
+        return ""
+    if not (head.startswith("---\n") or head.startswith("---\r\n")):
+        return ""
+    m_end = re.search(r"\r?\n---(?:\r?\n|$)", head[3:])
+    if m_end is not None:
+        return head[: 3 + m_end.start()]
+    return head
+
+
+def _iter_safe_md_files(base_root: Path):
     if not base_root.is_dir():
-        return hashes
+        return
     base_res = base_root.resolve()
     for md_file in base_root.rglob("*.md"):
         if md_file.is_symlink():
@@ -609,15 +642,39 @@ def _scan_existing_url_hashes(base_root: Path) -> dict[str, Path]:
                 continue
             if base_res not in md_file.resolve().parents:
                 continue
-            head = md_file.read_text(encoding="utf-8", errors="ignore")[:1024]
         except (OSError, ValueError):
             continue
-        if not head.startswith("---"):
+        yield md_file
+
+
+def _scan_existing_url_hashes(base_root: Path) -> dict[str, Path]:
+    """Scan existing .md files under base_root for frontmatter `url_hash:` entries."""
+    hashes: dict[str, Path] = {}
+    for md_file in _iter_safe_md_files(base_root):
+        fm = _read_frontmatter_head(md_file)
+        if not fm:
             continue
-        m = re.search(r"^url_hash:\s*['\"]?([0-9a-fA-F]{8,64})['\"]?\s*$", head, re.MULTILINE)
+        m = re.search(r"^url_hash:\s*['\"]?([0-9a-fA-F]{8,64})['\"]?\s*$", fm, re.MULTILINE)
         if m:
             hashes[m.group(1).lower()] = md_file
     return hashes
+
+
+def _scan_existing_raw_hashes(base_root: Path) -> tuple[dict[str, Path], dict[str, Path]]:
+    """Scan existing .md files for `content_hash:` and `source_url_hash:` frontmatter entries."""
+    content_hashes: dict[str, Path] = {}
+    source_url_hashes: dict[str, Path] = {}
+    for md_file in _iter_safe_md_files(base_root):
+        fm = _read_frontmatter_head(md_file)
+        if not fm:
+            continue
+        m_ch = re.search(r"^content_hash:\s*['\"]?([0-9a-fA-F]{8,64})['\"]?\s*$", fm, re.MULTILINE)
+        if m_ch:
+            content_hashes[m_ch.group(1).lower()] = md_file
+        m_su = re.search(r"^source_url_hash:\s*['\"]?([0-9a-fA-F]{8,64})['\"]?\s*$", fm, re.MULTILINE)
+        if m_su:
+            source_url_hashes[m_su.group(1).lower()] = md_file
+    return content_hashes, source_url_hashes
 
 
 def _safe_slug(title: str, url_hash: str) -> str:
@@ -787,4 +844,404 @@ def import_urls_to_vault(
         "error_count": error_count,
         "target_folder": sub,
         "items": results,
+    }
+
+
+_FENCE_OPEN_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")
+_MD_STRUCTURAL_LINE_RE = re.compile(
+    r"^\s{0,3}(?:#{1,6}\s+\S|[-*+]\s+\S|\d+\.\s+\S|>\s+\S|\|(?:[^|\n]*\|)+)"
+)
+_PAIRED_HTML_BLOCK_RE = re.compile(
+    r"(?is)<\s*(html|head|body|article|main|section|div|p|header|footer|aside|nav|"
+    r"ul|ol|li|table|thead|tbody|tr|th|td|h[1-6]|blockquote|pre)\b[^>]*>.*?</\s*\1\s*>"
+)
+_DANGEROUS_MD_PAIR_RE = re.compile(
+    r"(?is)<\s*(script|style|iframe|object|embed|svg|noscript|template|form)\b[^>]*>.*?</\s*\1\s*>"
+)
+_DANGEROUS_MD_VOID_RE = re.compile(r"(?is)<\s*embed\b[^>]*>")
+_DANGEROUS_MD_SELFCLOSE_RE = re.compile(
+    r"(?is)<\s*(?:script|style|iframe|object|svg|noscript|template|form)\b[^>]*/\s*>"
+)
+_DANGEROUS_MD_UNCLOSED_RE = re.compile(
+    r"(?is)<\s*(?:script|style|iframe|object|svg|noscript|template|form)\b[^>]*>.*$"
+)
+_DANGEROUS_MD_STRAY_CLOSE_RE = re.compile(
+    r"(?is)</\s*(?:script|style|iframe|object|embed|svg|noscript|template|form)\s*>"
+)
+_HTML_TAG_RE = re.compile(r"<([A-Za-z][A-Za-z0-9:-]*)(\s+[^>]*?)?(\s*/?)>")
+_HTML_ATTR_RE = re.compile(r"""([A-Za-z_:][A-Za-z0-9_.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))""")
+_MD_LINK_OR_IMG_RE = re.compile(r"(!?)\[([^\]\n]*)\]\(([^)\n]+)\)")
+_URL_ATTR_NAMES = {"href", "src", "xlink:href", "action", "formaction", "poster", "data"}
+
+
+def _protect_markdown_code_spans(text: str) -> tuple[str, list[str], str]:
+    """Replace fenced code blocks and inline backtick spans with collision-free placeholders."""
+    prefix = "@@WCTX_CODE_"
+    while prefix in text:
+        prefix += "_"
+
+    placeholders: list[str] = []
+
+    def _alloc(raw: str) -> str:
+        idx = len(placeholders)
+        placeholders.append(raw)
+        return f"{prefix}{idx}@@"
+
+    # Pass 1: fenced code blocks (line-based)
+    out_chunks: list[str] = []
+    lines = text.splitlines(keepends=True)
+    i = 0
+    n_lines = len(lines)
+    while i < n_lines:
+        ln = lines[i]
+        ln_no_nl = ln.rstrip("\r\n")
+        m = _FENCE_OPEN_RE.match(ln_no_nl)
+        if m:
+            marker = m.group(1)
+            info = m.group(2)
+            # Per CommonMark, backtick fence info strings cannot contain backticks
+            if marker[0] == "`" and "`" in info:
+                m = None
+        if m:
+            f_char = marker[0]
+            f_len = len(marker)
+            close_re = re.compile(rf"^[ \t]{{0,3}}{re.escape(f_char)}{{{f_len},}}[ \t]*$")
+            block_parts = [ln]
+            j = i + 1
+            while j < n_lines:
+                block_parts.append(lines[j])
+                if close_re.match(lines[j].rstrip("\r\n")):
+                    j += 1
+                    break
+                j += 1
+            last_part = block_parts[-1]
+            if last_part.endswith("\r\n"):
+                trail = "\r\n"
+                block_parts[-1] = last_part[:-2]
+            elif last_part.endswith("\n") or last_part.endswith("\r"):
+                trail = last_part[-1]
+                block_parts[-1] = last_part[:-1]
+            else:
+                trail = ""
+            out_chunks.append(_alloc("".join(block_parts)) + trail)
+            i = j
+        else:
+            out_chunks.append(ln)
+            i += 1
+
+    # Pass 2: inline backtick spans in non-fenced chunks
+    stage1 = "".join(out_chunks)
+    final_parts: list[str] = []
+    pos = 0
+    n = len(stage1)
+    while pos < n:
+        if stage1[pos] == "`":
+            run_end = pos
+            while run_end < n and stage1[run_end] == "`":
+                run_end += 1
+            k = run_end - pos
+            para_break = stage1.find("\n\n", run_end)
+            search_limit = n if para_break == -1 else para_break
+            cur = run_end
+            matched_end = -1
+            while cur < search_limit:
+                if stage1[cur] == "`":
+                    c_end = cur
+                    while c_end < search_limit and stage1[c_end] == "`":
+                        c_end += 1
+                    if (c_end - cur) == k:
+                        matched_end = c_end
+                        break
+                    cur = c_end
+                else:
+                    cur += 1
+            if matched_end != -1:
+                final_parts.append(_alloc(stage1[pos:matched_end]))
+                pos = matched_end
+            else:
+                final_parts.append(stage1[pos:run_end])
+                pos = run_end
+        else:
+            next_bt = stage1.find("`", pos)
+            if next_bt == -1:
+                final_parts.append(stage1[pos:])
+                break
+            final_parts.append(stage1[pos:next_bt])
+            pos = next_bt
+
+    return "".join(final_parts), placeholders, prefix
+
+
+def _detect_content_format(content: str) -> str:
+    """Classify pasted content as ``'html'`` or ``'markdown'`` after stripping code spans."""
+    masked, _, prefix = _protect_markdown_code_spans(content)
+    stripped = re.sub(re.escape(prefix) + r"\d+@@", "", masked)
+    if re.search(r"^\s*(?:<!doctype\s+html\b|<html\b)", stripped, re.IGNORECASE):
+        return "html"
+    low = stripped.lower()
+    if "<html" in low and "<body" in low:
+        return "html"
+
+    md_struct = sum(1 for ln in stripped.splitlines() if _MD_STRUCTURAL_LINE_RE.match(ln))
+    md_links = len(_MD_LINK_OR_IMG_RE.findall(stripped))
+    html_blocks = len(_PAIRED_HTML_BLOCK_RE.findall(stripped))
+
+    if md_struct > 0 and html_blocks == 0:
+        return "markdown"
+    if html_blocks > 0 and md_struct == 0 and md_links == 0:
+        return "html"
+    if md_struct > 0 and html_blocks > 0:
+        if stripped.lstrip().startswith("<") and html_blocks > md_struct:
+            return "html"
+        return "markdown"
+    if (
+        md_struct == 0
+        and md_links == 0
+        and stripped.lstrip().startswith("<")
+        and re.match(
+            r"^\s*<\s*(?:body|article|main|section|div|p|h[1-6]|ul|ol|table|blockquote)\b",
+            stripped,
+            re.IGNORECASE,
+        )
+    ):
+        return "html"
+    return "markdown"
+
+
+def _sanitize_markdown_content(raw_md: str) -> str:
+    """Strip active HTML/script payloads and dangerous URLs from Markdown while preserving code spans."""
+    masked, placeholders, prefix = _protect_markdown_code_spans(raw_md)
+
+    for _ in range(10):
+        updated = _DANGEROUS_MD_PAIR_RE.sub("", masked)
+        if updated == masked:
+            break
+        masked = updated
+    masked = _DANGEROUS_MD_VOID_RE.sub("", masked)
+    masked = _DANGEROUS_MD_SELFCLOSE_RE.sub("", masked)
+    masked = _DANGEROUS_MD_UNCLOSED_RE.sub("", masked)
+    masked = _DANGEROUS_MD_STRAY_CLOSE_RE.sub("", masked)
+
+    def _clean_tag(match: re.Match[str]) -> str:
+        tag_name = match.group(1)
+        attrs_raw = match.group(2) or ""
+        self_close = match.group(3) or ""
+        if not attrs_raw:
+            return match.group(0)
+        kept_parts: list[str] = []
+        last_end = 0
+        for am in _HTML_ATTR_RE.finditer(attrs_raw):
+            attr_name = am.group(1).lower()
+            attr_val = next((g for g in (am.group(2), am.group(3), am.group(4)) if g is not None), "")
+            if attr_name.startswith("on"):
+                last_end = am.end()
+                continue
+            if attr_name in _URL_ATTR_NAMES and _is_dangerous_url(attr_val):
+                last_end = am.end()
+                continue
+            kept_parts.append(attrs_raw[last_end : am.end()])
+            last_end = am.end()
+        tail = attrs_raw[last_end:]
+        # Strip any bare valueless/malformed on* token in remaining tail
+        tail = re.sub(r"(?i)\s+on[a-z0-9_.:-]+\b", "", tail)
+        rebuilt_attrs = "".join(kept_parts) + tail
+        return f"<{tag_name}{rebuilt_attrs}{self_close}>"
+
+    masked = _HTML_TAG_RE.sub(_clean_tag, masked)
+
+    def _clean_md_link(match: re.Match[str]) -> str:
+        bang = match.group(1)
+        label = match.group(2)
+        target_raw = match.group(3).strip()
+        if target_raw.startswith("<") and ">" in target_raw:
+            target_url = target_raw[1 : target_raw.index(">")].strip()
+        else:
+            target_url = target_raw.split()[0] if target_raw else ""
+        if _is_dangerous_url(target_url):
+            return label if label or not bang else ""
+        return match.group(0)
+
+    masked = _MD_LINK_OR_IMG_RE.sub(_clean_md_link, masked)
+
+    if placeholders:
+        ph_re = re.compile(re.escape(prefix) + r"(\d+)@@")
+        masked = ph_re.sub(lambda m: placeholders[int(m.group(1))], masked)
+
+    masked = re.sub(r"\n{3,}", "\n\n", masked)
+    return masked.strip()
+
+
+def _infer_markdown_title(body_md: str) -> str:
+    for ln in body_md.splitlines():
+        s = ln.strip()
+        if s.startswith("# "):
+            cand = s[2:].strip()
+            if cand:
+                return cand
+    return ""
+
+
+def import_raw_content_to_vault(
+    vault_path: Path | str,
+    *,
+    content: str,
+    source_url: str = "",
+    title: str = "",
+    content_format: str = "auto",
+    folder: str = "",
+    overwrite: bool = False,
+    config_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Import pasted HTML or Markdown content directly into a local vault with sanitization & deduplication."""
+    vpath = Path(vault_path).expanduser().resolve()
+    raw_content = str(content or "")
+    if not raw_content.strip():
+        raise ValueError("导入内容不能为空")
+
+    fmt_arg = (content_format or "auto").strip().lower()
+    if fmt_arg == "md":
+        fmt_arg = "markdown"
+    if fmt_arg not in {"auto", "html", "markdown"}:
+        raise ValueError("内容格式仅支持 auto、html 或 markdown")
+
+    raw_source_url = (source_url or "").strip()
+    norm_url = normalize_url(raw_source_url) if raw_source_url else ""
+    source_url_hash = compute_url_hash(norm_url) if norm_url else ""
+
+    fmt = _detect_content_format(raw_content) if fmt_arg == "auto" else fmt_arg
+    author = ""
+    published_at = ""
+    extracted_title = ""
+
+    if fmt == "html":
+        html_input = raw_content
+        if "<body" not in html_input.lower():
+            html_input = f"<html><body>{html_input}</body></html>"
+        article = extract_article_markdown(html_input, norm_url)
+        body_md = str(article.get("markdown") or "").strip()
+        if not body_md:
+            raise ValueError("未能从 HTML 内容中提取到有效正文")
+        extracted_title = str(article.get("title") or "").strip()
+        if extracted_title == "网页剪藏":
+            extracted_title = ""
+        author = str(article.get("author") or "").strip()
+        published_at = str(article.get("published_at") or "").strip()
+    else:
+        body_md = _sanitize_markdown_content(raw_content)
+        if not body_md:
+            raise ValueError("净化后正文内容为空，无法导入")
+        extracted_title = _infer_markdown_title(body_md)
+
+    raw_title = (title or "").strip() or extracted_title or (urllib.parse.urlsplit(norm_url).netloc if norm_url else "")
+    clean_title = re.sub(r"\s+", " ", unescape(raw_title)).strip()[:120].strip() or "网页剪藏"
+
+    content_hash = hashlib.sha256(body_md.encode("utf-8")).hexdigest()
+
+    cfg = VaultConfig.load(vpath)
+    sub = _sanitize_subfolder(folder, cfg.layout)
+
+    if cfg.storage_mode == "managed":
+        base_root = cfg.wiki_root
+        use_rebuild_only = True
+    else:
+        base_root = cfg.sources_root
+        use_rebuild_only = False
+
+    target_dir = (base_root / sub).resolve()
+    try:
+        target_dir.relative_to(base_root.resolve())
+    except ValueError as exc:
+        raise ValueError("目标子目录路径不合法") from exc
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    existing_content_hashes, existing_source_url_hashes = _scan_existing_raw_hashes(base_root)
+    existing_by_content = existing_content_hashes.get(content_hash)
+
+    if not overwrite and existing_by_content is not None:
+        rel_existing = existing_by_content.relative_to(vpath).as_posix()
+        return {
+            "ok": True,
+            "status": "skipped_duplicate",
+            "imported_count": 0,
+            "skipped_count": 1,
+            "title": clean_title,
+            "rel_path": rel_existing,
+            "target_folder": sub,
+            "content_format": fmt,
+            "content_hash": content_hash,
+            "source_url_hash": source_url_hash,
+            "normalized_url": norm_url,
+            "reason": "相同正文内容已入库（自动去重跳过）",
+        }
+
+    existing_overwrite_target = existing_by_content or (
+        existing_source_url_hashes.get(source_url_hash) if source_url_hash else None
+    )
+    if overwrite and existing_overwrite_target is not None:
+        out_path = existing_overwrite_target
+    else:
+        slug = _safe_slug(clean_title, content_hash[:8])
+        out_path = target_dir / f"{slug}.md"
+        suffix = 2
+        while out_path.exists():
+            out_path = target_dir / f"{slug}-{suffix}.md"
+            suffix += 1
+
+    def _q(val: str) -> str:
+        return val.replace("\\", "\\\\").replace('"', '\\"').replace("\r", " ").replace("\n", " ")
+
+    imported_at = time.strftime("%Y-%m-%d %H:%M:%S")
+    fm_lines = [
+        "---",
+        f"content_hash: {content_hash}",
+    ]
+    if source_url_hash:
+        fm_lines.append(f"source_url_hash: {source_url_hash}")
+    fm_lines.append(f'title: "{_q(clean_title)}"')
+    if norm_url:
+        fm_lines.append(f'source_url: "{_q(norm_url)}"')
+    fm_lines.extend([
+        "source_type: web_paste",
+        f"content_format: {fmt}",
+        f'imported_at: "{imported_at}"',
+    ])
+    if author:
+        fm_lines.append(f'author: "{_q(author)}"')
+    if published_at:
+        fm_lines.append(f'published_at: "{_q(published_at)}"')
+    fm_lines.append("---")
+
+    meta_parts: list[str] = []
+    if norm_url:
+        meta_parts.append(f"原文链接：{norm_url}")
+    if author:
+        meta_parts.append(f"作者：{author}")
+    if published_at:
+        meta_parts.append(f"发布时间：{published_at}")
+
+    header_block = f"\n\n# {clean_title}"
+    if meta_parts:
+        header_block += "\n\n> " + " · ".join(meta_parts)
+    full_doc = "\n".join(fm_lines) + header_block + f"\n\n{body_md}\n"
+    out_path.write_text(full_doc, encoding="utf-8")
+
+    if use_rebuild_only:
+        rebuild_index(vpath)
+    else:
+        sync_vault(vpath, config_dir=config_dir)
+
+    rel_path = out_path.relative_to(vpath).as_posix()
+    return {
+        "ok": True,
+        "status": "imported",
+        "imported_count": 1,
+        "skipped_count": 0,
+        "title": clean_title,
+        "rel_path": rel_path,
+        "target_folder": sub,
+        "content_format": fmt,
+        "content_hash": content_hash,
+        "source_url_hash": source_url_hash,
+        "normalized_url": norm_url,
+        "chars": len(body_md),
     }
