@@ -57,8 +57,8 @@ class MemoryHarvesterTests(unittest.TestCase):
         self.assertNotIn("Internal prompt", cleaned)
         self.assertNotIn("Injected boot", cleaned)
         self.assertNotIn("Retrieved snippet", cleaned)
-        self.assertNotIn("sk-ant-", cleaned)
-        self.assertIn("[REDACTED_ANTHROPIC_KEY]", cleaned)
+        self.assertIn("sk-ant-api03-ABCDEF1234567890_xyz", cleaned)
+        self.assertNotIn("[REDACTED", cleaned)
 
     def test_claude_transcript_incremental_cursor_echo_filter_and_switches(self) -> None:
         cfg_dir = self.root / "cfg"

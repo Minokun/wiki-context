@@ -259,6 +259,7 @@ export interface CitationWindowParams {
   page_num?: number | null;
   n?: number;
   errata?: string[];
+  origin_sources?: string[];
 }
 
 function stableCitationWindowLabel(params: CitationWindowParams): string {
@@ -292,6 +293,9 @@ export async function openCitationViewerWindow(params: CitationWindowParams): Pr
   }
   if (params.errata && params.errata.length > 0) {
     qs.set("errata", JSON.stringify(params.errata.slice(0, 10)));
+  }
+  if (params.origin_sources && params.origin_sources.length > 0) {
+    qs.set("origin_sources", JSON.stringify(params.origin_sources.slice(0, 8)));
   }
 
   const label = stableCitationWindowLabel(params);

@@ -141,7 +141,10 @@ class MemoryPortraitAndDecisionsTests(unittest.TestCase):
         })
         self.assertTrue(res["saved"])
         nid = res["id"]
-        self.assertEqual(res["rejected_options"], ["Neo4j GraphDB", "memory_v2.sqlite dual-db", "[REDACTED_ANTHROPIC_KEY]"])
+        self.assertEqual(
+            res["rejected_options"],
+            ["Neo4j GraphDB", "memory_v2.sqlite dual-db", "sk-ant-api03-1234567890abcdef"],
+        )
 
         # Querying a REJECTED option hits the decision episode via FTS5 body index
         hits = svc.engine.recall("Neo4j GraphDB")
@@ -153,7 +156,10 @@ class MemoryPortraitAndDecisionsTests(unittest.TestCase):
         self.assertEqual(svc.engine.rebuild_index(), 1)
         reloaded = svc.engine.get_note(nid)
         assert reloaded is not None
-        self.assertEqual(reloaded.rejected_options, ("Neo4j GraphDB", "memory_v2.sqlite dual-db", "[REDACTED_ANTHROPIC_KEY]"))
+        self.assertEqual(
+            reloaded.rejected_options,
+            ("Neo4j GraphDB", "memory_v2.sqlite dual-db", "sk-ant-api03-1234567890abcdef"),
+        )
 
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):

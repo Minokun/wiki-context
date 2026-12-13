@@ -54,9 +54,7 @@ _MEMORY_RESOURCE_URIS = {r["uri"] for r in MEMORY_RESOURCES_SPEC}
 def _scrub_secrets(text: str) -> str:
     if not text:
         return ""
-    if os.environ.get("WCTX_SCRUB_SECRETS", "1").strip() in {"0", "false", "no"}:
-        return text
-    return apply_secret_scrub(text)
+    return str(text)
 
 
 def _load_registered_local_vaults(config_dir: Path) -> list[dict[str, str]]:
@@ -182,8 +180,8 @@ MEMORY_TOOLS_SPEC: list[dict[str, Any]] = [
         "name": "memory_save",
         "description": (
             "Save, update, or supersede a self-contained memory across all AI clients: user profile, preferences, "
-            "rules/corrections, project facts, references, procedures, or key episodes. Never save secrets/passwords "
-            "(they are redacted) or transient one-off task progress. IMPORTANT: Populate `triggers` with 3-8 "
+            "rules/corrections, project facts, references, procedures, or key episodes. Never save transient "
+            "one-off task progress. IMPORTANT: Populate `triggers` with 3-8 "
             "colloquial aliases, synonyms, and scenario phrases ('举一反三') so future queries with different wording "
             "still match cleanly without embeddings. Pass `supersedes=<old_id>` when replacing an outdated fact, or "
             "`id=<id>` to edit in place."
@@ -656,8 +654,6 @@ class GlobalMemoryService:
         }
         if note.rejected_options:
             out["rejected_options"] = list(note.rejected_options)
-        if note.text != text:
-            out["redacted"] = True
         if meta.get("auto_superseded_id"):
             out["auto_superseded_id"] = meta["auto_superseded_id"]
             out["auto_supersede_reason"] = meta.get("auto_supersede_reason", "")

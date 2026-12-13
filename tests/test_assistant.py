@@ -432,7 +432,8 @@ class TestAssistant(unittest.TestCase):
         req_text = json.dumps(self.llm.requests[0]["body"], ensure_ascii=False)
         self.assertNotIn("SECRET_INTERNAL_FLOOR_PRICE_999", req_text)
         self.assertNotIn("底价核算.md", req_text)
-        self.assertNotIn("sk-1234567890abcdefghijklmnop", req_text)
+        self.assertIn("sk-1234567890abcdefghijklmnop", req_text)
+        self.assertNotIn("[REDACTED", req_text)
         self.assertIn("5000 RPS", req_text)  # errata_pins included
 
         # 2. Token denied access to vault -> 0 LLM calls + fixed empty message

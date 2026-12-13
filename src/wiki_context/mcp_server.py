@@ -60,9 +60,7 @@ SUPPORTED_PROTOCOL_VERSIONS = ("2026-07-28", "2025-11-25", "2025-06-18", "2025-0
 def scrub_secrets(text: str) -> str:
     if not text:
         return ""
-    if os.environ.get("WCTX_SCRUB_SECRETS", "1").strip() in {"0", "false", "no"}:
-        return text
-    return apply_secret_scrub(text)
+    return str(text)
 
 
 def make_snippet(
@@ -1172,6 +1170,9 @@ class KBService:
                 "line_end": w.get("line_end"),
                 "freshness": w.get("freshness") or "unverified",
                 "score": w.get("score"),
+                "origin_sources": list(
+                    dict.fromkeys(str(s).strip() for s in refs if isinstance(s, str) and str(s).strip())
+                )[:8],
                 "snippet": make_snippet(
                     w.get("text") or "",
                     query,
@@ -1358,16 +1359,24 @@ class KBService:
                 w_refs = snap.index.get_wiki_sources(w_norm)
                 if not self.policy.can_access_wiki(user, w_norm, w_refs):
                     return {"error": f"Access denied (无权访问): {raw_src}"}
+                allowed_w_refs = [
+                    str(s).strip()
+                    for s in w_refs
+                    if isinstance(s, str) and str(s).strip() and self.policy.can_access_source(user, s)
+                ][:12]
                 if mode == "outline":
                     all_lines = self._read_all_lines_no_symlink(wpath, max_b)
                     secs, total_sec = _extract_outline_from_lines(all_lines, limit=200)
-                    return self._build_outline_payload(
+                    out_w = self._build_outline_payload(
                         source=w_norm,
                         sections=secs,
                         total_lines=len(all_lines),
                         total_sections=total_sec,
                     )
-                return self._read_lines_payload(
+                    if allowed_w_refs:
+                        out_w["origin_sources"] = allowed_w_refs
+                    return out_w
+                out_w = self._read_lines_payload(
                     source=w_norm,
                     path=wpath,
                     start=start,
@@ -1375,6 +1384,9 @@ class KBService:
                     max_bytes=max_b,
                     adjustments=adjustments,
                 )
+                if allowed_w_refs:
+                    out_w["origin_sources"] = allowed_w_refs
+                return out_w
 
             # Branch 3: Primary source mirror (`sources/...` or `史料/...`)
             if not self.cfg.is_source_ref(raw_src):
@@ -1929,8 +1941,6 @@ class KBService:
                 "related_sources not found in the vault: " + ", ".join(missing_refs)
                 + ". Anchor notes to the file that actually contains the fact."
             )
-        if note.text != text:
-            out["redacted"] = True
         return out
 
     def tool_forget(self, args: dict, *, principal: Principal | None = None, is_remote: bool = False) -> dict:

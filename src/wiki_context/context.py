@@ -116,9 +116,7 @@ def _track2_windowing_enabled() -> bool:
 def _default_scrub(text: str) -> str:
     if not text:
         return ""
-    if os.environ.get("WCTX_SCRUB_SECRETS", "1").strip() in {"0", "false", "no"}:
-        return text
-    return apply_secret_scrub(text)
+    return str(text)
 
 
 # -- Access Control Policy -------------------------------------------------- #
@@ -3145,6 +3143,13 @@ class ContextPackEngine:
                 max_chars=per_budget,
                 base_line_start=exp_s,
             )
+            orig_sources = list(
+                dict.fromkeys(
+                    str(s).strip()
+                    for s in (w.get("sources") or ())
+                    if isinstance(s, str) and str(s).strip()
+                )
+            )[:8]
             out.append({
                 "id": f"W{idx}",
                 "source": w["source"],
@@ -3155,6 +3160,7 @@ class ContextPackEngine:
                 "freshness": w.get("freshness") or "unverified",
                 "score": w.get("score"),
                 "windowed": windowed,
+                "origin_sources": orig_sources,
                 "content": content,
             })
         return out

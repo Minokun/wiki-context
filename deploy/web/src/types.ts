@@ -613,6 +613,7 @@ export interface AgentCitation {
   snippet?: string;
   errata_pins?: { note_id?: string; text: string }[];
   visual_assets?: string[];
+  origin_sources?: string[];
 }
 
 export interface AgentToolStep {
@@ -764,6 +765,18 @@ export interface CitationReadResponse {
   next_start?: number | null;
   sections?: { heading: string; line_start?: number; line_end?: number; page_num?: number }[];
   errata_pins?: { note_id?: string; text: string }[];
+  total_lines?: number | null;
+  total_pages?: number | null;
+  resolved_page_num?: number | null;
+  highlight_start?: number | null;
+  highlight_end?: number | null;
+  has_original_file?: boolean;
+  source_file_kind?: "pdf" | "image" | "markdown" | "text" | "office" | "other" | string;
+  source_file_name?: string;
+  origin_sources?: string[];
+  can_open_native?: boolean;
+  pdftoppm_available?: boolean;
+  is_remote?: boolean;
   error?: string;
 }
 

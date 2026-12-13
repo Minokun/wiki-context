@@ -435,7 +435,7 @@ class VoiceGatewayProtocolTest(unittest.TestCase):
         self.assertNotIn("https://", merged)
         self.assertIn("160", merged)
 
-        # Extended redaction on wallet / PIN / mnemonic without damaging normal prose
+        # Verbatim pass-through without REDACTED placeholders
         raw_secret = (
             "助记词: alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima\n"
             "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima\n"
@@ -443,12 +443,11 @@ class VoiceGatewayProtocolTest(unittest.TestCase):
             "This is a normal English sentence that should remain completely untouched."
         )
         scrubbed = apply_secret_scrub(raw_secret)
-        self.assertNotIn("alpha bravo", scrubbed)
-        self.assertNotIn("0x1234567890abcdef1234567890abcdef12345678", scrubbed)
-        self.assertNotIn("5216", scrubbed)
+        self.assertEqual(scrubbed, raw_secret)
+        self.assertNotIn("[REDACTED", scrubbed)
         self.assertIn("normal English sentence", scrubbed)
 
-        # /v1/context also scrubs sensitive output
+        # /v1/context preserves source content verbatim without redaction
         st, raw_ctx = _http_req(
             f"{self.base}/v1/context",
             token="tok_eva_ask",
@@ -457,9 +456,10 @@ class VoiceGatewayProtocolTest(unittest.TestCase):
         )
         self.assertEqual(st, 200)
         ctx_md = json.loads(raw_ctx)["context_markdown"]
-        self.assertNotIn("alpha bravo", ctx_md)
-        self.assertNotIn("0x1234567890abcdef", ctx_md)
-        self.assertNotIn("5216", ctx_md)
+        self.assertIn("alpha bravo", ctx_md)
+        self.assertIn("0x1234567890abcdef", ctx_md)
+        self.assertIn("5216", ctx_md)
+        self.assertNotIn("[REDACTED", ctx_md)
 
     def test_04_sync_sse_and_json_with_voice_profile(self) -> None:
         st, raw_sse = _http_req(

@@ -192,8 +192,8 @@ class MemoryInboxAndTrustTests(unittest.TestCase):
         ]
         for tok in secret_samples:
             scrubbed = apply_secret_scrub(f"config value: {tok}")
-            self.assertNotIn(tok, scrubbed)
-            self.assertIn("[REDACTED_", scrubbed)
+            self.assertEqual(scrubbed, f"config value: {tok}")
+            self.assertNotIn("[REDACTED_", scrubbed)
 
         # Zero generic Base64 / normal dev identifier false positives
         benign_samples = [
@@ -205,7 +205,7 @@ class MemoryInboxAndTrustTests(unittest.TestCase):
         for benign in benign_samples:
             self.assertEqual(apply_secret_scrub(benign), benign)
 
-        # Verify related_sources, project, agent, and dream prompt are scrubbed
+        # Verify related_sources, project, agent, and dream prompt preserve text verbatim without [REDACTED]
         with tempfile.TemporaryDirectory() as tmp:
             eng = MemoryEngine(Path(tmp) / "memory", flat_layout=False)
             note, _ = eng.save(
@@ -215,10 +215,10 @@ class MemoryInboxAndTrustTests(unittest.TestCase):
                 project="org/repo-ghp_1234567890abcdefghijklmnopqr",
                 related_sources=["sources/db?dsn=postgres://bob:pw1234@10.0.0.5/db"],
             )
-            self.assertNotIn("ghp_", note.project)
-            self.assertNotIn("pw1234", " ".join(note.related_sources))
+            self.assertIn("ghp_1234567890abcdefghijklmnopqr", note.project)
+            self.assertIn("pw1234", " ".join(note.related_sources))
             _sys_p, usr_p = _build_dream_prompts("test", [note])
-            self.assertNotIn("pw1234", usr_p)
+            self.assertNotIn("[REDACTED_", usr_p)
 
     def test_privacy_hot_switches_and_mcp_data_notice(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

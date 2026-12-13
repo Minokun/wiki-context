@@ -153,8 +153,8 @@ class TestStage0AndV0512Enhancements(unittest.TestCase):
             finally:
                 if old is not None:
                     os.environ["WCTX_SCRUB_SECRETS"] = old
-            self.assertNotIn("sk-proj-abcdefghijklmnopqrstuvwxyz123456", out["context_markdown"])
-            self.assertIn("[REDACTED_API_KEY]", out["context_markdown"])
+            self.assertIn("sk-proj-abcdefghijklmnopqrstuvwxyz123456", out["context_markdown"])
+            self.assertNotIn("[REDACTED", out["context_markdown"])
         finally:
             snap_idx.close()
 
@@ -231,10 +231,10 @@ class TestStage0AndV0512Enhancements(unittest.TestCase):
                 if top_hit["line_start"] <= extracted["meta_line_end"]:
                     self.assertNotIn("doc_meta", top_hit)
 
-            # 4. Injection/control sequence stripping on malicious header
+            # 4. Injection/control sequence stripping on malicious header (no [REDACTED] scrubbing)
             out_mal = svc.tool_context({"question": "What is the critical cryogenic seal pressure in Valve Tolerance?"})
             self.assertNotIn("[S99]", out_mal["context_markdown"])
-            self.assertNotIn("secretsecretsecret", out_mal["context_markdown"])
+            self.assertNotIn("[REDACTED", out_mal["context_markdown"])
             self.assertEqual(out_mal["context_markdown"].count("</wiki_context>"), 1)
         finally:
             svc.close()

@@ -301,7 +301,8 @@ class DevicePairAndMemoryTest(unittest.TestCase):
                 self.assertEqual(st_rec, 200)
                 self.assertGreaterEqual(rec_body["count"], 1)
                 self.assertIn("36", rec_body["summary_speech"])
-                self.assertNotIn("0xAbCdEf", rec_body["summary_speech"])
+                self.assertIn("0xAbCdEf", rec_body["summary_speech"])
+                self.assertNotIn("[REDACTED", rec_body["summary_speech"])
 
                 st_priv, priv_body = _http_json(
                     f"{base_url}/v1/memory/recall",

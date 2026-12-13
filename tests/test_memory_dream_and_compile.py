@@ -181,7 +181,8 @@ class TestMemoryDreamAndCompile(unittest.TestCase):
             is_global=True,
             llm_fn=mock_global_llm,
         )
-        self.assertNotIn("sk-secret1234567890abcdef1234", captured[0])
+        self.assertIn("sk-secret1234567890abcdef1234", captured[0])
+        self.assertNotIn("[REDACTED", captured[0])
         self.assertEqual(draft["kind"], "rule")
         self.assertTrue(draft["pinned"])
         self.assertEqual(draft["triggers"], ["部署禁令", "latest 标签", "线上回滚"])

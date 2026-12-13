@@ -25,17 +25,19 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.request
 import webbrowser
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 from . import __version__
 from .assistant import (
@@ -133,13 +135,14 @@ from .scaffold import (
     relink_source_path,
     unmount_source_folder,
 )
-from .search import route as route_query
+from .search import is_excluded_source, route as route_query
 from .state_lock import (
     atomic_write_json,
     clear_daemon_info,
     ensure_schema_version,
     file_lock,
     probe_live_daemon,
+    resolve_external_tool,
     write_daemon_info,
 )
 from .sync import HttpVLMProvider, detect_unsynced_sources, sync_vault
@@ -493,6 +496,120 @@ def _collect_local_errata_for_source(svc: Any, source: str) -> list[dict[str, st
             if nid or txt:
                 pins.append({"note_id": nid, "text": txt})
     return pins
+
+
+_TEXT_SOURCE_EXTS = frozenset({
+    ".txt", ".log", ".csv", ".tsv", ".json", ".yaml", ".yml", ".toml", ".ini", ".cfg",
+    ".xml", ".html", ".htm", ".py", ".ts", ".tsx", ".js", ".jsx", ".rs", ".go", ".java",
+    ".c", ".cpp", ".h", ".sh", ".sql", ".css", ".rst", ".tex",
+})
+_MARKDOWN_SOURCE_EXTS = frozenset({".md", ".markdown", ".mdx"})
+_IMAGE_SOURCE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg"})
+_OFFICE_SOURCE_EXTS = frozenset({".docx", ".pptx", ".xlsx", ".xls", ".doc", ".ppt"})
+_SOURCE_MIME_MAP: dict[str, str] = {
+    ".pdf": "application/pdf",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".bmp": "image/bmp",
+    ".svg": "image/svg+xml",
+    ".md": "text/markdown; charset=utf-8",
+    ".markdown": "text/markdown; charset=utf-8",
+    ".mdx": "text/markdown; charset=utf-8",
+    ".txt": "text/plain; charset=utf-8",
+    ".log": "text/plain; charset=utf-8",
+    ".csv": "text/csv; charset=utf-8",
+    ".tsv": "text/tab-separated-values; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".html": "text/html; charset=utf-8",
+    ".htm": "text/html; charset=utf-8",
+}
+_MIRROR_PAGE_HDR_RE = re.compile(r"^##\s+Page\s+(\d+)\b", re.IGNORECASE)
+_HEADING_PAGE_RE = re.compile(r"\bPage\s+(\d+)\b", re.IGNORECASE)
+_PDFINFO_PAGES_RE = re.compile(r"^Pages:\s*(\d+)", re.MULTILINE)
+_FULL_READ_MAX_LINES = 4000
+_FULL_READ_MAX_BYTES = 512 * 1024
+_WINDOW_READ_MAX_BYTES = 256 * 1024
+_PDF_PAGE_CACHE_MAX_ENTRIES = 24
+_MAX_RENDERED_PDF_PNG_BYTES = 20 * 1024 * 1024
+
+
+def _classify_source_file_kind(path: Path) -> str:
+    ext = path.suffix.lower()
+    if ext == ".pdf":
+        return "pdf"
+    if ext in _IMAGE_SOURCE_EXTS:
+        return "image"
+    if ext in _MARKDOWN_SOURCE_EXTS:
+        return "markdown"
+    if ext in _TEXT_SOURCE_EXTS:
+        return "text"
+    if ext in _OFFICE_SOURCE_EXTS:
+        return "office"
+    return "other"
+
+
+def _guess_source_mime(path: Path) -> str:
+    ext = path.suffix.lower()
+    if ext in _SOURCE_MIME_MAP:
+        return _SOURCE_MIME_MAP[ext]
+    if ext in _TEXT_SOURCE_EXTS:
+        return "text/plain; charset=utf-8"
+    guessed, _enc = mimetypes.guess_type(path.name)
+    return guessed or "application/octet-stream"
+
+
+def _infer_pdf_page_from_mirror(
+    mirror_path: Path | None,
+    line_start: int | None,
+    heading: str = "",
+) -> int | None:
+    if mirror_path is not None and mirror_path.is_file() and line_start is not None and int(line_start) >= 1:
+        try:
+            raw_lines = mirror_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            hi = min(len(raw_lines), int(line_start))
+            for idx in range(hi - 1, -1, -1):
+                m = _MIRROR_PAGE_HDR_RE.match(raw_lines[idx].strip())
+                if m:
+                    return max(0, int(m.group(1)) - 1)
+        except OSError:
+            pass
+    if heading:
+        hm = _HEADING_PAGE_RE.search(heading)
+        if hm:
+            return max(0, int(hm.group(1)) - 1)
+    return None
+
+
+def _get_pdf_page_count(snap: Any, norm_src: str, pdf_path: Path) -> int | None:
+    meta = getattr(snap, "docs_by_source", {}).get(norm_src) or {}
+    raw_cnt = meta.get("page_count")
+    if isinstance(raw_cnt, int) and raw_cnt > 0:
+        return raw_cnt
+    plist = getattr(snap, "pages_by_source", {}).get(norm_src) or []
+    if plist:
+        return len(plist)
+    pdfinfo = resolve_external_tool("pdfinfo")
+    if pdfinfo and pdf_path.is_file():
+        try:
+            proc = subprocess.run(
+                [pdfinfo, str(pdf_path)],
+                capture_output=True,
+                text=True,
+                timeout=8,
+                check=False,
+            )
+            if proc.returncode == 0:
+                m = _PDFINFO_PAGES_RE.search(proc.stdout or "")
+                if m:
+                    cnt = int(m.group(1))
+                    if cnt > 0:
+                        return cnt
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+    return None
 
 
 def _http_json_request_cancellable(
@@ -1117,6 +1234,8 @@ class ConsoleState:
         self._assistant_stream_timeout = DEFAULT_STREAM_READ_TIMEOUT
         self._assistant_plain_timeout = DEFAULT_PLAIN_READ_TIMEOUT
         self._assistant_total_timeout = DEFAULT_TOTAL_TIMEOUT
+        self._pdf_page_cache: OrderedDict[tuple[str, int, int, int], bytes] = OrderedDict()
+        self._pdf_page_cache_lock = threading.Lock()
 
         self._bootstrap_files(extra_vault_specs or {})
         init_data = self._load_console_data()
@@ -4687,6 +4806,234 @@ class ConsoleState:
         self._mutate_state(_mut_enable)
         return self.get_assistant_config()
 
+    def _resolve_assistant_local_file(
+        self,
+        *,
+        vault_id: str,
+        source: str,
+        require_llm_ready: bool = False,
+    ) -> tuple[int, dict[str, Any]]:
+        vid = (vault_id or "").strip()
+        src = str(source or "").strip().replace("\\", "/")
+        if not vid or not src or ".." in src.split("/"):
+            return 400, {"status": "invalid", "error": "缺少或非法的知识库 ID 或文档路径"}
+        if src.startswith("补充/"):
+            return 400, {"status": "invalid", "error": "记忆条目不包含磁盘原文件"}
+
+        try:
+            rec = self.get_vault_record(vid)
+        except KeyError:
+            return 404, {"status": "not_found", "error": f"未找到知识库 '{vid}'"}
+        if rec.get("kind") == "remote":
+            return 400, {"status": "invalid", "error": "暂不支持直接读取或打开远端库的原文件"}
+
+        with self._lock:
+            data = self._load_console_data()
+        asst = data.get("assistant") if isinstance(data.get("assistant"), dict) else {}
+        if not asst.get("enabled", True):
+            return 403, {"status": "unauthorized", "error": "内置问答助手已被禁用"}
+        ev = asst.get("enabled_vaults") if isinstance(asst.get("enabled_vaults"), dict) else {}
+        if not isinstance(ev.get(vid), dict):
+            return 403, {"status": "unauthorized", "error": f"知识库 '{vid}' 尚未开启内置问答"}
+
+        rt = self._resolve_assistant_llm_runtime()
+        cur_base = str(rt.get("base_url") or "").strip().rstrip("/")
+        cur_model = str(rt.get("model") or "").strip()
+        cur_local = is_local_llm_url(cur_base) if cur_base else False
+        if require_llm_ready and (not rt.get("ready") or not cur_base or not cur_model):
+            return 403, {"status": "unauthorized", "error": "尚未配置可用的大模型"}
+
+        vpath = self.get_vault_path(vid)
+        cfg = VaultConfig.load(vpath)
+        if cfg.sensitive and not cur_local:
+            return 403, {"status": "blocked", "error": "敏感知识库仅允许在接入本机回环大模型时访问"}
+
+        svc = self.gateway.services.get(vid) or self.gateway.upsert_vault(vid, vpath)
+        admin = Principal(uid="console-admin", groups=("admin",))
+        snap = svc._get_snapshot()
+
+        if src in {cfg.catalog_file, "index.md", "目录.md"}:
+            cpath = cfg.catalog_path
+            if cpath.is_symlink():
+                return 403, {"status": "blocked", "error": "禁止访问符号链接文件"}
+            resolved = cpath.resolve()
+            vroot = cfg.root.resolve()
+            if (vroot not in resolved.parents and resolved.parent != vroot) or not resolved.is_file():
+                return 404, {"status": "not_found", "error": f"未找到目录文件 '{src}'"}
+            return 200, {
+                "path": resolved,
+                "cfg": cfg,
+                "svc": svc,
+                "snap": snap,
+                "norm_source": cfg.catalog_file,
+                "kind": _classify_source_file_kind(resolved),
+                "is_wiki": False,
+                "origin_sources": [],
+                "mirror_path": None,
+            }
+
+        if cfg.is_wiki_ref(src):
+            for pfx in (cfg.wiki_prefix, "wiki/", "知识库/"):
+                if src.startswith(pfx):
+                    w_rel = src[len(pfx):].strip()
+                    break
+            else:
+                w_rel = src
+            parts = w_rel.split("/")
+            if (
+                not w_rel
+                or "\\" in w_rel
+                or w_rel.startswith("/")
+                or not w_rel.endswith(".md")
+                or any(not seg or seg in {".", ".."} or seg.startswith(".") for seg in parts)
+            ):
+                return 400, {"status": "invalid", "error": "非法的知识页路径"}
+            w_root = cfg.wiki_root.resolve()
+            unres_w = w_root / w_rel
+            if unres_w.is_symlink():
+                return 403, {"status": "blocked", "error": "禁止访问符号链接文件"}
+            wpath = unres_w.resolve()
+            if w_root not in wpath.parents or not wpath.is_file():
+                return 404, {"status": "not_found", "error": f"未找到知识页 '{src}'"}
+            w_norm = f"{cfg.wiki_prefix}{w_rel}"
+            w_refs = snap.index.get_wiki_sources(w_norm)
+            if not svc.policy.can_access_wiki(admin, w_norm, w_refs):
+                return 403, {"status": "blocked", "error": f"无权访问知识页 '{w_norm}'"}
+            allowed_refs = [
+                str(r).strip()
+                for r in w_refs
+                if isinstance(r, str) and str(r).strip() and svc.policy.can_access_source(admin, r)
+            ][:12]
+            return 200, {
+                "path": wpath,
+                "cfg": cfg,
+                "svc": svc,
+                "snap": snap,
+                "norm_source": w_norm,
+                "kind": _classify_source_file_kind(wpath),
+                "is_wiki": True,
+                "origin_sources": allowed_refs,
+                "mirror_path": None,
+            }
+
+        if not cfg.is_source_ref(src):
+            return 400, {"status": "invalid", "error": f"非法的资料路径 '{src}'"}
+
+        norm_src = cfg.normalize_source_ref(src)
+        if is_excluded_source(norm_src, svc.exclude_patterns):
+            return 403, {"status": "blocked", "error": f"该资料已被知识库排除策略屏蔽 '{norm_src}'"}
+        if not svc.policy.can_access_source(admin, norm_src):
+            return 403, {"status": "blocked", "error": f"无权访问资料 '{norm_src}'"}
+
+        resolved_pair = cfg.resolve_source_file(norm_src)
+        if resolved_pair is None:
+            return 403, {"status": "blocked", "error": f"路径越界或包含符号链接 '{norm_src}'"}
+        fpath, _jail = resolved_pair
+        if not fpath.is_file():
+            return 404, {"status": "not_found", "error": f"原资料文件不存在 '{norm_src}'"}
+
+        rel_s = cfg.strip_source_prefix(norm_src)
+        mpath = svc._resolve_mirror_jailed(snap, norm_src, rel_s)
+        return 200, {
+            "path": fpath,
+            "cfg": cfg,
+            "svc": svc,
+            "snap": snap,
+            "norm_source": norm_src,
+            "kind": _classify_source_file_kind(fpath),
+            "is_wiki": False,
+            "origin_sources": [],
+            "mirror_path": mpath,
+        }
+
+    def _read_local_full_citation_text(
+        self,
+        *,
+        svc: Any,
+        cfg: VaultConfig,
+        snap: Any,
+        src: str,
+        start_line: int | None,
+        end_line: int | None,
+    ) -> dict[str, Any] | None:
+        target_path: Path | None = None
+        norm_src = src
+        if src in {cfg.catalog_file, "index.md", "目录.md"}:
+            cpath = cfg.catalog_path.resolve()
+            if (cfg.root.resolve() in cpath.parents or cpath.parent == cfg.root.resolve()) and cpath.is_file():
+                target_path = cpath
+                norm_src = cfg.catalog_file
+        elif cfg.is_wiki_ref(src):
+            for pfx in (cfg.wiki_prefix, "wiki/", "知识库/"):
+                if src.startswith(pfx):
+                    w_rel = src[len(pfx):].strip()
+                    break
+            else:
+                w_rel = src
+            w_root = cfg.wiki_root.resolve()
+            wpath = (w_root / w_rel).resolve()
+            if w_root in wpath.parents and wpath.is_file():
+                target_path = wpath
+                norm_src = f"{cfg.wiki_prefix}{w_rel}"
+        elif cfg.is_source_ref(src):
+            norm_src = cfg.normalize_source_ref(src)
+            rel_s = cfg.strip_source_prefix(norm_src)
+            target_path = svc._resolve_mirror_jailed(snap, norm_src, rel_s)
+
+        if target_path is None or not target_path.is_file():
+            return None
+
+        try:
+            all_lines = svc._read_all_lines_no_symlink(target_path, cfg.max_doc_bytes)
+        except (OSError, ValueError):
+            return None
+
+        total_lines = len(all_lines)
+        if total_lines == 0:
+            return {
+                "source": norm_src,
+                "start": 1,
+                "end": 0,
+                "total_lines": 0,
+                "text": "",
+                "truncated": False,
+            }
+
+        req_s = max(1, min(int(start_line or 1), total_lines))
+        req_e = max(req_s, min(int(end_line or req_s), total_lines))
+
+        full_text = "\n".join(all_lines)
+        if total_lines <= _FULL_READ_MAX_LINES and len(full_text.encode("utf-8", errors="replace")) <= _FULL_READ_MAX_BYTES:
+            return {
+                "source": norm_src,
+                "start": 1,
+                "end": total_lines,
+                "total_lines": total_lines,
+                "text": full_text,
+                "truncated": False,
+            }
+
+        win_s = max(1, req_s - 150)
+        win_e = min(total_lines, req_e + 250)
+        picked = all_lines[win_s - 1:win_e]
+        kept: list[str] = []
+        used = 0
+        for idx, ln in enumerate(picked):
+            b_len = len(ln.encode("utf-8", errors="replace")) + (1 if idx > 0 else 0)
+            if used + b_len > _WINDOW_READ_MAX_BYTES and kept:
+                break
+            kept.append(ln)
+            used += b_len
+        actual_e = win_s + len(kept) - 1
+        return {
+            "source": norm_src,
+            "start": win_s,
+            "end": actual_e,
+            "total_lines": total_lines,
+            "text": "\n".join(kept),
+            "truncated": win_s > 1 or actual_e < total_lines,
+        }
+
     @staticmethod
     def _format_citation_read_result(
         raw: dict[str, Any],
@@ -4695,15 +5042,18 @@ class ConsoleState:
         source: str,
         mode: str,
         start_line: int | None,
+        end_line: int | None = None,
         page_num: int | None,
         errata_pins: list[dict[str, str]] | None = None,
+        extra_meta: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        meta = dict(extra_meta or {})
         if mode == "outline":
             secs, outline_txt, trunc = truncate_read_outline(
                 raw.get("sections") if isinstance(raw.get("sections"), list) else [],
                 str(raw.get("text") or ""),
             )
-            return {
+            out = {
                 "status": "ok",
                 "vault_id": vault_id,
                 "source": source,
@@ -4713,11 +5063,13 @@ class ConsoleState:
                 "text": outline_txt,
                 "truncated": bool(trunc),
             }
+            out.update(meta)
+            return out
         raw_text = str(raw.get("text") or "")
         if page_num is not None or raw.get("page_num") is not None:
             eff_page = int(raw.get("page_num") if raw.get("page_num") is not None else page_num)
             clipped = raw_text[:KB_READ_LINES_MAX_CHARS]
-            return {
+            out = {
                 "status": "ok",
                 "vault_id": vault_id,
                 "source": source,
@@ -4728,9 +5080,30 @@ class ConsoleState:
                 "truncated": len(raw_text) > KB_READ_LINES_MAX_CHARS,
                 "errata_pins": list(errata_pins or []),
             }
+            out.update(meta)
+            return out
+        if raw.get("_full_document"):
+            req_start = int(raw.get("start") or 1)
+            actual_end = int(raw.get("end") or req_start)
+            out = {
+                "status": "ok",
+                "vault_id": vault_id,
+                "source": source,
+                "mode": "lines",
+                "start_line": req_start,
+                "end_line": actual_end,
+                "total_lines": int(raw.get("total_lines") or actual_end),
+                "content": raw_text,
+                "text": raw_text,
+                "truncated": bool(raw.get("truncated")),
+                "next_start": (actual_end + 1) if raw.get("truncated") else None,
+                "errata_pins": list(errata_pins or []),
+            }
+            out.update(meta)
+            return out
         req_start = int(raw.get("start") if raw.get("start") is not None else (start_line or 1))
         clipped, actual_end, trunc, next_start = truncate_read_lines(raw_text, req_start)
-        return {
+        out = {
             "status": "ok",
             "vault_id": vault_id,
             "source": source,
@@ -4743,6 +5116,10 @@ class ConsoleState:
             "next_start": next_start,
             "errata_pins": list(errata_pins or []),
         }
+        if raw.get("total_lines") is not None:
+            out["total_lines"] = int(raw["total_lines"])
+        out.update(meta)
+        return out
 
     def citation_read(
         self,
@@ -4753,6 +5130,8 @@ class ConsoleState:
         end_line: int | None = None,
         page_num: int | None = None,
         mode: str = "lines",
+        full_document: bool = False,
+        heading: str = "",
     ) -> tuple[int, dict[str, Any]]:
         vid = (vault_id or "").strip()
         src = str(source or "").strip()
@@ -4788,29 +5167,126 @@ class ConsoleState:
             if cfg.sensitive and not cur_local:
                 return 403, {"status": "blocked", "error": "敏感库仅允许本机回环地址的模型"}
             svc = self.gateway.services.get(vid) or self.gateway.upsert_vault(vid, vpath)
-            args: dict[str, Any] = {"source": src, "mode": clean_mode}
-            if clean_mode == "lines":
-                if page_num is not None:
-                    args["page_num"] = int(page_num)
-                else:
-                    if start_line is not None:
-                        args["start"] = int(start_line)
-                    if end_line is not None:
-                        args["end"] = int(end_line)
-            raw = svc.tool_read(args, principal=Principal(uid="console-admin", groups=("admin",)))
+            snap = svc._get_snapshot()
+
+            raw: dict[str, Any] | None = None
+            if full_document and clean_mode == "lines" and page_num is None:
+                # Enforce ACL first using normal tool_read or local check
+                admin = Principal(uid="console-admin", groups=("admin",))
+                if cfg.is_source_ref(src):
+                    norm_chk = cfg.normalize_source_ref(src)
+                    if is_excluded_source(norm_chk, svc.exclude_patterns):
+                        raw = {"error": f"Source excluded by vault policy: {norm_chk}"}
+                    elif not svc.policy.can_access_source(admin, norm_chk):
+                        raw = {"error": f"Access denied (无权访问): {norm_chk}"}
+                elif cfg.is_wiki_ref(src):
+                    for pfx in (cfg.wiki_prefix, "wiki/", "知识库/"):
+                        if src.startswith(pfx):
+                            w_rel = src[len(pfx):].strip()
+                            break
+                    else:
+                        w_rel = src
+                    w_norm_chk = f"{cfg.wiki_prefix}{w_rel}"
+                    w_refs_chk = snap.index.get_wiki_sources(w_norm_chk)
+                    if not svc.policy.can_access_wiki(admin, w_norm_chk, w_refs_chk):
+                        raw = {"error": f"Access denied (无权访问): {src}"}
+                if raw is None:
+                    full_raw = self._read_local_full_citation_text(
+                        svc=svc,
+                        cfg=cfg,
+                        snap=snap,
+                        src=src,
+                        start_line=start_line,
+                        end_line=end_line,
+                    )
+                    if full_raw is not None:
+                        full_raw["_full_document"] = True
+                        raw = full_raw
+
+            if raw is None:
+                args: dict[str, Any] = {"source": src, "mode": clean_mode}
+                if clean_mode == "lines":
+                    if page_num is not None:
+                        args["page_num"] = int(page_num)
+                    else:
+                        if start_line is not None:
+                            args["start"] = int(start_line)
+                        if end_line is not None:
+                            args["end"] = int(end_line)
+                raw = svc.tool_read(args, principal=Principal(uid="console-admin", groups=("admin",)))
+
             if "error" in raw:
                 err_msg = str(raw["error"] or "读取失败")
-                st_code = 403 if "Access denied" in err_msg else 404
-                return st_code, {"status": "blocked" if st_code == 403 else "not_found", "error": err_msg}
+                if (
+                    full_document
+                    and clean_mode == "lines"
+                    and "Access denied" not in err_msg
+                    and "excluded" not in err_msg
+                ):
+                    chk_st, chk_info = self._resolve_assistant_local_file(vault_id=vid, source=src)
+                    if chk_st == 200:
+                        raw = {
+                            "source": str(chk_info.get("norm_source") or src),
+                            "start": 1,
+                            "end": 0,
+                            "total_lines": 0,
+                            "text": "",
+                            "_full_document": True,
+                        }
+                if "error" in raw:
+                    err_msg = str(raw["error"] or "读取失败")
+                    st_code = 403 if "Access denied" in err_msg else 404
+                    return st_code, {"status": "blocked" if st_code == 403 else "not_found", "error": err_msg}
+
             pins = _collect_local_errata_for_source(svc, src) if clean_mode == "lines" else []
+            resolved_st, resolved_info = self._resolve_assistant_local_file(vault_id=vid, source=src)
+            has_orig = resolved_st == 200
+            fpath: Path | None = resolved_info.get("path") if has_orig else None
+            file_kind = str(resolved_info.get("kind") or "") if has_orig else ""
+            orig_sources = (
+                list(resolved_info.get("origin_sources") or [])
+                if has_orig
+                else (list(raw.get("origin_sources") or []) if isinstance(raw.get("origin_sources"), list) else [])
+            )
+            norm_src_eff = str(resolved_info.get("norm_source") or src)
+            total_pages: int | None = None
+            resolved_page: int | None = int(page_num) if page_num is not None else (
+                int(raw["page_num"]) if raw.get("page_num") is not None else None
+            )
+            if has_orig and fpath is not None and file_kind == "pdf":
+                total_pages = _get_pdf_page_count(snap, norm_src_eff, fpath)
+                if resolved_page is None:
+                    resolved_page = _infer_pdf_page_from_mirror(
+                        resolved_info.get("mirror_path"),
+                        start_line,
+                        heading=heading,
+                    )
+
+            hl_start = int(start_line) if start_line is not None else None
+            hl_end = int(end_line) if end_line is not None else hl_start
+            extra_meta: dict[str, Any] = {
+                "has_original_file": has_orig,
+                "source_file_kind": file_kind,
+                "source_file_name": (fpath.name if fpath is not None else src.rsplit("/", 1)[-1]),
+                "total_pages": total_pages,
+                "resolved_page_num": resolved_page,
+                "highlight_start": hl_start,
+                "highlight_end": hl_end,
+                "origin_sources": orig_sources,
+                "can_open_native": has_orig,
+                "pdftoppm_available": bool(resolve_external_tool("pdftoppm")),
+                "is_remote": False,
+            }
             return 200, self._format_citation_read_result(
                 raw,
                 vault_id=vid,
                 source=src,
                 mode=clean_mode,
                 start_line=start_line,
+                end_line=end_line,
                 page_num=page_num,
                 errata_pins=pins,
+                extra_meta=extra_meta,
             )
 
         gw = str(rec.get("gateway_url") or "").strip().rstrip("/")
@@ -4877,14 +5353,198 @@ class ConsoleState:
             err_msg = str((raw_rem or {}).get("error") or "远端原文读取失败") if isinstance(raw_rem, dict) else "远端原文返回异常"
             return 404, {"status": "not_found", "error": err_msg}
 
+        rem_origins = [
+            str(x).strip()
+            for x in (raw_rem.get("origin_sources") or ())
+            if isinstance(x, str) and str(x).strip()
+        ][:12]
+        rem_meta = {
+            "has_original_file": False,
+            "source_file_kind": "",
+            "source_file_name": src.rsplit("/", 1)[-1],
+            "total_pages": None,
+            "resolved_page_num": int(page_num) if page_num is not None else (
+                int(raw_rem["page_num"]) if raw_rem.get("page_num") is not None else None
+            ),
+            "highlight_start": int(start_line) if start_line is not None else None,
+            "highlight_end": int(end_line) if end_line is not None else (int(start_line) if start_line is not None else None),
+            "origin_sources": rem_origins,
+            "can_open_native": False,
+            "pdftoppm_available": False,
+            "is_remote": True,
+        }
         return 200, self._format_citation_read_result(
             raw_rem,
             vault_id=vid,
             source=src,
             mode=clean_mode,
             start_line=start_line,
+            end_line=end_line,
             page_num=page_num,
+            extra_meta=rem_meta,
         )
+
+    def read_assistant_source_file(
+        self,
+        *,
+        vault_id: str,
+        source: str,
+    ) -> tuple[int, bytes | dict[str, Any], str, str]:
+        st_code, info = self._resolve_assistant_local_file(vault_id=vault_id, source=source)
+        if st_code != 200:
+            return st_code, info, "", ""
+        fpath: Path = info["path"]
+        cfg: VaultConfig = info["cfg"]
+        max_bytes = max(1024 * 1024, int(cfg.max_source_bytes or 50 * 1024 * 1024))
+        try:
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(str(fpath), flags)
+            try:
+                st = os.fstat(fd)
+                if st.st_size > max_bytes:
+                    return 413, {"error": f"原资料文件过大（超过 {max_bytes // (1024 * 1024)} MB 限制）"}, "", ""
+                chunks: list[bytes] = []
+                remaining = st.st_size
+                while remaining > 0:
+                    buf = os.read(fd, min(remaining, 1024 * 1024))
+                    if not buf:
+                        break
+                    chunks.append(buf)
+                    remaining -= len(buf)
+                raw_bytes = b"".join(chunks)
+            finally:
+                os.close(fd)
+        except OSError as exc:
+            return 404, {"error": f"读取原资料文件失败：{exc}"}, "", ""
+        return 200, raw_bytes, _guess_source_mime(fpath), fpath.name
+
+    def render_assistant_pdf_page(
+        self,
+        *,
+        vault_id: str,
+        source: str,
+        page_num: int = 0,
+        dpi: int = 150,
+    ) -> tuple[int, bytes | dict[str, Any], str]:
+        st_code, info = self._resolve_assistant_local_file(vault_id=vault_id, source=source)
+        if st_code != 200:
+            return st_code, info, ""
+        fpath: Path = info["path"]
+        if info.get("kind") != "pdf":
+            return 400, {"error": "目标文档不是 PDF 文件"}, ""
+
+        try:
+            p_zero = int(page_num)
+        except (TypeError, ValueError):
+            return 400, {"error": "非法的页码参数"}, ""
+        if p_zero < 0 or p_zero >= 500:
+            return 400, {"error": "请求的 PDF 页码超出支持范围 (0..499)"}, ""
+
+        total_pages = _get_pdf_page_count(info["snap"], str(info.get("norm_source") or ""), fpath)
+        if total_pages is not None and p_zero >= total_pages:
+            return 404, {"error": f"请求第 {p_zero + 1} 页超出文档总页数 ({total_pages})"}, ""
+
+        try:
+            eff_dpi = max(72, min(240, int(dpi)))
+        except (TypeError, ValueError):
+            eff_dpi = 150
+
+        try:
+            mtime_ns = fpath.stat().st_mtime_ns
+        except OSError as exc:
+            return 404, {"error": f"无法访问 PDF 文件：{exc}"}, ""
+
+        cache_key = (str(fpath), mtime_ns, p_zero, eff_dpi)
+        with self._pdf_page_cache_lock:
+            cached = self._pdf_page_cache.get(cache_key)
+            if cached is not None:
+                self._pdf_page_cache.move_to_end(cache_key)
+                return 200, cached, "image/png"
+
+        page_one = p_zero + 1
+        img_bytes: bytes | None = None
+        pdftoppm = resolve_external_tool("pdftoppm")
+        with tempfile.TemporaryDirectory(prefix="wctx-pdfrender-") as td:
+            td_path = Path(td)
+            out_stem = td_path / f"page-{page_one:03d}"
+            png_file = td_path / f"page-{page_one:03d}.png"
+            if pdftoppm:
+                try:
+                    proc = subprocess.run(
+                        [
+                            pdftoppm,
+                            "-png",
+                            "-r",
+                            str(eff_dpi),
+                            "-singlefile",
+                            "-f",
+                            str(page_one),
+                            "-l",
+                            str(page_one),
+                            str(fpath),
+                            str(out_stem),
+                        ],
+                        capture_output=True,
+                        timeout=30,
+                        check=False,
+                    )
+                    if proc.returncode == 0 and png_file.is_file():
+                        img_bytes = png_file.read_bytes()
+                except (OSError, subprocess.TimeoutExpired):
+                    img_bytes = None
+            if img_bytes is None and sys.platform == "darwin" and page_one == 1 and Path("/usr/bin/sips").is_file():
+                try:
+                    proc = subprocess.run(
+                        ["/usr/bin/sips", "-s", "format", "png", str(fpath), "--out", str(png_file)],
+                        capture_output=True,
+                        timeout=20,
+                        check=False,
+                    )
+                    if proc.returncode == 0 and png_file.is_file():
+                        img_bytes = png_file.read_bytes()
+                except (OSError, subprocess.TimeoutExpired):
+                    img_bytes = None
+
+        if not img_bytes:
+            return 404, {"error": f"PDF 第 {page_one} 页渲染失败（请确认已安装 poppler / pdftoppm）"}, ""
+        if len(img_bytes) > _MAX_RENDERED_PDF_PNG_BYTES:
+            return 413, {"error": "渲染后的 PDF 页面图像过大"}, ""
+
+        with self._pdf_page_cache_lock:
+            self._pdf_page_cache[cache_key] = img_bytes
+            self._pdf_page_cache.move_to_end(cache_key)
+            while len(self._pdf_page_cache) > _PDF_PAGE_CACHE_MAX_ENTRIES:
+                self._pdf_page_cache.popitem(last=False)
+        return 200, img_bytes, "image/png"
+
+    def open_assistant_source_file(
+        self,
+        *,
+        vault_id: str,
+        source: str,
+    ) -> tuple[int, dict[str, Any]]:
+        st_code, info = self._resolve_assistant_local_file(vault_id=vault_id, source=source)
+        if st_code != 200:
+            return st_code, info
+        fpath: Path = info["path"]
+        try:
+            if sys.platform == "darwin":
+                subprocess.Popen(
+                    ["open", str(fpath)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            elif os.name == "nt":
+                os.startfile(str(fpath))  # type: ignore[attr-defined]
+            else:
+                subprocess.Popen(
+                    ["xdg-open", str(fpath)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+        except OSError as exc:
+            return 500, {"error": f"调用系统程序打开文件失败：{exc}"}
+        return 200, {"ok": True, "file_name": fpath.name}
 
     def read_assistant_visual_asset(
         self,
@@ -7876,6 +8536,55 @@ def create_console_server(
                             return
                         self._send_json(st_v, payload_v if isinstance(payload_v, dict) else {"error": "读取图片失败"})
                         return
+                    if path == "/api/assistant/source-file":
+                        st_sf, payload_sf, mime_sf, fname_sf = state.read_assistant_source_file(
+                            vault_id=(qs.get("vault_id") or [""])[0],
+                            source=(qs.get("source") or [""])[0],
+                        )
+                        if st_sf == 200 and isinstance(payload_sf, bytes):
+                            disp_name = quote(fname_sf or "source", safe="")
+                            self._send_bytes(
+                                200,
+                                payload_sf,
+                                mime_sf or "application/octet-stream",
+                                cache_control="private, max-age=300",
+                                extra_headers={
+                                    "X-Content-Type-Options": "nosniff",
+                                    "Content-Disposition": f"inline; filename*=UTF-8''{disp_name}",
+                                },
+                            )
+                            return
+                        self._send_json(st_sf, payload_sf if isinstance(payload_sf, dict) else {"error": "读取原资料失败"})
+                        return
+                    if path == "/api/assistant/source-pdf-page":
+                        raw_pnum = (qs.get("page_num") or ["0"])[0]
+                        raw_dpi = (qs.get("dpi") or ["150"])[0]
+                        try:
+                            pnum_i = int(raw_pnum)
+                        except ValueError:
+                            self._send_json(400, {"error": "非法的 page_num 参数"})
+                            return
+                        try:
+                            dpi_i = int(raw_dpi)
+                        except ValueError:
+                            dpi_i = 150
+                        st_pp, payload_pp, mime_pp = state.render_assistant_pdf_page(
+                            vault_id=(qs.get("vault_id") or [""])[0],
+                            source=(qs.get("source") or [""])[0],
+                            page_num=pnum_i,
+                            dpi=dpi_i,
+                        )
+                        if st_pp == 200 and isinstance(payload_pp, bytes):
+                            self._send_bytes(
+                                200,
+                                payload_pp,
+                                mime_pp or "image/png",
+                                cache_control="private, max-age=300",
+                                extra_headers={"X-Content-Type-Options": "nosniff"},
+                            )
+                            return
+                        self._send_json(st_pp, payload_pp if isinstance(payload_pp, dict) else {"error": "PDF 页面渲染失败"})
+                        return
                     if path == "/api/integrations/ima/status":
                         self._send_json(200, state.get_ima_status())
                         return
@@ -8217,8 +8926,22 @@ def create_console_server(
                         end_line=body.get("end_line"),
                         page_num=body.get("page_num"),
                         mode=str(body.get("mode") or "lines"),
+                        full_document=bool(body.get("full_document", False)),
+                        heading=str(body.get("heading") or ""),
                     )
                     self._send_json(st_c, res_c)
+                    return
+
+                if path == "/api/assistant/open-source-file":
+                    client_ip = normalize_client_ip(self._client_ip())
+                    if not is_loopback_ip(client_ip):
+                        self._send_json(403, {"error": "仅允许本机回环地址调用系统默认程序打开原文件"})
+                        return
+                    st_o, res_o = state.open_assistant_source_file(
+                        vault_id=str(body.get("vault_id") or ""),
+                        source=str(body.get("source") or ""),
+                    )
+                    self._send_json(st_o, res_o)
                     return
 
                 if path == "/api/assistant/save-note":

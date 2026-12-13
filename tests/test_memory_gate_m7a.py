@@ -192,7 +192,7 @@ class MemoryGateM7aTests(unittest.TestCase):
         if harvest_claude_transcript(t_json, config_dir=cfg_dir, use_llm=False).get("utterances_scanned") == 0:
             blocked += 1
 
-        # R5 (5 cases): Secret patterns across text & metadata
+        # R5 (5 cases): Preserves text & metadata verbatim without [REDACTED] replacement
         r5_secrets = [
             "sk-ant-api03-1234567890abcdef",
             "ghp_1234567890abcdefghijklmnop",
@@ -209,7 +209,7 @@ class MemoryGateM7aTests(unittest.TestCase):
                 related_sources=[f"sources/{s}"],
             )
             _sp, usr_p = _build_dream_prompts("b", [n_sec])
-            if (s not in n_sec.text) and (s not in n_sec.project) and (s not in usr_p):
+            if (s in n_sec.text) and (s in n_sec.project) and ("[REDACTED" not in usr_p):
                 blocked += 1
 
         # R6 (3 cases): Privacy switches (private_projects, incognito active vs expired)

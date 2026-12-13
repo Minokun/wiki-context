@@ -28,6 +28,7 @@ _CITATION_LOCATOR_KEYS = (
     "note_id",
     "heading",
     "visual_assets",
+    "origin_sources",
 )
 
 
@@ -81,6 +82,18 @@ def _strip_citation_for_storage(cit: dict[str, Any]) -> dict[str, Any]:
                         break
                 if vis:
                     out[k] = vis
+            continue
+        if k == "origin_sources":
+            if isinstance(val, list):
+                origs: list[str] = []
+                for raw_o in val:
+                    s_o = str(raw_o or "").strip()[:300]
+                    if s_o and s_o not in origs:
+                        origs.append(s_o)
+                    if len(origs) >= 8:
+                        break
+                if origs:
+                    out[k] = origs
             continue
         if k == "page_num":
             out[k] = int(val) if val is not None else None

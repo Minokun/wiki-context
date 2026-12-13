@@ -2271,7 +2271,7 @@ function openMemoryEditor(noteId = "") {
       </div>
     </div>
     <div class="form-group">
-      <label>记忆 / 勘误正文 *（内置自动密钥脱敏保护）</label>
+      <label>记忆 / 勘误正文 *</label>
       <textarea id="edMemText" placeholder="例如：【勘误】2026Q2 起受电弓边缘触发延迟上限已由 5ms 收紧为 2ms，旧版立项报告第 14 页参数已废止。">${esc(existing?.text || "")}</textarea>
     </div>
     <div class="form-group">

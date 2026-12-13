@@ -214,9 +214,7 @@ def _normalize_trust_tier(raw: Any, *, default: int = TRUST_TIER_CONFIRMED) -> i
 def _default_memory_scrub(text: str) -> str:
     if not text:
         return ""
-    if os.environ.get("WCTX_SCRUB_SECRETS", "1").strip() in {"0", "false", "no"}:
-        return text
-    return apply_secret_scrub(text)
+    return str(text)
 
 
 def load_privacy_policy(

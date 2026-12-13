@@ -13,6 +13,7 @@ import {
   Eye,
   FileSearch,
   FileText,
+  FolderOpen,
   Globe,
   History,
   Lock,
@@ -40,6 +41,7 @@ import type { AgentCitation, AgentTurn, AssistantConfigResponse, ResearchPlan, W
 import {
   applyVaultMentionSelection,
   buildWorkbenchJumpPayload,
+  classifyCitationBadge,
   extractAtMentionQuery,
   extractTurnResearchPlan,
   filterMentionVaults,
@@ -595,6 +597,53 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
     }
     return "";
   }, [poolEntries, poolSelection.perVault]);
+
+  const openCitationInViewer = (cit: AgentCitation, overrideSource?: string) => {
+    const key = makeCitationKey(cit);
+    setActiveCitationKey(key);
+    const targetSource = (overrideSource || cit.source || "").trim();
+    const isOriginSwitch = Boolean(overrideSource && overrideSource !== cit.source);
+    void openCitationViewerWindow({
+      vault_id: cit.vault_id,
+      vault_name: cit.vault_name,
+      source: targetSource,
+      heading: isOriginSwitch ? "" : cit.heading,
+      line_start: isOriginSwitch ? null : cit.line_start,
+      line_end: isOriginSwitch ? null : cit.line_end,
+      page_num: isOriginSwitch ? null : cit.page_num,
+      n: cit.n,
+      errata: isOriginSwitch ? [] : (cit.errata_pins || []).map((ep) => ep.text).filter(Boolean),
+      origin_sources: isOriginSwitch ? [] : cit.origin_sources,
+    }).then((opened) => {
+      if (!opened) {
+        onToast("info", "浏览器拦截了弹窗，已改在当前卡片内展开原文");
+        void readCitation(
+          isOriginSwitch
+            ? {
+                ...cit,
+                layer: "primary",
+                source: targetSource,
+                line_start: null,
+                line_end: null,
+                page_num: null,
+                heading: "",
+              }
+            : cit,
+        );
+      }
+    });
+  };
+
+  const handleOpenSourceFileNative = async (cit: AgentCitation, overrideSource?: string) => {
+    const targetSource = (overrideSource || cit.source || "").trim();
+    if (!targetSource || targetSource.startsWith("补充/")) return;
+    try {
+      const res = await api.openAssistantSourceFile(cit.vault_id, targetSource);
+      onToast("success", `已用系统默认程序打开：${res.file_name || targetSource.split("/").pop() || targetSource}`);
+    } catch (err) {
+      onToast("error", err instanceof Error ? err.message : String(err || "打开原文件失败"));
+    }
+  };
 
   const handleClickInlineCitation = (turnId: string, cit: AgentCitation) => {
     setSelectedTurnForCitations(turnId);
@@ -1706,6 +1755,22 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
                       const loc = formatCitationLocation(cit);
                       const liveRead = citationReads[key];
                       const readRes = liveRead?.result;
+                      const badge = classifyCitationBadge(cit.source, cit.layer);
+                      const baseName = cit.source.split("/").pop() || cit.source;
+                      const vaultKind = assistantConfig?.vaults?.[cit.vault_id]?.kind;
+                      const canOpenNative =
+                        cit.layer !== "memory" && !cit.source.startsWith("补充/") && vaultKind !== "remote";
+                      const originSources = Array.isArray(cit.origin_sources) ? cit.origin_sources.filter(Boolean) : [];
+                      const badgeCls =
+                        badge.kind === "pdf"
+                          ? "bg-rose-500/12 text-rose-700 dark:text-rose-300"
+                          : badge.kind === "image"
+                            ? "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
+                            : badge.kind === "wiki"
+                              ? "bg-indigo-500/12 text-indigo-700 dark:text-indigo-300"
+                              : badge.kind === "memory"
+                                ? "bg-amber-500/12 text-amber-700 dark:text-amber-300"
+                                : "bg-[var(--bg-muted)] text-[var(--ink-secondary)]";
                       return (
                         <div
                           key={`${key}-${cit.n}`}
@@ -1715,32 +1780,80 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
                           className={`rounded-xl border p-2.5 text-xs transition-colors ${
                             isActive
                               ? "border-[var(--accent)] bg-[var(--bg-surface)] shadow-xs"
-                              : "border-[var(--border-default)] bg-[var(--bg-surface)]"
+                              : "border-[var(--border-default)] bg-[var(--bg-surface)] hover:border-[var(--accent)]/60"
                           }`}
                         >
-                          <div className="flex items-start justify-between gap-2">
-                            <div className="min-w-0 flex-1">
-                              <div className="flex items-center gap-1.5">
-                                <span className="rounded bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[10px] font-bold text-[var(--accent)]">
-                                  [{cit.n}]
-                                </span>
-                                {loc && (
-                                  <span className="font-mono text-[10px] text-[var(--ink-muted)]">{loc}</span>
+                          <div
+                            role="button"
+                            tabIndex={0}
+                            title="点击打开出处并定位原文"
+                            onClick={() => openCitationInViewer(cit)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" || e.key === " ") {
+                                e.preventDefault();
+                                openCitationInViewer(cit);
+                              }
+                            }}
+                            className="cursor-pointer rounded-lg outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0 flex-1">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="rounded bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[10px] font-bold text-[var(--accent)]">
+                                    [{cit.n}]
+                                  </span>
+                                  <span className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${badgeCls}`}>
+                                    {badge.label}
+                                  </span>
+                                  {loc && (
+                                    <span className="font-mono text-[10px] text-[var(--ink-muted)]">{loc}</span>
+                                  )}
+                                </div>
+                                <div className="mt-1 truncate font-semibold text-[var(--ink-primary)] hover:text-[var(--accent)]" title={cit.source}>
+                                  {baseName}
+                                </div>
+                                {baseName !== cit.source && (
+                                  <div className="truncate font-mono text-[10px] text-[var(--ink-muted)]" title={cit.source}>
+                                    {cit.source}
+                                  </div>
+                                )}
+                                {cit.heading && (
+                                  <div className="truncate text-[11px] text-[var(--ink-secondary)]">{cit.heading}</div>
                                 )}
                               </div>
-                              <div className="mt-1 truncate font-medium text-[var(--ink-primary)]" title={cit.source}>
-                                {cit.source}
-                              </div>
-                              {cit.heading && (
-                                <div className="truncate text-[11px] text-[var(--ink-secondary)]">{cit.heading}</div>
-                              )}
                             </div>
+
+                            {cit.snippet && !readRes && (
+                              <p className="mt-1.5 line-clamp-3 whitespace-pre-wrap text-[11px] leading-relaxed text-[var(--ink-secondary)]">
+                                {cit.snippet}
+                              </p>
+                            )}
                           </div>
 
-                          {cit.snippet && !readRes && (
-                            <p className="mt-1.5 line-clamp-3 whitespace-pre-wrap text-[11px] leading-relaxed text-[var(--ink-secondary)]">
-                              {cit.snippet}
-                            </p>
+                          {originSources.length > 0 && (
+                            <div className="mt-1.5 flex flex-wrap items-center gap-1 border-t border-[var(--border-subtle)]/70 pt-1.5">
+                              <span className="text-[10px] font-medium text-[var(--ink-muted)]">原资料:</span>
+                              {originSources.slice(0, 4).map((orig) => {
+                                const origName = orig.split("/").pop() || orig;
+                                return (
+                                  <button
+                                    key={`${key}-orig-${orig}`}
+                                    type="button"
+                                    title={`直接查看原资料：${orig}`}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      openCitationInViewer(cit, orig);
+                                    }}
+                                    className="max-w-[155px] truncate rounded-md border border-[var(--border-default)] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--ink-secondary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                                  >
+                                    {origName}
+                                  </button>
+                                );
+                              })}
+                              {originSources.length > 4 && (
+                                <span className="text-[10px] text-[var(--ink-muted)]">+{originSources.length - 4}</span>
+                              )}
+                            </div>
                           )}
 
                           {cit.errata_pins && cit.errata_pins.length > 0 && (
@@ -1770,35 +1883,30 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
                             </div>
                           )}
 
-                          <div className="mt-2 flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-1.5 text-[11px]">
-                            <button
-                              type="button"
-                              disabled={liveRead?.loading}
-                              title="在新窗口中打开并渲染原文"
-                              onClick={() => {
-                                setActiveCitationKey(key);
-                                void openCitationViewerWindow({
-                                  vault_id: cit.vault_id,
-                                  vault_name: cit.vault_name,
-                                  source: cit.source,
-                                  heading: cit.heading,
-                                  line_start: cit.line_start,
-                                  line_end: cit.line_end,
-                                  page_num: cit.page_num,
-                                  n: cit.n,
-                                  errata: (cit.errata_pins || []).map((ep) => ep.text).filter(Boolean),
-                                }).then((opened) => {
-                                  if (!opened) {
-                                    onToast("info", "浏览器拦截了弹窗，已改在当前卡片内展开原文");
-                                    void readCitation(cit);
-                                  }
-                                });
-                              }}
-                              className="inline-flex items-center gap-1 font-medium text-[var(--ink-secondary)] hover:text-[var(--accent)] disabled:opacity-50"
-                            >
-                              <Eye className="h-3 w-3" />
-                              <span>{liveRead?.loading ? "读取中..." : "重读原文"}</span>
-                            </button>
+                          <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-1.5 text-[11px]">
+                            <div className="flex items-center gap-2.5">
+                              <button
+                                type="button"
+                                disabled={liveRead?.loading}
+                                title="打开原文查看器并定位到引用出处"
+                                onClick={() => openCitationInViewer(cit)}
+                                className="inline-flex items-center gap-1 font-medium text-[var(--ink-secondary)] hover:text-[var(--accent)] disabled:opacity-50"
+                              >
+                                <Eye className="h-3 w-3" />
+                                <span>{liveRead?.loading ? "读取中..." : "查看出处"}</span>
+                              </button>
+                              {canOpenNative && (
+                                <button
+                                  type="button"
+                                  title="使用系统默认程序打开原资料文件"
+                                  onClick={() => void handleOpenSourceFileNative(cit)}
+                                  className="inline-flex items-center gap-1 font-medium text-[var(--ink-secondary)] hover:text-[var(--accent)]"
+                                >
+                                  <FolderOpen className="h-3 w-3" />
+                                  <span>打开原文件</span>
+                                </button>
+                              )}
+                            </div>
                             <button
                               type="button"
                               onClick={() =>
@@ -1808,7 +1916,7 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
                               }
                               className="inline-flex items-center gap-1 font-medium text-[var(--accent)] hover:underline"
                             >
-                              <span>在检索测试中打开</span>
+                              <span>检索测试</span>
                               <ExternalLink className="h-3 w-3" />
                             </button>
                           </div>

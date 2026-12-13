@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   applyVaultMentionSelection,
   buildWorkbenchJumpPayload,
+  classifyCitationBadge,
   computeVaultSelectionState,
   extractAtMentionQuery,
   extractTurnResearchPlan,
@@ -18,6 +19,7 @@ import {
   resolveBootOrCalibrationTab,
   shouldDefaultToAskTab,
   shouldOfferDeepResearchEscalation,
+  splitDocumentForHighlight,
   type VaultPoolEntry,
 } from "../src/utils/assistantPoolRules.ts";
 import { MAX_EXPORT_REPORT_BYTES, saveExportedFile } from "../src/platform/adapter.ts";
@@ -522,5 +524,56 @@ describe("Q4 Deep Research escalation & plan extraction (#57)", () => {
     assert.equal(plan.title, "自定义标题");
     assert.equal(plan.outline.length, 12);
     assert.equal(plan.sub_questions.length, 6);
+  });
+});
+
+describe("Citation badges & highlight splitting", () => {
+  it("classifies source paths and layers into accurate file-type badges", () => {
+    assert.deepEqual(classifyCitationBadge("sources/spec.PDF", "primary"), { kind: "pdf", label: "PDF" });
+    assert.deepEqual(classifyCitationBadge("史料/架构图.png", "primary"), { kind: "image", label: "图片" });
+    assert.deepEqual(classifyCitationBadge("sources/plan.docx", "primary"), { kind: "office", label: "文档" });
+    assert.deepEqual(classifyCitationBadge("知识库/总览.md", "wiki"), { kind: "wiki", label: "知识页" });
+    assert.deepEqual(classifyCitationBadge("补充/mem-1.md", "memory"), { kind: "memory", label: "记忆" });
+    assert.deepEqual(classifyCitationBadge("史料/记录.md", "primary"), { kind: "source", label: "原资料" });
+  });
+
+  it("splits frontmatter at line 1 and aligns highlight strictly by 1-based line numbers", () => {
+    const doc = [
+      "---",
+      'source: "sources/a.md"',
+      "---",
+      "",
+      "# Title",
+      "Line six",
+      "Line seven",
+      "Line eight",
+    ].join("\n");
+    const split = splitDocumentForHighlight(doc, 1, 6, 7);
+    assert.equal(split.frontmatter, 'source: "sources/a.md"');
+    assert.equal(split.frontmatterLineCount, 4);
+    assert.equal(split.bodyStartLine, 5);
+    assert.equal(split.hasHighlight, true);
+    assert.equal(split.before, "# Title");
+    assert.equal(split.highlighted, "Line six\nLine seven");
+    assert.equal(split.after, "Line eight");
+  });
+
+  it("does not treat mid-file --- rules as frontmatter when displayStartLine > 1", () => {
+    const windowDoc = ["---", "body line 21", "body line 22"].join("\n");
+    const split = splitDocumentForHighlight(windowDoc, 20, 21, 21);
+    assert.equal(split.frontmatter, "");
+    assert.equal(split.bodyStartLine, 20);
+    assert.equal(split.hasHighlight, true);
+    assert.equal(split.before, "---");
+    assert.equal(split.highlighted, "body line 21");
+    assert.equal(split.after, "body line 22");
+  });
+
+  it("handles out-of-range highlight lines gracefully", () => {
+    const split = splitDocumentForHighlight("# Title\nLine 2", 1, 99, 105);
+    assert.equal(split.hasHighlight, false);
+    assert.equal(split.before, "# Title\nLine 2");
+    assert.equal(split.highlighted, "");
+    assert.equal(split.after, "");
   });
 });

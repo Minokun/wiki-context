@@ -480,6 +480,8 @@ export const api = {
     end_line?: number | null;
     page_num?: number | null;
     mode?: "lines" | "outline";
+    full_document?: boolean;
+    heading?: string;
   }): Promise<CitationReadResponse> => {
     const boot = await getBootstrapConfig();
     const headers = await authHeaders({ "Content-Type": "application/json" });
@@ -519,6 +521,71 @@ export const api = {
     const blob = await resp.blob();
     return URL.createObjectURL(blob);
   },
+  fetchAssistantSourceFileBlobUrl: async (
+    vault_id: string,
+    source: string,
+    signal?: AbortSignal,
+  ): Promise<{ url: string; contentType: string }> => {
+    const boot = await getBootstrapConfig();
+    const headers = await authHeaders();
+    const qs = new URLSearchParams({ vault_id, source });
+    const resp = await fetch(`${boot.baseUrl}/api/assistant/source-file?${qs.toString()}`, {
+      method: "GET",
+      headers,
+      signal,
+    });
+    if (!resp.ok) {
+      let msg = `HTTP ${resp.status}`;
+      try {
+        const errJson = (await resp.json()) as { error?: string };
+        if (errJson?.error) msg = errJson.error;
+      } catch {
+        // ignore non-json body
+      }
+      throw new Error(msg);
+    }
+    const contentType = resp.headers.get("Content-Type") || "application/octet-stream";
+    const blob = await resp.blob();
+    return { url: URL.createObjectURL(blob), contentType };
+  },
+  fetchAssistantPdfPageBlobUrl: async (
+    vault_id: string,
+    source: string,
+    page_num: number,
+    dpi = 150,
+    signal?: AbortSignal,
+  ): Promise<string> => {
+    const boot = await getBootstrapConfig();
+    const headers = await authHeaders();
+    const qs = new URLSearchParams({
+      vault_id,
+      source,
+      page_num: String(page_num),
+      dpi: String(dpi),
+    });
+    const resp = await fetch(`${boot.baseUrl}/api/assistant/source-pdf-page?${qs.toString()}`, {
+      method: "GET",
+      headers,
+      signal,
+    });
+    if (!resp.ok) {
+      let msg = `HTTP ${resp.status}`;
+      try {
+        const errJson = (await resp.json()) as { error?: string };
+        if (errJson?.error) msg = errJson.error;
+      } catch {
+        // ignore non-json body
+      }
+      throw new Error(msg);
+    }
+    const blob = await resp.blob();
+    return URL.createObjectURL(blob);
+  },
+  openAssistantSourceFile: (vault_id: string, source: string) =>
+    requestJson<{ ok: boolean; file_name?: string }>("/api/assistant/open-source-file", {
+      vault_id,
+      source,
+    }),
   saveAssistantNote: (payload: {
     vault_id: string;
     mode: "wiki_note" | "memory";

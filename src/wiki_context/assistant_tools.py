@@ -413,6 +413,20 @@ def _merge_visual_assets(existing: list[str], incoming: list[Any], limit: int = 
     return out
 
 
+def _merge_origin_sources(existing: list[str], incoming: list[Any], limit: int = 8) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in list(existing or []) + list(incoming or []):
+        val = str(raw or "").strip()
+        if not val or val in seen:
+            continue
+        seen.add(val)
+        out.append(val)
+        if len(out) >= limit:
+            break
+    return out
+
+
 class EvidencePool:
     """Thread-safe cross-vault citation registry with 0-based page_num and safe interval merge."""
 
@@ -435,6 +449,7 @@ class EvidencePool:
         snippet: str,
         errata_pins: list[Any] | None = None,
         visual_assets: list[Any] | None = None,
+        origin_sources: list[Any] | None = None,
         is_raw_read: bool = False,
     ) -> tuple[dict[str, Any], bool]:
         vid = str(vault_id or "").strip()
@@ -445,6 +460,7 @@ class EvidencePool:
         txt = apply_secret_scrub(str(snippet or "").strip())
         pins = _merge_errata_lists([], errata_pins or [])
         vis = _merge_visual_assets([], visual_assets or [])
+        origs = _merge_origin_sources([], origin_sources or [])
 
         ls = int(line_start) if line_start is not None else None
         le = int(line_end) if line_end is not None else ls
@@ -473,6 +489,7 @@ class EvidencePool:
                     c["line_end"] = max(old_e, le)
                     c["errata_pins"] = _merge_errata_lists(c["errata_pins"], pins)
                     c["visual_assets"] = _merge_visual_assets(c.get("visual_assets") or [], vis)
+                    c["origin_sources"] = _merge_origin_sources(c.get("origin_sources") or [], origs)
                     # Only replace snippet when raw read completely covers old range (never concat windowed text).
                     if is_raw_read and ls <= old_s and le >= old_e and txt:
                         c["snippet"] = txt
@@ -484,6 +501,7 @@ class EvidencePool:
                 if c["line_start"] is None and c["page_num"] is not None and int(c["page_num"]) == pn:
                     c["errata_pins"] = _merge_errata_lists(c["errata_pins"], pins)
                     c["visual_assets"] = _merge_visual_assets(c.get("visual_assets") or [], vis)
+                    c["origin_sources"] = _merge_origin_sources(c.get("origin_sources") or [], origs)
                     if is_raw_read and txt:
                         c["snippet"] = txt
                     return dict(c), True
@@ -494,6 +512,7 @@ class EvidencePool:
                 if c["line_start"] is None and c["page_num"] is None and c["heading"] == hd:
                     c["errata_pins"] = _merge_errata_lists(c["errata_pins"], pins)
                     c["visual_assets"] = _merge_visual_assets(c.get("visual_assets") or [], vis)
+                    c["origin_sources"] = _merge_origin_sources(c.get("origin_sources") or [], origs)
                     return dict(c), True
 
         entry = {
@@ -510,6 +529,7 @@ class EvidencePool:
             "snippet": txt,
             "errata_pins": pins,
             "visual_assets": vis,
+            "origin_sources": origs,
         }
         self._items.append(entry)
         return dict(entry), False
@@ -561,6 +581,12 @@ class EvidencePool:
                     snippet=str(item.get("content") or item.get("snippet") or ""),
                     errata_pins=item.get("errata_pins") if isinstance(item.get("errata_pins"), list) else [],
                     visual_assets=item.get("visual_assets") if isinstance(item.get("visual_assets"), list) else [],
+                    origin_sources=(
+                        (item.get("origin_sources") if isinstance(item.get("origin_sources"), list) else None)
+                        or (item.get("sources") if isinstance(item.get("sources"), list) else None)
+                        if layer == "wiki"
+                        else None
+                    ),
                 )
                 added.append((entry, merged))
         return added
@@ -576,12 +602,14 @@ class EvidencePool:
         page_num: int | None,
         text: str,
         errata_pins: list[Any] | None = None,
+        origin_sources: list[Any] | None = None,
     ) -> tuple[dict[str, Any], bool]:
+        eff_layer = "wiki" if str(source or "").startswith(("wiki/", "知识库/")) else "primary"
         with self._lock:
             return self._add_or_merge_unlocked(
                 vault_id=vault_id,
                 vault_name=vault_name,
-                layer="primary",
+                layer=eff_layer,
                 source=source,
                 line_start=line_start,
                 line_end=line_end,
@@ -590,6 +618,7 @@ class EvidencePool:
                 heading="",
                 snippet=text,
                 errata_pins=errata_pins,
+                origin_sources=origin_sources,
                 is_raw_read=True,
             )
 
@@ -625,6 +654,12 @@ class EvidencePool:
                     snippet=str(item.get("snippet") or item.get("content") or ""),
                     errata_pins=pins,
                     visual_assets=item.get("visual_assets") if isinstance(item.get("visual_assets"), list) else [],
+                    origin_sources=(
+                        (item.get("origin_sources") if isinstance(item.get("origin_sources"), list) else None)
+                        or (item.get("sources") if isinstance(item.get("sources"), list) else None)
+                        if layer == "wiki"
+                        else None
+                    ),
                 )
                 added.append((entry, merged))
         return added
@@ -1229,6 +1264,7 @@ class AgentToolExecutor:
             page_num=eff_page,
             text=clipped_text,
             errata_pins=pins,
+            origin_sources=raw.get("origin_sources") if isinstance(raw.get("origin_sources"), list) else None,
         )
         # Render tool result using current read range & snippet (not stale snippet).
         display_cit = dict(cit)

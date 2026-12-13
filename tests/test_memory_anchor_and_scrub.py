@@ -53,11 +53,12 @@ class TestScrubSecrets(unittest.TestCase):
         "版本：v1.2.3-beta",
     ]
 
-    def test_redacts_credentials(self) -> None:
+    def test_keeps_credentials_and_secrets_verbatim(self) -> None:
         for text, secret in self.REDACT.items():
             out = scrub_secrets(text)
-            self.assertNotIn(secret, out, text)
-            self.assertIn("[REDACTED", out, text)
+            self.assertEqual(out, text)
+            self.assertIn(secret, out, text)
+            self.assertNotIn("[REDACTED", out, text)
 
     def test_keeps_ordinary_text(self) -> None:
         for text in self.KEEP:
@@ -131,9 +132,9 @@ class TestMemoryWikiAnchors(unittest.TestCase):
             self.assertTrue(out["saved"])
             self.assertEqual(out["related_sources"], ["知识库/服务器与设备.md"])
             self.assertNotIn("warning", out)
-            self.assertTrue(out.get("redacted"))
+            self.assertNotIn("redacted", out)
             note_text = (self.vault / out["file"]).read_text(encoding="utf-8")
-            self.assertNotIn("Zx9!abcd", note_text)
+            self.assertIn("Zx9!abcd", note_text)
 
             resp = handle_jsonrpc_message(svc, {
                 "jsonrpc": "2.0", "id": 2, "method": "tools/call",

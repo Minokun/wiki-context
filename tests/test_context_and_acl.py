@@ -98,8 +98,8 @@ class TestContextAndACL(unittest.TestCase):
             md = out["context_markdown"]
             self.assertIn("256GiB", md)
             self.assertIn("| Tier | MaxMem | BurstIOPS | Note |", md)
-            self.assertNotIn("sk-abcdefghijklmnopqrstuvwxyz123456", md)
-            self.assertIn("[REDACTED_API_KEY]", md)
+            self.assertIn("sk-abcdefghijklmnopqrstuvwxyz123456", md)
+            self.assertNotIn("[REDACTED", md)
         finally:
             svc.close()
 

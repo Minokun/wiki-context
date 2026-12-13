@@ -579,3 +579,125 @@ export function extractTurnResearchPlan(turn: {
         : [{ query: String(turn.question || "").trim() || "深度研究" }],
   };
 }
+
+export interface CitationBadgeInfo {
+  kind: "pdf" | "image" | "office" | "wiki" | "memory" | "source";
+  label: string;
+}
+
+const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|svg)$/i;
+const OFFICE_EXT_RE = /\.(docx?|pptx?|xlsx?)$/i;
+
+/** Classify a citation's source path and layer into a concise UI badge. */
+export function classifyCitationBadge(source: string, layer?: string): CitationBadgeInfo {
+  const src = String(source || "").trim();
+  const lyr = String(layer || "").trim().toLowerCase();
+  if (lyr === "memory" || src.startsWith("补充/")) {
+    return { kind: "memory", label: "记忆" };
+  }
+  if (lyr === "wiki" || src.startsWith("wiki/") || src.startsWith("知识库/")) {
+    return { kind: "wiki", label: "知识页" };
+  }
+  if (/\.pdf$/i.test(src)) {
+    return { kind: "pdf", label: "PDF" };
+  }
+  if (IMAGE_EXT_RE.test(src)) {
+    return { kind: "image", label: "图片" };
+  }
+  if (OFFICE_EXT_RE.test(src)) {
+    return { kind: "office", label: "文档" };
+  }
+  return { kind: "source", label: "原资料" };
+}
+
+export interface DocumentHighlightSplit {
+  frontmatter: string;
+  frontmatterLineCount: number;
+  bodyStartLine: number;
+  before: string;
+  highlighted: string;
+  after: string;
+  hasHighlight: boolean;
+}
+
+/**
+ * Strip leading YAML frontmatter only when `displayStartLine === 1` and split the body
+ * into `before`, `highlighted`, and `after` using 1-based line numbers from the mirror/source.
+ */
+export function splitDocumentForHighlight(
+  rawText: string,
+  displayStartLine: number,
+  highlightStart: number | null | undefined,
+  highlightEnd: number | null | undefined,
+): DocumentHighlightSplit {
+  const normalized = String(rawText || "").replace(/\r\n?/g, "\n");
+  const allLines = normalized ? normalized.split("\n") : [];
+  let frontmatter = "";
+  let frontmatterLineCount = 0;
+
+  if (displayStartLine === 1 && allLines.length >= 3 && allLines[0] === "---") {
+    for (let i = 1; i < allLines.length; i += 1) {
+      if (allLines[i] === "---") {
+        frontmatter = allLines.slice(1, i).join("\n").trim();
+        let consumed = i + 1;
+        while (consumed < allLines.length && allLines[consumed].trim() === "") {
+          consumed += 1;
+        }
+        frontmatterLineCount = consumed;
+        break;
+      }
+    }
+  }
+
+  const bodyLines = allLines.slice(frontmatterLineCount);
+  const bodyStartLine = displayStartLine + frontmatterLineCount;
+  const bodyEndLine = bodyStartLine + bodyLines.length - 1;
+
+  if (
+    bodyLines.length === 0 ||
+    highlightStart === null ||
+    highlightStart === undefined ||
+    !Number.isFinite(Number(highlightStart))
+  ) {
+    return {
+      frontmatter,
+      frontmatterLineCount,
+      bodyStartLine,
+      before: bodyLines.join("\n"),
+      highlighted: "",
+      after: "",
+      hasHighlight: false,
+    };
+  }
+
+  const reqStart = Number(highlightStart);
+  const reqEnd =
+    highlightEnd !== null && highlightEnd !== undefined && Number.isFinite(Number(highlightEnd))
+      ? Math.max(reqStart, Number(highlightEnd))
+      : reqStart;
+
+  if (reqEnd < bodyStartLine || reqStart > bodyEndLine) {
+    return {
+      frontmatter,
+      frontmatterLineCount,
+      bodyStartLine,
+      before: bodyLines.join("\n"),
+      highlighted: "",
+      after: "",
+      hasHighlight: false,
+    };
+  }
+
+  const relStart = Math.max(0, reqStart - bodyStartLine);
+  const relEnd = Math.min(bodyLines.length - 1, reqEnd - bodyStartLine);
+
+  return {
+    frontmatter,
+    frontmatterLineCount,
+    bodyStartLine,
+    before: bodyLines.slice(0, relStart).join("\n"),
+    highlighted: bodyLines.slice(relStart, relEnd + 1).join("\n"),
+    after: bodyLines.slice(relEnd + 1).join("\n"),
+    hasHighlight: true,
+  };
+}

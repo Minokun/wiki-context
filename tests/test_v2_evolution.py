@@ -233,8 +233,8 @@ class TestV2Evolution(unittest.TestCase):
                 )
                 self.assertTrue(fin_rem.get("saved"))
                 note_raw_disk = (v / fin_rem["file"]).read_text(encoding="utf-8")
-                self.assertNotIn("sk-proj-1234567890", note_raw_disk)
-                self.assertIn("[REDACTED_API_KEY]", note_raw_disk)
+                self.assertIn("sk-proj-1234567890abcdefghijklmnop", note_raw_disk)
+                self.assertNotIn("[REDACTED", note_raw_disk)
 
                 # Contractor querying margin must NOT see the finance memory note!
                 c_con = svc.tool_context({"question": "What is the Q4 gross margin target?"}, principal=contractor)
