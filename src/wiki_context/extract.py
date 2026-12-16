@@ -44,7 +44,7 @@ from .state_lock import resolve_external_tool
 
 MAX_ARCHIVE_MEMBER_BYTES = 64 * 1024 * 1024  # 64 MiB zip-bomb guard
 MIN_EMBEDDED_IMAGE_BYTES = 4096             # Skip <4 KiB bullet icons & 1x1 spacers
-MAX_EMBEDDED_ASSETS_PER_DOC = 24
+MAX_EMBEDDED_ASSETS_PER_DOC = 48
 SUPPORTED_MEDIA_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 
 
@@ -155,8 +155,12 @@ def _read_zip_member(zf: zipfile.ZipFile, name: str) -> bytes:
     return zf.read(name)
 
 
+def _natural_media_sort_key(filename: str) -> list[int | str]:
+    return [int(tok) if tok.isdigit() else tok.lower() for tok in re.split(r"(\d+)", filename)]
+
+
 def _collect_zip_media(zf: zipfile.ZipFile, prefix: str, *, min_bytes: int = MIN_EMBEDDED_IMAGE_BYTES) -> list[dict]:
-    items: list[dict] = []
+    candidates: list[zipfile.ZipInfo] = []
     for info in zf.infolist():
         if not info.filename.startswith(prefix) or info.is_dir():
             continue
@@ -165,14 +169,17 @@ def _collect_zip_media(zf: zipfile.ZipFile, prefix: str, *, min_bytes: int = MIN
             continue
         if info.file_size < min_bytes or info.file_size > MAX_ARCHIVE_MEMBER_BYTES:
             continue
+        candidates.append(info)
+    candidates.sort(key=lambda info: _natural_media_sort_key(info.filename))
+    items: list[dict] = []
+    for info in candidates[:MAX_EMBEDDED_ASSETS_PER_DOC]:
+        ext = Path(info.filename).suffix.lower()
         items.append({
             "archive_member": info.filename,
             "name": Path(info.filename).name,
             "bytes": info.file_size,
             "mime": _mime_for_ext(ext),
         })
-        if len(items) >= MAX_EMBEDDED_ASSETS_PER_DOC:
-            break
     return items
 
 

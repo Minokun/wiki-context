@@ -420,7 +420,7 @@ def _merge_errata_lists(existing: list[dict[str, str]], incoming: list[Any]) -> 
     return out
 
 
-def _merge_visual_assets(existing: list[str], incoming: list[Any], limit: int = 4) -> list[str]:
+def _merge_visual_assets(existing: list[str], incoming: list[Any], limit: int = 12) -> list[str]:
     out: list[str] = []
     seen: set[str] = set()
     for raw in list(existing or []) + list(incoming or []):

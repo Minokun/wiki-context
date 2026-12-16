@@ -45,7 +45,7 @@ class TestAssistantM1(unittest.TestCase):
         self.assertEqual(len(added1), 1)
         self.assertEqual(added1[0][0]["visual_assets"], ["fig1.png", "fig2.png"])
 
-        # Overlapping line range merges and deduplicates visual_assets up to cap 4
+        # Overlapping line range merges and deduplicates visual_assets up to cap 12
         added2 = pool.add_context_result(
             "v1",
             "测试库",
@@ -57,7 +57,7 @@ class TestAssistantM1(unittest.TestCase):
                         "line_start": 18,
                         "line_end": 30,
                         "content": "架构说明段落 2",
-                        "visual_assets": ["fig2.png", "fig3.png", "fig4.png", "fig5.png"],
+                        "visual_assets": [f"fig{i}.png" for i in range(2, 14)],
                     }
                 ]
             },
@@ -65,7 +65,7 @@ class TestAssistantM1(unittest.TestCase):
         self.assertTrue(added2[0][1])
         self.assertEqual(
             added2[0][0]["visual_assets"],
-            ["fig1.png", "fig2.png", "fig3.png", "fig4.png"],
+            [f"fig{i}.png" for i in range(1, 13)],
         )
 
     def test_read_visual_asset_and_save_note_end_to_end(self) -> None:

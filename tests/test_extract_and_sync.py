@@ -434,6 +434,81 @@ class TestExtractAndSync(unittest.TestCase):
         self.assertTrue(prof["exclusion_hint"].startswith("不含 财务报表与人事"))
         self.assertEqual(normalize_domain_profile({"exclusion_hint": "   "}), {})
 
+    def test_zero_diff_sync_with_persistent_failed_csv_hits_index_noop(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            v = Path(td) / "vault"
+            init_vault(v, name="NoopFailedTest")
+            cfg = VaultConfig.load(v)
+            (cfg.sources_root / "note.md").write_text("# Note\n\nContent.\n", encoding="utf-8")
+            (cfg.sources_root / "empty.csv").write_text("", encoding="utf-8")
+
+            r1 = sync_vault(v, rebuild=True)
+            self.assertEqual(r1["failed"], 1)
+            self.assertFalse(r1["index"].get("noop"))
+
+            failed_p = cfg.mirrors_root / ".failed.json"
+            first_failed_raw = failed_p.read_text(encoding="utf-8")
+            first_mtime_ns = failed_p.stat().st_mtime_ns
+
+            r2 = sync_vault(v, rebuild=True)
+            self.assertEqual(r2["failed"], 1)
+            self.assertTrue(r2["index"].get("noop"))
+            self.assertEqual(failed_p.read_text(encoding="utf-8"), first_failed_raw)
+            self.assertEqual(failed_p.stat().st_mtime_ns, first_mtime_ns)
+
+    def test_docx_natural_media_order_and_legacy_asset_backfill(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            v = Path(td) / "vault"
+            init_vault(v, name="DocxMediaBackfill")
+            cfg = VaultConfig.load(v)
+            docx_p = cfg.sources_root / "4c_spec.docx"
+            # Write zip entries out of natural order (image10 before image2 before image1) and 30 items (>24)
+            img_blob = b"\x89PNG\r\n\x1a\n" + (b"x" * 5000)
+            doc_xml = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                '<w:body><w:p><w:r><w:t>4C 标注规范正文</w:t></w:r></w:p></w:body></w:document>'
+            )
+            ct_xml = '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"></Types>'
+            with zipfile.ZipFile(docx_p, "w") as zf:
+                zf.writestr("[Content_Types].xml", ct_xml)
+                zf.writestr("word/document.xml", doc_xml)
+                for idx in [10, 2, 1] + list(range(3, 10)) + list(range(11, 31)):
+                    zf.writestr(f"word/media/image{idx}.png", img_blob)
+
+            extracted = extract_document(docx_p)
+            self.assertEqual(len(extracted.embedded_media), 30)
+            self.assertEqual(
+                [m["name"] for m in extracted.embedded_media[:3]],
+                ["image1.png", "image2.png", "image3.png"],
+            )
+
+            # Simulate a legacy mirror + sidecar synced before .assets/ extraction existed
+            r1 = sync_vault(v, rebuild=False)
+            self.assertEqual(r1["converted"], 1)
+            asset_dir = cfg.mirrors_root / ".assets" / "4c_spec.docx"
+            for f in asset_dir.iterdir():
+                f.unlink()
+            asset_dir.rmdir()
+            sidecar_p = cfg.mirrors_root / "4c_spec.docx.json"
+            sc = json.loads(sidecar_p.read_text(encoding="utf-8"))
+            sc.pop("assets", None)
+            sc["metadata"] = {"images": 30}
+            sc["warnings"] = ["DOCX 含 30 处图片，仅作占位"]
+            sidecar_p.write_text(json.dumps(sc, ensure_ascii=False), encoding="utf-8")
+
+            # Normal incremental sync (force=False) must detect legacy sidecar and backfill .assets/
+            r2 = sync_vault(v, force=False, rebuild=False)
+            self.assertEqual(r2["converted"], 1)
+            backfilled = sorted(p.name for p in asset_dir.iterdir())
+            self.assertEqual(len(backfilled), 30)
+            self.assertTrue(backfilled[0].endswith("image1.png"))
+
+            # Subsequent sync must be a pure up_to_date skip (no loop)
+            r3 = sync_vault(v, force=False, rebuild=False)
+            self.assertEqual(r3["converted"], 0)
+            self.assertEqual(r3["up_to_date"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

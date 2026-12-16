@@ -11,8 +11,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from wiki_context.config import VaultConfig  # noqa: E402
 from wiki_context.console import ConsoleState  # noqa: E402
-from wiki_context.indexer import check_index, rebuild_index, split_markdown_sections  # noqa: E402
+from wiki_context.indexer import _compute_primary_signature, check_index, rebuild_index, split_markdown_sections  # noqa: E402
 from wiki_context.mcp_server import KBService  # noqa: E402
 from wiki_context.scaffold import init_vault  # noqa: E402
 from wiki_context.search import BM25Index, route, tokenize_query  # noqa: E402
@@ -208,6 +209,48 @@ class TestIndexerAndSearch(unittest.TestCase):
                 self.assertGreater(matched[0]["workspace_bytes"], 0)
             finally:
                 state.close()
+
+    def test_failed_timestamp_change_does_not_change_primary_signature(self):
+        with tempfile.TemporaryDirectory() as td:
+            v = Path(td) / "vault"
+            init_vault(v, name="SigTest")
+            cfg = VaultConfig.load(v)
+            (cfg.sources_root / "ok.md").write_text("# OK\n\nBody.\n", encoding="utf-8")
+            sync_vault(v)
+            failed_p = cfg.mirrors_root / ".failed.json"
+            failed_p.write_text(
+                json.dumps(
+                    {
+                        "empty.csv": {
+                            "error": "Extraction returned empty/unusable output",
+                            "at": "2026-12-16T10:00:00+08:00",
+                            "hash": "abc",
+                        }
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            sig1 = _compute_primary_signature(cfg)
+            failed_p.write_text(
+                json.dumps(
+                    {
+                        "empty.csv": {
+                            "error": "Extraction returned empty/unusable output",
+                            "at": "2026-12-16T14:30:00+08:00",
+                            "hash": "abc",
+                        }
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            sig2 = _compute_primary_signature(cfg)
+            self.assertEqual(sig1, sig2)
 
 
 if __name__ == "__main__":

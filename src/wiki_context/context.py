@@ -3542,7 +3542,7 @@ class ContextPackEngine:
                 entry["also_at"] = dups[:4]
             v_assets = assets_map.get(src)
             if v_assets:
-                entry["visual_assets"] = [str(a.get("asset_id") or "") for a in v_assets[:4] if a.get("asset_id")]
+                entry["visual_assets"] = [str(a.get("asset_id") or "") for a in v_assets[:12] if a.get("asset_id")]
             out.append(entry)
 
             if (

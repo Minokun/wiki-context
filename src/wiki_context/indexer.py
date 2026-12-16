@@ -574,8 +574,29 @@ def _compute_primary_signature(cfg: VaultConfig) -> str:
         cfg.mirrors_root / ".failed.json",
         cfg.mirrors_root / ".skipped_media.json",
     ):
-        if meta_file.is_file():
-            h.update(meta_file.read_bytes())
+        if not meta_file.is_file():
+            continue
+        raw_bytes = meta_file.read_bytes()
+        if meta_file.name == ".failed.json":
+            try:
+                loaded_f = json.loads(raw_bytes.decode("utf-8"))
+                if isinstance(loaded_f, dict):
+                    # Ignore volatile retry timestamps so permanently failing files do not trigger full index rebuilds.
+                    norm_failed = {
+                        k: (
+                            {fk: fv for fk, fv in v.items() if fk != "at"}
+                            if isinstance(v, dict)
+                            else v
+                        )
+                        for k, v in loaded_f.items()
+                    }
+                    h.update(
+                        json.dumps(norm_failed, sort_keys=True, ensure_ascii=False).encode("utf-8")
+                    )
+                    continue
+            except (UnicodeDecodeError, ValueError):
+                pass
+        h.update(raw_bytes)
 
     if cfg.mirrors_root.is_dir():
         for mp in sorted(cfg.mirrors_root.rglob("*.md")):

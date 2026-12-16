@@ -1155,6 +1155,9 @@ class KBService:
             if dups:
                 item["also_at"] = dups[:3]
                 item["duplicate_count"] = len(dups)
+            vis_ids = self._visual_asset_ids_for_source(snap, src, limit=6)
+            if vis_ids:
+                item["visual_assets"] = vis_ids
             hits.append(item)
             if len(hits) >= k:
                 break
@@ -1222,6 +1225,27 @@ class KBService:
             "sections": clean_secs,
             "text": scrub_secrets(outline_txt),
         }
+
+    @staticmethod
+    def _visual_asset_ids_for_source(
+        snap: KBSnapshot,
+        norm_src: str,
+        *,
+        limit: int = 12,
+    ) -> list[str]:
+        v_assets = list(snap.assets_by_source.get(norm_src) or ())
+        if not v_assets and norm_src.endswith(".md"):
+            v_assets = list(snap.assets_by_source.get(norm_src[:-3]) or ())
+        elif not v_assets and not norm_src.endswith(".md"):
+            v_assets = list(snap.assets_by_source.get(f"{norm_src}.md") or ())
+        out: list[str] = []
+        for a in v_assets:
+            aid = str(a.get("asset_id") or "").strip() if isinstance(a, dict) else ""
+            if aid and aid not in out:
+                out.append(aid)
+            if len(out) >= limit:
+                break
+        return out
 
     @classmethod
     def _read_lines_payload(
@@ -1440,27 +1464,34 @@ class KBService:
                 )
 
             page_num = args.get("page_num")
+            vis_ids = self._visual_asset_ids_for_source(snap, norm_src, limit=12)
             if page_num is not None:
                 p_int = int(page_num)
                 found_sc, sc_page = snap.read_page_from_sidecar(norm_src, rel_s, p_int)
                 if found_sc:
                     if sc_page is not None:
-                        return {
+                        out_p: dict = {
                             "source": norm_src,
                             "page_num": p_int,
                             "page_label": sc_page.get("page_label"),
                             "text": scrub_secrets(sc_page.get("text") or ""),
                         }
+                        if vis_ids:
+                            out_p["visual_assets"] = vis_ids
+                        return out_p
                     return {"error": f"Page {p_int} not found for {norm_src}"}
                 plist = snap.pages_by_source.get(norm_src) or []
                 for p in plist:
                     if p.get("page_num") == p_int:
-                        return {
+                        out_p = {
                             "source": norm_src,
                             "page_num": p_int,
                             "page_label": p.get("page_label"),
                             "text": scrub_secrets(p.get("text") or ""),
                         }
+                        if vis_ids:
+                            out_p["visual_assets"] = vis_ids
+                        return out_p
                 return {"error": f"Page {p_int} not found for {norm_src}"}
 
             mpath = self._resolve_mirror_jailed(snap, norm_src, rel_s)
@@ -1470,7 +1501,7 @@ class KBService:
                 if suggs:
                     err_out["suggestions"] = suggs
                 return err_out
-            return self._read_lines_payload(
+            out_lines = self._read_lines_payload(
                 source=norm_src,
                 path=mpath,
                 start=start,
@@ -1478,6 +1509,9 @@ class KBService:
                 max_bytes=max_b,
                 adjustments=adjustments,
             )
+            if vis_ids and "error" not in out_lines:
+                out_lines["visual_assets"] = vis_ids
+            return out_lines
         except OSError as exc:
             if exc.errno == errno.ELOOP:
                 return {"error": "Symlinks are forbidden"}

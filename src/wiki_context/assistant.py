@@ -431,28 +431,50 @@ def _order_indices_for_trim(
     pairs: list[tuple[dict[str, Any], str]],
     *,
     round_robin_by_vault: bool = False,
+    preferred_ns: set[int] | None = None,
 ) -> list[int]:
-    if not round_robin_by_vault or len(pairs) <= 1:
+    if len(pairs) <= 1:
         return list(range(len(pairs)))
-    groups: dict[str, list[int]] = {}
+
+    def _rr_order(indices: list[int]) -> list[int]:
+        if not round_robin_by_vault or len(indices) <= 1:
+            return indices
+        groups: dict[str, list[int]] = {}
+        for idx in indices:
+            cit = pairs[idx][0]
+            vid = str(cit.get("vault_id") or "")
+            groups.setdefault(vid, []).append(idx)
+        if len(groups) <= 1:
+            return indices
+        buckets = list(groups.values())
+        ordered: list[int] = []
+        pos = 0
+        while True:
+            progressed = False
+            for grp in buckets:
+                if pos < len(grp):
+                    ordered.append(grp[pos])
+                    progressed = True
+            if not progressed:
+                break
+            pos += 1
+        return ordered
+
+    if not preferred_ns:
+        return _rr_order(list(range(len(pairs))))
+
+    pref_indices: list[int] = []
+    older_indices: list[int] = []
     for idx, (cit, _blk) in enumerate(pairs):
-        vid = str(cit.get("vault_id") or "")
-        groups.setdefault(vid, []).append(idx)
-    if len(groups) <= 1:
-        return list(range(len(pairs)))
-    buckets = list(groups.values())
-    ordered: list[int] = []
-    pos = 0
-    while True:
-        progressed = False
-        for grp in buckets:
-            if pos < len(grp):
-                ordered.append(grp[pos])
-                progressed = True
-        if not progressed:
-            break
-        pos += 1
-    return ordered
+        try:
+            n_val = int(cit.get("n")) if cit.get("n") is not None else -1
+        except (TypeError, ValueError):
+            n_val = -1
+        if n_val in preferred_ns:
+            pref_indices.append(idx)
+        else:
+            older_indices.append(idx)
+    return _rr_order(pref_indices) + _rr_order(older_indices)
 
 
 def _trim_pairs_to_budget(
@@ -461,6 +483,8 @@ def _trim_pairs_to_budget(
     target_cap: int,
     measure_fn: Callable[[str, bool], int],
     round_robin_by_vault: bool = False,
+    preferred_ns: set[int] | None = None,
+    prefer_history: bool = True,
 ) -> tuple[list[dict[str, Any]], str, bool, bool]:
     """Fit ``(citation, block)`` pairs into ``target_cap`` tokens while preserving ``[n]`` order."""
     if not pairs:
@@ -468,10 +492,33 @@ def _trim_pairs_to_budget(
     full_ev = "\n\n".join(b for _, b in pairs)
     if measure_fn(full_ev, True) <= target_cap:
         return [dict(c) for c, _ in pairs], full_ev, True, False
+
+    ordered = _order_indices_for_trim(
+        pairs,
+        round_robin_by_vault=round_robin_by_vault,
+        preferred_ns=preferred_ns,
+    )
+    # Preserve conversation history first when at least one prioritized evidence item fits alongside it.
+    if prefer_history and len(ordered) > 1 and measure_fn(pairs[ordered[0]][1], True) <= target_cap:
+        lo, hi = 1, len(ordered) - 1
+        best_m = 1
+        while lo <= hi:
+            mid_m = (lo + hi) // 2
+            kept_idx = sorted(ordered[:mid_m])
+            cand_ev = "\n\n".join(pairs[i][1] for i in kept_idx)
+            if measure_fn(cand_ev, True) <= target_cap:
+                best_m = mid_m
+                lo = mid_m + 1
+            else:
+                hi = mid_m - 1
+        kept_idx = sorted(ordered[:best_m])
+        kept_cits = [dict(pairs[i][0]) for i in kept_idx]
+        rebuilt_ev = "\n\n".join(pairs[i][1] for i in kept_idx)
+        return kept_cits, rebuilt_ev, True, True
+
     if measure_fn(full_ev, False) <= target_cap:
         return [dict(c) for c, _ in pairs], full_ev, False, False
 
-    ordered = _order_indices_for_trim(pairs, round_robin_by_vault=round_robin_by_vault)
     lo, hi = 1, len(ordered) - 1
     best_m = 1
     if hi >= 1:
@@ -548,6 +595,23 @@ def _compact_vault_catalog(vault_catalog: list[dict[str, Any]], level: int) -> l
     return out
 
 
+def _clip_history_text(text: str, max_chars: int) -> str:
+    """Keep head and tail when clipping long prior answers so conclusions and tables survive."""
+    if max_chars <= 0:
+        return ""
+    if len(text) <= max_chars:
+        return text
+    if max_chars < 200:
+        return text[:max_chars]
+    sep = "\n...[前文中间已略]...\n"
+    avail = max_chars - len(sep)
+    if avail <= 20:
+        return text[:max_chars]
+    head = int(avail * 0.68)
+    tail = avail - head
+    return f"{text[:head]}{sep}{text[-tail:]}"
+
+
 def _format_turn_history(
     history: list[dict[str, Any]] | None,
     *,
@@ -562,7 +626,7 @@ def _format_turn_history(
     for turn in recent:
         hq = apply_secret_scrub(str(turn.get("q") or turn.get("question") or "").strip()[:max_q_chars])
         raw_a = str(turn.get("a") or turn.get("answer") or "").strip()
-        ha = apply_secret_scrub(raw_a[:max_a_chars])
+        ha = apply_secret_scrub(_clip_history_text(raw_a, max_a_chars))
         t_status = str(turn.get("status") or "").strip().lower()
         t_err = apply_secret_scrub(str(turn.get("error") or "").strip()[:160])
         is_interrupted = t_status in {"error", "timeout", "cancelled"} or bool(t_err)
@@ -626,9 +690,9 @@ def build_messages(
 
     msgs = _format_turn_history(
         history,
-        max_turns=3,
+        max_turns=5,
         max_q_chars=600,
-        max_a_chars=600,
+        max_a_chars=1600,
         include_cited_sources=True,
     )
 
@@ -1632,6 +1696,12 @@ def format_evidence_entry(citation: dict[str, Any], text: str) -> str:
         parts.append(heading)
     if loc:
         parts.append(loc)
+    v_assets = citation.get("visual_assets")
+    if isinstance(v_assets, list):
+        vis_names = [str(a).strip() for a in v_assets if str(a).strip()]
+        if vis_names:
+            more_s = f" 等{len(vis_names)}张" if len(vis_names) > 6 else ""
+            parts.append(f"附图: {', '.join(vis_names[:6])}{more_s}")
     lines = [" | ".join(parts)]
     body = str(text or "").strip()
     if body:
@@ -1701,8 +1771,12 @@ def build_agent_system_prompt(
     tool_hints: list[str] = []
     if AGENT_VISUAL_TOOL_NAME in tool_names:
         tool_hints.append(
-            "视觉读图补充：本轮已启用 `kb_inspect_visual`（`page_num` 为 0 基页码，第 1 页传 0），"
+            "视觉读图与原图展示补充：本轮已启用 `kb_inspect_visual`（优先覆盖规则 2，可用于读取本地知识库图片；`page_num` 为 0 基页码，第 1 页传 0），"
             "仅在需查证本地文档中的图表、架构图或扫描页细节时调用；严禁对远端库调用。"
+            "另外，只要回答引用的本地 `[n]` 证据附带 `visual_assets` 或已通过 `kb_inspect_visual` 读取，"
+            "界面会自动在回答下方「关联原图」栏内嵌展示缩略图（支持点击放大预览），"
+            "因此当本地证据存在图片时直接说明图片说明并标注 `[n]`，不要声称“无法直接显示图片”；"
+            "若远端库只有纯文本镜像而无原图，优先检索本地库对应原件或如实说明图片位于本地文档。"
         )
     if any(n in AGENT_STUDIO_TOOL_NAMES for n in tool_names):
         tool_hints.append(
@@ -2648,9 +2722,9 @@ def _format_turn_history_for_agent(history: list[dict[str, Any]] | None) -> list
     """Build cross-turn history strictly stripping reasoning_content and preserving interrupted turns."""
     return _format_turn_history(
         history,
-        max_turns=3,
+        max_turns=5,
         max_q_chars=600,
-        max_a_chars=600,
+        max_a_chars=1600,
         include_cited_sources=True,
     )
 
@@ -3099,6 +3173,7 @@ def agent_answer(
     def _worker() -> None:
         local_citations: list[dict[str, Any]] = []
         local_entries: list[str] = []
+        current_turn_cites: set[int] = set()
         total_tool_calls = 0
         retrieval_calls = 0
         artifact_ops = 0
@@ -3184,6 +3259,7 @@ def agent_answer(
                         target_cap=forced_cap,
                         measure_fn=_measure_forced,
                         round_robin_by_vault=True,
+                        preferred_ns=current_turn_cites or None,
                     )
                     # If active images still exceed forced_cap, progressively fold them to text tags.
                     while forced_kept_imgs and _measure_forced(ev_text, use_hist) > forced_cap:
@@ -3777,6 +3853,11 @@ def agent_answer(
                         for c in res["citations"]:
                             if isinstance(c, dict):
                                 local_citations.append(c)
+                                if c.get("n") is not None:
+                                    try:
+                                        current_turn_cites.add(int(c["n"]))
+                                    except (TypeError, ValueError):
+                                        pass
                     if isinstance(res.get("entry_text"), str) and res["entry_text"].strip():
                         local_entries.append(apply_secret_scrub(res["entry_text"]))
                     elif tool_text and not res.get("error") and tc_args.get("mode") != "outline":
@@ -4661,6 +4742,7 @@ def deep_research_answer(
                 target_cap=21_400,
                 measure_fn=_measure_dr,
                 round_robin_by_vault=True,
+                prefer_history=False,
             )
             hist_part = _build_hist_msgs() if keep_hist else []
             report_msgs = [*hist_part, {"role": "user", "content": _build_report_user(rebuilt_ev)}]

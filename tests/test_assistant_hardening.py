@@ -14,6 +14,7 @@ from wiki_context.assistant import (
     _compact_vault_catalog,
     _extract_citation_blocks,
     _format_turn_history_for_agent,
+    _trim_pairs_to_budget,
     agent_answer,
     answer,
     build_agent_system_prompt,
@@ -324,6 +325,136 @@ class TestPhase3AssistantHardening(unittest.TestCase):
         stage3_req = json.dumps(reqs[-1], ensure_ascii=False)
         self.assertNotIn("HISTORY_SECRET", stage1_req)
         self.assertIn("HISTORY_SECRET", stage3_req)
+
+    def test_trim_pairs_keeps_history_first_and_prioritizes_current_turn(self) -> None:
+        pairs = [
+            (
+                {"n": i, "vault_id": "v1", "source": f"doc_{i}.md", "snippet": f"S{i} " + ("内容" * 40)},
+                f"[{i}] (v1) doc_{i}.md\nS{i} " + ("内容" * 40),
+            )
+            for i in range(1, 61)
+        ]
+
+        def _measure(ev: str, keep_h: bool) -> int:
+            return len(ev) + (500 if keep_h else 0)
+
+        kept, _ev, use_hist, trunc = _trim_pairs_to_budget(
+            pairs,
+            target_cap=2200,
+            measure_fn=_measure,
+            round_robin_by_vault=True,
+            preferred_ns={58, 59, 60},
+        )
+        self.assertTrue(use_hist)
+        self.assertTrue(trunc)
+        kept_ns = {int(c["n"]) for c in kept}
+        self.assertTrue({58, 59, 60}.issubset(kept_ns))
+        self.assertLess(len(kept), len(pairs))
+
+    def test_agent_history_5_turns_head_tail_and_forced_preserves_history(self) -> None:
+        hist = [
+            {
+                "q": f"问题{i}",
+                "a": f"开头关键信息{i} " + ("填充正文" * 550) + f" 结尾核心结论{i}",
+                "status": "done",
+            }
+            for i in range(1, 7)
+        ]
+        a_msgs = _format_turn_history_for_agent(hist)
+        self.assertEqual(len(a_msgs), 10)  # 5 recent turns * 2 messages
+        self.assertEqual(a_msgs[0]["content"], "问题2")
+        self.assertIn("开头关键信息6", a_msgs[-1]["content"])
+        self.assertIn("结尾核心结论6", a_msgs[-1]["content"])
+        self.assertIn("前文中间已略", a_msgs[-1]["content"])
+        self.assertLessEqual(len(a_msgs[-1]["content"]), 1600)
+
+        # Simulate accumulated EvidencePool (>22k tokens) + max_rounds=1 forced synthesis
+        pool = EvidencePool()
+        big_snip = "历史累计证据片段内容 " * 140
+        pool.add_context_result(
+            "v1",
+            "V1",
+            {"primary_hits": [{"source": f"old_{i}.md", "content": big_snip} for i in range(45)]},
+        )
+
+        seen_requests: list[dict[str, Any]] = []
+        call_idx = 0
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:
+                nonlocal call_idx
+                n = int(self.headers.get("Content-Length") or "0")
+                body = json.loads(self.rfile.read(n).decode("utf-8")) if n > 0 else {}
+                seen_requests.append(body)
+                call_idx += 1
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.end_headers()
+                if call_idx == 1:
+                    delta = {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "kb_context",
+                                    "arguments": json.dumps({"vault": "v1", "question": "4C示例图"}, ensure_ascii=False),
+                                },
+                            }
+                        ]
+                    }
+                    self.wfile.write(f"data: {json.dumps({'choices': [{'index': 0, 'delta': delta, 'finish_reason': None}]})}\n\n".encode("utf-8"))
+                    self.wfile.write(f"data: {json.dumps({'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'tool_calls'}]})}\n\n".encode("utf-8"))
+                else:
+                    self.wfile.write(
+                        f"data: {json.dumps({'choices': [{'index': 0, 'delta': {'content': '基于当前4C图片结论 [46]。'}, 'finish_reason': None}]}, ensure_ascii=False)}\n\n".encode("utf-8")
+                    )
+                    self.wfile.write(f"data: {json.dumps({'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}]})}\n\n".encode("utf-8"))
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            def exec_tool(name: str, args: dict[str, Any], _tok: Any) -> dict[str, Any]:
+                added = pool.add_context_result(
+                    "v1",
+                    "V1",
+                    {"primary_hits": [{"source": "4C示例图.md", "content": "当前轮4C示例图证据内容"}]},
+                )
+                return {"hits_count": len(added), "citations": [c for c, _ in added], "tool_text": "[46] 4C示例图"}
+
+            evs = list(
+                agent_answer(
+                    question="我说把图片提取出来显示",
+                    vault_catalog=[{"id": "v1", "name": "V1"}],
+                    execute_tool=exec_tool,
+                    fallback_retrieve_all=lambda *_a: {},
+                    get_evidence_snapshot=pool.snapshot,
+                    history=[{"q": "上海103项目4C示例图在哪", "a": "前文已定位4C接触网标注规范含附图"}],
+                    llm_runtime={
+                        "protocol": "openai",
+                        "base_url": f"http://127.0.0.1:{srv.server_port}/v1",
+                        "model": "mock-m",
+                        "api_key": "sk-test",
+                    },
+                    max_rounds=1,
+                )
+            )
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        done = [p for k, p in evs if k == "done"][0]
+        self.assertEqual(done["retrieval_mode"], "agent_forced")
+        self.assertTrue(done["evidence_truncated"])
+        forced_req_text = json.dumps(seen_requests[-1], ensure_ascii=False)
+        self.assertIn("上海103项目4C示例图在哪", forced_req_text)
+        self.assertIn("前文已定位4C接触网标注规范含附图", forced_req_text)
+        self.assertIn("当前轮4C示例图证据内容", forced_req_text)
 
 
 if __name__ == "__main__":

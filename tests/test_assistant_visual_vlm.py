@@ -862,6 +862,63 @@ class TestDeepResearchVisualCandidates(unittest.TestCase):
         )
         self.assertTrue(bad_aid.get("error"))
 
+    def test_tool_read_search_and_pool_preserve_12_visual_assets(self) -> None:
+        import tempfile
+        import zipfile
+        from wiki_context.config import VaultConfig
+        from wiki_context.conversation_store import _strip_citation_for_storage
+        from wiki_context.mcp_server import KBService
+        from wiki_context.scaffold import init_vault
+        from wiki_context.sync import sync_vault
+
+        with tempfile.TemporaryDirectory() as td:
+            v = Path(td) / "vault"
+            init_vault(v, name="VisualReadSearch")
+            cfg = VaultConfig.load(v)
+            docx_p = cfg.sources_root / "4c_visual.docx"
+            img_blob = _make_tiny_png(64, 64) + (b"\x00" * 5000)
+            doc_xml = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                '<w:body><w:p><w:r><w:t>4C部件反光贴缺失检测规范</w:t></w:r></w:p></w:body></w:document>'
+            )
+            ct_xml = '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"></Types>'
+            with zipfile.ZipFile(docx_p, "w") as zf:
+                zf.writestr("[Content_Types].xml", ct_xml)
+                zf.writestr("word/document.xml", doc_xml)
+                for idx in range(1, 15):
+                    zf.writestr(f"word/media/image{idx}.png", img_blob)
+
+            sync_vault(v, rebuild=True)
+            svc = KBService(v)
+            try:
+                rd = svc.tool_read({"source": "史料/4c_visual.docx", "start": 1, "end": 50})
+                self.assertIn("visual_assets", rd)
+                self.assertEqual(len(rd["visual_assets"]), 12)
+                self.assertTrue(rd["visual_assets"][0].endswith("image1.png"))
+
+                sr = svc.tool_search({"query": "反光贴缺失", "k": 5})
+                self.assertTrue(sr["hits"])
+                self.assertIn("visual_assets", sr["hits"][0])
+                self.assertEqual(len(sr["hits"][0]["visual_assets"]), 6)
+
+                pool = tools.EvidencePool()
+                cit, _ = pool.add_read_result(
+                    vault_id="v1",
+                    vault_name="主库",
+                    source="史料/4c_visual.docx",
+                    line_start=1,
+                    line_end=10,
+                    page_num=None,
+                    text=rd["text"],
+                    visual_assets=rd["visual_assets"],
+                )
+                self.assertEqual(len(cit["visual_assets"]), 12)
+                stored = _strip_citation_for_storage(cit)
+                self.assertEqual(len(stored["visual_assets"]), 12)
+            finally:
+                svc.close()
+
 
 if __name__ == "__main__":
     unittest.main()

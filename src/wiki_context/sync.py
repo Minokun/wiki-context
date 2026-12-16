@@ -405,11 +405,54 @@ def _atomic_write(path: Path, content: str) -> None:
     atomic_write_text(path, content)
 
 
+def _write_text_if_changed(path: Path, content: str) -> bool:
+    """Write ``content`` atomically only when on-disk UTF-8 bytes actually differ."""
+    encoded = content.encode("utf-8")
+    if path.is_file():
+        try:
+            if path.read_bytes() == encoded:
+                return False
+        except OSError:
+            pass
+    _atomic_write(path, content)
+    return True
+
+
 def _owner_mount_for_rel(rel: str, mount_names: list[str]) -> str:
     for mname in mount_names:
         if rel.startswith(f"{mname}/"):
             return mname
     return ""
+
+
+def _needs_legacy_embedded_asset_backfill(cfg: VaultConfig, rel: str, ext: str) -> bool:
+    """Detect legacy DOCX/PPTX mirrors that reported embedded images before `.assets/` extraction existed."""
+    if ext.lower() not in {".docx", ".pptx"}:
+        return False
+    asset_dir = cfg.mirrors_root / ".assets" / rel
+    if asset_dir.is_dir():
+        try:
+            if any(asset_dir.iterdir()):
+                return False
+        except OSError:
+            return False
+    sidecar_file = cfg.mirrors_root / f"{rel}.json"
+    if not sidecar_file.is_file():
+        return False
+    try:
+        sc = json.loads(sidecar_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(sc, dict) or sc.get("assets"):
+        return False
+    meta = sc.get("metadata") if isinstance(sc.get("metadata"), dict) else {}
+    try:
+        if int(meta.get("images") or 0) > 0:
+            return True
+    except (TypeError, ValueError):
+        pass
+    warnings = sc.get("warnings") if isinstance(sc.get("warnings"), list) else []
+    return any("图片" in str(w) or "embedded images" in str(w).lower() for w in warnings)
 
 
 def _guarded_empty_roots(
@@ -538,6 +581,7 @@ def sync_vault(
                     failed_map = loaded_f
             except (OSError, ValueError):
                 failed_map = {}
+        prev_failed_map = dict(failed_map)
 
         candidates: list[tuple[Path, str, bool]] = []
         offline_mounts: list[dict[str, str]] = []
@@ -604,6 +648,7 @@ def sync_vault(
                 and isinstance(prev, dict)
                 and prev.get("hash") == digest
                 and has_mirror
+                and not _needs_legacy_embedded_asset_backfill(cfg, rel, p.suffix)
             ):
                 try:
                     p_stat = p.stat()
@@ -762,9 +807,17 @@ def sync_vault(
                     continue
                 failed_now += 1
                 err_msg = "; ".join(doc.warnings) if (doc and doc.warnings) else "Extraction returned empty/unusable output"
+                prev_fail = prev_failed_map.get(rel)
+                prev_at = (
+                    str(prev_fail.get("at") or "").strip()
+                    if isinstance(prev_fail, dict)
+                    and prev_fail.get("hash") == post_hash
+                    and prev_fail.get("error") == err_msg
+                    else ""
+                )
                 fail_entry: dict[str, Any] = {
                     "error": err_msg,
-                    "at": iso_shanghai(),
+                    "at": prev_at or iso_shanghai(),
                     "hash": post_hash,
                 }
                 try:
@@ -946,16 +999,16 @@ def sync_vault(
                 if resolved is None or not resolved[0].is_file():
                     failed_map.pop(frel, None)
 
-        _atomic_write(manifest_path, json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+        _write_text_if_changed(manifest_path, json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
         if failed_map:
-            _atomic_write(failed_path, json.dumps(failed_map, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+            _write_text_if_changed(failed_path, json.dumps(failed_map, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
         elif failed_path.is_file():
             failed_path.unlink(missing_ok=True)
 
         if source is None and (candidates or not manifest):
             skipped_media_path = cfg.mirrors_root / ".skipped_media.json"
             if skipped_image_dirs:
-                _atomic_write(
+                _write_text_if_changed(
                     skipped_media_path,
                     json.dumps(
                         {
