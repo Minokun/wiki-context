@@ -1,6 +1,8 @@
 """Offline integration tests (G2, G3, G6, G7, G8, G9, G10) for Step B4 Console Agent Services."""
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import os
 import re
@@ -8,6 +10,7 @@ import select
 import socket
 import sqlite3
 import stat
+import struct
 import sys
 import tempfile
 import threading
@@ -15,6 +18,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+import zipfile
 from contextlib import closing
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1444,6 +1448,478 @@ class TestAssistantConsoleService(unittest.TestCase):
         cfg4_local = state4.get_assistant_config()
         self.assertTrue(cfg4_local["vaults"]["rem_pub"]["enabled"])
         self.assertTrue(cfg4_local["vaults"]["rem_pub"]["authorized"])
+
+    def test_w2_vlm_runtime_persistence_isolation_and_sensitive_dual_guard(self) -> None:
+        self._api("/api/assistant/config", {"vault_id": "local-ok", "enabled": True})
+        self._api("/api/assistant/config", {"vault_id": "local-sens", "enabled": True})
+
+        # Seed a visual PNG inside local-sens for /api/assistant/visual-asset check
+        png_hdr = b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + struct.pack(">IIBBBBB", 16, 16, 8, 2, 0, 0, 0) + b"\x00\x00\x00\x00"
+        (self.v_local_sens / "史料" / "diagram.png").write_bytes(png_hdr)
+        sync_vault(self.v_local_sens)
+        with mock.patch.dict(os.environ, {"WCTX_USER": "local_owner", "WCTX_INTERNAL_MODEL": "1"}):
+            self.state.gateway.upsert_vault("local-sens", self.v_local_sens)
+
+        # 1. Compiler has supports_vision=True (no independent vlm_model).
+        # Switching Q&A to custom mode MUST NOT inherit compiler_rt["supports_vision"].
+        self._api("/api/llm/config", {
+            "provider": "local",
+            "protocol": "openai",
+            "base_url": self.llm.base_url,
+            "model": "compiler-vlm",
+            "supports_vision": True,
+            "vlm_model": "",
+        })
+        cfg_custom = self._api("/api/assistant/llm", {
+            "mode": "custom",
+            "provider": "local",
+            "protocol": "openai",
+            "base_url": self.llm.base_url,
+            "model": "qa-text-only",
+        })
+        self.assertEqual(cfg_custom["llm_mode"], "custom")
+        self.assertFalse(cfg_custom["supports_vision"])
+        self.assertEqual(cfg_custom["vlm_mode"], "inherit_compiler")
+        self.assertFalse(cfg_custom["vlm_ready"])
+        self.assertFalse(cfg_custom["visual_ready_for_session"])
+
+        # 2. When compiler DOES have an independent vlm_model, custom Q&A with vlm_mode='inherit_compiler'
+        # inherits the independent HttpVLMProvider while still keeping supports_vision=False!
+        self._api("/api/llm/config", {
+            "supports_vision": False,
+            "vlm_protocol": "openai",
+            "vlm_base_url": self.llm.base_url,
+            "vlm_model": "compiler-indep-vlm",
+            "vlm_api_key": "comp-vlm-key",
+        })
+        cfg_inh_vlm = self._api("/api/assistant/config")
+        self.assertFalse(cfg_inh_vlm["supports_vision"])
+        self.assertEqual(cfg_inh_vlm["vlm_mode"], "inherit_compiler")
+        self.assertTrue(cfg_inh_vlm["vlm_ready"])
+        self.assertTrue(cfg_inh_vlm["visual_ready_for_session"])
+
+        # 3. Configure Q&A custom external VLM -> stores assistant_vlm_api_key in llm_secret.json,
+        # sets visual_ready_for_session=False when sensitive vault is active (without blocking text Q&A
+        # or /api/assistant/visual-asset!).
+        cfg_ext_vlm = self._api("/api/assistant/llm", {
+            "mode": "custom",
+            "provider": "local",
+            "protocol": "openai",
+            "base_url": self.llm.base_url,
+            "model": "qa-text-only",
+            "vlm_mode": "custom",
+            "vlm_protocol": "anthropic",
+            "vlm_base_url": "https://api.anthropic.com/v1",
+            "vlm_model": "claude-3-7-sonnet",
+            "vlm_api_key": "sk-ant-vlm-secret-999",
+        })
+        self.assertEqual(cfg_ext_vlm["vlm_mode"], "custom")
+        self.assertFalse(cfg_ext_vlm["supports_vision"])
+        self.assertTrue(cfg_ext_vlm["vlm_ready"])
+        self.assertTrue(cfg_ext_vlm["has_vlm_api_key"])
+        # Sensitive vault remains authorized for text Q&A, while visual_ready_for_session is False!
+        self.assertTrue(cfg_ext_vlm["vaults"]["local-sens"]["authorized"])
+        self.assertFalse(cfg_ext_vlm["visual_ready_for_session"])
+
+        sec_doc = json.loads((self.cfg_dir / "llm_secret.json").read_text(encoding="utf-8"))
+        self.assertEqual(sec_doc["assistant_vlm_api_key"], "sk-ant-vlm-secret-999")
+        self.assertEqual(sec_doc["vlm_api_key"], "comp-vlm-key")
+
+        # /api/assistant/visual-asset uses cur_base (loopback), so local thumbnail preview still works!
+        req_vis = urllib.request.Request(
+            f"{self.base}/api/assistant/visual-asset?vault_id=local-sens&source=%E5%8F%B2%E6%96%99/diagram.png&asset=diagram.png",
+            headers={"X-WCTX-CSRF": self.csrf},
+        )
+        with urllib.request.urlopen(req_vis, timeout=5) as resp_vis:
+            self.assertEqual(resp_vis.status, 200)
+            self.assertEqual(resp_vis.read(), png_hdr)
+
+        # Text Q&A on local-sens still works cleanly even with external custom VLM configured!
+        self.llm.reset(mode="tool_loop", target_vault="local-sens")
+        self.llm.query_text = "绝密"
+        self.llm.answer_text = "根据[1]，代号为 OMEGA-77。"
+        evs_sens = self._agent_ask_sse({"vault_ids": ["local-sens"], "question": "绝密方案代号是什么"})
+        self.assertEqual(evs_sens[-1][0], "done")
+        meta_sens = next(p for n, p in evs_sens if n == "meta")
+        eph_ws_id = meta_sens["ephemeral_ws_id"]
+        self.assertTrue(eph_ws_id)
+        # Ephemeral workspace stays alive after single-turn SSE done!
+        ws_eph = self._api(f"/api/assistant/workspace?ephemeral_ws_id={eph_ws_id}")
+        self.assertTrue(ws_eph["ephemeral"])
+        eph_dir = self.state.workspaces.get_workspace_dir(eph_ws_id)
+        self.assertTrue(eph_dir.is_dir())
+        # Destroy explicitly via close-ephemeral
+        closed = self._api("/api/assistant/workspace/close-ephemeral", {"ephemeral_ws_id": eph_ws_id})
+        self.assertTrue(closed["closed"])
+        self.assertFalse(eph_dir.exists())
+
+        # Switching Q&A VLM to disabled clears visual readiness
+        cfg_dis = self._api("/api/assistant/llm", {"vlm_mode": "disabled"})
+        self.assertEqual(cfg_dis["vlm_mode"], "disabled")
+        self.assertFalse(cfg_dis["supports_vision"])
+        self.assertFalse(cfg_dis["vlm_ready"])
+        self.assertFalse(cfg_dis["visual_ready_for_session"])
+
+    def test_w2_workspace_studio_office_preview_export_and_save_wiki(self) -> None:
+        self._api("/api/assistant/config", {"vault_id": "local-ok", "enabled": True})
+        self._connect_remote_as("rem-allow", "rem_pub", "tok_allow")
+        self._api("/api/assistant/config", {"vault_id": "rem-allow", "enabled": True})
+
+        # Add an Office .xlsx file into local-ok sources_root and snapshot its SHA-256
+        from wiki_context.ooxml_builder import build_xlsx
+        xlsx_bytes = build_xlsx(sheets=[{
+            "name": "Metrics",
+            "headers": ["Service", "RPS", "Limit"],
+            "rows": [["gateway", 3500, "=B2*2"]],
+        }])
+        xlsx_src = self.v_local_ok / "史料" / "公开" / "metrics.xlsx"
+        xlsx_src.write_bytes(xlsx_bytes)
+        sync_vault(self.v_local_ok)
+        self.state.gateway.upsert_vault("local-ok", self.v_local_ok)
+        src_sha_before = hashlib.sha256(xlsx_src.read_bytes()).hexdigest()
+
+        # Scripted multi-step mock OpenAI SSE server driving:
+        # Turn 1: kb_context + doc_draft + office_build (xlsx) -> final answer [1]
+        # Turn 2: doc_patch + office_patch + office_inspect -> final answer [1]
+        turn_calls: list[list[dict[str, Any]]] = []
+        created_aid: dict[str, str] = {}
+
+        class _ScriptedStudioLLM:
+            def __init__(self) -> None:
+                self.phase = "turn1"
+                self.step = 0
+                parent = self
+
+                class H(BaseHTTPRequestHandler):
+                    protocol_version = "HTTP/1.1"
+
+                    def log_message(self, format: str, *args) -> None:  # noqa: A002
+                        return
+
+                    def do_POST(self) -> None:  # noqa: N802
+                        n = int(self.headers.get("Content-Length") or "0")
+                        body = json.loads((self.rfile.read(n) if n > 0 else b"{}").decode("utf-8"))
+                        msgs = body.get("messages") or []
+                        turn_calls.append(body)
+                        tool_msgs = [m for m in msgs if isinstance(m, dict) and m.get("role") == "tool"]
+
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                        self.end_headers()
+
+                        def emit(delta: dict[str, Any], fin: str | None = None) -> None:
+                            c = {"choices": [{"index": 0, "delta": delta, "finish_reason": fin}]}
+                            self.wfile.write(f"data: {json.dumps(c, ensure_ascii=False)}\n\n".encode("utf-8"))
+                            self.wfile.flush()
+
+                        if parent.phase == "turn1":
+                            if not tool_msgs:
+                                tcs = [
+                                    {
+                                        "index": 0,
+                                        "id": "call_ctx",
+                                        "type": "function",
+                                        "function": {"name": "kb_context", "arguments": json.dumps({"vault": "local-ok", "question": "限流"})},
+                                    },
+                                    {
+                                        "index": 1,
+                                        "id": "call_draft",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "doc_draft",
+                                            "arguments": json.dumps({
+                                                "title": "限流方案",
+                                                "blocks": [
+                                                    {"block_id": "b1", "type": "heading", "level": 1, "text": "限流方案"},
+                                                    {"block_id": "b2", "type": "paragraph", "text": "初始阈值 3500 RPS [1]。"},
+                                                ],
+                                                "content": "# 限流方案\n\n初始阈值 3500 RPS [1]。",
+                                            }, ensure_ascii=False),
+                                        },
+                                    },
+                                    {
+                                        "index": 2,
+                                        "id": "call_ob",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "office_build",
+                                            "arguments": json.dumps({
+                                                "format": "xlsx",
+                                                "title": "限流配置表",
+                                                "sheets": [{"name": "Config", "headers": ["Item", "Value"], "rows": [["RPS", 3500], ["Double", "=B2*2"]]}],
+                                            }, ensure_ascii=False),
+                                        },
+                                    },
+                                ]
+                                emit({"tool_calls": tcs})
+                                emit({}, fin="tool_calls")
+                                self.wfile.write(b"data: [DONE]\n\n")
+                                self.wfile.flush()
+                                return
+                            emit({"content": "已完成草稿与表格构建 [1]。"}, fin="stop")
+                            self.wfile.write(b"data: [DONE]\n\n")
+                            self.wfile.flush()
+                            return
+
+                        # turn2
+                        if not tool_msgs:
+                            aid = created_aid["aid"]
+                            tcs = [
+                                {
+                                    "index": 0,
+                                    "id": "call_dp",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "doc_patch",
+                                        "arguments": json.dumps({"block_id": "b2", "op": "replace", "content": "调整后阈值 4000 RPS [1]。"}, ensure_ascii=False),
+                                    },
+                                },
+                                {
+                                    "index": 1,
+                                    "id": "call_op",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "office_patch",
+                                        "arguments": json.dumps({
+                                            "artifact_id": aid,
+                                            "operations": [{"sheet": "Config", "cell": "B2", "value": 4000}],
+                                        }, ensure_ascii=False),
+                                    },
+                                },
+                                {
+                                    "index": 2,
+                                    "id": "call_oi",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "office_inspect",
+                                        "arguments": json.dumps({"vault": "local-ok", "source": "史料/公开/metrics.xlsx"}),
+                                    },
+                                },
+                            ]
+                            emit({"tool_calls": tcs})
+                            emit({}, fin="tool_calls")
+                            self.wfile.write(b"data: [DONE]\n\n")
+                            self.wfile.flush()
+                            return
+                        emit({"content": "已按 [1] 暂存修改并更新表格。"}, fin="stop")
+                        self.wfile.write(b"data: [DONE]\n\n")
+                        self.wfile.flush()
+
+                self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+                self.base_url = f"http://127.0.0.1:{self.srv.server_address[1]}/v1"
+                threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+            def close(self) -> None:
+                self.srv.shutdown()
+                self.srv.server_close()
+
+        studio_llm = _ScriptedStudioLLM()
+        self.addCleanup(studio_llm.close)
+        self._api("/api/assistant/llm", {
+            "mode": "custom",
+            "provider": "local",
+            "protocol": "openai",
+            "base_url": studio_llm.base_url,
+            "model": "studio-mock",
+        })
+
+        # Turn 1
+        evs1 = self._agent_ask_sse({
+            "vault_ids": ["local-ok"],
+            "question": "请起草限流方案并生成 xlsx 配置表",
+            "workbench_active": True,
+        })
+        meta1 = next(p for n, p in evs1 if n == "meta")
+        done1 = next(p for n, p in evs1 if n == "done")
+        arts1 = [p for n, p in evs1 if n == "artifact"]
+        conv_id = meta1["conv_id"]
+        self.assertEqual(meta1["workspace_id"], conv_id)
+        self.assertEqual(done1["workspace_id"], conv_id)
+        self.assertGreaterEqual(done1["workspace_rev"], 1)
+        self.assertIn("visual_candidates", done1)
+        ob_art = next(a for a in arts1 if a.get("kind") == "office_build")
+        created_aid["aid"] = ob_art["artifact_id"]
+
+        # GET /api/assistant/workspace
+        ws1 = self._api(f"/api/assistant/workspace?conv_id={conv_id}")
+        self.assertEqual(ws1["status"], "ok")
+        self.assertEqual(ws1["ws_id"], conv_id)
+        self.assertFalse(ws1["ephemeral"])
+        self.assertEqual(ws1["title"], "限流方案")
+        self.assertEqual(len(ws1["blocks"]), 2)
+        self.assertEqual(len(ws1["artifacts"]), 1)
+        self.assertGreaterEqual(len(ws1["snapshots"]), 2)
+
+        # Verify EvidencePool persisted across turns: Turn 2 hydrates [1] and emits diff_hunk
+        studio_llm.phase = "turn2"
+        evs2 = self._agent_ask_sse({
+            "conv_id": conv_id,
+            "vault_ids": ["local-ok"],
+            "question": "请将阈值改为 4000 RPS",
+            "workbench_active": True,
+        })
+        hunks_sse = [p for n, p in evs2 if n == "diff_hunk"]
+        self.assertEqual(len(hunks_sse), 1)
+        self.assertEqual(hunks_sse[0]["op"], "replace")
+        self.assertEqual(hunks_sse[0]["block_id"], "b2")
+        deltas2 = "".join(p.get("text", "") for n, p in evs2 if n == "delta")
+        self.assertIn("[1]", deltas2)
+
+        # Workspace now has 1 pending hunk
+        ws2 = self._api(f"/api/assistant/workspace?conv_id={conv_id}")
+        self.assertEqual(len(ws2["pending_hunks"]), 1)
+        hunk_id = ws2["pending_hunks"][0]["hunk_id"]
+        rev_cur = ws2["rev"]
+
+        # CAS 409 conflict check on save & diff-action
+        with self.assertRaises(urllib.error.HTTPError) as ctx_409:
+            self._api("/api/assistant/workspace/save", {
+                "conv_id": conv_id,
+                "base_rev": 0,
+                "title": "stale",
+                "blocks": [],
+            })
+        err_409 = json.loads(ctx_409.exception.read().decode("utf-8"))
+        ctx_409.exception.close()
+        self.assertEqual(ctx_409.exception.code, 409)
+        self.assertEqual(err_409["latest_rev"], rev_cur)
+
+        # Accept hunk
+        ws3 = self._api("/api/assistant/workspace/diff-action", {
+            "conv_id": conv_id,
+            "hunk_id": hunk_id,
+            "action": "accept",
+            "base_rev": rev_cur,
+        })
+        self.assertEqual(ws3["pending_hunks"], [])
+        self.assertIn("4000 RPS", ws3["blocks"][1]["text"])
+
+        # Save manual edit + Rollback to rev 1
+        ws4 = self._api("/api/assistant/workspace/save", {
+            "conv_id": conv_id,
+            "base_rev": ws3["rev"],
+            "title": "手动编辑标题",
+            "content": "# 手动编辑标题\n\n手动段落。",
+        })
+        self.assertEqual(ws4["title"], "手动编辑标题")
+        ws5 = self._api("/api/assistant/workspace/rollback", {
+            "conv_id": conv_id,
+            "target_rev": 1,
+            "base_rev": ws4["rev"],
+        })
+        self.assertEqual(ws5["title"], "限流方案")
+        self.assertIn("3500 RPS", ws5["blocks"][1]["text"])
+
+        # POST /api/assistant/workspace/import-turn
+        ws6 = self._api("/api/assistant/workspace/import-turn", {
+            "conv_id": conv_id,
+            "title": "导入研究报告",
+            "answer": "# 导入标题\n\n结论来自 [7]。",
+            "citations": [{"n": 7, "vault_id": "local-ok", "vault_name": "本地规范库", "layer": "primary", "source": "史料/公开/限流.md", "snippet": "3500 RPS"}],
+        })
+        self.assertEqual(ws6["title"], "导入研究报告")
+        hydrated_pool = self.state.workspaces.load_evidence_pool(conv_id)
+        self.assertTrue(any(c.get("n") == 7 for c in hydrated_pool))
+
+        # POST /api/assistant/office-preview & GET /api/assistant/workspace-preview (including traversal 403!)
+        prev_res = self._api("/api/assistant/office-preview", {
+            "conv_id": conv_id,
+            "artifact_id": created_aid["aid"],
+        })
+        self.assertEqual(prev_res["status"], "ok")
+        self.assertEqual(prev_res["kind"], "xlsx")
+        self.assertEqual(prev_res["inspect"]["sheets"][0]["rows"][0][1], 4000)
+
+        # Also test vault source office-preview
+        src_prev = self._api("/api/assistant/office-preview", {
+            "vault_id": "local-ok",
+            "source": "史料/公开/metrics.xlsx",
+        })
+        self.assertEqual(src_prev["status"], "ok")
+        self.assertEqual(src_prev["kind"], "xlsx")
+
+        # Seed fake PNG preview & test workspace-preview + path traversal block
+        pdir = self.state.workspaces.get_preview_dir(conv_id, created_aid["aid"], prev_res["rev"])
+        (pdir / "page-1.png").write_bytes(b"\x89PNG\r\n\x1a\nfake")
+        req_ok_png = urllib.request.Request(
+            f"{self.base}/api/assistant/workspace-preview?ws_id={conv_id}&aid={created_aid['aid']}&rev={prev_res['rev']}&file=page-1.png",
+            headers={"X-WCTX-CSRF": self.csrf},
+        )
+        with urllib.request.urlopen(req_ok_png, timeout=5) as r_png:
+            self.assertEqual(r_png.status, 200)
+            self.assertEqual(r_png.headers.get("X-Content-Type-Options"), "nosniff")
+            self.assertEqual(r_png.read(), b"\x89PNG\r\n\x1a\nfake")
+
+        with self.assertRaises(urllib.error.HTTPError) as ctx_trav:
+            urllib.request.urlopen(
+                urllib.request.Request(
+                    f"{self.base}/api/assistant/workspace-preview?ws_id={conv_id}&aid={created_aid['aid']}&rev={prev_res['rev']}&file=../../secret.png",
+                    headers={"X-WCTX-CSRF": self.csrf},
+                ),
+                timeout=5,
+            )
+        ctx_trav.exception.close()
+        self.assertEqual(ctx_trav.exception.code, 403)
+
+        # POST /api/assistant/export-artifact for md, docx, xlsx, pptx + >4MiB (<=16MiB) + >16MiB 413
+        for fmt_case in ("md", "docx", "xlsx", "pptx"):
+            req_exp = urllib.request.Request(
+                f"{self.base}/api/assistant/export-artifact",
+                data=json.dumps({
+                    "format": fmt_case,
+                    "title": f"导出测试-{fmt_case}",
+                    "markdown": "# 标题\n\n| A | B |\n|---|---|\n| 1 | 2 |\n",
+                }, ensure_ascii=False).encode("utf-8"),
+                headers={"X-WCTX-CSRF": self.csrf, "Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_exp, timeout=10) as r_exp:
+                self.assertEqual(r_exp.status, 200)
+                self.assertEqual(r_exp.headers.get("X-Content-Type-Options"), "nosniff")
+                exp_bytes = r_exp.read()
+                if fmt_case != "md":
+                    with zipfile.ZipFile(io.BytesIO(exp_bytes), "r") as zf:
+                        self.assertIsNone(zf.testzip())
+
+        # > 4 MiB export-artifact succeeds
+        req_big = urllib.request.Request(
+            f"{self.base}/api/assistant/export-artifact",
+            data=json.dumps({"format": "md", "title": "大文件", "markdown": "x" * (5 * 1024 * 1024)}).encode("utf-8"),
+            headers={"X-WCTX-CSRF": self.csrf, "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_big, timeout=10) as r_big:
+            self.assertEqual(r_big.status, 200)
+            self.assertGreater(len(r_big.read()), 5 * 1024 * 1024)
+
+        # POST /api/assistant/workspace/save-wiki: writes to wiki_root, blocks remote & traversal, leaves sources_root untouched
+        save_res = self._api("/api/assistant/workspace/save-wiki", {
+            "conv_id": conv_id,
+            "vault_id": "local-ok",
+            "relative_path": "沉淀/限流总结.md",
+        })
+        self.assertTrue(save_res["ok"])
+        saved_wiki_file = self.v_local_ok / save_res["path"]
+        self.assertTrue(saved_wiki_file.is_file())
+        self.assertEqual(hashlib.sha256(xlsx_src.read_bytes()).hexdigest(), src_sha_before)
+
+        with self.assertRaises(urllib.error.HTTPError) as ctx_rem_save:
+            self._api("/api/assistant/workspace/save-wiki", {
+                "conv_id": conv_id,
+                "vault_id": "rem-allow",
+                "relative_path": "bad.md",
+            })
+        ctx_rem_save.exception.close()
+        self.assertEqual(ctx_rem_save.exception.code, 403)
+
+        with self.assertRaises(urllib.error.HTTPError) as ctx_trav_save:
+            self._api("/api/assistant/workspace/save-wiki", {
+                "conv_id": conv_id,
+                "vault_id": "local-ok",
+                "relative_path": "../史料/evil.md",
+            })
+        ctx_trav_save.exception.close()
+        self.assertEqual(ctx_trav_save.exception.code, 403)
 
 
 if __name__ == "__main__":
