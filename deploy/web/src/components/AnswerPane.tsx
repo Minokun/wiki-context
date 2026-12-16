@@ -11,6 +11,7 @@ import {
   Square,
 } from "lucide-react";
 import { copyToClipboard } from "../platform/adapter";
+import { SafeMarkdownView } from "./SafeMarkdownView";
 import type {
   AssistantCitation,
   AssistantConfigResponse,
@@ -35,107 +36,6 @@ interface AnswerPaneProps {
   onReset: () => void;
   onClickCitation: (citation: AssistantCitation) => void;
   onToast: (kind: "success" | "error" | "info", msg: string) => void;
-}
-
-/**
- * Render safe React text nodes only (zero innerHTML).
- * Splits fenced code blocks first, then inline code, **bold**, and valid [n] / [1, 2] citation buttons.
- */
-function renderSafeAnswerText(
-  text: string,
-  citations: AssistantCitation[],
-  onClickCitation: (c: AssistantCitation) => void,
-): React.ReactNode {
-  if (!text) return null;
-  const citeMap = new Map<number, AssistantCitation>();
-  for (const c of citations) {
-    citeMap.set(c.n, c);
-  }
-
-  const renderInline = (segment: string, keyPrefix: string): React.ReactNode[] => {
-    const out: React.ReactNode[] = [];
-    // Match `inline code`, **bold**, or [n] / [1, 2] / [1、2]
-    const tokenRe = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\[(?:\d+(?:\s*[,，、]\s*\d+)*)\])/g;
-    let last = 0;
-    let m: RegExpExecArray | null;
-    let idx = 0;
-    while ((m = tokenRe.exec(segment)) !== null) {
-      if (m.index > last) {
-        out.push(segment.slice(last, m.index));
-      }
-      const tok = m[0];
-      if (tok.startsWith("`") && tok.endsWith("`")) {
-        out.push(
-          <code
-            key={`${keyPrefix}-c-${idx++}`}
-            className="rounded bg-[var(--bg-muted)] px-1 py-0.5 font-mono text-[12px] text-[var(--ink-primary)]"
-          >
-            {tok.slice(1, -1)}
-          </code>,
-        );
-      } else if (tok.startsWith("**") && tok.endsWith("**")) {
-        out.push(
-          <strong key={`${keyPrefix}-b-${idx++}`} className="font-semibold text-[var(--ink-primary)]">
-            {tok.slice(2, -2)}
-          </strong>,
-        );
-      } else {
-        const nums = tok
-          .slice(1, -1)
-          .split(/[,，、]/)
-          .map((s) => Number(s.trim()))
-          .filter((n) => Number.isInteger(n) && citeMap.has(n));
-        if (nums.length === 0) {
-          out.push(tok);
-        } else {
-          out.push(
-            <span key={`${keyPrefix}-refgrp-${idx++}`} className="inline-flex items-center gap-0.5 align-baseline">
-              {nums.map((num, nIdx) => {
-                const cit = citeMap.get(num)!;
-                return (
-                  <button
-                    key={`${keyPrefix}-ref-${idx}-${nIdx}`}
-                    type="button"
-                    title={`定位引用 [${num}]：${cit.source}`}
-                    onClick={() => onClickCitation(cit)}
-                    className="mx-0.5 inline-flex items-center rounded bg-[var(--accent-soft)] px-1.5 py-0.2 font-mono text-[11px] font-semibold text-[var(--accent)] hover:underline"
-                  >
-                    [{num}]
-                  </button>
-                );
-              })}
-            </span>,
-          );
-        }
-      }
-      last = tokenRe.lastIndex;
-    }
-    if (last < segment.length) {
-      out.push(segment.slice(last));
-    }
-    return out;
-  };
-
-  // Split fenced code blocks ```...```
-  const parts = text.split(/(```[\s\S]*?```)/g);
-  return parts.map((part, i) => {
-    if (part.startsWith("```") && part.endsWith("```") && part.length >= 6) {
-      const inner = part.slice(3, -3).replace(/^[a-zA-Z0-9_-]+\r?\n/, "");
-      return (
-        <pre
-          key={`pre-${i}`}
-          className="my-2 overflow-x-auto rounded-lg border border-[var(--border-default)] bg-[var(--bg-subtle)] p-2.5 font-mono text-[12px] leading-relaxed text-[var(--ink-primary)]"
-        >
-          <code>{inner}</code>
-        </pre>
-      );
-    }
-    return (
-      <span key={`txt-${i}`} className="whitespace-pre-wrap break-words">
-        {renderInline(part, `seg-${i}`)}
-      </span>
-    );
-  });
 }
 
 export const AnswerPane: React.FC<AnswerPaneProps> = ({
@@ -389,10 +289,12 @@ export const AnswerPane: React.FC<AnswerPaneProps> = ({
 
               {turn.answer && (
                 <div className="text-[13.5px] leading-relaxed text-[var(--ink-primary)]">
-                  {renderSafeAnswerText(turn.answer, turn.citations, onClickCitation)}
-                  {turn.streaming && (
-                    <span className="ml-1 inline-block h-3.5 w-1.5 animate-pulse bg-[var(--accent)] align-middle" />
-                  )}
+                  <SafeMarkdownView
+                    text={turn.answer}
+                    citations={turn.citations}
+                    streaming={turn.streaming}
+                    onClickCitation={onClickCitation}
+                  />
                 </div>
               )}
 

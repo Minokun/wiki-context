@@ -165,3 +165,27 @@ dialog::backdrop {
 .agent-trace-details > summary::-webkit-details-marker {
   display: none;
 }
+
+/* KaTeX dark mode & overflow polish */
+.katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0.25rem 0;
+  margin: 0.35rem 0;
+}
+.dark .katex {
+  color: var(--ink-primary);
+}
+.dark .katex .mord,
+.dark .katex .mbin,
+.dark .katex .mrel,
+.dark .katex .mopen,
+.dark .katex .mclose,
+.dark .katex .mpunct,
+.dark .katex .minner,
+.dark .katex .mop {
+  color: inherit;
+}
+.dark .katex .katex-error {
+  color: #fca5a5 !important;
+}
