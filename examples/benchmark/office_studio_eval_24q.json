@@ -1,0 +1,180 @@
+{
+  "version": "1.0.0",
+  "name": "office_studio_eval_24q",
+  "description": "24-case deterministic benchmark (Verify 12 / Confirm 6 / Holdout 6) covering multimodal VLM reading, rich lazy rendering & XSS safety, Live Document Studio workspace, and pure-stdlib OOXML generation/patching.",
+  "splits": {
+    "verify": 12,
+    "confirm": 6,
+    "holdout": 6
+  },
+  "cases": [
+    {
+      "id": "V01",
+      "split": "verify",
+      "pillar": "vlm_agent",
+      "check": "turn_start_frozen_baseline",
+      "description": "常规纯文字问答 Round 1 工具列表必须与基线 3 工具完全字节一致"
+    },
+    {
+      "id": "V02",
+      "split": "verify",
+      "pillar": "vlm_agent",
+      "check": "turn_start_visual_injection",
+      "description": "显式架构图/看图问题在本地库+视觉就绪时注入 kb_inspect_visual"
+    },
+    {
+      "id": "V03",
+      "split": "verify",
+      "pillar": "vlm_agent",
+      "check": "turn_start_studio_injection",
+      "description": "工作台激活或起草/Office 意图时注入 doc_* 与 office_* 工具"
+    },
+    {
+      "id": "V04",
+      "split": "verify",
+      "pillar": "vlm_agent",
+      "check": "modal_token_guard_skips_base64_and_folds",
+      "description": "多模态消息估算跳过 base64 字节（按 1200/张计费）并仅保留最近 1 轮活跃图像"
+    },
+    {
+      "id": "V05",
+      "split": "verify",
+      "pillar": "vlm_agent",
+      "check": "openai_user_image_and_anthropic_tool_result",
+      "description": "OpenAI 路径 role:tool 严禁含图改走合成 user 传图；Anthropic 放进 tool_result"
+    },
+    {
+      "id": "V06",
+      "split": "verify",
+      "pillar": "vlm_agent",
+      "check": "sensitive_pool_blocks_external_vlm_and_remote_visual",
+      "description": "敏感库配外部 VLM 调用 kb_inspect_visual 返回 403 且远端库禁止调视觉"
+    },
+    {
+      "id": "V07",
+      "split": "verify",
+      "pillar": "studio_workspace",
+      "check": "workspace_cas_conflict_and_rollback",
+      "description": "工作区并发过期 base_rev 抛 409 冲突且支持 Diff 采纳与版本回退"
+    },
+    {
+      "id": "V08",
+      "split": "verify",
+      "pillar": "studio_workspace",
+      "check": "evidence_pool_cross_turn_hydration",
+      "description": "跨轮工作台水合 EvidencePool 保持 [1..M] 连续编号不被 _StreamingCiteFilter 误删"
+    },
+    {
+      "id": "V09",
+      "split": "verify",
+      "pillar": "office_engine",
+      "check": "stdlib_docx_xlsx_pptx_roundtrip",
+      "description": "纯 stdlib 生成 .docx/.xlsx/.pptx 通过 zipfile.testzip 且 extract.py 完整回读"
+    },
+    {
+      "id": "V10",
+      "split": "verify",
+      "pillar": "office_engine",
+      "check": "ooxml_patch_preserves_namespaces_styles_and_xml_prefix",
+      "description": "OOXMLPatchEngine 修改 .docx 保留 mc:Ignorable、xml:space 与未改成员字节"
+    },
+    {
+      "id": "V11",
+      "split": "verify",
+      "pillar": "office_engine",
+      "check": "ooxml_patch_xlsx_sst_and_formula_guard",
+      "description": "Excel 改写追加 sharedStrings 不串扰兄弟单元格且默认保护 <f> 公式并清缓存"
+    },
+    {
+      "id": "V12",
+      "split": "verify",
+      "pillar": "rich_ui",
+      "check": "bundle_main_chunk_under_420kb_and_no_xlsx",
+      "description": "前端构建主入口 chunk <= 420 KB 且 package-lock.json 零 xlsx 依赖"
+    },
+    {
+      "id": "C01",
+      "split": "confirm",
+      "pillar": "vlm_agent",
+      "check": "vlm_bypass_when_main_model_text_only",
+      "description": "主模型无视觉且独立 VLM 就绪时走 HttpVLMProvider 旁路返回结构化读图结论"
+    },
+    {
+      "id": "C02",
+      "split": "confirm",
+      "pillar": "vlm_agent",
+      "check": "dynamic_pseudo_tool_call_detection",
+      "description": "动态伪工具检测正则准确拦截 kb_inspect_visual / doc_draft / office_build 伪标签"
+    },
+    {
+      "id": "C03",
+      "split": "confirm",
+      "pillar": "office_engine",
+      "check": "ooxml_patch_pptx_run_style_preservation",
+      "description": "PPTX 局部改写按 slide + run_idx 精准替换并完整保留母版与字体样式"
+    },
+    {
+      "id": "C04",
+      "split": "confirm",
+      "pillar": "office_engine",
+      "check": "office_preview_structured_inspect_and_graceful_fallback",
+      "description": "office_preview 抽取结构化表/大纲并在缺少 soffice 时优雅降级"
+    },
+    {
+      "id": "C05",
+      "split": "confirm",
+      "pillar": "studio_workspace",
+      "check": "sources_root_zero_write_and_zipbomb_guard",
+      "description": "工作区沙盒复制与写回绝不触碰 sources_root 且拦截超限 Zip 成员"
+    },
+    {
+      "id": "C06",
+      "split": "confirm",
+      "pillar": "rich_ui",
+      "check": "svg_xss_sanitizer_and_csp_hardening",
+      "description": "前端 SVG 消毒与 Tauri CSP 严格拦截 script/foreignObject/on* 并保留 frame-src blob:"
+    },
+    {
+      "id": "H01",
+      "split": "holdout",
+      "pillar": "vlm_agent",
+      "check": "two_phase_write_isolation_and_vault_required",
+      "description": "AgentToolExecutor 读工具并发、写工具主线程串行提交且 office_inspect 强制校验 vault"
+    },
+    {
+      "id": "H02",
+      "split": "holdout",
+      "pillar": "vlm_agent",
+      "check": "studio_agent_forced_fallback_preserves_artifact",
+      "description": "工作台模式下触发 agent_forced 仍输出结构化草稿/SSE artifact 不被纯问答覆盖"
+    },
+    {
+      "id": "H03",
+      "split": "holdout",
+      "pillar": "studio_workspace",
+      "check": "ephemeral_incognito_workspace_lifecycle",
+      "description": "无痕会话工作区在单轮结束后存活且仅在显式关闭后 0 残留销毁"
+    },
+    {
+      "id": "H04",
+      "split": "holdout",
+      "pillar": "office_engine",
+      "check": "docx_cross_run_anchor_patch_preserves_bookmarks",
+      "description": "Word 跨 Run 锚点替换保留相邻书签与段落 pPr/rPr 样式"
+    },
+    {
+      "id": "H05",
+      "split": "holdout",
+      "pillar": "desktop_rust",
+      "check": "tauri_rust_export_formats_and_suffix_collision_guard",
+      "description": "Rust 桌面导出支持 4 格式、自动补后缀撞名拒覆且确认后原子替换"
+    },
+    {
+      "id": "H06",
+      "split": "holdout",
+      "pillar": "rich_ui",
+      "check": "frontend_markdown_and_studio_unit_suite_pass",
+      "description": "前端 Markdown AST、SVG 消毒与 Studio 状态机单测全绿"
+    }
+  ]
+}

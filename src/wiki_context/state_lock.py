@@ -8,8 +8,8 @@ Provides:
 - `ensure_schema_version`: explicit JSON state migration with `.bak` backup;
 - `DaemonSingleton`: `daemon.lock` + `daemon.json` single-instance arbitration preventing CLI vs
   Desktop split-brain on `:8090` and `~/.wiki-context/*.json`;
-- `resolve_external_tool`: cross-platform locator for `pdftotext`, `pdftoppm`, and `tailscale` even
-  when launched from Finder / Explorer without interactive shell `PATH`.
+- `resolve_external_tool`: cross-platform locator for `pdftotext`, `pdftoppm`, `tailscale`, and
+  `soffice` even when launched from Finder / Explorer without interactive shell `PATH`.
 """
 
 from __future__ import annotations
@@ -289,7 +289,7 @@ def clear_daemon_info(config_dir: Path) -> None:
 
 
 def resolve_external_tool(name: str) -> str | None:
-    """Locate CLI binaries (`pdftotext`, `pdftoppm`, `tailscale`) across GUI & shell environments."""
+    """Locate CLI binaries (`pdftotext`, `pdftoppm`, `tailscale`, `soffice`) across GUI & shell environments."""
     clean = (name or "").strip()
     if not clean:
         return None
@@ -310,6 +310,11 @@ def resolve_external_tool(name: str) -> str | None:
                 Path("/Applications/Tailscale.app/Contents/MacOS/Tailscale"),
                 Path.home() / "Applications" / "Tailscale.app" / "Contents" / "MacOS" / "Tailscale",
             ])
+        elif clean == "soffice":
+            candidates.extend([
+                Path("/Applications/LibreOffice.app/Contents/MacOS/soffice"),
+                Path.home() / "Applications" / "LibreOffice.app" / "Contents" / "MacOS" / "soffice",
+            ])
     elif os.name == "nt":
         exe = clean if clean.lower().endswith(".exe") else f"{clean}.exe"
         prog = Path(os.environ.get("ProgramFiles") or r"C:\Program Files")
@@ -319,6 +324,14 @@ def resolve_external_tool(name: str) -> str | None:
             candidates.extend([
                 prog / "Tailscale" / "tailscale.exe",
                 prog86 / "Tailscale" / "tailscale.exe",
+            ])
+        elif clean == "soffice":
+            candidates.extend([
+                prog / "LibreOffice" / "program" / "soffice.exe",
+                prog / "LibreOffice" / "program" / "soffice.com",
+                prog86 / "LibreOffice" / "program" / "soffice.exe",
+                prog86 / "LibreOffice" / "program" / "soffice.com",
+                local_app / "Programs" / "LibreOffice" / "program" / "soffice.exe",
             ])
         elif clean in {"pdftotext", "pdftoppm"}:
             candidates.extend([
@@ -336,6 +349,11 @@ def resolve_external_tool(name: str) -> str | None:
             Path("/usr/bin") / clean,
             Path.home() / ".local" / "bin" / clean,
         ])
+        if clean == "soffice":
+            candidates.extend([
+                Path("/usr/lib/libreoffice/program/soffice"),
+                Path("/snap/bin/soffice"),
+            ])
 
     for cand in candidates:
         try:
@@ -343,4 +361,6 @@ def resolve_external_tool(name: str) -> str | None:
                 return str(cand)
         except OSError:
             continue
+    if clean == "soffice":
+        return shutil.which("libreoffice")
     return None

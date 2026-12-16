@@ -11,6 +11,7 @@ Zero-dependency operational utilities for first-time setup and production deploy
 from __future__ import annotations
 
 import datetime as dt
+import importlib.util
 import ipaddress
 import json
 import os
@@ -132,6 +133,22 @@ def _poppler_install_hint() -> str:
     if sys.platform.startswith("linux"):
         return "sudo apt-get update && sudo apt-get install -y poppler-utils"
     return "Install poppler (provides pdftotext & pdftoppm) and add it to PATH"
+
+
+def _soffice_install_hint() -> str:
+    if sys.platform == "darwin":
+        return "brew install --cask libreoffice"
+    if sys.platform.startswith("linux"):
+        return "sudo apt-get update && sudo apt-get install -y libreoffice"
+    return "Install LibreOffice (provides soffice) for Office visual page preview"
+
+
+def _detect_optional_office_packages() -> dict[str, bool]:
+    return {
+        "python-docx": importlib.util.find_spec("docx") is not None,
+        "openpyxl": importlib.util.find_spec("openpyxl") is not None,
+        "python-pptx": importlib.util.find_spec("pptx") is not None,
+    }
 
 
 def _tls_check_detail(tls_info: dict[str, Any], probe: dict[str, Any] | None) -> str:
@@ -496,7 +513,11 @@ def run_doctor(
     wctx_in_path = shutil.which("wctx") or (cmd if Path(cmd).name.startswith("wctx") else None)
     pdftotext_path = resolve_external_tool("pdftotext")
     pdftoppm_path = resolve_external_tool("pdftoppm")
+    soffice_path = resolve_external_tool("soffice")
     tailscale_path = resolve_external_tool("tailscale")
+    office_packages = _detect_optional_office_packages()
+    office_all_installed = all(office_packages.values())
+    office_installed_list = [k for k, v in office_packages.items() if v]
     llm_compiler_cfg = cdata.get("llm_compiler") if isinstance(cdata.get("llm_compiler"), dict) else {}
     console_ocr_cmd = str(llm_compiler_cfg.get("ocr_cmd") or "").strip()
     console_asr_cmd = str(llm_compiler_cfg.get("asr_cmd") or "").strip()
@@ -518,6 +539,7 @@ def run_doctor(
     min_py_str = f"{min_py[0]}.{min_py[1]}"
     py_ok = sys.version_info >= min_py
     poppler_hint = _poppler_install_hint()
+    soffice_hint = _soffice_install_hint()
     checks: list[dict[str, Any]] = [
         {
             "id": "python",
@@ -558,6 +580,30 @@ def run_doctor(
             "level": "ok" if pdftoppm_path else "info",
             "detail": pdftoppm_path or "未检测到 pdftoppm（wiki_inspect_visual 将无法渲染 PDF 整页图片）",
             "fix": "" if pdftoppm_path else poppler_hint,
+        },
+        {
+            "id": "soffice",
+            "label": "Office 视觉渲染引擎 (soffice)",
+            "ok": bool(soffice_path),
+            "level": "ok" if soffice_path else "info",
+            "detail": soffice_path or "未检测到 soffice（Office 预览将自动降级为结构化 JSON / 表格预览）",
+            "fix": "" if soffice_path else soffice_hint,
+        },
+        {
+            "id": "office_optional",
+            "label": "可选 Office 增强套件 ([office])",
+            "ok": office_all_installed,
+            "level": "ok" if office_all_installed else "info",
+            "detail": (
+                "已完整安装 python-docx / openpyxl / python-pptx"
+                if office_all_installed
+                else (
+                    f"部分安装 ({', '.join(office_installed_list)})，其余走纯 stdlib OOXML 引擎"
+                    if office_installed_list
+                    else "未安装（默认启用零依赖纯 stdlib OOXML 生成与局部 Patch 引擎）"
+                )
+            ),
+            "fix": "" if office_all_installed else "pip install 'wiki-context[office]'  # 可选增强，非必需",
         },
         {
             "id": "vaults",
@@ -602,6 +648,8 @@ def run_doctor(
         "tools": {
             "pdftotext": {"available": bool(pdftotext_path), "path": pdftotext_path or "", "install_hint": poppler_hint},
             "pdftoppm": {"available": bool(pdftoppm_path), "path": pdftoppm_path or "", "install_hint": poppler_hint},
+            "soffice": {"available": bool(soffice_path), "path": soffice_path or "", "install_hint": soffice_hint},
+            "office": {"available": office_all_installed, "packages": office_packages},
             "tailscale": {"available": bool(tailscale_path), "path": tailscale_path or ""},
             "ocr_cmd_configured": bool(ocr_cmd),
             "asr_cmd_configured": bool(asr_cmd),

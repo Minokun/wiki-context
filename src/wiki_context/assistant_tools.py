@@ -7,22 +7,38 @@ and legacy gateway Markdown fallback parsing.
 
 from __future__ import annotations
 
+import base64
+import copy
+import json
 import math
+import os
 import re
+import struct
+import subprocess
+import sys
+import tempfile
 import threading
 import time
+import urllib.request
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from .assistant import (
+    AGENT_ALL_ALLOWED_TOOLS,
     AGENT_ALLOWED_TOOLS,
+    AGENT_WRITE_TOOLS,
     AssistantCancelled,
     CancelToken,
     estimate_tokens,
     format_evidence_entry,
+    is_local_llm_url,
     memory_hit_source,
     order_wiki_and_primary_hits,
 )
+from .net import ssl_context, validate_llm_base_url
+from .state_lock import resolve_external_tool
+from .sync import HttpVLMProvider
 from .telemetry import apply_secret_scrub
 
 KB_CONTEXT_AGENT_MAX_TOKENS = 1000
@@ -32,6 +48,11 @@ KB_READ_OUTLINE_MAX_CHARS = 3000
 KB_SEARCH_DEFAULT_K = 10
 KB_SEARCH_MAX_K = 20
 LINE_MERGE_GAP = 3
+MAX_VISUAL_IMAGE_BYTES = 4 * 1024 * 1024
+VISUAL_RESIZE_THRESHOLD_BYTES = 512 * 1024
+VISUAL_MAX_DIM_PX = 1280
+VLM_BYPASS_TIMEOUT_SEC = 30
+_SIPS_BIN = "/usr/bin/sips"
 
 _HDR_WIKI_RE = re.compile(r"^###\s+\[W\d+\]\s+(.+)$")
 _HDR_PRIM_RE = re.compile(r"^###\s+\[S\d+\]\s+(.+)$")
@@ -427,12 +448,293 @@ def _merge_origin_sources(existing: list[str], incoming: list[Any], limit: int =
     return out
 
 
+def _probe_image_dimensions(img_bytes: bytes) -> tuple[int, int] | None:
+    """Inspect PNG, GIF, or JPEG pixel dimensions using pure stdlib."""
+    data = img_bytes or b""
+    if len(data) >= 24 and data[:8] == b"\x89PNG\r\n\x1a\n" and data[12:16] == b"IHDR":
+        w, h = struct.unpack(">II", data[16:24])
+        return (int(w), int(h)) if w > 0 and h > 0 else None
+    if len(data) >= 10 and data[:6] in (b"GIF87a", b"GIF89a"):
+        w, h = struct.unpack("<HH", data[6:10])
+        return (int(w), int(h)) if w > 0 and h > 0 else None
+    if len(data) >= 4 and data[:2] == b"\xff\xd8":
+        i = 2
+        n = len(data)
+        while i + 3 < n:
+            if data[i] != 0xFF:
+                i += 1
+                continue
+            while i < n and data[i] == 0xFF:
+                i += 1
+            if i >= n:
+                break
+            marker = data[i]
+            i += 1
+            if marker in (0xD8, 0xD9, 0x01) or (0xD0 <= marker <= 0xD7):
+                continue
+            if i + 1 >= n:
+                break
+            seg_len = struct.unpack(">H", data[i : i + 2])[0]
+            if seg_len < 2 or i + seg_len > n:
+                break
+            if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                if seg_len >= 7 and i + 7 <= n:
+                    h, w = struct.unpack(">HH", data[i + 3 : i + 7])
+                    return (int(w), int(h)) if w > 0 and h > 0 else None
+                break
+            i += seg_len
+    return None
+
+
+def render_pdf_page_scaled(
+    pdf_path: Path,
+    page_num_0based: int,
+    *,
+    scale_to: int = VISUAL_MAX_DIM_PX,
+) -> tuple[bytes | None, str]:
+    """Render a 0-based PDF page to PNG scaled to ``<= scale_to`` px using pdftoppm/sips."""
+    if page_num_0based < 0:
+        return None, "page_num 必须 >= 0（0-based）"
+    page_no = int(page_num_0based) + 1
+    pdftoppm = resolve_external_tool("pdftoppm")
+    with tempfile.TemporaryDirectory(prefix="wctx-vlm-pdf-") as td:
+        td_path = Path(td)
+        if pdftoppm:
+            out_stem = td_path / f"page-{page_no:03d}"
+            try:
+                proc = subprocess.run(
+                    [
+                        pdftoppm,
+                        "-png",
+                        "-scale-to",
+                        str(int(scale_to)),
+                        "-singlefile",
+                        "-f",
+                        str(page_no),
+                        "-l",
+                        str(page_no),
+                        str(pdf_path),
+                        str(out_stem),
+                    ],
+                    capture_output=True,
+                    timeout=30,
+                    check=False,
+                )
+                png_file = td_path / f"page-{page_no:03d}.png"
+                if proc.returncode == 0 and png_file.is_file():
+                    return png_file.read_bytes(), ""
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                return None, f"pdftoppm 渲染失败: {exc}"
+        if sys.platform == "darwin" and page_no == 1 and Path(_SIPS_BIN).is_file():
+            png_file = td_path / "page-001.png"
+            try:
+                proc = subprocess.run(
+                    [_SIPS_BIN, "-Z", str(int(scale_to)), "-s", "format", "png", str(pdf_path), "--out", str(png_file)],
+                    capture_output=True,
+                    timeout=20,
+                    check=False,
+                )
+                if proc.returncode == 0 and png_file.is_file():
+                    return png_file.read_bytes(), ""
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                return None, f"sips 渲染 PDF 失败: {exc}"
+    return None, "缺少 pdftoppm（或无法渲染指定页）"
+
+
+def prepare_visual_image_bytes(
+    img_bytes: bytes,
+    mime: str = "image/png",
+    *,
+    max_dim: int = VISUAL_MAX_DIM_PX,
+    max_bytes: int = MAX_VISUAL_IMAGE_BYTES,
+    resize_threshold_bytes: int = VISUAL_RESIZE_THRESHOLD_BYTES,
+) -> dict[str, Any]:
+    """Downscale image via macOS sips without Pillow, or enforce 4 MiB / 512 KB degradation rules."""
+    eff_bytes = bytes(img_bytes or b"")
+    eff_mime = str(mime or "image/png").strip() or "image/png"
+    dims = _probe_image_dimensions(eff_bytes)
+    needs_resize = (dims is not None and max(dims) > max_dim) or (len(eff_bytes) > resize_threshold_bytes)
+
+    resized = False
+    resize_tool_missing = False
+    sips_available = (sys.platform == "darwin") and Path(_SIPS_BIN).is_file()
+
+    if sips_available:
+        if needs_resize:
+            ext = ".jpg" if "jpeg" in eff_mime or "jpg" in eff_mime else (".webp" if "webp" in eff_mime else ".png")
+            try:
+                with tempfile.TemporaryDirectory(prefix="wctx-vlm-img-") as td:
+                    td_path = Path(td)
+                    in_path = td_path / f"in{ext}"
+                    out_path = td_path / f"out{ext}"
+                    in_path.write_bytes(eff_bytes)
+                    proc = subprocess.run(
+                        [_SIPS_BIN, "-Z", str(int(max_dim)), str(in_path), "--out", str(out_path)],
+                        capture_output=True,
+                        timeout=15,
+                        check=False,
+                    )
+                    if proc.returncode == 0 and out_path.is_file():
+                        cand = out_path.read_bytes()
+                        if cand and (len(cand) < len(eff_bytes) or (dims is not None and max(dims) > max_dim)):
+                            eff_bytes = cand
+                            resized = True
+                    else:
+                        resize_tool_missing = True
+                    if len(eff_bytes) > max_bytes:
+                        jpg_path = td_path / "out.jpg"
+                        proc2 = subprocess.run(
+                            [
+                                _SIPS_BIN,
+                                "-Z",
+                                str(int(max_dim)),
+                                "-s",
+                                "format",
+                                "jpeg",
+                                "-s",
+                                "formatOptions",
+                                "85",
+                                str(in_path),
+                                "--out",
+                                str(jpg_path),
+                            ],
+                            capture_output=True,
+                            timeout=15,
+                            check=False,
+                        )
+                        if proc2.returncode == 0 and jpg_path.is_file():
+                            cand_jpg = jpg_path.read_bytes()
+                            if cand_jpg and len(cand_jpg) <= max_bytes:
+                                eff_bytes = cand_jpg
+                                eff_mime = "image/jpeg"
+                                resized = True
+            except (OSError, subprocess.TimeoutExpired):
+                resize_tool_missing = True
+    else:
+        resize_tool_missing = True
+
+    if len(eff_bytes) > max_bytes:
+        return {
+            "ok": False,
+            "bytes": b"",
+            "mime": eff_mime,
+            "resized": resized,
+            "resize_tool_missing": resize_tool_missing,
+            "exceeds_soft_threshold": True,
+            "error": f"图片体积（{len(eff_bytes)} 字节）超过 {max_bytes} 字节（4 MiB）上限，无法发送",
+        }
+
+    return {
+        "ok": True,
+        "bytes": eff_bytes,
+        "mime": eff_mime,
+        "resized": resized,
+        "resize_tool_missing": resize_tool_missing,
+        "exceeds_soft_threshold": len(eff_bytes) > resize_threshold_bytes,
+        "error": "",
+    }
+
+
+def _invoke_vlm_bypass(
+    provider: Any,
+    img_bytes: bytes,
+    mime: str,
+    *,
+    focus_question: str = "",
+) -> str:
+    """Invoke HttpVLMProvider (timeout=30s) to produce structured text/Mermaid visual observation."""
+    if hasattr(provider, "timeout_sec"):
+        try:
+            provider.timeout_sec = VLM_BYPASS_TIMEOUT_SEC
+        except Exception:
+            pass
+
+    fq = str(focus_question or "").strip()
+    is_real_http_vlm = isinstance(provider, HttpVLMProvider) and (
+        type(provider).caption_image is HttpVLMProvider.caption_image
+    )
+    if fq and is_real_http_vlm:
+        b64 = base64.b64encode(img_bytes).decode("ascii")
+        prompt = (
+            "请结合用户聚焦问题准确提取这张技术图/扫描页中的全部可见文字、数值、表格单元格、组件名称、"
+            "连接关系，若是架构图/流程图请额外输出简洁 Mermaid 代码块。\n"
+            f"聚焦问题：{fq}"
+        )
+        if provider.protocol == "anthropic":
+            endpoint = validate_llm_base_url(f"{provider.base_url}/messages")
+            payload = json.dumps(
+                {
+                    "model": provider.model,
+                    "max_tokens": 1500,
+                    "temperature": 0.0,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "image", "source": {"type": "base64", "media_type": mime, "data": b64}},
+                                {"type": "text", "text": prompt},
+                            ],
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ).encode("utf-8")
+            headers = {"Content-Type": "application/json", "anthropic-version": "2023-06-01"}
+            if provider.api_key:
+                headers["x-api-key"] = provider.api_key
+        else:
+            endpoint = validate_llm_base_url(f"{provider.base_url}/chat/completions")
+            payload = json.dumps(
+                {
+                    "model": provider.model,
+                    "temperature": 0.0,
+                    "max_tokens": 1500,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": prompt},
+                                {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+                            ],
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ).encode("utf-8")
+            headers = {"Content-Type": "application/json"}
+            if provider.api_key:
+                headers["Authorization"] = f"Bearer {provider.api_key}"
+        req = urllib.request.Request(endpoint, data=payload, headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=VLM_BYPASS_TIMEOUT_SEC, context=ssl_context()) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        if provider.protocol == "anthropic":
+            blocks = body.get("content") or []
+            return "\n".join(
+                str(b.get("text") or "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"
+            ).strip()
+        choices = body.get("choices") or []
+        if choices:
+            return str((choices[0].get("message") or {}).get("content") or "").strip()
+        return ""
+
+    ext = ".jpg" if "jpeg" in mime or "jpg" in mime else (".webp" if "webp" in mime else ".png")
+    with tempfile.TemporaryDirectory(prefix="wctx-vlm-cap-") as td:
+        img_p = Path(td) / f"figure{ext}"
+        img_p.write_bytes(img_bytes)
+        if hasattr(provider, "caption_image"):
+            return str(provider.caption_image(img_p) or "").strip()
+        if callable(provider):
+            return str(provider(img_p, fq) or "").strip()
+    return ""
+
+
 class EvidencePool:
     """Thread-safe cross-vault citation registry with 0-based page_num and safe interval merge."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._items: list[dict[str, Any]] = []
+        self._next_n: int = 1
 
     def _add_or_merge_unlocked(
         self,
@@ -516,7 +818,7 @@ class EvidencePool:
                     return dict(c), True
 
         entry = {
-            "n": len(self._items) + 1,
+            "n": self._next_n,
             "vault_id": vid,
             "vault_name": vname,
             "layer": layer,
@@ -531,6 +833,7 @@ class EvidencePool:
             "visual_assets": vis,
             "origin_sources": origs,
         }
+        self._next_n += 1
         self._items.append(entry)
         return dict(entry), False
 
@@ -602,6 +905,7 @@ class EvidencePool:
         page_num: int | None,
         text: str,
         errata_pins: list[Any] | None = None,
+        visual_assets: list[Any] | None = None,
         origin_sources: list[Any] | None = None,
     ) -> tuple[dict[str, Any], bool]:
         eff_layer = "wiki" if str(source or "").startswith(("wiki/", "知识库/")) else "primary"
@@ -618,6 +922,7 @@ class EvidencePool:
                 heading="",
                 snippet=text,
                 errata_pins=errata_pins,
+                visual_assets=visual_assets,
                 origin_sources=origin_sources,
                 is_raw_read=True,
             )
@@ -680,9 +985,72 @@ class EvidencePool:
         blocks = [format_evidence_entry(c, str(c.get("snippet") or "")) for c in cits]
         return cits, "\n\n".join(blocks)
 
+    def to_snapshot(self) -> dict[str, Any]:
+        """Serialize EvidencePool state for cross-turn hydration."""
+        with self._lock:
+            return {
+                "version": 1,
+                "next_n": self._next_n,
+                "items": [copy.deepcopy(c) for c in self._items],
+            }
+
+    @classmethod
+    def from_snapshot(cls, snapshot: dict[str, Any] | list[dict[str, Any]] | None) -> EvidencePool:
+        """Hydrate EvidencePool from a serialized snapshot so new entries start at M+1."""
+        pool = cls()
+        if not snapshot:
+            return pool
+        raw_items = snapshot.get("items") if isinstance(snapshot, dict) else snapshot
+        if not isinstance(raw_items, list):
+            raw_items = []
+        max_n = 0
+        for raw in raw_items:
+            if not isinstance(raw, dict):
+                continue
+            try:
+                n_val = int(raw.get("n") or (max_n + 1))
+            except (TypeError, ValueError):
+                n_val = max_n + 1
+            if n_val <= 0:
+                n_val = max_n + 1
+            max_n = max(max_n, n_val)
+            ls = int(raw["line_start"]) if raw.get("line_start") is not None else None
+            le = int(raw["line_end"]) if raw.get("line_end") is not None else ls
+            pn = int(raw["page_num"]) if raw.get("page_num") is not None else None
+            item = {
+                "n": n_val,
+                "vault_id": str(raw.get("vault_id") or "").strip(),
+                "vault_name": str(raw.get("vault_name") or raw.get("vault_id") or "").strip(),
+                "layer": str(raw.get("layer") or "primary").strip() or "primary",
+                "source": str(raw.get("source") or "").strip(),
+                "line_start": ls,
+                "line_end": le,
+                "page_num": pn,
+                "note_id": str(raw.get("note_id") or "").strip(),
+                "heading": str(raw.get("heading") or "").strip(),
+                "snippet": apply_secret_scrub(str(raw.get("snippet") or "").strip()),
+                "errata_pins": _merge_errata_lists(
+                    [], raw.get("errata_pins") if isinstance(raw.get("errata_pins"), list) else []
+                ),
+                "visual_assets": _merge_visual_assets(
+                    [], raw.get("visual_assets") if isinstance(raw.get("visual_assets"), list) else []
+                ),
+                "origin_sources": _merge_origin_sources(
+                    [], raw.get("origin_sources") if isinstance(raw.get("origin_sources"), list) else []
+                ),
+            }
+            pool._items.append(item)
+        raw_next = snapshot.get("next_n") if isinstance(snapshot, dict) else None
+        try:
+            next_hint = int(raw_next) if raw_next is not None else 1
+        except (TypeError, ValueError):
+            next_hint = 1
+        pool._next_n = max(max_n + 1, next_hint, 1)
+        return pool
+
 
 class AgentToolExecutor:
-    """Declarative read-only tool executor (kb_context / kb_read / kb_search) with two-phase parallel fetch + ordered commit."""
+    """Declarative tool executor (kb_* / visual / studio) with two-phase parallel fetch + ordered serial commit."""
 
     def __init__(
         self,
@@ -690,6 +1058,13 @@ class AgentToolExecutor:
         pool: EvidencePool,
         vault_meta: dict[str, dict[str, Any]],
         force_omit_query: bool = False,
+        session_is_sensitive: bool | None = None,
+        supports_vision: bool = False,
+        vlm_ready: bool = False,
+        effective_vlm_base_url: str = "",
+        vlm_provider: Any = None,
+        vlm_config: dict[str, Any] | None = None,
+        allowed_tools: frozenset[str] | set[str] | None = None,
         local_context_fn: Callable[[str, str, list[str] | None, int], dict[str, Any]] | None = None,
         remote_context_fn: Callable[[str, str, list[str] | None, int, bool, CancelToken], dict[str, Any]] | None = None,
         local_read_fn: Callable[[str, str, int | None, int | None, int | None, str], dict[str, Any]] | None = None,
@@ -697,11 +1072,30 @@ class AgentToolExecutor:
         local_search_fn: Callable[[str, str, int, str | None], dict[str, Any]] | None = None,
         remote_search_fn: Callable[[str, str, int, str | None, bool, CancelToken], dict[str, Any]] | None = None,
         local_errata_fn: Callable[[str, str], list[dict[str, Any]]] | None = None,
+        local_visual_fn: Callable[[str, str, str | None, int | None], Any] | None = None,
+        office_inspect_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        doc_draft_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        doc_patch_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        office_build_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        office_patch_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         on_tool_telemetry: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.pool = pool
         self.vault_meta = {str(k): dict(v) for k, v in vault_meta.items()}
         self.force_omit_query = bool(force_omit_query)
+        self.session_is_sensitive = (
+            bool(session_is_sensitive)
+            if session_is_sensitive is not None
+            else (bool(force_omit_query) or any(bool(m.get("sensitive")) for m in self.vault_meta.values()))
+        )
+        self.supports_vision = bool(supports_vision)
+        self.vlm_ready = bool(vlm_ready)
+        self._vlm_config = dict(vlm_config) if isinstance(vlm_config, dict) else {}
+        self._vlm_provider = vlm_provider
+        self._effective_vlm_base_url = str(effective_vlm_base_url or "").strip()
+        self._allowed_tools = (
+            frozenset(allowed_tools) if allowed_tools is not None else AGENT_ALL_ALLOWED_TOOLS
+        )
         self._local_context_fn = local_context_fn
         self._remote_context_fn = remote_context_fn
         self._local_read_fn = local_read_fn
@@ -709,6 +1103,14 @@ class AgentToolExecutor:
         self._local_search_fn = local_search_fn
         self._remote_search_fn = remote_search_fn
         self._local_errata_fn = local_errata_fn
+        self._local_visual_fn = local_visual_fn
+        self._office_inspect_fn = office_inspect_fn
+        self._write_handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]] | None] = {
+            "doc_draft": doc_draft_fn,
+            "doc_patch": doc_patch_fn,
+            "office_build": office_build_fn,
+            "office_patch": office_patch_fn,
+        }
         self._on_tool_telemetry = on_tool_telemetry
         self._local_vault_locks: dict[str, threading.Lock] = {
             vid: threading.Lock()
@@ -719,20 +1121,67 @@ class AgentToolExecutor:
             "kb_context": self._prepare_kb_context,
             "kb_read": self._prepare_kb_read,
             "kb_search": self._prepare_kb_search,
+            "kb_inspect_visual": self._prepare_kb_inspect_visual,
+            "office_inspect": self._prepare_office_inspect,
+            "doc_draft": lambda a, c: self._prepare_write_tool("doc_draft", a, c),
+            "doc_patch": lambda a, c: self._prepare_write_tool("doc_patch", a, c),
+            "office_build": lambda a, c: self._prepare_write_tool("office_build", a, c),
+            "office_patch": lambda a, c: self._prepare_write_tool("office_patch", a, c),
         }
         self._commit_dispatch: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
             "kb_context": self._commit_kb_context,
             "kb_read": self._commit_kb_read,
             "kb_search": self._commit_kb_search,
+            "kb_inspect_visual": self._commit_kb_inspect_visual,
+            "office_inspect": self._commit_office_inspect,
+            "doc_draft": self._commit_write_tool,
+            "doc_patch": self._commit_write_tool,
+            "office_build": self._commit_write_tool,
+            "office_patch": self._commit_write_tool,
         }
 
+    def _resolve_effective_vlm_base_url(self) -> str:
+        if self._effective_vlm_base_url:
+            return self._effective_vlm_base_url
+        if self._vlm_provider is not None:
+            b = str(getattr(self._vlm_provider, "base_url", "") or "").strip()
+            if b:
+                return b
+        if self._vlm_config:
+            if self.supports_vision:
+                return str(self._vlm_config.get("base_url") or self._vlm_config.get("vlm_base_url") or "").strip()
+            return str(self._vlm_config.get("vlm_base_url") or self._vlm_config.get("base_url") or "").strip()
+        return ""
+
+    def _get_vlm_provider(self) -> Any:
+        if self._vlm_provider is not None:
+            return self._vlm_provider
+        if self._vlm_config:
+            v_model = str(self._vlm_config.get("vlm_model") or "").strip()
+            v_base = str(self._vlm_config.get("vlm_base_url") or self._vlm_config.get("base_url") or "").strip()
+            v_proto = str(self._vlm_config.get("vlm_protocol") or "openai").strip().lower()
+            v_key = str(self._vlm_config.get("vlm_api_key") or self._vlm_config.get("api_key") or "").strip()
+            if v_model and v_base:
+                try:
+                    self._vlm_provider = HttpVLMProvider(
+                        model=v_model,
+                        api_key=v_key,
+                        base_url=v_base,
+                        protocol=v_proto,
+                        timeout_sec=VLM_BYPASS_TIMEOUT_SEC,
+                    )
+                    return self._vlm_provider
+                except ValueError:
+                    return None
+        return None
+
     def prepare_call(self, name: str, args: dict[str, Any], cancel_token: CancelToken) -> dict[str, Any]:
-        """Phase 1 (thread-safe read-only I/O): validate & fetch without mutating EvidencePool or telemetry."""
-        if name not in AGENT_ALLOWED_TOOLS or name not in self._prepare_dispatch:
+        """Phase 1 (thread-safe read-only I/O or write-param validation): never mutates pool or workspace."""
+        if name not in self._allowed_tools or name not in self._prepare_dispatch:
             return {
                 "direct_result": {
                     "tool_text": f"Error: tool '{name}' is not allowed.",
-                    "error": "工具不在只读白名单内",
+                    "error": "工具不在白名单内",
                     "hits_count": 0,
                 },
                 "record_telemetry": False,
@@ -748,7 +1197,21 @@ class AgentToolExecutor:
             }
 
         vault_id = str(args.get("vault") or "").strip()
-        if not vault_id or vault_id not in self.vault_meta:
+        source_val = str(args.get("source") or "").strip()
+        requires_vault = name in (AGENT_ALLOWED_TOOLS | {"kb_inspect_visual"}) or (
+            name in {"office_inspect", "office_build"} and bool(source_val)
+        )
+        if requires_vault:
+            if not vault_id or vault_id not in self.vault_meta:
+                return {
+                    "direct_result": {
+                        "tool_text": f"Error: vault '{vault_id}' is not authorized or unavailable for this session.",
+                        "error": "目标知识库未授权或不可用",
+                        "hits_count": 0,
+                    },
+                    "record_telemetry": False,
+                }
+        elif vault_id and vault_id not in self.vault_meta:
             return {
                 "direct_result": {
                     "tool_text": f"Error: vault '{vault_id}' is not authorized or unavailable for this session.",
@@ -1264,6 +1727,7 @@ class AgentToolExecutor:
             page_num=eff_page,
             text=clipped_text,
             errata_pins=pins,
+            visual_assets=raw.get("visual_assets") if isinstance(raw.get("visual_assets"), list) else None,
             origin_sources=raw.get("origin_sources") if isinstance(raw.get("origin_sources"), list) else None,
         )
         # Render tool result using current read range & snippet (not stale snippet).
@@ -1291,6 +1755,353 @@ class AgentToolExecutor:
             "citations": [cit],
             "added_tokens": estimate_tokens(entry_txt),
         }
+
+    def _prepare_kb_inspect_visual(self, args: dict[str, Any], cancel_token: CancelToken) -> dict[str, Any]:
+        vault_id = str(args.get("vault") or "").strip()
+        vmeta = self.vault_meta[vault_id]
+        vault_name = str(vmeta.get("name") or vault_id)
+        if vmeta.get("kind") == "remote":
+            return {
+                "direct_result": {
+                    "tool_text": f"Error (403): 远端知识库 '{vault_name}' 禁止调用 kb_inspect_visual 读图。",
+                    "error": "远端库禁止调用 kb_inspect_visual",
+                    "code": 403,
+                    "hits_count": 0,
+                }
+            }
+
+        is_sens = bool(self.session_is_sensitive or vmeta.get("sensitive") or self.force_omit_query)
+        eff_vlm_url = self._resolve_effective_vlm_base_url()
+        if is_sens and (not eff_vlm_url or not is_local_llm_url(eff_vlm_url)):
+            return {
+                "direct_result": {
+                    "tool_text": "Error (403): 敏感会话/敏感知识库禁止将图片外发至非本机回环大模型。",
+                    "error": "敏感库禁止外发图片至非本机模型 (403)",
+                    "code": 403,
+                    "hits_count": 0,
+                }
+            }
+
+        vlm_prov = self._get_vlm_provider()
+        can_vlm_bypass = bool(self.vlm_ready and vlm_prov is not None)
+        if not self.supports_vision and not can_vlm_bypass:
+            return {
+                "direct_result": {
+                    "tool_text": "Error: 当前未配置支持视觉的主模型或独立 VLM 旁路，无法读取图像。",
+                    "error": "未配置视觉模型或 VLM 旁路",
+                    "hits_count": 0,
+                }
+            }
+
+        source = str(args.get("source") or "").strip().replace("\\", "/")
+        if not source or ".." in source.split("/"):
+            return {"direct_result": {"tool_text": "Error: invalid source path.", "error": "无效的 source 路径", "hits_count": 0}}
+        if source.startswith("补充/"):
+            return {"direct_result": {"tool_text": "Error: memory entry has no visual asset.", "error": "记忆条目不支持读图", "hits_count": 0}}
+
+        raw_page = args.get("page_num")
+        page_num: int | None = None
+        if raw_page is not None:
+            try:
+                page_num = int(raw_page)
+            except (TypeError, ValueError):
+                return {"direct_result": {"tool_text": "Error: page_num must be a 0-based integer.", "error": "page_num 必须为 0 基整数", "hits_count": 0}}
+            if page_num < 0:
+                return {"direct_result": {"tool_text": "Error: page_num must be >= 0 (0-based).", "error": "page_num 必须 >= 0", "hits_count": 0}}
+
+        req_asset = str(args.get("asset") or "").strip()
+        eff_asset = req_asset or (f"page-{page_num + 1:03d}.png" if page_num is not None else "")
+        focus_question = str(args.get("focus_question") or "").strip()
+
+        if self._local_visual_fn is None:
+            return {"direct_result": {"tool_text": "Error: local_visual_fn is not configured.", "error": "本地视觉读取回调未配置", "hits_count": 0}}
+
+        try:
+            lock = self._local_vault_locks.get(vault_id)
+            if lock is not None:
+                with lock:
+                    raw = self._local_visual_fn(vault_id, source, eff_asset or None, page_num)
+            else:
+                raw = self._local_visual_fn(vault_id, source, eff_asset or None, page_num)
+        except AssistantCancelled:
+            raise
+        except Exception as exc:
+            return {"direct_result": {"tool_text": f"读取视觉资产失败：{exc}", "error": str(exc), "hits_count": 0}}
+
+        if isinstance(raw, tuple) and len(raw) == 2:
+            raw = raw[0]
+
+        img_bytes: bytes | None = None
+        mime = "image/png"
+        asset_id = eff_asset or Path(source).name
+        meta_info: dict[str, Any] = {}
+
+        if isinstance(raw, dict):
+            if raw.get("error"):
+                err_s = str(raw["error"])
+                return {"direct_result": {"tool_text": f"读取视觉资产出错：{err_s}", "error": err_s, "hits_count": 0}}
+            if raw.get("pdf_path"):
+                rendered, r_err = render_pdf_page_scaled(Path(str(raw["pdf_path"])), page_num or 0, scale_to=VISUAL_MAX_DIM_PX)
+                if rendered is None:
+                    return {"direct_result": {"tool_text": f"PDF 渲染失败：{r_err}", "error": r_err, "hits_count": 0}}
+                img_bytes = rendered
+                mime = "image/png"
+                asset_id = eff_asset or f"page-{(page_num or 0) + 1:03d}.png"
+            elif raw.get("image_path"):
+                img_p = Path(str(raw["image_path"]))
+                if not img_p.is_file():
+                    return {"direct_result": {"tool_text": "Error: image file not found.", "error": "图片文件不存在", "hits_count": 0}}
+                img_bytes = img_p.read_bytes()
+                mime = str(raw.get("mime") or "image/png")
+                asset_id = str(raw.get("asset") or img_p.name)
+            elif isinstance(raw.get("image_bytes"), (bytes, bytearray)):
+                img_bytes = bytes(raw["image_bytes"])
+                mime = str(raw.get("mime") or "image/png")
+                asset_id = str(raw.get("asset") or asset_id)
+            elif raw.get("data"):
+                img_bytes = base64.b64decode(str(raw["data"]))
+                mime = str(raw.get("mime") or raw.get("mimeType") or "image/png")
+                asset_id = str(raw.get("asset") or asset_id)
+            meta_info = {k: v for k, v in raw.items() if k not in {"image_bytes", "data"}}
+        elif isinstance(raw, list):
+            for blk in raw:
+                if not isinstance(blk, dict):
+                    continue
+                if blk.get("type") == "text" and blk.get("text"):
+                    try:
+                        parsed_m = json.loads(str(blk["text"]))
+                        if isinstance(parsed_m, dict):
+                            meta_info.update(parsed_m)
+                    except ValueError:
+                        pass
+                elif blk.get("type") == "image" and blk.get("data"):
+                    img_bytes = base64.b64decode(str(blk["data"]))
+                    mime = str(blk.get("mimeType") or blk.get("mime") or "image/png")
+            if meta_info.get("asset"):
+                asset_id = str(meta_info["asset"])
+            if meta_info.get("page_num") is not None and page_num is None:
+                try:
+                    page_num = int(meta_info["page_num"])
+                except (TypeError, ValueError):
+                    pass
+
+        if not img_bytes:
+            return {"direct_result": {"tool_text": f"未找到 {source} 的可用视觉图像。", "error": "无可用图像数据", "hits_count": 0}}
+
+        prep = prepare_visual_image_bytes(img_bytes, mime)
+        if not prep["ok"]:
+            return {"direct_result": {"tool_text": f"Error: {prep['error']}", "error": prep["error"], "hits_count": 0}}
+
+        eff_bytes = prep["bytes"]
+        eff_mime = prep["mime"]
+
+        # Route to independent VLM bypass when main model lacks vision, OR when no resizer is present and > 512 KB.
+        use_vlm_bypass = (not self.supports_vision and can_vlm_bypass) or (
+            prep["resize_tool_missing"] and prep["exceeds_soft_threshold"] and can_vlm_bypass
+        )
+        if use_vlm_bypass:
+            if cancel_token.is_cancelled:
+                raise AssistantCancelled("请求已取消")
+            try:
+                obs_text = _invoke_vlm_bypass(vlm_prov, eff_bytes, eff_mime, focus_question=focus_question)
+            except Exception as exc:
+                return {"direct_result": {"tool_text": f"独立视觉模型解析失败：{exc}", "error": str(exc), "hits_count": 0}}
+            if not obs_text:
+                return {"direct_result": {"tool_text": f"独立视觉模型未能从 {source}/{asset_id} 提取有效内容。", "error": "VLM 返回空观察", "hits_count": 0}}
+            return {
+                "vault_name": vault_name,
+                "source": source,
+                "asset": asset_id,
+                "page_num": page_num,
+                "mode": "vlm_bypass",
+                "observation": apply_secret_scrub(obs_text),
+                "meta": meta_info,
+                "hint_note": "",
+            }
+
+        b64_out = base64.b64encode(eff_bytes).decode("ascii")
+        hint_note = ""
+        if prep["resize_tool_missing"] and prep["exceeds_soft_threshold"]:
+            size_kb = max(1, len(eff_bytes) // 1024)
+            hint_note = f"[提示: 缺少系统缩放工具，原图体积 {size_kb} KB（超过 512 KB），已按原图发送]"
+        return {
+            "vault_name": vault_name,
+            "source": source,
+            "asset": asset_id,
+            "page_num": page_num,
+            "mode": "multimodal",
+            "mime": eff_mime,
+            "b64": b64_out,
+            "bytes_len": len(eff_bytes),
+            "meta": meta_info,
+            "hint_note": hint_note,
+        }
+
+    def _commit_kb_inspect_visual(self, prepared: dict[str, Any]) -> dict[str, Any]:
+        vault_id = str(prepared["vault_id"])
+        vault_name = str(prepared["vault_name"])
+        source = str(prepared["source"])
+        asset_id = str(prepared["asset"])
+        page_num = prepared.get("page_num")
+        mode = str(prepared.get("mode") or "multimodal")
+        hint_note = str(prepared.get("hint_note") or "").strip()
+
+        if mode == "vlm_bypass":
+            obs = str(prepared.get("observation") or "").strip()
+            snippet_txt = f"[视觉观察 {asset_id}]\n{obs}"
+            cit, _merged = self.pool.add_read_result(
+                vault_id=vault_id,
+                vault_name=vault_name,
+                source=source,
+                line_start=None,
+                line_end=None,
+                page_num=page_num,
+                text=snippet_txt,
+                visual_assets=[asset_id],
+            )
+            entry_txt = format_evidence_entry(cit, snippet_txt)
+            return {
+                "tool_text": entry_txt,
+                "folded_summary": f"[{cit['n']}] {vault_id}:{source}/{asset_id}（VLM视觉观察已入证据池）",
+                "hits_count": 1,
+                "citations": [cit],
+                "images": [],
+                "added_tokens": estimate_tokens(entry_txt),
+            }
+
+        meta_note = f"[视觉原图已加载: {source}/{asset_id}]"
+        if hint_note:
+            meta_note = f"{meta_note}\n{hint_note}"
+        cit, _merged = self.pool.add_read_result(
+            vault_id=vault_id,
+            vault_name=vault_name,
+            source=source,
+            line_start=None,
+            line_end=None,
+            page_num=page_num,
+            text=meta_note,
+            visual_assets=[asset_id],
+        )
+        entry_txt = format_evidence_entry(cit, meta_note)
+        return {
+            "tool_text": entry_txt,
+            "folded_summary": f"[{cit['n']}] [图像已折叠: {source}/{asset_id}]",
+            "hits_count": 1,
+            "citations": [cit],
+            "images": [
+                {
+                    "source": source,
+                    "asset": asset_id,
+                    "mime": str(prepared["mime"]),
+                    "b64": str(prepared["b64"]),
+                    "page_num": page_num,
+                }
+            ],
+            "added_tokens": estimate_tokens(entry_txt),
+        }
+
+    def _prepare_office_inspect(self, args: dict[str, Any], cancel_token: CancelToken) -> dict[str, Any]:
+        if cancel_token.is_cancelled:
+            raise AssistantCancelled("请求已取消")
+        source = str(args.get("source") or "").strip()
+        artifact_id = str(args.get("artifact_id") or "").strip()
+        if not source and not artifact_id:
+            return {
+                "direct_result": {
+                    "tool_text": "Error: office_inspect requires either artifact_id or vault+source.",
+                    "error": "缺少 artifact_id 或 source 参数",
+                    "hits_count": 0,
+                }
+            }
+        if source and ".." in source.replace("\\", "/").split("/"):
+            return {"direct_result": {"tool_text": "Error: invalid source path.", "error": "无效的 source 路径", "hits_count": 0}}
+        if self._office_inspect_fn is None:
+            return {"direct_result": {"tool_text": "Error: office_inspect handler is not configured.", "error": "Office 检查器未配置", "hits_count": 0}}
+        try:
+            raw = self._office_inspect_fn(dict(args))
+        except AssistantCancelled:
+            raise
+        except Exception as exc:
+            return {"direct_result": {"tool_text": f"检查 Office 文件失败：{exc}", "error": str(exc), "hits_count": 0}}
+        if not isinstance(raw, dict):
+            return {"direct_result": {"tool_text": "Error: office_inspect returned invalid payload.", "error": "返回格式异常", "hits_count": 0}}
+        if raw.get("error"):
+            err_s = str(raw["error"])
+            return {"direct_result": {"tool_text": f"检查 Office 文件出错：{err_s}", "error": err_s, "hits_count": 0}}
+        return {"raw": raw}
+
+    def _commit_office_inspect(self, prepared: dict[str, Any]) -> dict[str, Any]:
+        raw = prepared["raw"]
+        txt = apply_secret_scrub(json.dumps(raw, ensure_ascii=False, indent=2)[:KB_READ_LINES_MAX_CHARS])
+        return {
+            "tool_text": txt,
+            "folded_summary": f"[office_inspect] {prepared['args'].get('artifact_id') or prepared['args'].get('source')}",
+            "hits_count": 1,
+            "citations": [],
+            "added_tokens": estimate_tokens(txt),
+        }
+
+    def _prepare_write_tool(self, tool_name: str, args: dict[str, Any], cancel_token: CancelToken) -> dict[str, Any]:
+        """Phase 1 for write tools: strictly validate parameters & vault whitelist without mutating state."""
+        if cancel_token.is_cancelled:
+            raise AssistantCancelled("请求已取消")
+        if tool_name == "doc_draft":
+            title = str(args.get("title") or "").strip()
+            content = str(args.get("content") or "").strip()
+            blocks = args.get("blocks")
+            if not title or (not content and not isinstance(blocks, list)):
+                return {"direct_result": {"tool_text": "Error: doc_draft requires title and content/blocks.", "error": "doc_draft 缺少必要参数", "hits_count": 0}}
+        elif tool_name == "doc_patch":
+            bid = str(args.get("block_id") or "").strip()
+            op = str(args.get("op") or "").strip().lower()
+            if not bid or op not in {"replace", "insert_after", "delete"}:
+                return {"direct_result": {"tool_text": "Error: doc_patch requires block_id and valid op.", "error": "doc_patch 参数不合法", "hits_count": 0}}
+        elif tool_name == "office_build":
+            fmt = str(args.get("format") or "").strip().lower()
+            title = str(args.get("title") or "").strip()
+            if fmt not in {"docx", "xlsx", "pptx"} or not title:
+                return {"direct_result": {"tool_text": "Error: office_build requires format (docx/xlsx/pptx) and title.", "error": "office_build 参数不合法", "hits_count": 0}}
+            src = str(args.get("source") or "").strip()
+            if src and ".." in src.replace("\\", "/").split("/"):
+                return {"direct_result": {"tool_text": "Error: invalid source path.", "error": "无效的 source 路径", "hits_count": 0}}
+        elif tool_name == "office_patch":
+            aid = str(args.get("artifact_id") or "").strip()
+            ops = args.get("operations")
+            if not aid or not isinstance(ops, list) or not ops:
+                return {"direct_result": {"tool_text": "Error: office_patch requires artifact_id and non-empty operations.", "error": "office_patch 参数不合法", "hits_count": 0}}
+        return {"is_write": True, "validated_args": copy.deepcopy(args)}
+
+    def _commit_write_tool(self, prepared: dict[str, Any]) -> dict[str, Any]:
+        """Phase 2 for write tools: execute strictly serially on the main thread."""
+        tool_name = str(prepared.get("tool") or "")
+        handler = self._write_handlers.get(tool_name)
+        if handler is None:
+            return {
+                "tool_text": f"Error: write handler for '{tool_name}' is not configured.",
+                "error": f"{tool_name} 写入处理器未配置",
+                "hits_count": 0,
+            }
+        v_args = prepared.get("validated_args") if isinstance(prepared.get("validated_args"), dict) else {}
+        try:
+            res = handler(v_args)
+        except AssistantCancelled:
+            raise
+        except Exception as exc:
+            return {"tool_text": f"执行 {tool_name} 失败：{exc}", "error": str(exc), "hits_count": 0}
+        if not isinstance(res, dict):
+            return {"tool_text": f"Error: {tool_name} returned invalid payload.", "error": "返回格式异常", "hits_count": 0}
+        if res.get("error"):
+            err_s = str(res["error"])
+            return {"tool_text": f"执行 {tool_name} 出错：{err_s}", "error": err_s, "hits_count": 0}
+
+        tool_txt = apply_secret_scrub(str(res.get("tool_text") or json.dumps(res, ensure_ascii=False)))
+        out = dict(res)
+        out["tool_text"] = tool_txt
+        out.setdefault("folded_summary", f"[{tool_name}] 已完成提交")
+        out.setdefault("hits_count", 1)
+        out.setdefault("citations", [])
+        out.setdefault("added_tokens", estimate_tokens(tool_txt))
+        return out
 
     def fallback_retrieve_all(self, question: str, cancel_token: CancelToken) -> dict[str, Any]:
         """Degraded retrieval across all authorized vaults (isolated per-vault, round-robin pooled)."""

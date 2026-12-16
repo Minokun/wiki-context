@@ -19,7 +19,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from urllib.parse import urlparse
@@ -693,7 +693,7 @@ def _call_openai_compat(
     api_key: str,
     model: str,
     sys_prompt: str,
-    messages: list[dict[str, str]],
+    messages: list[dict[str, Any]],
     disable_thinking: bool,
     init_max_tokens: int,
     cancel_token: CancelToken,
@@ -876,7 +876,7 @@ def _call_anthropic(
     api_key: str,
     model: str,
     sys_prompt: str,
-    messages: list[dict[str, str]],
+    messages: list[dict[str, Any]],
     init_max_tokens: int,
     cancel_token: CancelToken,
     plain_read_timeout: float,
@@ -1202,10 +1202,22 @@ AGENT_MAX_ROUNDS = 5
 AGENT_MAX_TOOL_CALLS = 8
 AGENT_EVIDENCE_TOKEN_CAP = 12_000
 AGENT_INPUT_TOKEN_GUARD = 22_000
+IMAGE_TOKEN_COST = 1_200
+AGENT_MAX_ACTIVE_IMAGES = 3
+AGENT_FORCED_MAX_ACTIVE_IMAGES = 2
+AGENT_MAX_VISUAL_CALLS = 3
+AGENT_WORKBENCH_RETRIEVAL_CALLS_CAP = 8
+AGENT_WORKBENCH_ARTIFACT_OPS_CAP = 4
+AGENT_WORKBENCH_STEP_MAX_TOKENS = 12_288
 AGENT_TOTAL_TIMEOUT_SEC = 180.0
 AGENT_FORCE_ANSWER_RESERVE_SEC = 30.0
 AGENT_KEEP_FULL_TOOL_ROUNDS = 2
 AGENT_ALLOWED_TOOLS = frozenset({"kb_context", "kb_read", "kb_search"})
+AGENT_VISUAL_TOOL_NAME = "kb_inspect_visual"
+AGENT_STUDIO_TOOL_NAMES = frozenset({"doc_draft", "doc_patch", "office_inspect", "office_build", "office_patch"})
+AGENT_WRITE_TOOLS = frozenset({"doc_draft", "doc_patch", "office_build", "office_patch"})
+AGENT_READ_TOOLS = frozenset({"kb_context", "kb_read", "kb_search", AGENT_VISUAL_TOOL_NAME, "office_inspect"})
+AGENT_ALL_ALLOWED_TOOLS = AGENT_ALLOWED_TOOLS | frozenset({AGENT_VISUAL_TOOL_NAME}) | AGENT_STUDIO_TOOL_NAMES
 AGENT_PARALLEL_MAX_WORKERS = 4
 
 AGENT_TOOL_SCHEMAS: list[dict[str, Any]] = [
@@ -1278,16 +1290,216 @@ AGENT_TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
 ]
 
-_PSEUDO_TOOL_PATTERNS = (
+AGENT_VISUAL_TOOL_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "kb_inspect_visual",
+        "description": (
+            "查看本地知识库文档中的内嵌插图、架构图或 PDF 指定页渲染图（page_num 为 0 基页码，第 1 页传 0）。"
+            "仅在纯文字检索不足以回答图表、流程图、电路图、拓扑图或扫描件视觉细节时调用；禁止对远端库调用。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "vault": {"type": "string", "description": "知识库目录中的本地库 ID。"},
+                "source": {"type": "string", "description": "来源文档相对路径。"},
+                "asset": {"type": "string", "description": "可选视觉资产文件名（如 fig1.png 或 page-001.png）。"},
+                "page_num": {"type": "integer", "description": "0 基页码（0-based，第 1 页传 0）。"},
+                "focus_question": {"type": "string", "description": "可选看图聚焦问题，指导视觉解析重点。"},
+            },
+            "required": ["vault", "source"],
+        },
+    },
+}
+
+AGENT_STUDIO_TOOL_SCHEMAS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "doc_draft",
+            "description": "在当前会话工作台起草或生成结构化 Markdown 文档草稿（会记录块级 IR 与版本修订号）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "文档标题。"},
+                    "content": {"type": "string", "description": "完整 Markdown 正文内容（含 [n] 引用）。"},
+                    "blocks": {
+                        "type": "array",
+                        "items": {"type": "object"},
+                        "description": "可选结构化块列表。",
+                    },
+                    "base_rev": {"type": "integer", "description": "可选乐观锁版本号（CAS）。"},
+                    "vault": {"type": "string", "description": "可选关联知识库 ID。"},
+                },
+                "required": ["title", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "doc_patch",
+            "description": "对当前会话工作台文档草稿按块级 ID（block_id）执行局部修改、插入或删除。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "block_id": {"type": "string", "description": "目标块 ID。"},
+                    "op": {
+                        "type": "string",
+                        "enum": ["replace", "insert_after", "delete"],
+                        "description": "块级操作类型。",
+                    },
+                    "content": {"type": "string", "description": "替换或插入的新文本内容。"},
+                    "base_rev": {"type": "integer", "description": "可选乐观锁版本号（CAS）。"},
+                    "expected_text": {"type": "string", "description": "可选期望旧文本用于锚点校验。"},
+                },
+                "required": ["block_id", "op"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "office_inspect",
+            "description": (
+                "检查工作区 Office 产物（传 artifact_id）或知识库内 Office 原件（.docx/.xlsx/.pptx）的结构化大纲、"
+                "段落、表格、Sheet 与公式标记。读取库原件时必须传 vault 走权限校验。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "vault": {"type": "string", "description": "读取知识库原件时必传，用于权限与白名单校验。"},
+                    "source": {"type": "string", "description": "知识库内 Office 原件相对路径（与 vault 配合）。"},
+                    "artifact_id": {"type": "string", "description": "当前会话工作区产物 ID。"},
+                    "sheet": {"type": "string", "description": "可选 .xlsx 指定工作表名称。"},
+                    "max_rows": {"type": "integer", "description": "可选 .xlsx 预览最大行数。"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "office_build",
+            "description": (
+                "在会话沙盒工作区生成结构化 .docx / .xlsx / .pptx 产物。若基于知识库原件复制/引用构建，"
+                "必须传 vault 走权限校验。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "format": {
+                        "type": "string",
+                        "enum": ["docx", "xlsx", "pptx"],
+                        "description": "目标 Office 文件格式。",
+                    },
+                    "title": {"type": "string", "description": "文档/工作簿/演示文稿标题。"},
+                    "content": {"type": "string", "description": "可选正文或摘要文本。"},
+                    "sections": {"type": "array", "items": {"type": "object"}, "description": "可选 .docx 章节列表。"},
+                    "sheets": {"type": "array", "items": {"type": "object"}, "description": "可选 .xlsx 工作表定义列表。"},
+                    "slides": {"type": "array", "items": {"type": "object"}, "description": "可选 .pptx 幻灯片列表。"},
+                    "vault": {"type": "string", "description": "引用库原件时必传，用于权限校验。"},
+                    "source": {"type": "string", "description": "可选引用的知识库原件相对路径（须同时传 vault）。"},
+                    "base_rev": {"type": "integer", "description": "可选乐观锁版本号（CAS）。"},
+                },
+                "required": ["format", "title"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "office_patch",
+            "description": "对工作区已有 .docx / .xlsx / .pptx 产物执行保样式局部修改（Run 级替换、单元格更新或公式修改）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "artifact_id": {"type": "string", "description": "目标工作区产物 ID。"},
+                    "operations": {
+                        "type": "array",
+                        "items": {"type": "object"},
+                        "description": "局部修改操作列表。",
+                    },
+                    "base_rev": {"type": "integer", "description": "可选乐观锁版本号（CAS）。"},
+                },
+                "required": ["artifact_id", "operations"],
+            },
+        },
+    },
+]
+
+_VISUAL_INTENT_ZH_RE = re.compile(
+    r"(?:看图|读图|识图|原图|附图|插图|配图|截图|图片|照片|图纸|图表|扫描件|扫描版|"
+    r"架构图|拓扑图|流程图|原理图|电路图|接线图|结构图|示意图|曲线图|波形图|剖面图|装配图|"
+    r"图中|图里|上图|下图|左图|右图|图\s*\d+)"
+)
+_VISUAL_INTENT_EN_RE = re.compile(
+    r"\b(?:image|images|figure|figures|diagram|diagrams|flowchart|schematic|screenshot|photo|visual|fig\.?\s*\d+)\b",
+    re.IGNORECASE,
+)
+_STUDIO_INTENT_RE = re.compile(
+    r"(?:起草|撰写(?:报告|文档|方案|纪要)|写一份(?:报告|文档|方案)|"
+    r"生成(?:文档|报告|草稿|word|excel|ppt|表格文件|幻灯片)|"
+    r"导出(?:word|excel|ppt|docx|xlsx|pptx)|"
+    r"修改(?:文档|报告|草稿)|局部(?:修改|改写|patch)|工作台|"
+    r"制作(?:ppt|幻灯片|excel|报表|word)|"
+    r"(?:doc_draft|doc_patch|office_inspect|office_build|office_patch)\b|"
+    r"\.(?:docx|xlsx|pptx)\b|\b(?:docx|xlsx|pptx|powerpoint|spreadsheet)\b)",
+    re.IGNORECASE,
+)
+
+
+def select_turn_tool_schemas(
+    question: str,
+    *,
+    visual_ready: bool = False,
+    has_local_vault: bool = True,
+    workbench_active: bool = False,
+    explicit_visual_focus: bool = False,
+) -> list[dict[str, Any]]:
+    """Freeze per-turn tool schemas at turn start without degrading baseline Prefix Cache."""
+    q = str(question or "").strip()
+    want_visual = (
+        bool(visual_ready)
+        and bool(has_local_vault)
+        and (bool(explicit_visual_focus) or bool(_VISUAL_INTENT_ZH_RE.search(q)) or bool(_VISUAL_INTENT_EN_RE.search(q)))
+    )
+    want_studio = bool(workbench_active) or bool(_STUDIO_INTENT_RE.search(q))
+    if not want_visual and not want_studio:
+        return list(AGENT_TOOL_SCHEMAS)
+
+    selected = list(AGENT_TOOL_SCHEMAS)
+    if want_visual:
+        selected.append(AGENT_VISUAL_TOOL_SCHEMA)
+    if want_studio:
+        selected.extend(AGENT_STUDIO_TOOL_SCHEMAS)
+    return selected
+
+
+_PSEUDO_TOOL_XML_PATTERNS = (
     "<tool_call>",
     "</tool_call>",
     "<|tool_call|>",
     "<|tool_calls_section_begin|>",
+)
+_PSEUDO_TOOL_PATTERNS = (
+    *_PSEUDO_TOOL_XML_PATTERNS,
     "kb_context(",
     "kb_read(",
     "kb_search(",
 )
-_PSEUDO_TOOL_JSON_RE = re.compile(r'"name"\s*:\s*"kb_(?:context|read|search)"')
+
+
+def _build_pseudo_tool_re(active_tool_names: Iterable[str] | None = None) -> re.Pattern[str]:
+    """Build dynamic regex matching JSON or function-call pseudo tool invocations for active tools."""
+    raw_names = [str(n).strip() for n in (active_tool_names or ("kb_context", "kb_read", "kb_search")) if str(n).strip()]
+    if not raw_names:
+        raw_names = ["kb_context", "kb_read", "kb_search"]
+    alt = "|".join(re.escape(n) for n in dict.fromkeys(raw_names))
+    return re.compile(rf'(?:"name"\s*:\s*"(?:{alt})"|\b(?:{alt})\s*\()')
+
+
+_PSEUDO_TOOL_JSON_RE = _build_pseudo_tool_re()
 _CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]")
 
@@ -1303,14 +1515,57 @@ def estimate_tokens(text: str) -> int:
     return max(1, est)
 
 
-def has_pseudo_tool_call(text: str) -> bool:
+def _estimate_content_tokens(content: Any) -> int:
+    """Estimate tokens for message content, counting images at fixed IMAGE_TOKEN_COST without base64 bytes."""
+    if content is None:
+        return 0
+    if isinstance(content, str):
+        return estimate_tokens(content)
+    if isinstance(content, list):
+        total = 0
+        for blk in content:
+            if isinstance(blk, str):
+                total += estimate_tokens(blk)
+            elif isinstance(blk, dict):
+                btype = str(blk.get("type") or "").strip().lower()
+                if btype in {"image", "image_url"}:
+                    total += IMAGE_TOKEN_COST
+                elif btype == "tool_result":
+                    total += 8 + estimate_tokens(str(blk.get("tool_use_id") or ""))
+                    total += _estimate_content_tokens(blk.get("content"))
+                elif btype == "text":
+                    total += estimate_tokens(str(blk.get("text") or ""))
+                else:
+                    total += estimate_tokens(json.dumps(blk, ensure_ascii=False))
+            else:
+                total += estimate_tokens(str(blk))
+        return total
+    return estimate_tokens(json.dumps(content, ensure_ascii=False))
+
+
+def _estimate_messages_tokens(messages: list[dict[str, Any]]) -> int:
+    """Estimate tokens across OpenAI/Anthropic messages without counting base64 image payloads."""
+    total = 0
+    for msg in messages or []:
+        if not isinstance(msg, dict):
+            total += estimate_tokens(str(msg))
+            continue
+        meta_part = {k: v for k, v in msg.items() if k != "content"}
+        if meta_part:
+            total += estimate_tokens(json.dumps(meta_part, ensure_ascii=False))
+        total += _estimate_content_tokens(msg.get("content"))
+    return total
+
+
+def has_pseudo_tool_call(text: str, active_tool_names: Iterable[str] | None = None) -> bool:
     """Detect raw tool-call pseudo-tags emitted in HTTP 200 text content."""
     s = (text or "").strip()
     if not s:
         return False
-    if any(pat in s for pat in _PSEUDO_TOOL_PATTERNS):
+    if any(pat in s for pat in _PSEUDO_TOOL_XML_PATTERNS):
         return True
-    return bool(_PSEUDO_TOOL_JSON_RE.search(s))
+    pattern = _PSEUDO_TOOL_JSON_RE if active_tool_names is None else _build_pseudo_tool_re(active_tool_names)
+    return bool(pattern.search(s))
 
 
 def _might_be_pseudo_tool_call_prefix(text: str) -> bool:
@@ -1375,6 +1630,7 @@ def format_evidence_entry(citation: dict[str, Any], text: str) -> str:
 def build_agent_system_prompt(
     vault_catalog: list[dict[str, Any]],
     extra_system_instruction: str = "",
+    active_tools: list[dict[str, Any]] | None = None,
 ) -> str:
     """Build untrusted-data-guarded system prompt with sanitized vault catalog."""
     catalog_lines: list[str] = []
@@ -1418,6 +1674,23 @@ def build_agent_system_prompt(
 
     catalog_block = "\n".join(catalog_lines) if catalog_lines else "- （当前无可用知识库）"
     extra_clean = apply_secret_scrub(str(extra_system_instruction or "").strip())
+    tool_names = [
+        str((t.get("function") or {}).get("name") or "").strip()
+        for t in (active_tools or [])
+        if isinstance(t, dict)
+    ]
+    tool_hints: list[str] = []
+    if AGENT_VISUAL_TOOL_NAME in tool_names:
+        tool_hints.append(
+            "视觉读图补充：本轮已启用 `kb_inspect_visual`（`page_num` 为 0 基页码，第 1 页传 0），"
+            "仅在需查证本地文档中的图表、架构图或扫描页细节时调用；严禁对远端库调用。"
+        )
+    if any(n in AGENT_STUDIO_TOOL_NAMES for n in tool_names):
+        tool_hints.append(
+            "工作台工具补充：本轮已启用文档/Office 工具（`doc_draft`/`doc_patch`/`office_inspect`/`office_build`/`office_patch`），"
+            "读取库原件时 `office_inspect` 与 `office_build` 必须传入 `vault` 走权限校验。"
+        )
+    hint_suffix = ("\n\n" + "\n".join(tool_hints)) if tool_hints else ""
     extra_suffix = f"\n\n{extra_clean}" if extra_clean else ""
     return apply_secret_scrub(
         "你是知识库只读问答助手。请严格遵守以下规则：\n"
@@ -1430,7 +1703,7 @@ def build_agent_system_prompt(
         f"7. 检索后仍不足以回答时，直接输出固定句：「{FIXED_NO_HIT_TEXT}」。\n\n"
         "可用知识库目录：\n"
         f"{catalog_block}"
-    ) + extra_suffix
+    ) + hint_suffix + extra_suffix
 
 
 class ToolsUnsupportedError(RuntimeError):
@@ -1481,12 +1754,14 @@ class ToolSupportCache:
 DEFAULT_TOOL_SUPPORT_CACHE = ToolSupportCache()
 
 
-def _agent_initial_max_tokens(llm_runtime: dict[str, Any]) -> int:
+def _agent_initial_max_tokens(llm_runtime: dict[str, Any], *, workbench_active: bool = False) -> int:
     disable_thinking = bool(llm_runtime.get("disable_thinking", False))
     try:
         cfg_tok = int(llm_runtime.get("max_tokens") or 4096)
     except (TypeError, ValueError):
         cfg_tok = 4096
+    if workbench_active:
+        return max(256, min(cfg_tok, AGENT_WORKBENCH_STEP_MAX_TOKENS))
     if disable_thinking:
         return max(2048, min(cfg_tok, 4096))
     return max(1500, min(cfg_tok, 4096))
@@ -1530,6 +1805,7 @@ def _call_openai_tool_step(
     stream_content: bool = False,
     stream_hold_chars: int = 32,
     check_pseudo_tool_prefix: bool = False,
+    active_tool_names: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """Execute one OpenAI-compatible turn with tools (streaming + non-streaming fallback)."""
     endpoint = f"{base_url}/chat/completions"
@@ -1719,7 +1995,9 @@ def _call_openai_tool_step(
                         raw_tool_calls.append(entry)
                     if stream_content:
                         full_text = "".join(content_parts)
-                        is_pseudo = check_pseudo_tool_prefix and has_pseudo_tool_call(full_text)
+                        is_pseudo = check_pseudo_tool_prefix and has_pseudo_tool_call(
+                            full_text, active_tool_names=active_tool_names
+                        )
                         if raw_tool_calls or is_pseudo:
                             hold_buf.clear()
                             hold_len = 0
@@ -1945,6 +2223,7 @@ def _call_anthropic_tool_step(
     stream_content: bool = False,
     stream_hold_chars: int = 48,
     check_pseudo_tool_prefix: bool = False,
+    active_tool_names: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """Execute one Anthropic ``/messages`` step with native ``tool_use`` (SSE streaming + JSON fallback)."""
     endpoint = f"{base_url}/messages"
@@ -2438,6 +2717,140 @@ class _StreamingCiteFilter:
             self._emit_fn(kind, val)
 
 
+def _format_folded_image_tag(img: dict[str, Any]) -> str:
+    src = str(img.get("source") or "").strip()
+    asset = str(img.get("asset") or "").strip()
+    label = f"{src}/{asset}" if (src and asset) else (src or asset or "image")
+    return f"[图像已折叠: {label}]"
+
+
+def _markdown_to_doc_ir_blocks(markdown_text: str) -> list[dict[str, Any]]:
+    """Parse Markdown into lightweight block_id-tagged IR blocks for forced workbench drafts."""
+    lines = str(markdown_text or "").splitlines()
+    blocks: list[dict[str, Any]] = []
+    buf: list[str] = []
+    cur_type = "paragraph"
+    in_code = False
+
+    def _flush() -> None:
+        nonlocal buf, cur_type
+        txt = "\n".join(buf).strip()
+        if txt:
+            blocks.append(
+                {
+                    "block_id": f"b{len(blocks) + 1}",
+                    "type": cur_type,
+                    "text": txt,
+                }
+            )
+        buf = []
+        cur_type = "paragraph"
+
+    for raw in lines:
+        s = raw.rstrip()
+        stripped = s.strip()
+        if stripped.startswith("```"):
+            if in_code:
+                buf.append(s)
+                _flush()
+                in_code = False
+            else:
+                _flush()
+                in_code = True
+                cur_type = "code"
+                buf.append(s)
+            continue
+        if in_code:
+            buf.append(s)
+            continue
+        if not stripped:
+            _flush()
+            continue
+        if stripped.startswith("#"):
+            _flush()
+            blocks.append(
+                {
+                    "block_id": f"b{len(blocks) + 1}",
+                    "type": "heading",
+                    "text": stripped,
+                }
+            )
+            continue
+        if stripped.startswith(("- ", "* ")) or re.match(r"^\d+\.\s+", stripped):
+            if buf and cur_type != "list":
+                _flush()
+            cur_type = "list"
+            buf.append(s)
+            continue
+        if stripped.startswith("|"):
+            if buf and cur_type != "table":
+                _flush()
+            cur_type = "table"
+            buf.append(s)
+            continue
+        if buf and cur_type != "paragraph":
+            _flush()
+        cur_type = "paragraph"
+        buf.append(s)
+    _flush()
+    return blocks
+
+
+def _build_forced_draft_artifact(
+    question: str,
+    content: str,
+    *,
+    forced_reason: str = "",
+) -> dict[str, Any]:
+    clean_content = apply_secret_scrub(str(content or "").strip())
+    title = apply_secret_scrub(str(question or "").strip()[:60] or "研究草稿")
+    blocks = _markdown_to_doc_ir_blocks(clean_content)
+    return {
+        "kind": "doc_draft",
+        "title": title,
+        "content": clean_content,
+        "blocks": blocks,
+        "status": "forced_draft" if clean_content != FIXED_NO_HIT_TEXT else "forced_draft_no_hit",
+        "forced_reason": str(forced_reason or ""),
+    }
+
+
+def _extract_visual_candidates(citations: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for c in citations or []:
+        if not isinstance(c, dict):
+            continue
+        vis = c.get("visual_assets")
+        if not isinstance(vis, list) or not vis:
+            continue
+        vid = str(c.get("vault_id") or "").strip()
+        vname = str(c.get("vault_name") or vid).strip()
+        src = str(c.get("source") or "").strip()
+        if not src:
+            continue
+        for raw_asset in vis:
+            asset = str(raw_asset or "").strip()
+            if not asset:
+                continue
+            key = (vid, src, asset)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(
+                {
+                    "vault_id": vid,
+                    "vault_name": vname,
+                    "source": src,
+                    "asset": asset,
+                    "page_num": c.get("page_num"),
+                    "citation_n": c.get("n"),
+                    "heading": str(c.get("heading") or "").strip(),
+                }
+            )
+    return out
+
+
 def _build_runtime_status_note(
     *,
     round_idx: int,
@@ -2448,6 +2861,11 @@ def _build_runtime_status_note(
     evidence_token_cap: int,
     valid_cites: list[int],
     queried_vaults: list[str],
+    workbench_active: bool = False,
+    retrieval_calls: int = 0,
+    retrieval_calls_cap: int = AGENT_WORKBENCH_RETRIEVAL_CALLS_CAP,
+    artifact_ops: int = 0,
+    artifact_ops_cap: int = AGENT_WORKBENCH_ARTIFACT_OPS_CAP,
 ) -> str:
     """Build a single-line runtime budget and evidence status note for the active tool turn."""
     rem_calls = max(0, max_tool_calls - total_tool_calls)
@@ -2459,26 +2877,35 @@ def _build_runtime_status_note(
     else:
         cite_hint = "尚无有效编号证据"
     vault_hint = f"已查:{','.join(queried_vaults)};" if queried_vaults else ""
+    wb_hint = (
+        f"检索:{retrieval_calls}/{retrieval_calls_cap},产物操作:{artifact_ops}/{artifact_ops_cap};"
+        if workbench_active
+        else f"余{rem_calls}次调用，"
+    )
 
     if round_idx >= max_rounds:
         return (
-            f"\n\n[状态·最终轮] 已达上限({round_idx}/{max_rounds})，{vault_hint}{cite_hint}。"
+            f"\n\n[状态·最终轮] 已达上限({round_idx}/{max_rounds})，{wb_hint}{vault_hint}{cite_hint}。"
             f"本轮严禁再调工具，请直接基于现有证据作答（不足则仅输出「{FIXED_NO_HIT_TEXT}」）。"
         )
 
     near_limit = (
-        rem_calls <= 2
+        (
+            (max(0, retrieval_calls_cap - retrieval_calls) <= 2 and max(0, artifact_ops_cap - artifact_ops) <= 1)
+            if workbench_active
+            else rem_calls <= 2
+        )
         or round_idx == max_rounds - 1
         or (evidence_token_cap > 0 and collected_evidence_tokens >= int(evidence_token_cap * 0.75))
     )
     if near_limit:
         return (
-            f"\n\n[状态·近上限] 第{round_idx}/{max_rounds}轮，余{rem_calls}次调用，{vault_hint}{cite_hint}。"
+            f"\n\n[状态·近上限] 第{round_idx}/{max_rounds}轮，{wb_hint}{vault_hint}{cite_hint}。"
             "配额将尽，够答请立即停调工具直接作答。"
         )
 
     return (
-        f"\n\n[状态] 第{round_idx}/{max_rounds}轮，余{rem_calls}次调用，{vault_hint}{cite_hint}。"
+        f"\n\n[状态] 第{round_idx}/{max_rounds}轮，{wb_hint}{vault_hint}{cite_hint}。"
         "够答请直接作答（勿重复检索同库）。"
     )
 
@@ -2506,12 +2933,21 @@ def agent_answer(
     total_timeout_sec: float = AGENT_TOTAL_TIMEOUT_SEC,
     force_answer_reserve_sec: float = AGENT_FORCE_ANSWER_RESERVE_SEC,
     extra_system_instruction: str = "",
+    workbench_active: bool = False,
+    visual_ready: bool | None = None,
+    has_local_vault: bool | None = None,
+    explicit_visual_focus: bool = False,
+    max_visual_calls: int = AGENT_MAX_VISUAL_CALLS,
+    retrieval_calls_cap: int = AGENT_WORKBENCH_RETRIEVAL_CALLS_CAP,
+    artifact_ops_cap: int = AGENT_WORKBENCH_ARTIFACT_OPS_CAP,
+    active_tools: list[dict[str, Any]] | None = None,
 ) -> Iterator[tuple[str, Any]]:
     """Run cross-vault autonomous tool-calling Q&A loop with bounded budgets, parallel tools, and fallback.
 
     Yields ``(event_name, payload)`` pairs:
     - ``("tool", {"round", "status", ...})``
     - ``("evidence", {"citations", ...})``
+    - ``("artifact", {...})``
     - ``("thinking", True)``
     - ``("delta", text_chunk)``
     - ``("ping", None)``
@@ -2548,11 +2984,44 @@ def agent_answer(
 
     hist_list = [h for h in (history or []) if isinstance(h, dict)]
     disable_thinking = bool(llm_runtime.get("disable_thinking", False))
-    agent_max_tokens = _agent_initial_max_tokens(llm_runtime)
+    supports_vision = bool(llm_runtime.get("supports_vision", False))
+    eff_visual_ready = (
+        bool(visual_ready)
+        if visual_ready is not None
+        else bool(supports_vision or llm_runtime.get("vlm_ready", False))
+    )
+    if has_local_vault is not None:
+        eff_has_local = bool(has_local_vault)
+    else:
+        has_kind = any(isinstance(v, dict) and "kind" in v for v in vault_catalog)
+        eff_has_local = (
+            any(isinstance(v, dict) and v.get("kind") != "remote" for v in vault_catalog)
+            if has_kind
+            else bool(vault_catalog)
+        )
+    turn_tools = (
+        list(active_tools)
+        if active_tools is not None
+        else select_turn_tool_schemas(
+            q_clean,
+            visual_ready=eff_visual_ready,
+            has_local_vault=eff_has_local,
+            workbench_active=workbench_active,
+            explicit_visual_focus=explicit_visual_focus,
+        )
+    )
+    active_tool_names = tuple(
+        str((t.get("function") or {}).get("name") or "").strip()
+        for t in turn_tools
+        if isinstance(t, dict) and str((t.get("function") or {}).get("name") or "").strip()
+    )
+    active_tool_set = frozenset(active_tool_names)
+
+    agent_max_tokens = _agent_initial_max_tokens(llm_runtime, workbench_active=workbench_active)
     answer_max_tokens = _initial_max_tokens(llm_runtime)
     is_anthropic = protocol == "anthropic"
     tools_schema_tokens = estimate_tokens(
-        json.dumps(_to_anthropic_tools(AGENT_TOOL_SCHEMAS) if is_anthropic else AGENT_TOOL_SCHEMAS, ensure_ascii=False)
+        json.dumps(_to_anthropic_tools(turn_tools) if is_anthropic else turn_tools, ensure_ascii=False)
     )
 
     q_msg_only = {"role": "user", "content": apply_secret_scrub(q_clean)}
@@ -2572,13 +3041,15 @@ def agent_answer(
     prior_turn_msgs = _format_turn_history_for_agent(hist_list)
     has_prior_success = bool(prior_turn_msgs)
     eff_catalog = list(vault_catalog)
-    sys_prompt = build_agent_system_prompt(eff_catalog, extra_system_instruction=extra_system_instruction)
+    sys_prompt = build_agent_system_prompt(
+        eff_catalog,
+        extra_system_instruction=extra_system_instruction,
+        active_tools=turn_tools,
+    )
 
     def _round1_est(cur_sys: str, cur_hist: list[dict[str, str]]) -> int:
         base_m = [*cur_hist, q_msg_only] if is_anthropic else [{"role": "system", "content": cur_sys}, *cur_hist, q_msg_only]
-        return (estimate_tokens(cur_sys) if is_anthropic else 0) + tools_schema_tokens + estimate_tokens(
-            json.dumps(base_m, ensure_ascii=False)
-        )
+        return (estimate_tokens(cur_sys) if is_anthropic else 0) + tools_schema_tokens + _estimate_messages_tokens(base_m)
 
     eff_r1_guard = max(input_token_guard, 2048) if input_token_guard < 2048 else input_token_guard
     if _round1_est(sys_prompt, prior_turn_msgs) >= eff_r1_guard:
@@ -2587,7 +3058,11 @@ def agent_answer(
         if _round1_est(sys_prompt, prior_turn_msgs) < eff_r1_guard:
             break
         eff_catalog = _compact_vault_catalog(eff_catalog, cmp_lvl)
-        sys_prompt = build_agent_system_prompt(eff_catalog, extra_system_instruction=extra_system_instruction)
+        sys_prompt = build_agent_system_prompt(
+            eff_catalog,
+            extra_system_instruction=extra_system_instruction,
+            active_tools=turn_tools,
+        )
 
     if _round1_est(sys_prompt, prior_turn_msgs) >= max(eff_r1_guard, AGENT_INPUT_TOKEN_GUARD):
         yield ("error", {"code": "input_too_large", "error": "问题或知识库目录过长，超出单轮输入预算上限，请精简后再试"})
@@ -2605,9 +3080,15 @@ def agent_answer(
         local_citations: list[dict[str, Any]] = []
         local_entries: list[str] = []
         total_tool_calls = 0
+        retrieval_calls = 0
+        artifact_ops = 0
+        visual_calls = 0
         collected_evidence_tokens = 0
         rounds_executed = 0
         queried_vaults_order: list[str] = []
+        has_artifact = False
+        latest_artifact: dict[str, Any] | None = None
+        tool_round_history: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
 
         def _snapshot_evidence() -> tuple[list[dict[str, Any]], str]:
             if get_evidence_snapshot is not None:
@@ -2647,6 +3128,20 @@ def agent_answer(
             kept_cits: list[dict[str, Any]] = []
             ev_truncated = False
             use_hist = True
+
+            # Retain <= 2 active images from the latest round for vision-capable forced answers;
+            # fold excess/older images into text observation tags.
+            forced_imgs_all: list[dict[str, Any]] = []
+            if supports_vision and retrieval_mode != "degraded" and tool_round_history:
+                _, last_items = tool_round_history[-1]
+                for it in last_items:
+                    for im in it.get("images") or []:
+                        if isinstance(im, dict) and im.get("b64"):
+                            forced_imgs_all.append(im)
+            forced_kept_imgs = forced_imgs_all[-AGENT_FORCED_MAX_ACTIVE_IMAGES:] if forced_imgs_all else []
+            forced_dropped_imgs = forced_imgs_all[:-AGENT_FORCED_MAX_ACTIVE_IMAGES] if len(forced_imgs_all) > AGENT_FORCED_MAX_ACTIVE_IMAGES else []
+            extra_folded_notes = "\n".join(_format_folded_image_tag(im) for im in forced_dropped_imgs)
+
             if cits and ev_text.strip():
                 pairs = _extract_citation_blocks(cits, ev_text)
                 if pairs:
@@ -2661,7 +3156,8 @@ def agent_answer(
                             history=hist_list if keep_h else None,
                             extra_system_instruction=extra_system_instruction,
                         )
-                        return estimate_tokens(s_p) + estimate_tokens(json.dumps(m_p, ensure_ascii=False))
+                        img_tok = len(forced_kept_imgs) * IMAGE_TOKEN_COST
+                        return estimate_tokens(s_p) + _estimate_messages_tokens(m_p) + img_tok
 
                     kept_cits, ev_text, use_hist, ev_truncated = _trim_pairs_to_budget(
                         pairs,
@@ -2669,6 +3165,11 @@ def agent_answer(
                         measure_fn=_measure_forced,
                         round_robin_by_vault=True,
                     )
+                    # If active images still exceed forced_cap, progressively fold them to text tags.
+                    while forced_kept_imgs and _measure_forced(ev_text, use_hist) > forced_cap:
+                        dropped = forced_kept_imgs.pop(0)
+                        tag = _format_folded_image_tag(dropped)
+                        extra_folded_notes = f"{extra_folded_notes}\n{tag}".strip()
                 else:
                     kept_cits = [dict(c) for c in cits if isinstance(c, dict)]
 
@@ -2679,7 +3180,7 @@ def agent_answer(
 
             if not kept_cits or not ev_text.strip():
                 _emit("delta", FIXED_NO_HIT_TEXT)
-                return {
+                no_hit_meta: dict[str, Any] = {
                     "channel": "none",
                     "chars": len(FIXED_NO_HIT_TEXT),
                     "truncated": False,
@@ -2692,13 +3193,55 @@ def agent_answer(
                     "evidence_kept_count": len(kept_cits),
                     "kept_citations": kept_cits,
                 }
+                if workbench_active and not has_artifact:
+                    draft_art = _build_forced_draft_artifact(
+                        q_clean,
+                        FIXED_NO_HIT_TEXT,
+                        forced_reason=degraded_reason,
+                    )
+                    _emit("artifact", draft_art)
+                    no_hit_meta["artifact"] = draft_art
+                    no_hit_meta["workbench_preserved"] = True
+                return no_hit_meta
 
-            ans_sys, ans_msgs = build_messages(
+            eff_ev_text = f"{ev_text}\n\n{extra_folded_notes}".strip() if extra_folded_notes else ev_text
+            ans_sys, ans_msgs_raw = build_messages(
                 question=q_clean,
-                evidence_text=ev_text,
+                evidence_text=eff_ev_text,
                 history=hist_list if use_hist else None,
                 extra_system_instruction=extra_system_instruction,
             )
+            ans_msgs: list[dict[str, Any]] = [dict(m) for m in ans_msgs_raw]
+            if forced_kept_imgs and ans_msgs:
+                last_txt = str(ans_msgs[-1].get("content") or "")
+                if is_anthropic:
+                    mm_content: list[dict[str, Any]] = [{"type": "text", "text": last_txt}]
+                    for im in forced_kept_imgs:
+                        mm_content.append(
+                            {
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": im["mime"],
+                                    "data": im["b64"],
+                                },
+                            }
+                        )
+                    ans_msgs[-1] = {"role": "user", "content": mm_content}
+                else:
+                    mm_content = [{"type": "text", "text": last_txt}]
+                    for im in forced_kept_imgs:
+                        mm_content.append(
+                            {
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": f"data:{im['mime']};base64,{im['b64']}",
+                                    "detail": "high",
+                                },
+                            }
+                        )
+                    ans_msgs[-1] = {"role": "user", "content": mm_content}
+
             valid_forced_cites: set[int] = set()
             for c in kept_cits:
                 if isinstance(c, dict) and c.get("n") is not None:
@@ -2706,7 +3249,16 @@ def agent_answer(
                         valid_forced_cites.add(int(c["n"]))
                     except (TypeError, ValueError):
                         pass
-            forced_filter = _StreamingCiteFilter(lambda: valid_forced_cites, _emit)
+            forced_buf: list[str] = []
+
+            def _forced_emit(kind: str, val: Any) -> None:
+                if kind == "delta":
+                    forced_buf.append(str(val or ""))
+                elif kind == "reset_delta":
+                    forced_buf.clear()
+                _emit(kind, val)
+
+            forced_filter = _StreamingCiteFilter(lambda: valid_forced_cites, _forced_emit)
 
             if is_anthropic:
                 ch, trunc = _call_anthropic(
@@ -2735,7 +3287,7 @@ def agent_answer(
                     emit=forced_filter,
                 )
             forced_filter.flush()
-            return {
+            forced_out_meta: dict[str, Any] = {
                 "channel": ch,
                 "chars": forced_filter.emitted_chars,
                 "truncated": trunc,
@@ -2748,6 +3300,17 @@ def agent_answer(
                 "evidence_kept_count": len(kept_cits),
                 "kept_citations": kept_cits,
             }
+            if workbench_active and not has_artifact:
+                forced_full_txt = "".join(forced_buf).strip()
+                draft_art = _build_forced_draft_artifact(
+                    q_clean,
+                    forced_full_txt,
+                    forced_reason=degraded_reason,
+                )
+                _emit("artifact", draft_art)
+                forced_out_meta["artifact"] = draft_art
+                forced_out_meta["workbench_preserved"] = True
+            return forced_out_meta
 
         try:
             if cache.is_unsupported(base_url, model):
@@ -2755,12 +3318,14 @@ def agent_answer(
                 _emit("_finish", done_meta)
                 return
 
-            # Each entry: (assistant_msg, [{"tool_call_id": ..., "full": ..., "folded": ..., "is_error": ...}, ...])
-            tool_round_history: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
+            # Each entry: (assistant_msg, [{"tool_call_id": ..., "full": ..., "folded": ..., "is_error": ..., "images": ...}, ...])
             user_q_msg = {"role": "user", "content": apply_secret_scrub(q_clean)}
 
             eff_max_rounds = max(1, int(max_rounds))
             eff_max_calls = max(1, int(max_tool_calls))
+            eff_ret_cap = max(1, int(retrieval_calls_cap))
+            eff_art_cap = max(1, int(artifact_ops_cap))
+            eff_vis_cap = max(0, int(max_visual_calls))
 
             def _build_loop_messages(cur_round_idx: int) -> list[dict[str, Any]]:
                 status_note = (
@@ -2773,6 +3338,11 @@ def agent_answer(
                         evidence_token_cap=evidence_token_cap,
                         valid_cites=sorted(_valid_agent_cites()),
                         queried_vaults=queried_vaults_order,
+                        workbench_active=workbench_active,
+                        retrieval_calls=retrieval_calls,
+                        retrieval_calls_cap=eff_ret_cap,
+                        artifact_ops=artifact_ops,
+                        artifact_ops_cap=eff_art_cap,
                     )
                     if tool_round_history
                     else ""
@@ -2787,22 +3357,52 @@ def agent_answer(
                     msgs.append(asst_msg)
                     use_full = idx_r >= max(0, n_rounds - AGENT_KEEP_FULL_TOOL_ROUNDS)
                     is_last_round = idx_r == n_rounds - 1
+                    active_img_budget = AGENT_MAX_ACTIVE_IMAGES if is_last_round else 0
+                    active_round_images: list[dict[str, Any]] = []
                     n_items = len(t_items)
                     result_blocks: list[dict[str, Any]] = []
                     for idx_it, item in enumerate(t_items):
                         content_txt = item["full"] if use_full else item["folded"]
+                        raw_imgs = [im for im in (item.get("images") or []) if isinstance(im, dict) and im.get("b64")]
+                        if active_img_budget > 0 and raw_imgs:
+                            take_n = min(active_img_budget, len(raw_imgs))
+                            item_active_imgs = raw_imgs[:take_n]
+                            item_folded_imgs = raw_imgs[take_n:]
+                            active_img_budget -= take_n
+                        else:
+                            item_active_imgs = []
+                            item_folded_imgs = raw_imgs
+                        if item_folded_imgs:
+                            folded_img_txt = "\n".join(_format_folded_image_tag(im) for im in item_folded_imgs)
+                            content_txt = f"{content_txt}\n{folded_img_txt}" if content_txt else folded_img_txt
                         if is_last_round and idx_it == n_items - 1 and status_note:
                             content_txt = f"{content_txt}{status_note}"
                         if is_anthropic:
+                            if item_active_imgs:
+                                res_content: Any = [{"type": "text", "text": content_txt}]
+                                for im in item_active_imgs:
+                                    res_content.append(
+                                        {
+                                            "type": "image",
+                                            "source": {
+                                                "type": "base64",
+                                                "media_type": im["mime"],
+                                                "data": im["b64"],
+                                            },
+                                        }
+                                    )
+                            else:
+                                res_content = content_txt
                             blk: dict[str, Any] = {
                                 "type": "tool_result",
                                 "tool_use_id": item["tool_call_id"],
-                                "content": content_txt,
+                                "content": res_content,
                             }
                             if item.get("is_error"):
                                 blk["is_error"] = True
                             result_blocks.append(blk)
                         else:
+                            # OpenAI protocol forbids images in role="tool"; keep role="tool" text-only.
                             msgs.append(
                                 {
                                     "role": "tool",
@@ -2810,8 +3410,25 @@ def agent_answer(
                                     "content": content_txt,
                                 }
                             )
+                            if item_active_imgs:
+                                active_round_images.extend(item_active_imgs)
                     if is_anthropic:
                         msgs.append({"role": "user", "content": result_blocks})
+                    elif active_round_images:
+                        user_mm: list[dict[str, Any]] = [
+                            {"type": "text", "text": "以下为本轮工具返回的高清图像，请结合上方 tool 回执一并分析："}
+                        ]
+                        for im in active_round_images:
+                            user_mm.append(
+                                {
+                                    "type": "image_url",
+                                    "image_url": {
+                                        "url": f"data:{im['mime']};base64,{im['b64']}",
+                                        "detail": "high",
+                                    },
+                                }
+                            )
+                        msgs.append({"role": "user", "content": user_mm})
                 return msgs
 
             force_reason = ""
@@ -2823,13 +3440,21 @@ def agent_answer(
                 if total_timeout_sec > force_answer_reserve_sec and (total_timeout_sec - elapsed) <= force_answer_reserve_sec:
                     force_reason = "time_reserve"
                     break
-                if total_tool_calls >= max_tool_calls or collected_evidence_tokens >= evidence_token_cap:
-                    force_reason = "budget_cap"
-                    break
+                if workbench_active:
+                    if retrieval_calls >= eff_ret_cap and artifact_ops >= eff_art_cap:
+                        force_reason = "budget_cap"
+                        break
+                    if collected_evidence_tokens >= evidence_token_cap and artifact_ops >= eff_art_cap:
+                        force_reason = "budget_cap"
+                        break
+                else:
+                    if total_tool_calls >= max_tool_calls or collected_evidence_tokens >= evidence_token_cap:
+                        force_reason = "budget_cap"
+                        break
 
                 loop_msgs = _build_loop_messages(round_idx)
                 sys_tokens = estimate_tokens(sys_prompt) if is_anthropic else 0
-                est_input = estimate_tokens(json.dumps(loop_msgs, ensure_ascii=False)) + tools_schema_tokens + sys_tokens
+                est_input = _estimate_messages_tokens(loop_msgs) + tools_schema_tokens + sys_tokens
                 if round_idx > 1 and est_input >= input_token_guard:
                     force_reason = "input_token_guard"
                     break
@@ -2843,7 +3468,7 @@ def agent_answer(
                             model=model,
                             sys_prompt=sys_prompt,
                             messages=loop_msgs,
-                            tools=AGENT_TOOL_SCHEMAS,
+                            tools=turn_tools,
                             init_max_tokens=agent_max_tokens,
                             cancel_token=token,
                             stream_read_timeout=stream_read_timeout,
@@ -2852,6 +3477,7 @@ def agent_answer(
                             stream_content=True,
                             stream_hold_chars=48 if round_idx == 1 else 32,
                             check_pseudo_tool_prefix=(round_idx == 1),
+                            active_tool_names=active_tool_names,
                         )
                     else:
                         step = _call_openai_tool_step(
@@ -2859,7 +3485,7 @@ def agent_answer(
                             api_key=api_key,
                             model=model,
                             messages=loop_msgs,
-                            tools=AGENT_TOOL_SCHEMAS,
+                            tools=turn_tools,
                             disable_thinking=disable_thinking,
                             init_max_tokens=agent_max_tokens,
                             cancel_token=token,
@@ -2869,6 +3495,7 @@ def agent_answer(
                             stream_content=True,
                             stream_hold_chars=48 if round_idx == 1 else 32,
                             check_pseudo_tool_prefix=(round_idx == 1),
+                            active_tool_names=active_tool_names,
                         )
                 except ToolsUnsupportedError as exc:
                     if round_idx == 1:
@@ -2885,7 +3512,7 @@ def agent_answer(
 
                 if not step["tool_calls"]:
                     content = step["content"]
-                    if round_idx == 1 and has_pseudo_tool_call(content):
+                    if round_idx == 1 and has_pseudo_tool_call(content, active_tool_names=active_tool_names):
                         done_meta = _run_forced_or_degraded("degraded", "pseudo_tool_call")
                         _emit("_finish", done_meta)
                         return
@@ -2903,19 +3530,19 @@ def agent_answer(
                         rmode = "no_retrieval_followup"
                     else:
                         rmode = "no_retrieval_first_turn"
-                    _emit(
-                        "_finish",
-                        {
-                            "channel": step["channel"],
-                            "chars": cite_filter.emitted_chars,
-                            "truncated": step["truncated"],
-                            "llm_called": True,
-                            "retrieval_mode": rmode,
-                            "degraded_reason": "",
-                            "rounds": rounds_executed,
-                            "tool_calls": total_tool_calls,
-                        },
-                    )
+                    done_payload: dict[str, Any] = {
+                        "channel": step["channel"],
+                        "chars": cite_filter.emitted_chars,
+                        "truncated": step["truncated"],
+                        "llm_called": True,
+                        "retrieval_mode": rmode,
+                        "degraded_reason": "",
+                        "rounds": rounds_executed,
+                        "tool_calls": total_tool_calls,
+                    }
+                    if latest_artifact is not None:
+                        done_payload["artifact"] = latest_artifact
+                    _emit("_finish", done_payload)
                     return
 
                 # Tool turn: emit buffered preamble as a process note, never as final delta.
@@ -2941,6 +3568,9 @@ def agent_answer(
                 slots: list[dict[str, Any]] = []
                 runnable_indices: list[int] = []
                 planned_calls = total_tool_calls
+                planned_ret_calls = retrieval_calls
+                planned_art_ops = artifact_ops
+                planned_vis_calls = visual_calls
                 elapsed_now = time.monotonic() - t0
                 time_hit = (
                     total_timeout_sec > force_answer_reserve_sec
@@ -2948,18 +3578,38 @@ def agent_answer(
                 )
                 for idx_tc, tc in enumerate(step["tool_calls"]):
                     tc_name = tc["name"]
-                    if tc_name not in AGENT_ALLOWED_TOOLS:
+                    if tc_name not in active_tool_set:
                         slots.append({"kind": "rejected", "tc": tc})
                         continue
-                    budget_hit = (
-                        planned_calls >= max_tool_calls
-                        or collected_evidence_tokens >= evidence_token_cap
-                        or time_hit
-                    )
+                    is_write_op = tc_name in AGENT_WRITE_TOOLS
+                    if tc_name == AGENT_VISUAL_TOOL_NAME and planned_vis_calls >= eff_vis_cap:
+                        slots.append({"kind": "skipped", "tc": tc, "reason": "visual_budget_limit"})
+                        continue
+                    if workbench_active:
+                        if is_write_op:
+                            budget_hit = (planned_art_ops >= eff_art_cap) or time_hit
+                        else:
+                            budget_hit = (
+                                planned_ret_calls >= eff_ret_cap
+                                or collected_evidence_tokens >= evidence_token_cap
+                                or time_hit
+                            )
+                    else:
+                        budget_hit = (
+                            planned_calls >= max_tool_calls
+                            or collected_evidence_tokens >= evidence_token_cap
+                            or time_hit
+                        )
                     if budget_hit:
-                        slots.append({"kind": "skipped", "tc": tc})
+                        slots.append({"kind": "skipped", "tc": tc, "reason": "budget_limit"})
                         continue
                     planned_calls += 1
+                    if is_write_op:
+                        planned_art_ops += 1
+                    else:
+                        planned_ret_calls += 1
+                    if tc_name == AGENT_VISUAL_TOOL_NAME:
+                        planned_vis_calls += 1
                     slots.append({"kind": "run", "tc": tc})
                     runnable_indices.append(idx_tc)
 
@@ -3053,6 +3703,7 @@ def agent_answer(
                         continue
 
                     if slot["kind"] == "skipped":
+                        skip_reason = str(slot.get("reason") or "budget_limit")
                         _emit(
                             "tool",
                             {
@@ -3060,10 +3711,14 @@ def agent_answer(
                                 "id": tc_id,
                                 "tool": tc_name,
                                 "status": "skipped",
-                                "reason": "budget_limit",
+                                "reason": skip_reason,
                             },
                         )
-                        skip_txt = "Skipped: budget limit reached."
+                        skip_txt = (
+                            f"Skipped: visual call budget limit ({eff_vis_cap}) reached."
+                            if skip_reason == "visual_budget_limit"
+                            else "Skipped: budget limit reached."
+                        )
                         round_tool_items.append(
                             {"tool_call_id": tc_id, "full": skip_txt, "folded": skip_txt, "is_error": False}
                         )
@@ -3075,6 +3730,12 @@ def agent_answer(
                     raw_slot = fetched[idx_tc]
                     res = commit_tool(raw_slot) if use_two_phase else raw_slot  # type: ignore[misc]
                     total_tool_calls += 1
+                    if tc_name in AGENT_WRITE_TOOLS:
+                        artifact_ops += 1
+                    else:
+                        retrieval_calls += 1
+                    if tc_name == AGENT_VISUAL_TOOL_NAME:
+                        visual_calls += 1
                     v_q = str(tc_args.get("vault") or "").strip()
                     if v_q and v_q not in queried_vaults_order:
                         queried_vaults_order.append(v_q)
@@ -3102,6 +3763,15 @@ def agent_answer(
                         if not get_evidence_snapshot:
                             local_entries.append(tool_text)
 
+                    if not res.get("error"):
+                        art_obj = res.get("artifact") if isinstance(res.get("artifact"), dict) else None
+                        if art_obj is not None:
+                            has_artifact = True
+                            latest_artifact = art_obj
+                            _emit("artifact", art_obj)
+                        elif tc_name in AGENT_WRITE_TOOLS:
+                            has_artifact = True
+
                     snap_cits, _ = _snapshot_evidence()
                     if snap_cits:
                         _emit("evidence", {"citations": snap_cits})
@@ -3119,12 +3789,18 @@ def agent_answer(
                             "error": res.get("error"),
                         },
                     )
+                    item_images = [
+                        im
+                        for im in (res.get("images") or [])
+                        if isinstance(im, dict) and im.get("b64")
+                    ]
                     round_tool_items.append(
                         {
                             "tool_call_id": tc_id,
                             "full": tool_text or "（无返回内容）",
                             "folded": folded_summary,
                             "is_error": bool(res.get("error")),
+                            "images": item_images,
                         }
                     )
 
@@ -3170,7 +3846,7 @@ def agent_answer(
         elif kind == "reset_delta":
             total_chars = 0
             yield ("reset_delta", None)
-        elif kind in {"thinking", "tool", "evidence"}:
+        elif kind in {"thinking", "tool", "evidence", "artifact"}:
             yield (kind, val)
         elif kind == "_finish":
             meta = dict(val) if isinstance(val, dict) else {}
@@ -3919,6 +4595,7 @@ def deep_research_answer(
                         "retrieval_mode": "deep_research",
                         "rounds": len(sub_questions),
                         "tool_calls": total_tool_calls,
+                        "visual_candidates": _extract_visual_candidates(cits),
                         "research_plan": {
                             "title": report_title,
                             "outline": outline,
@@ -4018,6 +4695,7 @@ def deep_research_answer(
                     "evidence_truncated": evidence_truncated,
                     "evidence_kept_count": len(kept_cits),
                     "kept_citations": kept_cits,
+                    "visual_candidates": _extract_visual_candidates(cits),
                     "research_plan": {
                         "title": report_title,
                         "outline": outline,
@@ -4061,7 +4739,7 @@ def deep_research_answer(
         elif kind == "reset_delta":
             total_chars = 0
             yield ("reset_delta", None)
-        elif kind in {"thinking", "tool", "evidence"}:
+        elif kind in {"thinking", "tool", "evidence", "artifact"}:
             yield (kind, val)
         elif kind == "_finish":
             meta = dict(val) if isinstance(val, dict) else {}

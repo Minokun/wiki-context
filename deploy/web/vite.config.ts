@@ -1,9 +1,25 @@
-import { defineConfig } from "vite";
+import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 
+/** Keep only woff2 font sources from KaTeX CSS so offline dist excludes redundant woff/ttf assets. */
+function katexWoff2OnlyPlugin(): Plugin {
+  return {
+    name: "katex-woff2-only",
+    enforce: "pre",
+    transform(code, id) {
+      if (!id.includes("katex") || !id.endsWith(".css")) return null;
+      const stripped = code.replace(
+        /,\s*url\((?:"|')?fonts\/[^)"']+\.(?:woff|ttf)(?:"|')?\)\s*format\((?:"|')(?:woff|truetype)(?:"|')\)/g,
+        "",
+      );
+      return stripped === code ? null : { code: stripped, map: null };
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  plugins: [katexWoff2OnlyPlugin(), react(), tailwindcss()],
   base: "./",
   build: {
     outDir: "../../src/wiki_context/ui_dist",
@@ -24,6 +40,24 @@ export default defineConfig({
           }
           if (id.includes("node_modules/@tauri-apps/")) {
             return "vendor-tauri";
+          }
+          if (
+            id.includes("node_modules/mermaid/") ||
+            id.includes("node_modules/@mermaid-js/")
+          ) {
+            return "vendor-mermaid";
+          }
+          if (
+            id.includes("node_modules/echarts/") ||
+            id.includes("node_modules/zrender/")
+          ) {
+            return "vendor-echarts";
+          }
+          if (id.includes("node_modules/katex/")) {
+            return "vendor-katex";
+          }
+          if (id.includes("node_modules/@tanstack/")) {
+            return "vendor-table";
           }
         },
       },

@@ -1,5 +1,6 @@
-import { getBootstrapConfig } from "../platform/adapter";
+import { getBootstrapConfig, type ExportArtifactFormat } from "../platform/adapter";
 import type {
+  AgentArtifactEvent,
   AgentCitation,
   AgentConversationDetail,
   AgentConversationSummary,
@@ -29,10 +30,15 @@ import type {
   MemoryLintReport,
   MemoryProjectInfo,
   NetworkDiscoveryResponse,
+  OfficePreviewResponse,
   OverviewResponse,
   ResearchPlan,
   ResearchPlanResponse,
   TokenRecord,
+  VisualCandidate,
+  WorkspaceBlock,
+  WorkspaceDiffHunk,
+  WorkspaceState,
 } from "../types";
 
 async function authHeaders(extra?: Record<string, string>): Promise<Record<string, string>> {
@@ -149,6 +155,68 @@ async function requestJson<T>(
   }
   if (!resp.ok) {
     const errMsg = (parsed as { error?: string })?.error || `HTTP ${resp.status}`;
+    throw new Error(errMsg);
+  }
+  return parsed as T;
+}
+
+export class WorkspaceConflictError extends Error {
+  status: number;
+  latestRev?: number;
+  workspace?: WorkspaceState;
+
+  constructor(message: string, latestRev?: number, workspace?: WorkspaceState) {
+    super(message);
+    this.name = "WorkspaceConflictError";
+    this.status = 409;
+    this.latestRev = latestRev;
+    this.workspace = workspace;
+  }
+}
+
+async function requestWorkspaceJson<T>(
+  path: string,
+  body?: unknown,
+  options?: RequestOptions,
+): Promise<T> {
+  const boot = await getBootstrapConfig();
+  const url = `${boot.baseUrl}${path}`;
+  const isPost = body !== undefined;
+  const headers = await authHeaders(isPost ? { "Content-Type": "application/json" } : undefined);
+  const resp = await fetchWithOptions(
+    url,
+    {
+      method: isPost ? "POST" : "GET",
+      headers,
+      body: isPost ? JSON.stringify(body) : undefined,
+    },
+    options,
+  );
+  const text = await resp.text();
+  let parsed: Record<string, unknown> = {};
+  try {
+    parsed = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+  } catch {
+    parsed = { error: text || `HTTP ${resp.status}` };
+  }
+  if (resp.status === 409) {
+    const latest =
+      typeof parsed.latest_rev === "number"
+        ? parsed.latest_rev
+        : typeof parsed.rev === "number"
+          ? parsed.rev
+          : undefined;
+    const ws =
+      parsed.workspace && typeof parsed.workspace === "object"
+        ? (parsed.workspace as WorkspaceState)
+        : undefined;
+    const msg =
+      (typeof parsed.error === "string" && parsed.error) ||
+      `文档版本冲突（最新 rev=${latest ?? "?"}），请刷新后重试`;
+    throw new WorkspaceConflictError(msg, latest, ws);
+  }
+  if (!resp.ok) {
+    const errMsg = (typeof parsed.error === "string" && parsed.error) || `HTTP ${resp.status}`;
     throw new Error(errMsg);
   }
   return parsed as T;
@@ -454,6 +522,13 @@ export const api = {
     clear_api_key?: boolean;
     max_tokens?: number;
     disable_thinking?: boolean;
+    supports_vision?: boolean;
+    vlm_mode?: "inherit_compiler" | "reuse_main" | "custom" | "disabled" | string;
+    vlm_protocol?: "openai" | "anthropic" | string;
+    vlm_base_url?: string;
+    vlm_model?: string;
+    vlm_api_key?: string;
+    clear_vlm_api_key?: boolean;
   }) => requestJson<AssistantConfigResponse>("/api/assistant/llm", payload),
   listAssistantHistory: (limit = 200, q = "") => {
     const qs = new URLSearchParams({ limit: String(limit) });
@@ -633,6 +708,143 @@ export const api = {
     const parsedName = parseContentDispositionFilename(resp.headers.get("Content-Disposition"));
     const safe =
       (payload.title || "深度研究报告").replace(/[\\/:*?"<>|\s]+/g, "-").slice(0, 60) || "research-report";
+    return { blob, filename: parsedName || `${safe}.${ext}` };
+  },
+
+  // Document Studio Workspace & Office Preview/Export
+  getAssistantWorkspace: (params: { conv_id?: string; ephemeral_ws_id?: string; ws_id?: string }) => {
+    const qs = new URLSearchParams();
+    if (params.conv_id) qs.set("conv_id", params.conv_id);
+    if (params.ephemeral_ws_id) qs.set("ephemeral_ws_id", params.ephemeral_ws_id);
+    if (params.ws_id) qs.set("ws_id", params.ws_id);
+    return requestWorkspaceJson<WorkspaceState>(`/api/assistant/workspace?${qs.toString()}`);
+  },
+  saveAssistantWorkspace: (payload: {
+    conv_id?: string;
+    ephemeral_ws_id?: string;
+    ws_id?: string;
+    base_rev: number;
+    title?: string;
+    blocks: WorkspaceBlock[];
+  }) => requestWorkspaceJson<WorkspaceState>("/api/assistant/workspace/save", payload),
+  applyWorkspaceDiffAction: (payload: {
+    conv_id?: string;
+    ephemeral_ws_id?: string;
+    ws_id?: string;
+    hunk_id: string;
+    action: "accept" | "reject";
+    base_rev: number;
+  }) => requestWorkspaceJson<WorkspaceState>("/api/assistant/workspace/diff-action", payload),
+  rollbackAssistantWorkspace: (payload: {
+    conv_id?: string;
+    ephemeral_ws_id?: string;
+    ws_id?: string;
+    target_rev: number;
+    base_rev?: number;
+  }) => requestWorkspaceJson<WorkspaceState>("/api/assistant/workspace/rollback", payload),
+  importTurnToWorkspace: (payload: {
+    conv_id?: string;
+    ephemeral_ws_id?: string;
+    ws_id?: string;
+    title?: string;
+    question?: string;
+    answer: string;
+    citations?: AgentCitation[];
+    vault_ids?: string[];
+  }) => requestWorkspaceJson<WorkspaceState>("/api/assistant/workspace/import-turn", payload),
+  saveWorkspaceToWiki: (payload: {
+    conv_id?: string;
+    ephemeral_ws_id?: string;
+    ws_id?: string;
+    vault_id: string;
+    relative_path?: string;
+    title?: string;
+    artifact_id?: string;
+    artifact_ext?: string;
+    content?: string;
+    overwrite?: boolean;
+  }) =>
+    requestWorkspaceJson<{
+      ok: boolean;
+      vault_id?: string;
+      path?: string;
+      filename?: string;
+    }>("/api/assistant/workspace/save-wiki", payload),
+  closeEphemeralWorkspace: async (ephemeral_ws_id: string, keepalive = false): Promise<void> => {
+    const clean = ephemeral_ws_id.trim();
+    if (!clean) return;
+    const boot = await getBootstrapConfig();
+    const headers = await authHeaders({ "Content-Type": "application/json" });
+    await fetch(`${boot.baseUrl}/api/assistant/workspace/close-ephemeral`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ ephemeral_ws_id: clean }),
+      keepalive,
+    }).catch(() => undefined);
+  },
+  previewOfficeArtifact: (payload: {
+    conv_id?: string;
+    ephemeral_ws_id?: string;
+    ws_id?: string;
+    artifact_id?: string;
+    aid?: string;
+    vault_id?: string;
+    source?: string;
+  }) => requestWorkspaceJson<OfficePreviewResponse>("/api/assistant/office-preview", payload),
+  fetchWorkspacePreviewBlobUrl: async (
+    previewUrl: string,
+    signal?: AbortSignal,
+  ): Promise<string> => {
+    const boot = await getBootstrapConfig();
+    const headers = await authHeaders();
+    const fullUrl = /^https?:\/\//i.test(previewUrl)
+      ? previewUrl
+      : `${boot.baseUrl}${previewUrl.startsWith("/") ? previewUrl : `/${previewUrl}`}`;
+    const resp = await fetch(fullUrl, {
+      method: "GET",
+      headers,
+      signal,
+    });
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status}`);
+    }
+    const blob = await resp.blob();
+    return URL.createObjectURL(blob);
+  },
+  exportAssistantArtifact: async (payload: {
+    conv_id?: string;
+    ephemeral_ws_id?: string;
+    ws_id?: string;
+    artifact_id?: string;
+    aid?: string;
+    title?: string;
+    markdown?: string;
+    blocks?: WorkspaceBlock[];
+    citations?: AgentCitation[];
+    format: ExportArtifactFormat;
+  }): Promise<{ blob: Blob; filename: string }> => {
+    const boot = await getBootstrapConfig();
+    const headers = await authHeaders({ "Content-Type": "application/json" });
+    const resp = await fetch(`${boot.baseUrl}/api/assistant/export-artifact`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(payload),
+    });
+    if (!resp.ok) {
+      let msg = `导出失败 (HTTP ${resp.status})`;
+      try {
+        const errObj = await resp.json();
+        if (errObj?.error) msg = String(errObj.error);
+      } catch {
+        // ignore
+      }
+      throw new Error(msg);
+    }
+    const blob = await resp.blob();
+    const ext = payload.format;
+    const parsedName = parseContentDispositionFilename(resp.headers.get("Content-Disposition"));
+    const safe =
+      (payload.title || "工作台文档").replace(/[\\/:*?"<>|\s]+/g, "-").slice(0, 60) || "studio-artifact";
     return { blob, filename: parsedName || `${safe}.${ext}` };
   },
   importVaultUrls: (payload: {
@@ -1172,6 +1384,9 @@ export async function streamAgentAsk(
     mode?: "fast" | "deep_research";
     research_plan?: ResearchPlan;
     conv_id?: string;
+    workbench_active?: boolean;
+    ephemeral_ws_id?: string;
+    explicit_visual_focus?: boolean;
     history?: { q: string; a: string; status?: string; error?: string; citations?: AgentCitation[] }[];
   },
   handlers: {
@@ -1179,12 +1394,16 @@ export async function streamAgentAsk(
       conv_id: string;
       turn_id: string;
       incognito: boolean;
+      ephemeral_ws_id?: string;
+      workspace_id?: string;
       vault_ids: string[];
       excluded_vaults: { id: string; name: string; error: string }[];
       mode?: "fast" | "deep_research";
     }) => void;
     onTool?: (step: AgentToolStep) => void;
     onEvidence?: (resp: { citations?: AgentCitation[] }) => void;
+    onArtifact?: (artifact: AgentArtifactEvent) => void;
+    onDiffHunk?: (payload: WorkspaceDiffHunk | { hunk?: WorkspaceDiffHunk; hunks?: WorkspaceDiffHunk[] }) => void;
     onThinking?: (thinking: boolean) => void;
     onDelta?: (text: string) => void;
     onResetDelta?: () => void;
@@ -1197,6 +1416,11 @@ export async function streamAgentAsk(
         conv_id?: string;
         turn_id?: string;
         incognito?: boolean;
+        ephemeral_ws_id?: string;
+        workspace_id?: string;
+        workspace_rev?: number;
+        visual_candidates?: VisualCandidate[];
+        artifact?: AgentArtifactEvent;
         excluded_vaults?: { id: string; name: string; error: string }[];
         evidence_truncated?: boolean;
         evidence_kept_count?: number;
@@ -1257,6 +1481,8 @@ export async function streamAgentAsk(
             conv_id: string;
             turn_id: string;
             incognito: boolean;
+            ephemeral_ws_id?: string;
+            workspace_id?: string;
             vault_ids: string[];
             excluded_vaults: { id: string; name: string; error: string }[];
           },
@@ -1265,6 +1491,12 @@ export async function streamAgentAsk(
         handlers.onTool?.(parsed as unknown as AgentToolStep);
       } else if (ev === "evidence") {
         handlers.onEvidence?.(parsed as { citations?: AgentCitation[] });
+      } else if (ev === "artifact") {
+        handlers.onArtifact?.(parsed as unknown as AgentArtifactEvent);
+      } else if (ev === "diff_hunk") {
+        handlers.onDiffHunk?.(
+          parsed as unknown as WorkspaceDiffHunk | { hunk?: WorkspaceDiffHunk; hunks?: WorkspaceDiffHunk[] },
+        );
       } else if (ev === "thinking") {
         handlers.onThinking?.(Boolean(parsed?.thinking));
       } else if (ev === "delta") {
@@ -1281,6 +1513,11 @@ export async function streamAgentAsk(
             conv_id?: string;
             turn_id?: string;
             incognito?: boolean;
+            ephemeral_ws_id?: string;
+            workspace_id?: string;
+            workspace_rev?: number;
+            visual_candidates?: VisualCandidate[];
+            artifact?: AgentArtifactEvent;
             excluded_vaults?: { id: string; name: string; error: string }[];
           },
         );

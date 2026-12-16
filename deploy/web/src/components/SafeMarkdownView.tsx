@@ -1,18 +1,68 @@
-import React, { useMemo, useState } from "react";
-import { Check, Copy, ExternalLink } from "lucide-react";
+import React, { Suspense, useMemo, useState } from "react";
+import {
+  AlertCircle,
+  AlertTriangle,
+  Check,
+  Copy,
+  ExternalLink,
+  Flame,
+  Info,
+  Lightbulb,
+} from "lucide-react";
 import { copyToClipboard } from "../platform/adapter";
 import type { AgentCitation } from "../types";
-import { parseInlineTokens, parseMarkdownBlocks, type InlineToken } from "../utils/assistantMarkdown";
+import {
+  parseInlineTokens,
+  parseMarkdownBlocks,
+  type CalloutVariant,
+  type InlineToken,
+  type MarkdownBlock,
+} from "../utils/assistantMarkdown";
 
-interface SafeMarkdownViewProps {
+const LazyMermaidBlock = React.lazy(() => import("./renderers/LazyMermaidBlock"));
+const LazyChartBlock = React.lazy(() => import("./renderers/LazyChartBlock"));
+const LazyMathBlock = React.lazy(() => import("./renderers/LazyMathBlock"));
+const LazyDataTableBlock = React.lazy(() => import("./renderers/LazyDataTableBlock"));
+
+export interface SafeMarkdownViewProps<
+  T extends { n: number; source: string; vault_name?: string } = AgentCitation,
+> {
   text: string;
-  citations: AgentCitation[];
+  citations: T[];
   suppressCitations?: boolean;
   streaming?: boolean;
-  onClickCitation: (citation: AgentCitation) => void;
+  onClickCitation: (citation: T) => void;
 }
 
 const TASK_RE = /^\[( |x|X)\]\s+(.*)$/;
+
+interface ErrorBoundaryProps {
+  fallback: React.ReactNode;
+  children: React.ReactNode;
+}
+
+interface ErrorBoundaryState {
+  hasError: boolean;
+}
+
+class RendererErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoundaryState> {
+  state: ErrorBoundaryState = { hasError: false };
+
+  static getDerivedStateFromError(): ErrorBoundaryState {
+    return { hasError: true };
+  }
+
+  componentDidCatch(): void {
+    // Fallback UI handles failed async chunk or renderer errors cleanly.
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return this.props.fallback;
+    }
+    return this.props.children;
+  }
+}
 
 const CodeBlockView: React.FC<{ lang: string; text: string }> = ({ lang, text }) => {
   const [copied, setCopied] = useState(false);
@@ -46,15 +96,92 @@ const CodeBlockView: React.FC<{ lang: string; text: string }> = ({ lang, text })
   );
 };
 
-export const SafeMarkdownView: React.FC<SafeMarkdownViewProps> = ({
+interface ListTreeNode {
+  kind: "ul" | "ol";
+  text: string;
+  originalIdx: number;
+  children: ListTreeNode[];
+}
+
+function buildListTree(
+  items: string[],
+  indents: number[] | undefined,
+  itemKinds: ("ul" | "ol")[] | undefined,
+  rootKind: "ul" | "ol",
+): ListTreeNode[] {
+  const roots: ListTreeNode[] = [];
+  const stack: { indent: number; node: ListTreeNode }[] = [];
+
+  for (let i = 0; i < items.length; i += 1) {
+    const indent = indents?.[i] ?? 0;
+    const kind = itemKinds?.[i] ?? rootKind;
+    const node: ListTreeNode = { kind, text: items[i], originalIdx: i, children: [] };
+
+    while (stack.length > 0 && stack[stack.length - 1].indent >= indent) {
+      stack.pop();
+    }
+    if (stack.length === 0) {
+      roots.push(node);
+    } else {
+      stack[stack.length - 1].node.children.push(node);
+    }
+    stack.push({ indent, node });
+  }
+  return roots;
+}
+
+const CALLOUT_STYLES: Record<
+  CalloutVariant,
+  { label: string; border: string; bg: string; titleCls: string; Icon: React.FC<{ className?: string }> }
+> = {
+  note: {
+    label: "Note",
+    border: "border-blue-500/70",
+    bg: "bg-blue-50/70 dark:bg-blue-950/30",
+    titleCls: "text-blue-700 dark:text-blue-300",
+    Icon: Info,
+  },
+  tip: {
+    label: "Tip",
+    border: "border-emerald-500/70",
+    bg: "bg-emerald-50/70 dark:bg-emerald-950/30",
+    titleCls: "text-emerald-700 dark:text-emerald-300",
+    Icon: Lightbulb,
+  },
+  important: {
+    label: "Important",
+    border: "border-violet-500/70",
+    bg: "bg-violet-50/70 dark:bg-violet-950/30",
+    titleCls: "text-violet-700 dark:text-violet-300",
+    Icon: AlertCircle,
+  },
+  warning: {
+    label: "Warning",
+    border: "border-amber-500/70",
+    bg: "bg-amber-50/70 dark:bg-amber-950/30",
+    titleCls: "text-amber-700 dark:text-amber-300",
+    Icon: AlertTriangle,
+  },
+  caution: {
+    label: "Caution",
+    border: "border-rose-500/70",
+    bg: "bg-rose-50/70 dark:bg-rose-950/30",
+    titleCls: "text-rose-700 dark:text-rose-300",
+    Icon: Flame,
+  },
+};
+
+export function SafeMarkdownView<
+  T extends { n: number; source: string; vault_name?: string } = AgentCitation,
+>({
   text,
   citations,
   suppressCitations = false,
   streaming = false,
   onClickCitation,
-}) => {
+}: SafeMarkdownViewProps<T>): React.ReactElement | null {
   const citeMap = useMemo(() => {
-    const m = new Map<number, AgentCitation>();
+    const m = new Map<number, T>();
     if (!suppressCitations) {
       for (const c of citations) {
         if (Number.isInteger(c.n) && c.n > 0) {
@@ -84,6 +211,31 @@ export const SafeMarkdownView: React.FC<SafeMarkdownViewProps> = ({
           >
             {tok.text}
           </code>
+        );
+      }
+      if (tok.kind === "math_inline") {
+        const inlineFallback = (
+          <code className="rounded bg-[var(--bg-muted)] px-1 py-0.5 font-mono text-[12px] text-[var(--ink-primary)]">
+            {`$${tok.text}$`}
+          </code>
+        );
+        return (
+          <RendererErrorBoundary key={k} fallback={inlineFallback}>
+            <Suspense fallback={inlineFallback}>
+              <LazyMathBlock tex={tok.text} displayMode={false} />
+            </Suspense>
+          </RendererErrorBoundary>
+        );
+      }
+      if (tok.kind === "image") {
+        return (
+          <img
+            key={k}
+            src={tok.src}
+            alt={tok.alt}
+            loading="lazy"
+            className="my-1.5 inline-block max-h-96 max-w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-subtle)] object-contain"
+          />
         );
       }
       if (tok.kind === "bold") {
@@ -168,6 +320,72 @@ export const SafeMarkdownView: React.FC<SafeMarkdownViewProps> = ({
     return renderInline(item, keyPrefix);
   };
 
+  const renderNestedList = (
+    nodes: ListTreeNode[],
+    listKind: "ul" | "ol",
+    keyPrefix: string,
+    listDepth: number,
+    startNum: number,
+    showCursorOnLast: boolean,
+    cursorEl: React.ReactNode,
+  ): React.ReactNode => {
+    if (nodes.length === 0) return null;
+    const ulMarker =
+      listDepth === 0 ? "list-disc" : listDepth === 1 ? "list-[circle]" : "list-[square]";
+    const olMarker =
+      listDepth === 0 ? "list-decimal" : listDepth === 1 ? "list-[lower-alpha]" : "list-[lower-roman]";
+
+    const renderChildren = (node: ListTreeNode, idx: number, isParentLast: boolean) => {
+      if (node.children.length === 0) return null;
+      // Group contiguous child runs by kind (ul vs ol)
+      const groups: { kind: "ul" | "ol"; nodes: ListTreeNode[] }[] = [];
+      for (const ch of node.children) {
+        const last = groups[groups.length - 1];
+        if (last && last.kind === ch.kind) {
+          last.nodes.push(ch);
+        } else {
+          groups.push({ kind: ch.kind, nodes: [ch] });
+        }
+      }
+      return (
+        <div className="mt-1 space-y-1">
+          {groups.map((grp, gIdx) =>
+            renderNestedList(
+              grp.nodes,
+              grp.kind,
+              `${keyPrefix}-${idx}-g${gIdx}`,
+              listDepth + 1,
+              1,
+              isParentLast && gIdx === groups.length - 1,
+              cursorEl,
+            ),
+          )}
+        </div>
+      );
+    };
+
+    const itemsEl = nodes.map((node, idx) => {
+      const isLastNode = showCursorOnLast && idx === nodes.length - 1;
+      const attachCursorHere = isLastNode && node.children.length === 0;
+      return (
+        <li key={`${keyPrefix}-${node.originalIdx}`} className="break-words">
+          {renderListItemContent(node.text, `${keyPrefix}-${node.originalIdx}`)}
+          {attachCursorHere && cursorEl}
+          {renderChildren(node, idx, isLastNode)}
+        </li>
+      );
+    });
+
+    if (listKind === "ol") {
+      return (
+        <ol start={startNum} className={`${olMarker} space-y-1 pl-5`}>
+          {itemsEl}
+        </ol>
+      );
+    }
+    return <ul className={`${ulMarker} space-y-1 pl-5`}>{itemsEl}</ul>;
+  };
+
   if (blocks.length === 0) {
     return null;
   }
@@ -179,136 +397,207 @@ export const SafeMarkdownView: React.FC<SafeMarkdownViewProps> = ({
     />
   ) : null;
 
-  return (
-    <div className="space-y-2.5 text-[13px] leading-relaxed text-[var(--ink-primary)]">
-      {blocks.map((blk, i) => {
-        const isLast = i === blocks.length - 1;
-        if (blk.kind === "code") {
-          return <CodeBlockView key={`blk-${i}`} lang={blk.lang} text={blk.text} />;
-        }
-        if (blk.kind === "hr") {
-          return <hr key={`blk-${i}`} className="my-3 border-t border-[var(--border-default)]" />;
-        }
-        if (blk.kind === "heading") {
-          const cls =
-            blk.level === 1
-              ? "border-b border-[var(--border-subtle)] pb-1 pt-1.5 text-[16px] font-bold"
-              : blk.level === 2
-                ? "pt-1.5 text-[15px] font-bold"
-                : blk.level === 3
-                  ? "pt-1 text-[14px] font-semibold"
-                  : "pt-0.5 text-[13px] font-semibold";
-          return (
-            <div key={`blk-${i}`} className={`${cls} text-[var(--ink-primary)]`}>
-              {renderInline(blk.text, `h-${i}`)}
-              {isLast && cursorEl}
+  const renderBlocks = (
+    blockList: MarkdownBlock[],
+    keyPrefix: string,
+    allowCursor: boolean,
+    blockDepth = 0,
+  ): React.ReactNode =>
+    blockList.map((blk, i) => {
+      const isLast = allowCursor && i === blockList.length - 1;
+      const key = `${keyPrefix}-${i}`;
+
+      if (blk.kind === "code") {
+        return <CodeBlockView key={key} lang={blk.lang} text={blk.text} />;
+      }
+
+      if (blk.kind === "mermaid") {
+        const fallback = <CodeBlockView lang="mermaid" text={blk.text} />;
+        return (
+          <RendererErrorBoundary key={key} fallback={fallback}>
+            <Suspense fallback={fallback}>
+              <LazyMermaidBlock code={blk.text} closed={blk.closed ?? !streaming} />
+            </Suspense>
+          </RendererErrorBoundary>
+        );
+      }
+
+      if (blk.kind === "chart") {
+        const fallback = <CodeBlockView lang={blk.variant} text={blk.text} />;
+        return (
+          <RendererErrorBoundary key={key} fallback={fallback}>
+            <Suspense fallback={fallback}>
+              <LazyChartBlock spec={blk.text} variant={blk.variant} closed={blk.closed ?? !streaming} />
+            </Suspense>
+          </RendererErrorBoundary>
+        );
+      }
+
+      if (blk.kind === "math") {
+        const fallback = <CodeBlockView lang="latex" text={blk.text} />;
+        return (
+          <RendererErrorBoundary key={key} fallback={fallback}>
+            <Suspense fallback={fallback}>
+              <LazyMathBlock tex={blk.text} displayMode />
+            </Suspense>
+          </RendererErrorBoundary>
+        );
+      }
+
+      if (blk.kind === "hr") {
+        return <hr key={key} className="my-3 border-t border-[var(--border-default)]" />;
+      }
+
+      if (blk.kind === "heading") {
+        const cls =
+          blk.level === 1
+            ? "border-b border-[var(--border-subtle)] pb-1 pt-1.5 text-[16px] font-bold"
+            : blk.level === 2
+              ? "pt-1.5 text-[15px] font-bold"
+              : blk.level === 3
+                ? "pt-1 text-[14px] font-semibold"
+                : "pt-0.5 text-[13px] font-semibold";
+        const HeadingTag = `h${blk.level}` as const;
+        return (
+          <HeadingTag key={key} id={blk.id} className={`${cls} scroll-mt-4 text-[var(--ink-primary)]`}>
+            {renderInline(blk.text, `${key}-h`)}
+            {isLast && cursorEl}
+          </HeadingTag>
+        );
+      }
+
+      if (blk.kind === "callout") {
+        const style = CALLOUT_STYLES[blk.variant];
+        const IconComp = style.Icon;
+        const innerSrc = blk.lines.join("\n");
+        const innerBlocks = blockDepth < 4 && innerSrc.trim() ? parseMarkdownBlocks(innerSrc) : [];
+        return (
+          <div
+            key={key}
+            className={`space-y-1.5 rounded-r-xl border-l-4 ${style.border} ${style.bg} px-3.5 py-2.5 text-xs`}
+          >
+            <div className={`flex items-center gap-1.5 font-semibold ${style.titleCls}`}>
+              <IconComp className="h-3.5 w-3.5 shrink-0" />
+              <span>{blk.title || style.label}</span>
             </div>
-          );
-        }
-        if (blk.kind === "blockquote") {
-          return (
-            <blockquote
-              key={`blk-${i}`}
-              className="rounded-r-lg border-l-3 border-[var(--accent)]/60 bg-[var(--bg-subtle)] px-3 py-2 text-xs text-[var(--ink-secondary)]"
-            >
-              {blk.lines.map((ln, lIdx) => (
-                <div key={`q-${i}-${lIdx}`} className="whitespace-pre-wrap break-words">
-                  {renderInline(ln, `q-${i}-${lIdx}`)}
+            {innerBlocks.length > 0 ? (
+              <div className="space-y-1.5 text-[var(--ink-primary)]">
+                {renderBlocks(innerBlocks, `${key}-co`, isLast, blockDepth + 1)}
+              </div>
+            ) : (
+              blk.lines.length > 0 && (
+                <div className="whitespace-pre-wrap break-words text-[var(--ink-secondary)]">
+                  {renderInline(innerSrc, `${key}-cot`)}
                 </div>
-              ))}
-            </blockquote>
-          );
-        }
-        if (blk.kind === "table") {
-          const alignClass = (a: "left" | "center" | "right" | null) =>
-            a === "center" ? "text-center" : a === "right" ? "text-right" : "text-left";
-          return (
-            <div
-              key={`blk-${i}`}
-              className="overflow-x-auto rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)]"
-            >
-              <table className="w-full border-collapse text-xs">
-                <thead className="bg-[var(--bg-muted)]/70">
-                  <tr>
-                    {blk.headers.map((h, hIdx) => (
-                      <th
-                        key={`th-${i}-${hIdx}`}
-                        className={`border-b border-[var(--border-default)] px-3 py-2 font-semibold text-[var(--ink-primary)] ${alignClass(
-                          blk.alignments[hIdx] ?? null,
+              )
+            )}
+          </div>
+        );
+      }
+
+      if (blk.kind === "blockquote") {
+        const innerSrc = blk.lines.join("\n");
+        const innerBlocks = blockDepth < 4 && innerSrc.trim() ? parseMarkdownBlocks(innerSrc) : [];
+        return (
+          <blockquote
+            key={key}
+            className="space-y-1.5 rounded-r-lg border-l-3 border-[var(--accent)]/60 bg-[var(--bg-subtle)] px-3 py-2 text-xs text-[var(--ink-secondary)]"
+          >
+            {innerBlocks.length > 0
+              ? renderBlocks(innerBlocks, `${key}-q`, isLast, blockDepth + 1)
+              : blk.lines.map((ln, lIdx) => (
+                  <div key={`${key}-ql-${lIdx}`} className="whitespace-pre-wrap break-words">
+                    {renderInline(ln, `${key}-ql-${lIdx}`)}
+                  </div>
+                ))}
+          </blockquote>
+        );
+      }
+
+      if (blk.kind === "table") {
+        const alignClass = (a: "left" | "center" | "right" | null) =>
+          a === "center" ? "text-center" : a === "right" ? "text-right" : "text-left";
+        const plainTableFallback = (
+          <div className="overflow-x-auto rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)]">
+            <table className="w-full border-collapse text-xs">
+              <thead className="bg-[var(--bg-muted)]/70">
+                <tr>
+                  {blk.headers.map((h, hIdx) => (
+                    <th
+                      key={`${key}-th-${hIdx}`}
+                      className={`border-b border-[var(--border-default)] px-3 py-2 font-semibold text-[var(--ink-primary)] ${alignClass(
+                        blk.alignments[hIdx] ?? null,
+                      )}`}
+                    >
+                      {renderInline(h, `${key}-th-${hIdx}`)}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[var(--border-subtle)]">
+                {blk.rows.map((row, rIdx) => (
+                  <tr key={`${key}-tr-${rIdx}`} className={rIdx % 2 === 1 ? "bg-[var(--bg-subtle)]/45" : ""}>
+                    {row.map((cell, cIdx) => (
+                      <td
+                        key={`${key}-td-${rIdx}-${cIdx}`}
+                        className={`px-3 py-1.5 align-top break-words text-[var(--ink-secondary)] ${alignClass(
+                          blk.alignments[cIdx] ?? null,
                         )}`}
                       >
-                        {renderInline(h, `th-${i}-${hIdx}`)}
-                      </th>
+                        {renderInline(cell, `${key}-td-${rIdx}-${cIdx}`)}
+                      </td>
                     ))}
                   </tr>
-                </thead>
-                <tbody className="divide-y divide-[var(--border-subtle)]">
-                  {blk.rows.map((row, rIdx) => (
-                    <tr key={`tr-${i}-${rIdx}`} className={rIdx % 2 === 1 ? "bg-[var(--bg-subtle)]/45" : ""}>
-                      {row.map((cell, cIdx) => (
-                        <td
-                          key={`td-${i}-${rIdx}-${cIdx}`}
-                          className={`px-3 py-1.5 align-top break-words text-[var(--ink-secondary)] ${alignClass(
-                            blk.alignments[cIdx] ?? null,
-                          )}`}
-                        >
-                          {renderInline(cell, `td-${i}-${rIdx}-${cIdx}`)}
-                        </td>
-                      ))}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          );
-        }
-        if (blk.kind === "ul") {
-          return (
-            <ul key={`blk-${i}`} className="list-disc space-y-1 pl-5">
-              {blk.items.map((item, idx) => {
-                const indent = blk.indents?.[idx] ?? 0;
-                const isLastItem = isLast && idx === blk.items.length - 1;
-                return (
-                  <li
-                    key={`ul-${i}-${idx}`}
-                    style={indent > 0 ? { marginLeft: `${indent * 16}px` } : undefined}
-                    className="break-words"
-                  >
-                    {renderListItemContent(item, `ul-${i}-${idx}`)}
-                    {isLastItem && cursorEl}
-                  </li>
-                );
-              })}
-            </ul>
-          );
-        }
-        if (blk.kind === "ol") {
-          return (
-            <ol key={`blk-${i}`} start={blk.start} className="list-decimal space-y-1 pl-5">
-              {blk.items.map((item, idx) => {
-                const indent = blk.indents?.[idx] ?? 0;
-                const isLastItem = isLast && idx === blk.items.length - 1;
-                return (
-                  <li
-                    key={`ol-${i}-${idx}`}
-                    style={indent > 0 ? { marginLeft: `${indent * 16}px` } : undefined}
-                    className="break-words"
-                  >
-                    {renderListItemContent(item, `ol-${i}-${idx}`)}
-                    {isLastItem && cursorEl}
-                  </li>
-                );
-              })}
-            </ol>
-          );
-        }
-        return (
-          <p key={`blk-${i}`} className="whitespace-pre-wrap break-words">
-            {renderInline(blk.text, `p-${i}`)}
-            {isLast && cursorEl}
-          </p>
+                ))}
+              </tbody>
+            </table>
+          </div>
         );
-      })}
+
+        return (
+          <RendererErrorBoundary key={key} fallback={plainTableFallback}>
+            <Suspense fallback={plainTableFallback}>
+              <LazyDataTableBlock
+                headers={blk.headers}
+                rows={blk.rows}
+                alignments={blk.alignments}
+                renderHeader={(raw, colIdx) => renderInline(raw, `${key}-lth-${colIdx}`)}
+                renderCell={(raw, colIdx, rowIdx) => renderInline(raw, `${key}-ltd-${rowIdx}-${colIdx}`)}
+              />
+            </Suspense>
+          </RendererErrorBoundary>
+        );
+      }
+
+      if (blk.kind === "ul") {
+        const tree = buildListTree(blk.items, blk.indents, blk.itemKinds, "ul");
+        return (
+          <React.Fragment key={key}>
+            {renderNestedList(tree, "ul", `${key}-ul`, 0, 1, isLast, cursorEl)}
+          </React.Fragment>
+        );
+      }
+
+      if (blk.kind === "ol") {
+        const tree = buildListTree(blk.items, blk.indents, blk.itemKinds, "ol");
+        return (
+          <React.Fragment key={key}>
+            {renderNestedList(tree, "ol", `${key}-ol`, 0, blk.start, isLast, cursorEl)}
+          </React.Fragment>
+        );
+      }
+
+      return (
+        <p key={key} className="whitespace-pre-wrap break-words">
+          {renderInline(blk.text, `${key}-p`)}
+          {isLast && cursorEl}
+        </p>
+      );
+    });
+
+  return (
+    <div className="space-y-2.5 text-[13px] leading-relaxed text-[var(--ink-primary)]">
+      {renderBlocks(blocks, "blk", true, 0)}
     </div>
   );
-};
+}

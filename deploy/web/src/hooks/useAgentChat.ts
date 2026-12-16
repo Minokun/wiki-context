@@ -1,12 +1,18 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, streamAgentAsk } from "../api/client";
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import { api, streamAgentAsk, WorkspaceConflictError } from "../api/client";
 import type {
+  AgentArtifactEvent,
   AgentCitation,
   AgentConversationSummary,
   AgentTurn,
   AssistantConfigResponse,
   CitationReadResponse,
   ResearchPlan,
+  SelectionRewriteRequest,
+  VisualCandidate,
+  WorkspaceBlock,
+  WorkspaceDiffHunk,
+  WorkspaceState,
 } from "../types";
 import {
   computeVaultSelectionState,
@@ -15,6 +21,13 @@ import {
   reconcileVaultSelection,
   type VaultPoolEntry,
 } from "../utils/assistantPoolRules";
+import {
+  blocksToMarkdown,
+  buildSelectionRewritePrompt,
+  createInitialStudioState,
+  reduceStudioState,
+  type StudioTab,
+} from "../utils/documentStudio";
 
 export function makeCitationKey(cit: Pick<AgentCitation, "vault_id" | "source" | "page_num" | "line_start" | "line_end">): string {
   return `${cit.vault_id}::${cit.source}::${cit.page_num ?? ""}::${cit.line_start ?? ""}::${cit.line_end ?? ""}`;
@@ -63,6 +76,26 @@ export function useAgentChat(options: {
   const [citationReads, setCitationReads] = useState<
     Record<string, { loading: boolean; result?: CitationReadResponse }>
   >({});
+
+  // Document Studio & Ephemeral Workspace State
+  const [ephemeralWsId, setEphemeralWsId] = useState("");
+  const ephemeralWsIdRef = useRef("");
+  ephemeralWsIdRef.current = ephemeralWsId;
+  const [workspace, setWorkspace] = useState<WorkspaceState | null>(null);
+  const [workspaceLoading, setWorkspaceLoading] = useState(false);
+  const [workspaceSaving, setWorkspaceSaving] = useState(false);
+  const [workspaceConflict, setWorkspaceConflict] = useState<{
+    latestRev?: number;
+    message: string;
+  } | null>(null);
+  const [studioState, dispatchStudio] = useReducer(
+    reduceStudioState,
+    0,
+    createInitialStudioState,
+  );
+  const workbenchActive = studioState.mode !== "COLLAPSED";
+  const workbenchActiveRef = useRef(workbenchActive);
+  workbenchActiveRef.current = workbenchActive;
 
   const abortRef = useRef<AbortController | null>(null);
   const planAbortRef = useRef<AbortController | null>(null);
@@ -146,12 +179,24 @@ export function useAgentChat(options: {
   }, [refreshHistory]);
 
   useEffect(() => {
+    const handleBeforeUnload = () => {
+      const ephId = ephemeralWsIdRef.current;
+      if (ephId) {
+        void api.closeEphemeralWorkspace(ephId, true);
+      }
+    };
+    window.addEventListener("beforeunload", handleBeforeUnload);
     return () => {
+      window.removeEventListener("beforeunload", handleBeforeUnload);
       seqRef.current += 1;
       abortRef.current?.abort();
       abortRef.current = null;
       planAbortRef.current?.abort();
       planAbortRef.current = null;
+      if (ephemeralWsIdRef.current) {
+        void api.closeEphemeralWorkspace(ephemeralWsIdRef.current, true);
+        ephemeralWsIdRef.current = "";
+      }
     };
   }, []);
 
@@ -170,6 +215,43 @@ export function useAgentChat(options: {
     [poolSelection.perVault],
   );
 
+  const closeActiveEphemeralIfAny = useCallback(() => {
+    const curEph = ephemeralWsIdRef.current;
+    if (!curEph) return;
+    ephemeralWsIdRef.current = "";
+    setEphemeralWsId("");
+    void api.closeEphemeralWorkspace(curEph);
+  }, []);
+
+  const refreshWorkspace = useCallback(
+    async (override?: { conv_id?: string; ephemeral_ws_id?: string; focusDiff?: boolean }) => {
+      const conv_id = override?.conv_id ?? (activeConvIdRef.current || undefined);
+      const ephemeral_ws_id = override?.ephemeral_ws_id ?? (ephemeralWsIdRef.current || undefined);
+      if (!conv_id && !ephemeral_ws_id) return null;
+      setWorkspaceLoading(true);
+      try {
+        const ws = await api.getAssistantWorkspace({ conv_id, ephemeral_ws_id });
+        if (ws.ephemeral && ws.ws_id && !ephemeralWsIdRef.current) {
+          ephemeralWsIdRef.current = ws.ws_id;
+          setEphemeralWsId(ws.ws_id);
+        }
+        setWorkspace(ws);
+        setWorkspaceConflict(null);
+        dispatchStudio({
+          type: "SYNC_PENDING_HUNKS",
+          count: Array.isArray(ws.pending_hunks) ? ws.pending_hunks.length : 0,
+          focusDiff: override?.focusDiff,
+        });
+        return ws;
+      } catch {
+        return null;
+      } finally {
+        setWorkspaceLoading(false);
+      }
+    },
+    [],
+  );
+
   const startNewChat = useCallback(
     (forceSelectIds?: string[]) => {
       seqRef.current += 1;
@@ -177,6 +259,7 @@ export function useAgentChat(options: {
       abortRef.current = null;
       planAbortRef.current?.abort();
       planAbortRef.current = null;
+      closeActiveEphemeralIfAny();
       setPlanning(false);
       setPendingPlan(null);
       setStreaming(false);
@@ -187,6 +270,10 @@ export function useAgentChat(options: {
       setTurns([]);
       setActiveCitationKey("");
       setCitationReads({});
+      setWorkspace(null);
+      setWorkspaceConflict(null);
+      dispatchStudio({ type: "SYNC_PENDING_HUNKS", count: 0 });
+      dispatchStudio({ type: "CLOSE_STUDIO" });
       userTouchedSelectionRef.current = Boolean(forceSelectIds);
       if (forceSelectIds) {
         setSelectedVaultIds(forceSelectIds);
@@ -194,7 +281,7 @@ export function useAgentChat(options: {
         setSelectedVaultIds(pickDefaultSelectedVaults(poolEntries));
       }
     },
-    [poolEntries],
+    [closeActiveEphemeralIfAny, poolEntries],
   );
 
   const openConversation = useCallback(
@@ -207,6 +294,7 @@ export function useAgentChat(options: {
         abortRef.current = null;
         planAbortRef.current?.abort();
         planAbortRef.current = null;
+        closeActiveEphemeralIfAny();
         setPlanning(false);
         setPendingPlan(null);
         setStreaming(false);
@@ -216,6 +304,9 @@ export function useAgentChat(options: {
         setIsPersistedConv(true);
         setActiveCitationKey("");
         setCitationReads({});
+        setWorkspace(null);
+        setWorkspaceConflict(null);
+        dispatchStudio({ type: "SYNC_PENDING_HUNKS", count: 0 });
         userTouchedSelectionRef.current = true;
 
         const mappedTurns: AgentTurn[] = (detail.turns || []).map((t) => ({
@@ -248,11 +339,24 @@ export function useAgentChat(options: {
           { isPersistedConversation: true },
         );
         setSelectedVaultIds(safeState.validSelectedIds);
+
+        // Load persisted workspace for this conversation if it has blocks/artifacts
+        void api
+          .getAssistantWorkspace({ conv_id: detail.id })
+          .then((ws) => {
+            if (activeConvIdRef.current !== detail.id) return;
+            setWorkspace(ws);
+            const hunkCount = Array.isArray(ws.pending_hunks) ? ws.pending_hunks.length : 0;
+            dispatchStudio({ type: "SYNC_PENDING_HUNKS", count: hunkCount });
+          })
+          .catch(() => {
+            // No workspace yet for this conversation
+          });
       } catch (e) {
         onToast("error", e instanceof Error ? e.message : String(e));
       }
     },
-    [poolEntries, onToast],
+    [closeActiveEphemeralIfAny, poolEntries, onToast],
   );
 
   const renameConversation = useCallback(
@@ -489,6 +593,11 @@ export function useAgentChat(options: {
       rawQuestion: string,
       modeOverride?: "fast" | "deep_research",
       researchPlanOverride?: ResearchPlan,
+      askOptions?: {
+        explicitVisualFocus?: boolean;
+        workbenchActive?: boolean;
+        selectionRewrite?: SelectionRewriteRequest;
+      },
     ) => {
       const q = rawQuestion.trim();
       const vids = poolSelection.validSelectedIds;
@@ -546,6 +655,45 @@ export function useAgentChat(options: {
 
       let receivedDoneOrError = false;
       let resolvedConvId = activeConvIdRef.current;
+      let resolvedEphWsId = ephemeralWsIdRef.current;
+      const effWorkbenchActive = Boolean(askOptions?.workbenchActive ?? workbenchActiveRef.current);
+
+      const handleIncomingArtifact = (art: AgentArtifactEvent) => {
+        const nextAid = art.aid || art.artifact_id;
+        setWorkspace((prev) => {
+          const base: WorkspaceState = prev || {
+            ws_id: art.ws_id || resolvedEphWsId || resolvedConvId || "workspace",
+            ephemeral: Boolean(poolSelection.isIncognito || resolvedEphWsId),
+            rev: typeof art.rev === "number" ? art.rev : 0,
+            title: art.title || "工作台文档",
+            blocks: [],
+            pending_hunks: [],
+            artifacts: [],
+            snapshots: [],
+          };
+          const nextArtifacts = [...(base.artifacts || [])];
+          if (nextAid && !nextArtifacts.some((a) => a.aid === nextAid)) {
+            nextArtifacts.push({
+              aid: nextAid,
+              ext: art.ext || "docx",
+              rev: art.rev,
+              title: art.title,
+            });
+          }
+          return {
+            ...base,
+            ws_id: art.ws_id || base.ws_id,
+            rev: typeof art.rev === "number" ? art.rev : base.rev,
+            title: art.title || base.title,
+            blocks: Array.isArray(art.blocks) && art.blocks.length > 0 ? art.blocks : base.blocks,
+            artifacts: nextArtifacts,
+          };
+        });
+        dispatchStudio({
+          type: "OPEN_STUDIO",
+          tab: nextAid ? "office" : "preview",
+        });
+      };
 
       try {
         await streamAgentAsk(
@@ -553,6 +701,9 @@ export function useAgentChat(options: {
             vault_ids: vids,
             question: q,
             mode: effMode,
+            workbench_active: effWorkbenchActive,
+            ...(resolvedEphWsId ? { ephemeral_ws_id: resolvedEphWsId } : {}),
+            ...(askOptions?.explicitVisualFocus ? { explicit_visual_focus: true } : {}),
             ...(effMode === "deep_research" && researchPlanOverride
               ? { research_plan: researchPlanOverride }
               : {}),
@@ -562,6 +713,11 @@ export function useAgentChat(options: {
           {
             onMeta: (meta) => {
               if (seqRef.current !== mySeq) return;
+              if (meta.ephemeral_ws_id) {
+                resolvedEphWsId = meta.ephemeral_ws_id;
+                ephemeralWsIdRef.current = meta.ephemeral_ws_id;
+                setEphemeralWsId(meta.ephemeral_ws_id);
+              }
               if (meta.conv_id && !meta.incognito) {
                 resolvedConvId = meta.conv_id;
                 setActiveConvId(meta.conv_id);
@@ -611,6 +767,55 @@ export function useAgentChat(options: {
                 prev.map((t) => (t.id === localTurnId ? { ...t, citations: cites } : t)),
               );
             },
+            onArtifact: (art) => {
+              if (seqRef.current !== mySeq) return;
+              handleIncomingArtifact(art);
+              if (resolvedConvId || resolvedEphWsId) {
+                void refreshWorkspace({
+                  conv_id: resolvedConvId || undefined,
+                  ephemeral_ws_id: resolvedEphWsId || undefined,
+                });
+              }
+            },
+            onDiffHunk: (payload) => {
+              if (seqRef.current !== mySeq) return;
+              const incoming: WorkspaceDiffHunk[] = [];
+              if (payload && typeof payload === "object") {
+                if ("hunks" in payload && Array.isArray(payload.hunks)) {
+                  incoming.push(...payload.hunks);
+                } else if ("hunk" in payload && payload.hunk) {
+                  incoming.push(payload.hunk);
+                } else if ("hunk_id" in payload && payload.hunk_id) {
+                  incoming.push(payload as WorkspaceDiffHunk);
+                }
+              }
+              if (incoming.length === 0) return;
+              let nextCount = incoming.length;
+              setWorkspace((prev) => {
+                const base: WorkspaceState = prev || {
+                  ws_id: resolvedEphWsId || resolvedConvId || "workspace",
+                  ephemeral: Boolean(poolSelection.isIncognito || resolvedEphWsId),
+                  rev: 0,
+                  title: "工作台文档",
+                  blocks: [],
+                  pending_hunks: [],
+                  artifacts: [],
+                  snapshots: [],
+                };
+                const existingIds = new Set((base.pending_hunks || []).map((h) => h.hunk_id));
+                const merged = [
+                  ...(base.pending_hunks || []),
+                  ...incoming.filter((h) => h.hunk_id && !existingIds.has(h.hunk_id)),
+                ];
+                nextCount = merged.length;
+                return { ...base, pending_hunks: merged };
+              });
+              dispatchStudio({
+                type: "SYNC_PENDING_HUNKS",
+                count: nextCount,
+                focusDiff: true,
+              });
+            },
             onThinking: (val) => {
               if (seqRef.current !== mySeq) return;
               setTurns((prev) =>
@@ -634,6 +839,17 @@ export function useAgentChat(options: {
             onDone: (meta) => {
               if (seqRef.current !== mySeq) return;
               receivedDoneOrError = true;
+              if (meta.ephemeral_ws_id) {
+                resolvedEphWsId = meta.ephemeral_ws_id;
+                ephemeralWsIdRef.current = meta.ephemeral_ws_id;
+                setEphemeralWsId(meta.ephemeral_ws_id);
+              }
+              if (meta.artifact) {
+                handleIncomingArtifact(meta.artifact);
+              }
+              const visCands: VisualCandidate[] | undefined = Array.isArray(meta.visual_candidates)
+                ? meta.visual_candidates
+                : undefined;
               setTurns((prev) =>
                 prev.map((t) =>
                   t.id === localTurnId
@@ -643,11 +859,23 @@ export function useAgentChat(options: {
                         thinking: false,
                         retrieval_mode: meta.retrieval_mode,
                         degraded_reason: meta.degraded_reason,
+                        visual_candidates: visCands,
                         meta,
                       }
                     : t,
                 ),
               );
+              if (
+                meta.workspace_id ||
+                meta.workspace_rev !== undefined ||
+                meta.artifact ||
+                effWorkbenchActive
+              ) {
+                void refreshWorkspace({
+                  conv_id: meta.conv_id || resolvedConvId || undefined,
+                  ephemeral_ws_id: meta.ephemeral_ws_id || resolvedEphWsId || undefined,
+                });
+              }
             },
             onError: (errObj) => {
               if (seqRef.current !== mySeq) return;
@@ -713,7 +941,246 @@ export function useAgentChat(options: {
       poolSelection.isIncognito,
       poolSelection.validSelectedIds,
       refreshHistory,
+      refreshWorkspace,
     ],
+  );
+
+  const openStudio = useCallback(
+    (tab?: StudioTab) => {
+      dispatchStudio({ type: "OPEN_STUDIO", tab });
+      if (!workspace && (activeConvIdRef.current || ephemeralWsIdRef.current)) {
+        void refreshWorkspace();
+      }
+    },
+    [refreshWorkspace, workspace],
+  );
+
+  const closeStudio = useCallback(() => {
+    dispatchStudio({ type: "CLOSE_STUDIO" });
+  }, []);
+
+  const setStudioTab = useCallback((tab: StudioTab) => {
+    dispatchStudio({ type: "SET_TAB", tab });
+  }, []);
+
+  const startSelectionRewrite = useCallback((blockId: string, quote: string) => {
+    dispatchStudio({ type: "START_SELECTION_REWRITE", blockId, quote });
+  }, []);
+
+  const cancelSelectionRewrite = useCallback(() => {
+    dispatchStudio({ type: "CANCEL_SELECTION_REWRITE" });
+  }, []);
+
+  const submitSelectionRewrite = useCallback(
+    async (instruction: string) => {
+      const sel = studioState.selection;
+      const cleanInst = instruction.trim();
+      if (!sel || !cleanInst) return;
+      dispatchStudio({ type: "SUBMIT_SELECTION_REWRITE" });
+      const prompt = buildSelectionRewritePrompt({
+        block_id: sel.blockId,
+        quote: sel.quote,
+        instruction: cleanInst,
+      });
+      await sendQuestion(prompt, "fast", undefined, {
+        workbenchActive: true,
+        selectionRewrite: {
+          block_id: sel.blockId,
+          quote: sel.quote,
+          instruction: cleanInst,
+        },
+      });
+    },
+    [sendQuestion, studioState.selection],
+  );
+
+  const saveWorkspaceBlocks = useCallback(
+    async (blocks: WorkspaceBlock[], title?: string): Promise<boolean> => {
+      const conv_id = activeConvIdRef.current || undefined;
+      const ephemeral_ws_id = ephemeralWsIdRef.current || undefined;
+      const ws_id = workspace?.ws_id || undefined;
+      if (!conv_id && !ephemeral_ws_id && !ws_id) {
+        onToast("error", "工作区尚未初始化，请先从回答导入或生成文档");
+        return false;
+      }
+      setWorkspaceSaving(true);
+      try {
+        const updated = await api.saveAssistantWorkspace({
+          conv_id,
+          ephemeral_ws_id,
+          ws_id,
+          base_rev: workspace?.rev ?? 0,
+          title: title ?? workspace?.title,
+          blocks,
+        });
+        setWorkspace(updated);
+        setWorkspaceConflict(null);
+        onToast("success", `已保存修订 rev ${updated.rev}`);
+        return true;
+      } catch (err) {
+        if (err instanceof WorkspaceConflictError) {
+          setWorkspaceConflict({ latestRev: err.latestRev, message: err.message });
+          if (err.workspace) setWorkspace(err.workspace);
+          onToast("error", err.message);
+        } else {
+          onToast("error", err instanceof Error ? err.message : String(err));
+        }
+        return false;
+      } finally {
+        setWorkspaceSaving(false);
+      }
+    },
+    [onToast, workspace?.rev, workspace?.title, workspace?.ws_id],
+  );
+
+  const applyDiffHunk = useCallback(
+    async (hunkId: string, action: "accept" | "reject") => {
+      const conv_id = activeConvIdRef.current || undefined;
+      const ephemeral_ws_id = ephemeralWsIdRef.current || undefined;
+      const ws_id = workspace?.ws_id || undefined;
+      if (!conv_id && !ephemeral_ws_id && !ws_id) return;
+      setWorkspaceSaving(true);
+      try {
+        const updated = await api.applyWorkspaceDiffAction({
+          conv_id,
+          ephemeral_ws_id,
+          ws_id,
+          hunk_id: hunkId,
+          action,
+          base_rev: workspace?.rev ?? 0,
+        });
+        setWorkspace(updated);
+        setWorkspaceConflict(null);
+        dispatchStudio({
+          type: "SYNC_PENDING_HUNKS",
+          count: Array.isArray(updated.pending_hunks) ? updated.pending_hunks.length : 0,
+        });
+        onToast("success", action === "accept" ? "已采纳修改" : "已拒绝修改");
+      } catch (err) {
+        if (err instanceof WorkspaceConflictError) {
+          setWorkspaceConflict({ latestRev: err.latestRev, message: err.message });
+          onToast("error", err.message);
+        } else {
+          onToast("error", err instanceof Error ? err.message : String(err));
+        }
+      } finally {
+        setWorkspaceSaving(false);
+      }
+    },
+    [onToast, workspace?.rev, workspace?.ws_id],
+  );
+
+  const rollbackWorkspaceRev = useCallback(
+    async (targetRev: number) => {
+      const conv_id = activeConvIdRef.current || undefined;
+      const ephemeral_ws_id = ephemeralWsIdRef.current || undefined;
+      const ws_id = workspace?.ws_id || undefined;
+      if (!conv_id && !ephemeral_ws_id && !ws_id) return;
+      setWorkspaceSaving(true);
+      try {
+        const updated = await api.rollbackAssistantWorkspace({
+          conv_id,
+          ephemeral_ws_id,
+          ws_id,
+          target_rev: targetRev,
+          base_rev: workspace?.rev,
+        });
+        setWorkspace(updated);
+        setWorkspaceConflict(null);
+        dispatchStudio({
+          type: "SYNC_PENDING_HUNKS",
+          count: Array.isArray(updated.pending_hunks) ? updated.pending_hunks.length : 0,
+        });
+        onToast("success", `已回退至版本 rev ${targetRev}（当前 rev ${updated.rev}）`);
+      } catch (err) {
+        if (err instanceof WorkspaceConflictError) {
+          setWorkspaceConflict({ latestRev: err.latestRev, message: err.message });
+          onToast("error", err.message);
+        } else {
+          onToast("error", err instanceof Error ? err.message : String(err));
+        }
+      } finally {
+        setWorkspaceSaving(false);
+      }
+    },
+    [onToast, workspace?.rev, workspace?.ws_id],
+  );
+
+  const hydrateTurnToStudio = useCallback(
+    async (turn: AgentTurn) => {
+      if (!turn.answer.trim()) return;
+      setWorkspaceLoading(true);
+      try {
+        const ws = await api.importTurnToWorkspace({
+          conv_id: activeConvIdRef.current || undefined,
+          ephemeral_ws_id: ephemeralWsIdRef.current || undefined,
+          ws_id: workspace?.ws_id || undefined,
+          title: (turn.question || "工作台文档").trim().slice(0, 60),
+          question: turn.question,
+          answer: turn.answer,
+          citations: turn.citations,
+          vault_ids: poolSelection.validSelectedIds,
+        });
+        if (ws.ephemeral && ws.ws_id) {
+          ephemeralWsIdRef.current = ws.ws_id;
+          setEphemeralWsId(ws.ws_id);
+        }
+        setWorkspace(ws);
+        setWorkspaceConflict(null);
+        dispatchStudio({ type: "OPEN_STUDIO", tab: "preview" });
+        onToast("success", "已在活文档工作台打开");
+      } catch (err) {
+        onToast("error", err instanceof Error ? err.message : String(err));
+      } finally {
+        setWorkspaceLoading(false);
+      }
+    },
+    [onToast, poolSelection.validSelectedIds, workspace?.ws_id],
+  );
+
+  const saveWorkspaceToWikiVault = useCallback(
+    async (payload: {
+      vault_id: string;
+      relative_path?: string;
+      title?: string;
+      artifact_id?: string;
+      artifact_ext?: string;
+      overwrite?: boolean;
+    }): Promise<boolean> => {
+      const conv_id = activeConvIdRef.current || undefined;
+      const ephemeral_ws_id = ephemeralWsIdRef.current || undefined;
+      const ws_id = workspace?.ws_id || undefined;
+      if (!conv_id && !ephemeral_ws_id && !ws_id) {
+        onToast("error", "当前工作区为空，无法保存到知识库");
+        return false;
+      }
+      setWorkspaceSaving(true);
+      try {
+        const content = payload.artifact_id
+          ? undefined
+          : blocksToMarkdown(workspace?.blocks || []);
+        const res = await api.saveWorkspaceToWiki({
+          conv_id,
+          ephemeral_ws_id,
+          ws_id,
+          vault_id: payload.vault_id,
+          relative_path: payload.relative_path,
+          title: payload.title || workspace?.title,
+          artifact_id: payload.artifact_id,
+          artifact_ext: payload.artifact_ext,
+          content,
+          overwrite: payload.overwrite,
+        });
+        onToast("success", `已保存到知识库：${res.filename || res.path || payload.vault_id}`);
+        return true;
+      } catch (err) {
+        onToast("error", err instanceof Error ? err.message : String(err));
+        return false;
+      } finally {
+        setWorkspaceSaving(false);
+      }
+    },
+    [onToast, workspace?.blocks, workspace?.title, workspace?.ws_id],
   );
 
   return {
@@ -776,5 +1243,24 @@ export function useAgentChat(options: {
     ),
     stopStreaming,
     readCitation,
+    ephemeralWsId,
+    workspace,
+    workspaceLoading,
+    workspaceSaving,
+    workspaceConflict,
+    studioState,
+    workbenchActive,
+    openStudio,
+    closeStudio,
+    setStudioTab,
+    refreshWorkspace,
+    startSelectionRewrite,
+    cancelSelectionRewrite,
+    submitSelectionRewrite,
+    saveWorkspaceBlocks,
+    applyDiffHunk,
+    rollbackWorkspaceRev,
+    hydrateTurnToStudio,
+    saveWorkspaceToWikiVault,
   };
 }

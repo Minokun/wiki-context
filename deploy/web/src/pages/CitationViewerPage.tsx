@@ -8,6 +8,7 @@ import {
   ChevronRight,
   Copy,
   FileCode2,
+  FileSpreadsheet,
   FileText,
   FolderOpen,
   Image as ImageIcon,
@@ -19,9 +20,10 @@ import {
   ZoomOut,
 } from "lucide-react";
 import { api } from "../api/client";
+import { OfficeInspectStructuredView } from "../components/DocumentStudioPane";
 import { SafeMarkdownView } from "../components/SafeMarkdownView";
 import { copyToClipboard } from "../platform/adapter";
-import type { CitationReadResponse } from "../types";
+import type { CitationReadResponse, OfficePreviewResponse } from "../types";
 import { classifyCitationBadge, splitDocumentForHighlight } from "../utils/assistantPoolRules";
 
 interface InitialCitationParams {
@@ -37,7 +39,7 @@ interface InitialCitationParams {
   originSources: string[];
 }
 
-type ViewerMode = "pdf_page" | "pdf_embed" | "image" | "rendered" | "raw";
+type ViewerMode = "pdf_page" | "pdf_embed" | "image" | "office" | "rendered" | "raw";
 
 function parseIntParam(raw: string | null): number | null {
   if (raw === null || raw.trim() === "") return null;
@@ -101,6 +103,14 @@ export const CitationViewerPage: React.FC = () => {
   const [sourceFileLoading, setSourceFileLoading] = useState(false);
   const [sourceFileError, setSourceFileError] = useState<string>("");
   const [zoomPct, setZoomPct] = useState<number>(100);
+
+  // Office structured & optional page preview state
+  const [officePreview, setOfficePreview] = useState<OfficePreviewResponse | null>(null);
+  const [officeLoading, setOfficeLoading] = useState(false);
+  const [officeError, setOfficeError] = useState("");
+  const [officeSubMode, setOfficeSubMode] = useState<"structured" | "pages">("structured");
+  const [officePageUrls, setOfficePageUrls] = useState<string[]>([]);
+  const [officePageIdx, setOfficePageIdx] = useState(0);
 
   const highlightRef = useRef<HTMLDivElement | null>(null);
   const lastScrolledKeyRef = useRef<string>("");
@@ -168,6 +178,7 @@ export const CitationViewerPage: React.FC = () => {
 
     const kind = String(resp.source_file_kind || "").toLowerCase();
     const hasOrig = Boolean(resp.has_original_file);
+    const isOfficeExt = /\.(docx|xlsx|pptx)$/i.test(activeSource);
     if (kind === "pdf" && hasOrig) {
       const resolvedP = resp.resolved_page_num ?? (isViewingOriginSwitch ? 0 : initial.pageNum ?? 0);
       if (resolvedP !== null && resolvedP !== undefined && pageNum === null) {
@@ -176,6 +187,8 @@ export const CitationViewerPage: React.FC = () => {
       setViewMode(resp.pdftoppm_available ? "pdf_page" : "pdf_embed");
     } else if (kind === "image" && hasOrig) {
       setViewMode("image");
+    } else if ((kind === "office" || isOfficeExt) && hasOrig) {
+      setViewMode("office");
     } else if (kind === "text") {
       setViewMode("raw");
     } else {
@@ -293,6 +306,75 @@ export const CitationViewerPage: React.FC = () => {
       if (created) URL.revokeObjectURL(created);
     };
   }, [activeSource, initial.vaultId, resp?.has_original_file, resp?.source_file_kind, resp?.status, viewMode]);
+
+  // Load Office structured preview + optional rendered PNG pages
+  useEffect(() => {
+    const isOfficeSource =
+      resp?.status === "ok" &&
+      Boolean(resp.has_original_file) &&
+      (resp.source_file_kind === "office" || /\.(docx|xlsx|pptx)$/i.test(activeSource));
+    if (viewMode !== "office" || !isOfficeSource) {
+      return;
+    }
+    let active = true;
+    setOfficeLoading(true);
+    setOfficeError("");
+    void api
+      .previewOfficeArtifact({
+        vault_id: initial.vaultId,
+        source: activeSource,
+      })
+      .then((res) => {
+        if (!active) return;
+        setOfficePreview(res);
+        setOfficePageIdx(0);
+        setOfficeSubMode(res.preview_urls && res.preview_urls.length > 0 ? "pages" : "structured");
+      })
+      .catch((err) => {
+        if (!active) return;
+        setOfficeError(err instanceof Error ? err.message : String(err || "Office 预览失败"));
+      })
+      .finally(() => {
+        if (active) setOfficeLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [activeSource, initial.vaultId, resp?.has_original_file, resp?.source_file_kind, resp?.status, viewMode]);
+
+  const officePreviewUrlsKey = (officePreview?.preview_urls || []).join("\n");
+  useEffect(() => {
+    const urls = officePreview?.preview_urls || [];
+    if (urls.length === 0) {
+      setOfficePageUrls([]);
+      return;
+    }
+    const ctrl = new AbortController();
+    let active = true;
+    const created: string[] = [];
+    void Promise.all(
+      urls.map(async (u) => {
+        try {
+          const b = await api.fetchWorkspacePreviewBlobUrl(u, ctrl.signal);
+          created.push(b);
+          return b;
+        } catch {
+          return "";
+        }
+      }),
+    ).then((resolved) => {
+      if (!active) {
+        for (const b of created) URL.revokeObjectURL(b);
+        return;
+      }
+      setOfficePageUrls(resolved.filter(Boolean));
+    });
+    return () => {
+      active = false;
+      ctrl.abort();
+      for (const b of created) URL.revokeObjectURL(b);
+    };
+  }, [officePreviewUrlsKey, officePreview?.preview_urls]);
 
   const rawText = resp?.status === "ok" ? String(resp.content || resp.text || "") : "";
   const displayStartLine = resp?.start_line ?? rangeStart ?? 1;
@@ -484,6 +566,10 @@ export const CitationViewerPage: React.FC = () => {
 
   const isPdfOrig = resp?.status === "ok" && resp.source_file_kind === "pdf" && Boolean(resp.has_original_file);
   const isImageOrig = resp?.status === "ok" && resp.source_file_kind === "image" && Boolean(resp.has_original_file);
+  const isOfficeOrig =
+    resp?.status === "ok" &&
+    Boolean(resp.has_original_file) &&
+    (resp.source_file_kind === "office" || /\.(docx|xlsx|pptx)$/i.test(activeSource));
   const isPaged =
     isPdfOrig || pageNum !== null || (resp?.page_num !== undefined && resp?.page_num !== null);
   const totalPages = resp?.total_pages ?? null;
@@ -582,6 +668,20 @@ export const CitationViewerPage: React.FC = () => {
                 >
                   <ImageIcon className="h-3.5 w-3.5" />
                   <span>原图</span>
+                </button>
+              )}
+              {isOfficeOrig && (
+                <button
+                  type="button"
+                  onClick={() => setViewMode("office")}
+                  className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                    viewMode === "office"
+                      ? "bg-[var(--bg-surface)] text-[var(--accent)] shadow-2xs"
+                      : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+                  }`}
+                >
+                  <FileSpreadsheet className="h-3.5 w-3.5" />
+                  <span>结构化 Office</span>
                 </button>
               )}
               <button
@@ -909,6 +1009,95 @@ export const CitationViewerPage: React.FC = () => {
                   style={{ width: `${zoomPct}%`, maxWidth: zoomPct <= 100 ? "960px" : "none" }}
                   className="rounded-lg border border-[var(--border-default)] bg-white shadow-md"
                 />
+              ) : null}
+            </div>
+          ) : viewMode === "office" ? (
+            <div className="space-y-3 rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-5 shadow-2xs">
+              {officeLoading ? (
+                <div className="flex items-center justify-center gap-2 py-16 text-xs text-[var(--ink-muted)]">
+                  <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)]" />
+                  <span>正在解析 Office 文档结构...</span>
+                </div>
+              ) : officeError ? (
+                <div className="rounded-xl border border-rose-200 bg-rose-50/80 p-4 text-xs text-rose-800 dark:border-rose-800 dark:bg-rose-950/35 dark:text-rose-200">
+                  {officeError}
+                </div>
+              ) : officePreview ? (
+                <div className="space-y-3">
+                  {officePageUrls.length > 0 && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-2.5 text-xs">
+                      <div className="inline-flex rounded-lg border border-[var(--border-default)] bg-[var(--bg-subtle)] p-0.5">
+                        <button
+                          type="button"
+                          onClick={() => setOfficeSubMode("pages")}
+                          className={`rounded-md px-2.5 py-1 text-[11px] font-medium ${
+                            officeSubMode === "pages"
+                              ? "bg-[var(--bg-surface)] text-[var(--accent)] shadow-2xs"
+                              : "text-[var(--ink-secondary)]"
+                          }`}
+                        >
+                          页面图 ({officePageUrls.length})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setOfficeSubMode("structured")}
+                          className={`rounded-md px-2.5 py-1 text-[11px] font-medium ${
+                            officeSubMode === "structured"
+                              ? "bg-[var(--bg-surface)] text-[var(--accent)] shadow-2xs"
+                              : "text-[var(--ink-secondary)]"
+                          }`}
+                        >
+                          结构化内容
+                        </button>
+                      </div>
+                      {officeSubMode === "pages" && (
+                        <div className="flex items-center gap-1.5 text-[11px]">
+                          <button
+                            type="button"
+                            disabled={officePageIdx <= 0}
+                            onClick={() => setOfficePageIdx((i) => Math.max(0, i - 1))}
+                            className="rounded border border-[var(--border-default)] bg-[var(--bg-subtle)] px-2 py-0.5 disabled:opacity-40"
+                          >
+                            上一页
+                          </button>
+                          <span className="font-mono">
+                            第 {officePageIdx + 1} / {officePageUrls.length} 页
+                          </span>
+                          <button
+                            type="button"
+                            disabled={officePageIdx + 1 >= officePageUrls.length}
+                            onClick={() =>
+                              setOfficePageIdx((i) => Math.min(officePageUrls.length - 1, i + 1))
+                            }
+                            className="rounded border border-[var(--border-default)] bg-[var(--bg-subtle)] px-2 py-0.5 disabled:opacity-40"
+                          >
+                            下一页
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {officeSubMode === "pages" && officePageUrls.length > 0 ? (
+                    <div className="flex justify-center overflow-auto rounded-xl border border-[var(--border-default)] bg-[var(--bg-subtle)] p-4">
+                      <img
+                        src={officePageUrls[officePageIdx]}
+                        alt={`${activeSource} 第 ${officePageIdx + 1} 页`}
+                        className="max-h-[75vh] max-w-full rounded-lg border border-[var(--border-default)] bg-white shadow-md"
+                      />
+                    </div>
+                  ) : officePreview.inspect ? (
+                    <OfficeInspectStructuredView
+                      inspect={officePreview.inspect}
+                      degradedReason={officePreview.fallback_reason}
+                      degradedMessage={officePreview.message}
+                    />
+                  ) : (
+                    <div className="py-8 text-center text-xs text-[var(--ink-muted)]">
+                      未能解析该 Office 文件结构，请使用「提取文本」或「打开原文件」查看。
+                    </div>
+                  )}
+                </div>
               ) : null}
             </div>
           ) : viewMode === "rendered" ? (
