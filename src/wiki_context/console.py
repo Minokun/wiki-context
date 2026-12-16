@@ -50,6 +50,8 @@ from .assistant import (
     ToolSupportCache,
     _build_cancellable_opener,
     _cancel_error_payload,
+    _extract_visual_candidates,
+    _markdown_to_doc_ir_blocks,
     agent_answer,
     answer as assistant_answer,
     deep_research_answer,
@@ -125,6 +127,9 @@ from .net import describe_trust_store, resolve_llm_api_key, validate_llm_base_ur
 from .memory import MemoryEngine, MemoryNote, MemoryStore, resolve_project_key, resolve_project_local_path
 from .memory_dream import draft_memory_fields, dream_memory, enrich_memory_note
 from .ops import detect_stale_mcp_processes, run_doctor
+from .office_preview import inspect_office_file, render_office_preview
+from .ooxml_builder import build_docx, build_pptx, build_xlsx
+from .ooxml_patch import FormulaProtectionError, OOXMLPatchEngine, PatchTargetNotFoundError
 from .scaffold import (
     create_managed_vault,
     import_external_folder,
@@ -150,6 +155,14 @@ from .telemetry import TelemetryStore, is_telemetry_enabled
 from .time_utils import iso_shanghai, slug_shanghai, to_shanghai_iso
 from .ui_assets import render_console_html
 from .watcher import VaultWatcherManager
+from .workspace import (
+    SessionWorkspaceManager,
+    WorkspaceConflictError,
+    WorkspaceSecurityError,
+    ZipBombError,
+    _validate_aid,
+    _validate_ws_id,
+)
 
 
 def _now_iso() -> str:
@@ -1265,6 +1278,7 @@ class ConsoleState:
         self._assistant_sessions = AssistantSessionManager()
         self._tool_support_cache = ToolSupportCache()
         self.conversations = ConversationStore(self.config_dir / "conversations")
+        self.workspaces = SessionWorkspaceManager(workspaces_root=self.config_dir / "workspaces")
         self._assistant_stream_timeout = DEFAULT_STREAM_READ_TIMEOUT
         self._assistant_plain_timeout = DEFAULT_PLAIN_READ_TIMEOUT
         self._assistant_total_timeout = DEFAULT_TOTAL_TIMEOUT
@@ -1389,6 +1403,10 @@ class ConsoleState:
             except Exception:
                 pass
         self._shutdown_lan_server()
+        try:
+            self.workspaces.cleanup_all_ephemeral()
+        except Exception:
+            pass
         self.gateway.close()
         self.telemetry.close()
 
@@ -1647,7 +1665,7 @@ class ConsoleState:
 
     def _load_llm_secrets(self) -> dict[str, str]:
         if not self.llm_secret_file.is_file():
-            return {"api_key": "", "vlm_api_key": "", "assistant_api_key": ""}
+            return {"api_key": "", "vlm_api_key": "", "assistant_api_key": "", "assistant_vlm_api_key": ""}
         try:
             d = json.loads(self.llm_secret_file.read_text(encoding="utf-8"))
             if isinstance(d, dict):
@@ -1655,10 +1673,11 @@ class ConsoleState:
                     "api_key": str(d.get("api_key") or "").strip(),
                     "vlm_api_key": str(d.get("vlm_api_key") or "").strip(),
                     "assistant_api_key": str(d.get("assistant_api_key") or "").strip(),
+                    "assistant_vlm_api_key": str(d.get("assistant_vlm_api_key") or "").strip(),
                 }
         except (OSError, ValueError):
             pass
-        return {"api_key": "", "vlm_api_key": "", "assistant_api_key": ""}
+        return {"api_key": "", "vlm_api_key": "", "assistant_api_key": "", "assistant_vlm_api_key": ""}
 
     def _load_llm_secret(self) -> str:
         return self._load_llm_secrets()["api_key"]
@@ -1669,12 +1688,16 @@ class ConsoleState:
         api_key: str | None = None,
         vlm_api_key: str | None = None,
         assistant_api_key: str | None = None,
+        assistant_vlm_api_key: str | None = None,
     ) -> None:
         with file_lock(self.state_lock_file, blocking=True):
             cur = self._load_llm_secrets()
             next_main = cur["api_key"] if api_key is None else api_key.strip()
             next_vlm = cur["vlm_api_key"] if vlm_api_key is None else vlm_api_key.strip()
             next_asst = cur["assistant_api_key"] if assistant_api_key is None else assistant_api_key.strip()
+            next_asst_vlm = (
+                cur["assistant_vlm_api_key"] if assistant_vlm_api_key is None else assistant_vlm_api_key.strip()
+            )
             _atomic_write_json(
                 self.llm_secret_file,
                 {
@@ -1682,6 +1705,7 @@ class ConsoleState:
                     "api_key": next_main,
                     "vlm_api_key": next_vlm,
                     "assistant_api_key": next_asst,
+                    "assistant_vlm_api_key": next_asst_vlm,
                     "updated_at": _now_iso(),
                 },
                 private_mode=True,
@@ -1806,7 +1830,7 @@ class ConsoleState:
         }
 
     def _resolve_assistant_llm_runtime(self) -> dict[str, Any]:
-        """Resolve effective LLM runtime for Q&A: dedicated ``assistant.llm`` (custom) or inherited compiler LLM."""
+        """Resolve effective LLM & VLM runtime for Q&A: dedicated ``assistant.llm`` (custom) or inherited compiler LLM."""
         compiler_rt = self._resolve_llm_runtime()
         with self._lock:
             data = self._load_console_data()
@@ -1814,65 +1838,271 @@ class ConsoleState:
             acfg = asst.get("llm") if isinstance(asst.get("llm"), dict) else {}
             secrets_map = self._load_llm_secrets()
             saved_asst_key = secrets_map["assistant_api_key"]
+            saved_asst_vlm_key = secrets_map["assistant_vlm_api_key"]
 
         mode = str(acfg.get("mode") or "inherit").strip().lower()
         if mode != "custom":
             out = dict(compiler_rt)
             out["llm_mode"] = "inherit"
             out["has_dedicated_api_key"] = bool(saved_asst_key)
-            return out
+        else:
+            preset_map = {p["id"]: p for p in LLM_PROVIDER_PRESETS}
+            provider = str(acfg.get("provider") or "deepseek").strip().lower()
+            if provider not in preset_map:
+                provider = "custom"
+            preset = preset_map[provider]
+            protocol = str(acfg.get("protocol") or preset["protocol"] or "openai").strip().lower()
+            if protocol not in {"openai", "anthropic"}:
+                protocol = "openai"
+            base_url = str(acfg.get("base_url") or preset["base_url"] or "").strip().rstrip("/")
+            model = str(acfg.get("model") or preset["model"] or "").strip()
+            max_tokens = max(256, min(16384, int(acfg.get("max_tokens") or 4096)))
+            disable_thinking = bool(acfg.get("disable_thinking", provider == "local"))
 
-        preset_map = {p["id"]: p for p in LLM_PROVIDER_PRESETS}
-        provider = str(acfg.get("provider") or "deepseek").strip().lower()
-        if provider not in preset_map:
-            provider = "custom"
-        preset = preset_map[provider]
-        protocol = str(acfg.get("protocol") or preset["protocol"] or "openai").strip().lower()
-        if protocol not in {"openai", "anthropic"}:
-            protocol = "openai"
-        base_url = str(acfg.get("base_url") or preset["base_url"] or "").strip().rstrip("/")
-        model = str(acfg.get("model") or preset["model"] or "").strip()
-        max_tokens = max(256, min(16384, int(acfg.get("max_tokens") or 4096)))
-        disable_thinking = bool(acfg.get("disable_thinking", provider == "local"))
+            env_key = resolve_llm_api_key(base_url, protocol=protocol) if base_url else ""
+            # Reuse compiler saved key only if explicitly pointing to the exact same base_url and no dedicated key saved
+            same_as_compiler = bool(
+                base_url and base_url == str(compiler_rt.get("base_url") or "").strip().rstrip("/")
+            )
+            eff_key = saved_asst_key or env_key or (str(compiler_rt.get("api_key") or "") if same_as_compiler else "")
+            key_optional = (provider == "local") or (bool(base_url) and is_local_llm_url(base_url))
+            key_source = (
+                "saved"
+                if saved_asst_key
+                else ("env" if env_key else ("inherited" if (eff_key and same_as_compiler) else ("local" if key_optional else "none")))
+            )
+            ready = bool(base_url and model and (eff_key or key_optional))
 
-        env_key = resolve_llm_api_key(base_url, protocol=protocol) if base_url else ""
-        # Reuse compiler saved key only if explicitly pointing to the exact same base_url and no dedicated key saved
-        same_as_compiler = bool(
-            base_url and base_url == str(compiler_rt.get("base_url") or "").strip().rstrip("/")
-        )
-        eff_key = saved_asst_key or env_key or (str(compiler_rt.get("api_key") or "") if same_as_compiler else "")
-        key_optional = (provider == "local") or (bool(base_url) and is_local_llm_url(base_url))
-        key_source = (
-            "saved"
-            if saved_asst_key
-            else ("env" if env_key else ("inherited" if (eff_key and same_as_compiler) else ("local" if key_optional else "none")))
-        )
-        ready = bool(base_url and model and (eff_key or key_optional))
+            out = {
+                "llm_mode": "custom",
+                "provider": provider,
+                "protocol": protocol,
+                "base_url": base_url,
+                "model": model,
+                "api_key": eff_key,
+                "has_api_key": bool(eff_key),
+                "has_dedicated_api_key": bool(saved_asst_key),
+                "key_optional": key_optional,
+                "api_key_masked": self._mask_secret(eff_key),
+                "key_source": key_source,
+                "ready": ready,
+                "max_tokens": max_tokens,
+                "disable_thinking": disable_thinking,
+            }
 
-        return {
-            "llm_mode": "custom",
-            "provider": provider,
-            "protocol": protocol,
-            "base_url": base_url,
-            "model": model,
-            "api_key": eff_key,
-            "has_api_key": bool(eff_key),
-            "has_dedicated_api_key": bool(saved_asst_key),
-            "key_optional": key_optional,
-            "api_key_masked": self._mask_secret(eff_key),
-            "key_source": key_source,
-            "ready": ready,
-            "max_tokens": max_tokens,
-            "disable_thinking": disable_thinking,
-        }
+        main_base = str(out.get("base_url") or "").strip().rstrip("/")
+        main_proto = str(out.get("protocol") or "openai").strip().lower()
+        main_key = str(out.get("api_key") or "")
+        main_ready = bool(out.get("ready"))
+
+        raw_vlm_mode = str(acfg.get("vlm_mode") or "").strip().lower()
+        if raw_vlm_mode in {"inherit_compiler", "reuse_main", "custom", "disabled"}:
+            vlm_mode = raw_vlm_mode
+        elif acfg.get("supports_vision") is True:
+            vlm_mode = "reuse_main"
+        elif str(acfg.get("vlm_model") or "").strip():
+            vlm_mode = "custom"
+        else:
+            vlm_mode = "inherit_compiler"
+
+        supports_vision = False
+        vlm_ready = False
+        vlm_protocol = str(acfg.get("vlm_protocol") or "openai").strip().lower()
+        if vlm_protocol not in {"openai", "anthropic"}:
+            vlm_protocol = "openai"
+        vlm_base_url = str(acfg.get("vlm_base_url") or "").strip().rstrip("/")
+        vlm_model = str(acfg.get("vlm_model") or "").strip()
+        vlm_api_key = ""
+        vlm_key_optional = False
+        has_vlm_api_key = bool(saved_asst_vlm_key)
+        vlm_api_key_masked = self._mask_secret(saved_asst_vlm_key)
+        effective_vlm_base_url = ""
+
+        if vlm_mode == "disabled":
+            supports_vision = False
+            vlm_ready = False
+            effective_vlm_base_url = ""
+        elif vlm_mode == "reuse_main":
+            supports_vision = True
+            vlm_ready = bool(main_ready)
+            vlm_protocol = main_proto
+            vlm_api_key = main_key
+            effective_vlm_base_url = main_base
+            vlm_key_optional = bool(main_base and is_local_llm_url(main_base))
+        elif vlm_mode == "custom":
+            # Never inherit compiler_rt["supports_vision"] in custom mode
+            supports_vision = bool(acfg.get("supports_vision", False))
+            vlm_eff_base = vlm_base_url or main_base
+            vlm_same_endpoint = (not vlm_base_url) or (vlm_base_url == main_base)
+            vlm_env_key = resolve_llm_api_key(vlm_eff_base, protocol=vlm_protocol, vlm=True) if vlm_eff_base else ""
+            vlm_api_key = saved_asst_vlm_key or vlm_env_key or (main_key if vlm_same_endpoint else "")
+            vlm_key_optional = bool(vlm_eff_base and is_local_llm_url(vlm_eff_base))
+            vlm_ready = bool(vlm_eff_base and vlm_model and (vlm_api_key or vlm_key_optional)) or bool(
+                supports_vision and main_ready
+            )
+            effective_vlm_base_url = vlm_eff_base if (vlm_eff_base and (vlm_model or supports_vision)) else vlm_base_url
+            vlm_api_key_masked = self._mask_secret(saved_asst_vlm_key or vlm_api_key)
+        else:  # vlm_mode == "inherit_compiler"
+            comp_vlm_model = str(compiler_rt.get("vlm_model") or "").strip()
+            comp_vlm_proto = str(compiler_rt.get("vlm_protocol") or "openai").strip().lower()
+            if comp_vlm_proto not in {"openai", "anthropic"}:
+                comp_vlm_proto = "openai"
+            comp_vlm_raw_base = str(compiler_rt.get("vlm_base_url") or "").strip().rstrip("/")
+            comp_vlm_eff_base = comp_vlm_raw_base or str(compiler_rt.get("base_url") or "").strip().rstrip("/")
+            comp_vlm_key = str(compiler_rt.get("vlm_api_key") or "")
+            comp_vlm_opt = bool(comp_vlm_eff_base and is_local_llm_url(comp_vlm_eff_base))
+            has_vlm_api_key = bool(compiler_rt.get("has_vlm_api_key"))
+            vlm_api_key_masked = str(compiler_rt.get("vlm_api_key_masked") or "")
+
+            if out["llm_mode"] == "inherit":
+                supports_vision = bool(compiler_rt.get("supports_vision", False))
+                vlm_protocol = comp_vlm_proto
+                vlm_base_url = comp_vlm_raw_base
+                vlm_model = comp_vlm_model
+                vlm_api_key = comp_vlm_key
+                vlm_key_optional = comp_vlm_opt
+                if supports_vision:
+                    vlm_ready = bool(main_ready)
+                    effective_vlm_base_url = main_base
+                elif comp_vlm_model:
+                    effective_vlm_base_url = comp_vlm_eff_base
+                    vlm_ready = bool(comp_vlm_eff_base and comp_vlm_model and (comp_vlm_key or comp_vlm_opt))
+                else:
+                    env_vlm = HttpVLMProvider.from_env()
+                    if env_vlm is not None:
+                        vlm_ready = True
+                        vlm_protocol = str(env_vlm.protocol or "openai")
+                        vlm_model = str(env_vlm.model or "")
+                        vlm_api_key = str(env_vlm.api_key or "")
+                        effective_vlm_base_url = str(env_vlm.base_url or "").strip().rstrip("/")
+                        vlm_key_optional = bool(effective_vlm_base_url and is_local_llm_url(effective_vlm_base_url))
+                    else:
+                        vlm_ready = False
+                        effective_vlm_base_url = ""
+            else:
+                # llm_mode == "custom": NEVER inherit compiler_rt["supports_vision"]; only inherit independent HttpVLMProvider
+                supports_vision = bool(acfg.get("supports_vision", False))
+                if comp_vlm_model:
+                    vlm_protocol = comp_vlm_proto
+                    vlm_base_url = comp_vlm_raw_base
+                    vlm_model = comp_vlm_model
+                    vlm_api_key = comp_vlm_key
+                    vlm_key_optional = comp_vlm_opt
+                    vlm_ready = bool(comp_vlm_eff_base and comp_vlm_model and (comp_vlm_key or comp_vlm_opt))
+                    effective_vlm_base_url = comp_vlm_eff_base
+                else:
+                    env_vlm = HttpVLMProvider.from_env()
+                    if env_vlm is not None:
+                        vlm_protocol = str(env_vlm.protocol or "openai")
+                        vlm_base_url = str(env_vlm.base_url or "").strip().rstrip("/")
+                        vlm_model = str(env_vlm.model or "")
+                        vlm_api_key = str(env_vlm.api_key or "")
+                        vlm_key_optional = bool(vlm_base_url and is_local_llm_url(vlm_base_url))
+                        vlm_ready = True
+                        effective_vlm_base_url = vlm_base_url
+                    else:
+                        vlm_protocol = "openai"
+                        vlm_base_url = ""
+                        vlm_model = ""
+                        vlm_api_key = ""
+                        vlm_key_optional = False
+                        vlm_ready = bool(supports_vision and main_ready)
+                        effective_vlm_base_url = main_base if supports_vision else ""
+
+        out.update({
+            "supports_vision": supports_vision,
+            "vlm_mode": vlm_mode,
+            "vlm_ready": bool(vlm_ready),
+            "vlm_protocol": vlm_protocol,
+            "vlm_base_url": vlm_base_url,
+            "vlm_model": vlm_model,
+            "vlm_api_key": vlm_api_key,
+            "has_vlm_api_key": has_vlm_api_key,
+            "vlm_api_key_masked": vlm_api_key_masked,
+            "vlm_key_optional": vlm_key_optional,
+            "effective_vlm_base_url": effective_vlm_base_url,
+        })
+        return out
 
     def update_assistant_llm_config(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """Update dedicated Q&A model configuration (``mode='inherit'`` or ``mode='custom'``)."""
+        """Update dedicated Q&A model & VLM configuration (``mode='inherit'`` or ``mode='custom'``)."""
         if not isinstance(payload, dict):
             raise ValueError("配置格式错误")
-        mode = str(payload.get("mode") or "inherit").strip().lower()
+
+        with self._lock:
+            cur_data = self._load_console_data()
+            cur_asst = cur_data.get("assistant") if isinstance(cur_data.get("assistant"), dict) else {}
+            prev_llm = dict(cur_asst.get("llm")) if isinstance(cur_asst.get("llm"), dict) else {}
+
+        raw_mode = payload.get("mode") if "mode" in payload else prev_llm.get("mode", "inherit")
+        mode = str(raw_mode or "inherit").strip().lower()
         if mode not in {"inherit", "custom"}:
             raise ValueError("问答模型模式仅支持 inherit 或 custom")
+
+        if "vlm_mode" in payload and payload.get("vlm_mode") is not None:
+            vlm_mode = str(payload.get("vlm_mode") or "").strip().lower()
+            if vlm_mode not in {"inherit_compiler", "reuse_main", "custom", "disabled"}:
+                raise ValueError("问答 VLM 模式仅支持 inherit_compiler、reuse_main、custom 或 disabled")
+        else:
+            vlm_mode = str(prev_llm.get("vlm_mode") or "").strip().lower()
+            if vlm_mode not in {"inherit_compiler", "reuse_main", "custom", "disabled"}:
+                if payload.get("supports_vision") is True:
+                    vlm_mode = "reuse_main"
+                elif str(payload.get("vlm_model") or "").strip():
+                    vlm_mode = "custom"
+                else:
+                    vlm_mode = "inherit_compiler"
+
+        if "supports_vision" in payload and payload.get("supports_vision") is not None:
+            supports_vision = bool(payload.get("supports_vision"))
+        elif vlm_mode == "reuse_main":
+            supports_vision = True
+        elif vlm_mode == "disabled":
+            supports_vision = False
+        elif mode == "custom" and "mode" in payload and prev_llm.get("mode") != "custom":
+            supports_vision = False
+        else:
+            supports_vision = bool(prev_llm.get("supports_vision", False))
+
+        if vlm_mode == "reuse_main":
+            supports_vision = True
+        elif vlm_mode == "disabled":
+            supports_vision = False
+
+        vlm_protocol = str(
+            payload.get("vlm_protocol") if "vlm_protocol" in payload else (prev_llm.get("vlm_protocol") or "openai")
+        ).strip().lower()
+        if vlm_protocol not in {"openai", "anthropic"}:
+            raise ValueError("VLM 协议仅支持 openai 或 anthropic")
+
+        raw_vlm_url = str(
+            payload.get("vlm_base_url") if "vlm_base_url" in payload else (prev_llm.get("vlm_base_url") or "")
+        ).strip()
+        vlm_base_url = validate_llm_base_url(raw_vlm_url) if raw_vlm_url else ""
+
+        vlm_model = str(
+            payload.get("vlm_model") if "vlm_model" in payload else (prev_llm.get("vlm_model") or "")
+        ).strip()
+
+        asst_vlm_secret_upd: str | None = None
+        if payload.get("clear_vlm_api_key"):
+            asst_vlm_secret_upd = ""
+        elif "vlm_api_key" in payload or "assistant_vlm_api_key" in payload:
+            raw_vk = str(
+                payload.get("vlm_api_key")
+                if "vlm_api_key" in payload
+                else payload.get("assistant_vlm_api_key") or ""
+            ).strip()
+            if raw_vk:
+                asst_vlm_secret_upd = raw_vk
+
+        vlm_fields = {
+            "supports_vision": supports_vision,
+            "vlm_mode": vlm_mode,
+            "vlm_protocol": vlm_protocol,
+            "vlm_base_url": vlm_base_url,
+            "vlm_model": vlm_model,
+        }
 
         asst_secret_upd: str | None = None
         if mode == "inherit":
@@ -1880,32 +2110,53 @@ class ConsoleState:
                 asst = dict(tx.console.get("assistant")) if isinstance(tx.console.get("assistant"), dict) else {}
                 cur_llm = dict(asst.get("llm")) if isinstance(asst.get("llm"), dict) else {}
                 cur_llm["mode"] = "inherit"
+                cur_llm.update(vlm_fields)
                 asst["llm"] = cur_llm
                 tx.console["assistant"] = asst
 
             self._mutate_state(_mut_inherit)
             if payload.get("clear_api_key"):
-                self._save_llm_secrets(assistant_api_key="")
+                asst_secret_upd = ""
+            if asst_secret_upd is not None or asst_vlm_secret_upd is not None:
+                self._save_llm_secrets(
+                    assistant_api_key=asst_secret_upd,
+                    assistant_vlm_api_key=asst_vlm_secret_upd,
+                )
             self._tool_support_cache.clear()
             return self.get_assistant_config()
 
         preset_map = {p["id"]: p for p in LLM_PROVIDER_PRESETS}
-        provider = str(payload.get("provider") or "custom").strip().lower()
+        provider = str(
+            payload.get("provider") if "provider" in payload else (prev_llm.get("provider") or "custom")
+        ).strip().lower()
         if provider not in preset_map:
             provider = "custom"
         preset = preset_map[provider]
-        protocol = str(payload.get("protocol") or preset["protocol"] or "openai").strip().lower()
+        protocol = str(
+            payload.get("protocol") if "protocol" in payload else (prev_llm.get("protocol") or preset["protocol"] or "openai")
+        ).strip().lower()
         if protocol not in {"openai", "anthropic"}:
             raise ValueError("协议仅支持 openai 或 anthropic")
-        raw_url = str(payload.get("base_url") or preset["base_url"] or "").strip()
+        raw_url = str(
+            payload.get("base_url") if "base_url" in payload else (prev_llm.get("base_url") or preset["base_url"] or "")
+        ).strip()
         if not raw_url:
             raise ValueError("请填写问答模型的接口地址 (base_url)")
         base_url = validate_llm_base_url(raw_url)
-        model = str(payload.get("model") or preset["model"] or "").strip()
+        model = str(
+            payload.get("model") if "model" in payload else (prev_llm.get("model") or preset["model"] or "")
+        ).strip()
         if not model:
             raise ValueError("请填写问答模型的模型名称 (model)")
-        max_tokens = max(256, min(16384, int(payload.get("max_tokens") or 4096)))
-        disable_thinking = bool(payload.get("disable_thinking", provider == "local"))
+        max_tokens = max(
+            256,
+            min(16384, int(payload.get("max_tokens") if payload.get("max_tokens") is not None else (prev_llm.get("max_tokens") or 4096))),
+        )
+        disable_thinking = bool(
+            payload["disable_thinking"]
+            if "disable_thinking" in payload
+            else prev_llm.get("disable_thinking", provider == "local")
+        )
 
         if payload.get("clear_api_key"):
             asst_secret_upd = ""
@@ -1924,12 +2175,16 @@ class ConsoleState:
                 "model": model,
                 "max_tokens": max_tokens,
                 "disable_thinking": disable_thinking,
+                **vlm_fields,
             }
             tx.console["assistant"] = asst
 
         self._mutate_state(_mut_custom)
-        if asst_secret_upd is not None:
-            self._save_llm_secrets(assistant_api_key=asst_secret_upd)
+        if asst_secret_upd is not None or asst_vlm_secret_upd is not None:
+            self._save_llm_secrets(
+                assistant_api_key=asst_secret_upd,
+                assistant_vlm_api_key=asst_vlm_secret_upd,
+            )
         self._tool_support_cache.clear()
         return self.get_assistant_config()
 
@@ -4660,6 +4915,17 @@ class ConsoleState:
 
             self._mutate_state(_prune_stale)
 
+        eff_vlm_base = str(rt.get("effective_vlm_base_url") or "").strip().rstrip("/")
+        raw_visual_ready = bool((rt.get("supports_vision") and llm_ready) or rt.get("vlm_ready"))
+        has_sensitive_enabled = any(
+            (v.get("enabled") or v.get("authorized"))
+            and (bool(v.get("sensitive")) or str(v.get("llm_egress") or "").strip().lower() == "only_local")
+            for v in vaults_out.values()
+        )
+        visual_ready_for_session = bool(
+            raw_visual_ready and (not has_sensitive_enabled or (eff_vlm_base and is_local_llm_url(eff_vlm_base)))
+        )
+
         return {
             "enabled": True,
             "llm_ready": llm_ready,
@@ -4676,6 +4942,17 @@ class ConsoleState:
             "key_source": str(rt.get("key_source") or "none"),
             "key_optional": bool(rt.get("key_optional")),
             "is_local_llm": cur_local,
+            "supports_vision": bool(rt.get("supports_vision", False)),
+            "vlm_mode": str(rt.get("vlm_mode") or "inherit_compiler"),
+            "vlm_ready": bool(rt.get("vlm_ready", False)),
+            "visual_ready_for_session": visual_ready_for_session,
+            "vlm_protocol": str(rt.get("vlm_protocol") or "openai"),
+            "vlm_base_url": str(rt.get("vlm_base_url") or ""),
+            "vlm_model": str(rt.get("vlm_model") or ""),
+            "effective_vlm_base_url": eff_vlm_base,
+            "has_vlm_api_key": bool(rt.get("has_vlm_api_key", False)),
+            "vlm_api_key_masked": str(rt.get("vlm_api_key_masked") or ""),
+            "vlm_key_optional": bool(rt.get("vlm_key_optional", False)),
             "tool_support_degraded": self._tool_support_cache.is_unsupported(cur_base, cur_model),
             "remote_probe_skipped": bool(skip_remote_probe),
             "vaults": vaults_out,
@@ -5838,6 +6115,230 @@ class ConsoleState:
             "filename": note_path.name,
             "title": doc_title,
         }
+
+    # -- Sandboxed Office & Document Studio Workspace Helpers ---------------- #
+
+    def _resolve_workspace_id(
+        self,
+        *,
+        conv_id: str = "",
+        ephemeral_ws_id: str = "",
+        ws_id: str = "",
+        create_if_missing: bool = True,
+    ) -> tuple[str, bool]:
+        eph = str(ephemeral_ws_id or "").strip()
+        raw_ws = str(ws_id or "").strip()
+        cid = str(conv_id or "").strip()
+
+        if eph:
+            clean_eph = _validate_ws_id(eph)
+            if self.workspaces.is_ephemeral(clean_eph):
+                self.workspaces.touch_ephemeral(clean_eph)
+                return clean_eph, True
+            if create_if_missing:
+                created = self.workspaces.create_ephemeral_workspace(clean_eph)
+                return created, True
+            raise KeyError(f"无痕工作区 '{clean_eph}' 不存在或已关闭")
+
+        if raw_ws:
+            clean_ws = _validate_ws_id(raw_ws)
+            if self.workspaces.is_ephemeral(clean_ws):
+                self.workspaces.touch_ephemeral(clean_ws)
+                return clean_ws, True
+            if self.conversations.is_tombstoned(clean_ws):
+                raise KeyError(f"对话 '{clean_ws}' 已被删除")
+            ws_dir = self.workspaces.get_workspace_dir(clean_ws)
+            if not (ws_dir / "doc.ir.json").is_file() and not create_if_missing:
+                raise KeyError(f"工作区 '{clean_ws}' 不存在")
+            self.workspaces.open_workspace(clean_ws)
+            return clean_ws, False
+
+        if cid:
+            clean_cid = _validate_ws_id(cid)
+            if self.conversations.is_tombstoned(clean_cid):
+                raise KeyError(f"对话 '{clean_cid}' 已被删除")
+            ws_dir = self.workspaces.get_workspace_dir(clean_cid)
+            if not (ws_dir / "doc.ir.json").is_file() and not create_if_missing:
+                raise KeyError(f"工作区 '{clean_cid}' 不存在")
+            self.workspaces.open_workspace(clean_cid)
+            return clean_cid, False
+
+        raise ValueError("缺少 conv_id、ephemeral_ws_id 或 ws_id 参数")
+
+    def _list_workspace_artifacts(self, ws_id: str, fallback_rev: int = 0) -> list[dict[str, Any]]:
+        ws_dir = self.workspaces.get_workspace_dir(ws_id)
+        art_dir = ws_dir / "artifacts"
+        if not art_dir.is_dir():
+            return []
+        items: list[dict[str, Any]] = []
+        for p in sorted(art_dir.iterdir()):
+            if not p.is_file() or p.name.endswith(".meta.json"):
+                continue
+            ext = p.suffix.lstrip(".").lower()
+            if ext not in {"docx", "xlsx", "pptx", "md", "pdf"}:
+                continue
+            aid = p.stem
+            meta: dict[str, Any] = {}
+            meta_p = art_dir / f"{aid}.meta.json"
+            if meta_p.is_file():
+                try:
+                    loaded = json.loads(meta_p.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        meta = loaded
+                except (OSError, ValueError):
+                    pass
+            try:
+                size_b = int(meta.get("bytes") if meta.get("bytes") is not None else p.stat().st_size)
+            except OSError:
+                size_b = 0
+            items.append({
+                "aid": aid,
+                "artifact_id": aid,
+                "ext": ext,
+                "format": ext,
+                "title": str(meta.get("title") or aid),
+                "rev": int(meta.get("rev") if meta.get("rev") is not None else fallback_rev),
+                "bytes": size_b,
+                "updated_at": str(meta.get("updated_at") or ""),
+            })
+        items.sort(key=lambda x: (x.get("updated_at") or "", x.get("aid") or ""), reverse=True)
+        return items
+
+    def _list_workspace_snapshots(self, ws_id: str) -> list[dict[str, Any]]:
+        ws_dir = self.workspaces.get_workspace_dir(ws_id)
+        snap_dir = ws_dir / "snapshots"
+        if not snap_dir.is_dir():
+            return []
+        snaps: list[dict[str, Any]] = []
+        for p in snap_dir.glob("rev_*.json"):
+            if not p.is_file():
+                continue
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            try:
+                rev_n = int(data.get("rev") if data.get("rev") is not None else p.stem.split("_", 1)[1])
+            except (ValueError, IndexError):
+                continue
+            snaps.append({
+                "rev": rev_n,
+                "title": str(data.get("title") or ""),
+                "updated_at": str(data.get("updated_at") or ""),
+                "block_count": len(data.get("blocks") or []),
+                "restored_from_rev": data.get("restored_from_rev"),
+            })
+        snaps.sort(key=lambda s: int(s["rev"]), reverse=True)
+        return snaps
+
+    def _build_workspace_payload(self, ws_id: str) -> dict[str, Any]:
+        ir = self.workspaces.read_ir(ws_id)
+        rev = int(ir.get("rev") or 0)
+        ephemeral = self.workspaces.is_ephemeral(ws_id)
+        meta = ir.get("metadata") if isinstance(ir.get("metadata"), dict) else {}
+        return {
+            "status": "ok",
+            "ws_id": ws_id,
+            "ephemeral": ephemeral,
+            "rev": rev,
+            "title": str(ir.get("title") or ""),
+            "doc_type": str(meta.get("doc_type") or "markdown"),
+            "blocks": list(ir.get("blocks") or []),
+            "pending_hunks": list(ir.get("pending_hunks") or []),
+            "artifacts": self._list_workspace_artifacts(ws_id, fallback_rev=rev),
+            "snapshots": self._list_workspace_snapshots(ws_id),
+        }
+
+    @staticmethod
+    def _blocks_to_markdown(title: str, blocks: list[dict[str, Any]]) -> str:
+        parts: list[str] = []
+        clean_title = str(title or "").strip()
+        first_txt = str(blocks[0].get("text") or "").strip() if blocks else ""
+        if clean_title and not first_txt.startswith(f"# {clean_title}"):
+            parts.append(f"# {clean_title}")
+        for blk in blocks or []:
+            if not isinstance(blk, dict):
+                continue
+            btype = str(blk.get("type") or "paragraph").strip().lower()
+            txt = str(blk.get("text") or "").strip()
+            if not txt:
+                continue
+            if btype == "heading" and not txt.startswith("#"):
+                lvl = max(1, min(6, int(blk.get("level") or 2)))
+                parts.append(f"{'#' * lvl} {txt}")
+            elif btype == "quote" and not txt.startswith(">"):
+                parts.append("\n".join(f"> {ln}" for ln in txt.splitlines()))
+            elif btype == "code" and not txt.startswith("```"):
+                parts.append(f"```\n{txt}\n```")
+            else:
+                parts.append(txt)
+        return "\n\n".join(parts).strip()
+
+    @staticmethod
+    def _markdown_tables_to_sheets(title: str, md_text: str) -> list[dict[str, Any]]:
+        lines = (md_text or "").splitlines()
+        sheets: list[dict[str, Any]] = []
+        i = 0
+        while i < len(lines):
+            stripped = lines[i].strip()
+            if "|" in stripped and i + 1 < len(lines) and re.match(r"^\s*\|?[\s:-]+\|[\s|:-]*\s*$", lines[i + 1]):
+                rows: list[list[str]] = []
+                while i < len(lines) and "|" in lines[i]:
+                    raw_row = lines[i].strip()
+                    if re.match(r"^\|?[\s:-]+\|[\s|:-]*$", raw_row):
+                        i += 1
+                        continue
+                    inner = raw_row[1:] if raw_row.startswith("|") else raw_row
+                    if inner.endswith("|") and not inner.endswith("\\|"):
+                        inner = inner[:-1]
+                    cells = [c.strip().replace("\\|", "|") for c in re.split(r"(?<!\\)\|", inner)]
+                    rows.append(cells)
+                    i += 1
+                if rows:
+                    sheets.append({
+                        "name": f"Table{len(sheets) + 1}",
+                        "headers": rows[0],
+                        "rows": rows[1:],
+                    })
+                continue
+            i += 1
+        if sheets:
+            return sheets
+        body_lines = [[ln.strip()] for ln in (md_text or "").splitlines() if ln.strip()]
+        return [{
+            "name": (title or "Document")[:31] or "Document",
+            "headers": [title or "Content"],
+            "rows": body_lines or [[""]],
+        }]
+
+    @staticmethod
+    def _markdown_to_slides(title: str, md_text: str) -> list[dict[str, Any]]:
+        slides: list[dict[str, Any]] = []
+        cur_title = title or "演示文稿"
+        cur_bullets: list[str] = []
+        cur_paras: list[str] = []
+        for raw in (md_text or "").splitlines():
+            s = raw.strip()
+            if not s:
+                continue
+            m_h = re.match(r"^#{1,6}\s+(.*)$", s)
+            if m_h:
+                if cur_bullets or cur_paras:
+                    slides.append({"title": cur_title, "bullets": cur_bullets, "paragraphs": cur_paras})
+                    cur_bullets = []
+                    cur_paras = []
+                cur_title = m_h.group(1).strip()
+                continue
+            m_b = re.match(r"^[-*+]\s+(.*)$", s)
+            if m_b:
+                cur_bullets.append(m_b.group(1).strip())
+            else:
+                cur_paras.append(s)
+        if cur_bullets or cur_paras or not slides:
+            slides.append({"title": cur_title, "bullets": cur_bullets, "paragraphs": cur_paras})
+        return slides
 
     def import_vault_urls(
         self,
@@ -8064,8 +8565,44 @@ def create_console_server(
             turn_id = ctx["turn_id"]
             hist_payload = ctx["hist_payload"]
 
-            pool = EvidencePool()
+            workbench_active = bool(body.get("workbench_active", False))
+            req_ephemeral_ws_id = str(body.get("ephemeral_ws_id") or "").strip()
+            explicit_visual_focus = bool(body.get("explicit_visual_focus", False))
+
+            if session_is_sensitive:
+                safe_eph = ""
+                if req_ephemeral_ws_id:
+                    try:
+                        safe_eph = _validate_ws_id(req_ephemeral_ws_id)
+                    except ValueError:
+                        safe_eph = ""
+                ws_id = state.workspaces.create_ephemeral_workspace(safe_eph or None)
+                ws_is_ephemeral = True
+            else:
+                ws_info = state.workspaces.open_workspace(eff_conv_id)
+                ws_id = str(ws_info["ws_id"])
+                ws_is_ephemeral = False
+
+            pool = state.workspaces.load_evidence_pool(ws_id, pool_cls=EvidencePool)
             tool_trace: list[dict[str, Any]] = []
+
+            eff_vlm_base_url = str(rt.get("effective_vlm_base_url") or "").strip().rstrip("/")
+            rt_supports_vision = bool(rt.get("supports_vision", False))
+            rt_vlm_ready = bool(rt.get("vlm_ready", False))
+            vlm_cfg_for_exec: dict[str, Any] = {
+                "base_url": str(rt.get("base_url") or "").strip().rstrip("/"),
+                "vlm_base_url": eff_vlm_base_url,
+                "vlm_model": str(rt.get("vlm_model") or "").strip(),
+                "vlm_protocol": str(rt.get("vlm_protocol") or "openai").strip().lower(),
+                "vlm_api_key": str(rt.get("vlm_api_key") or "").strip(),
+            }
+            vlm_prov_for_exec = None
+            if not rt_supports_vision and rt_vlm_ready and not vlm_cfg_for_exec["vlm_model"]:
+                vlm_prov_for_exec = HttpVLMProvider.from_env()
+
+            turn_visual_ready = bool((rt_supports_vision and rt.get("ready")) or rt_vlm_ready)
+            if session_is_sensitive and (not eff_vlm_base_url or not is_local_llm_url(eff_vlm_base_url)):
+                turn_visual_ready = False
 
             def _local_ctx(vid: str, query: str, focus_terms: list[str] | None, max_tokens: int) -> dict[str, Any]:
                 svc = local_services[vid]
@@ -8221,10 +8758,346 @@ def create_console_server(
                     cancel_token=ctok,
                 )
 
+            def _local_visual(vid: str, source: str, asset: str | None, page_num: int | None) -> Any:
+                svc = local_services.get(vid)
+                if svc is None:
+                    return {"error": f"本地知识库 '{vid}' 未授权或不可用"}
+                st_c, info = state._resolve_assistant_local_file(vault_id=vid, source=source)
+                if st_c == 200 and info.get("kind") == "pdf" and page_num is not None:
+                    return {
+                        "pdf_path": str(info["path"]),
+                        "asset": asset or f"page-{int(page_num) + 1:03d}.png",
+                        "page_num": int(page_num),
+                    }
+                res, _is_err_vis = svc.tool_inspect_visual(
+                    {"source": source, "asset": asset or ""},
+                    principal=Principal(uid="console-admin", groups=("admin",)),
+                )
+                return res
+
+            def _office_inspect_cb(args: dict[str, Any]) -> dict[str, Any]:
+                max_rows = max(1, min(200, int(args.get("max_rows") or 50)))
+                aid = str(args.get("artifact_id") or "").strip()
+                if aid:
+                    art_path = state.workspaces.get_artifact_path(ws_id, aid)
+                    if art_path is None:
+                        return {"error": f"工作区未找到产物 '{aid}'"}
+                    res = inspect_office_file(art_path, max_rows=max_rows)
+                else:
+                    vid = str(args.get("vault") or "").strip()
+                    source = str(args.get("source") or "").strip()
+                    if vid not in local_services:
+                        return {"error": f"仅支持读取已授权本地库的 Office 原件（{vid}）"}
+                    st_c, info = state._resolve_assistant_local_file(vault_id=vid, source=source)
+                    if st_c != 200:
+                        return {"error": str(info.get("error") or "无权访问原文件")}
+                    fpath = Path(info["path"])
+                    if fpath.suffix.lower() not in {".docx", ".xlsx", ".pptx"}:
+                        return {"error": f"不支持的 Office 文件格式 '{fpath.suffix}'"}
+                    vcfg = info["cfg"]
+                    allowed_roots = [vcfg.root, *(rt_p for _, rt_p in vcfg.iter_source_roots())]
+                    sandbox_copy = state.workspaces.copy_source_to_sandbox(
+                        ws_id, fpath, allowed_roots=allowed_roots
+                    )
+                    res = inspect_office_file(sandbox_copy, max_rows=max_rows)
+
+                req_sheet = str(args.get("sheet") or "").strip()
+                if req_sheet and res.get("format") == "xlsx":
+                    filtered = [s for s in (res.get("sheets") or []) if s.get("name") == req_sheet]
+                    if filtered:
+                        res = {**res, "sheets": filtered, "sheet_count": len(filtered)}
+                return res
+
+            def _doc_draft_cb(args: dict[str, Any]) -> dict[str, Any]:
+                cur_ir = state.workspaces.read_ir(ws_id)
+                base_rev = int(args["base_rev"]) if args.get("base_rev") is not None else int(cur_ir.get("rev") or 0)
+                title = str(args.get("title") or "").strip()
+                content = str(args.get("content") or "").strip()
+                raw_blocks = args.get("blocks")
+                blocks = (
+                    list(raw_blocks)
+                    if isinstance(raw_blocks, list) and raw_blocks
+                    else _markdown_to_doc_ir_blocks(content)
+                )
+                try:
+                    updated = state.workspaces.write_ir(
+                        ws_id,
+                        base_rev=base_rev,
+                        blocks=blocks,
+                        title=title,
+                        pending_hunks=[],
+                    )
+                except WorkspaceConflictError as exc:
+                    return {"error": str(exc), "code": 409, "latest_rev": exc.latest_rev}
+                eff_content = content or state._blocks_to_markdown(updated.get("title") or "", updated.get("blocks") or [])
+                return {
+                    "artifact": {
+                        "kind": "doc_draft",
+                        "ws_id": ws_id,
+                        "rev": updated["rev"],
+                        "title": updated["title"],
+                        "content": eff_content,
+                        "blocks": updated["blocks"],
+                        "pending_hunks": updated.get("pending_hunks") or [],
+                    },
+                    "tool_text": f"工作台草稿已更新 (rev={updated['rev']}, blocks={len(updated['blocks'])})。",
+                }
+
+            def _doc_patch_cb(args: dict[str, Any]) -> dict[str, Any]:
+                cur_ir = state.workspaces.read_ir(ws_id)
+                base_rev = int(args["base_rev"]) if args.get("base_rev") is not None else int(cur_ir.get("rev") or 0)
+                bid = str(args.get("block_id") or "").strip()
+                op = str(args.get("op") or "").strip().lower()
+                content = str(args.get("content") or "")
+                expected_text = args.get("expected_text")
+
+                cur_blocks = list(cur_ir.get("blocks") or [])
+                target_idx = next((i for i, b in enumerate(cur_blocks) if b.get("block_id") == bid), None)
+                if target_idx is None:
+                    return {"error": f"未找到目标块 '{bid}'"}
+                target_blk = dict(cur_blocks[target_idx])
+                if expected_text is not None and str(expected_text) not in str(target_blk.get("text") or ""):
+                    return {"error": "expected_text 锚点与当前块内容不匹配，请先查看最新工作区内容"}
+
+                new_hunks: list[dict[str, Any]] = []
+                if op == "replace":
+                    after_blk = dict(target_blk)
+                    after_blk["text"] = content
+                    new_hunks.append({
+                        "op": "replace",
+                        "block_id": bid,
+                        "anchor_block_id": bid,
+                        "index": target_idx,
+                        "before": target_blk,
+                        "after": after_blk,
+                    })
+                elif op == "delete":
+                    new_hunks.append({
+                        "op": "delete",
+                        "block_id": bid,
+                        "anchor_block_id": bid,
+                        "index": target_idx,
+                        "before": target_blk,
+                        "after": None,
+                    })
+                elif op == "insert_after":
+                    parsed_ins = _markdown_to_doc_ir_blocks(content) if content.strip() else []
+                    if not parsed_ins:
+                        parsed_ins = [{"type": "paragraph", "text": content}]
+                    anchor = bid
+                    for off, pblk in enumerate(parsed_ins):
+                        new_bid = f"blk_{secrets.token_hex(6)}"
+                        ins_blk = {**pblk, "block_id": new_bid}
+                        new_hunks.append({
+                            "op": "insert",
+                            "block_id": new_bid,
+                            "anchor_block_id": anchor,
+                            "index": target_idx + 1 + off,
+                            "before": None,
+                            "after": ins_blk,
+                        })
+                        anchor = new_bid
+                else:
+                    return {"error": f"不支持的 doc_patch 操作 '{op}'"}
+
+                try:
+                    staged = state.workspaces.stage_diff_hunks(ws_id, base_rev=base_rev, hunks=new_hunks)
+                except WorkspaceConflictError as exc:
+                    return {"error": str(exc), "code": 409, "latest_rev": exc.latest_rev}
+                all_pending = list(staged.get("pending_hunks") or [])
+                staged_hunks = all_pending[-len(new_hunks):]
+                return {
+                    "artifact": {
+                        "kind": "doc_patch",
+                        "ws_id": ws_id,
+                        "rev": staged["rev"],
+                        "title": staged.get("title") or "",
+                        "blocks": staged.get("blocks") or [],
+                        "pending_hunks": all_pending,
+                        "hunk": staged_hunks[0],
+                        "hunks": staged_hunks,
+                    },
+                    "tool_text": f"已暂存块级修改建议 hunk_id={staged_hunks[0]['hunk_id']} (op={op}, rev={staged['rev']})。",
+                }
+
+            def _office_build_cb(args: dict[str, Any]) -> dict[str, Any]:
+                cur_ir = state.workspaces.read_ir(ws_id)
+                cur_rev = int(cur_ir.get("rev") or 0)
+                if args.get("base_rev") is not None and int(args["base_rev"]) != cur_rev:
+                    return {
+                        "error": f"工作区版本冲突: expected base_rev={args['base_rev']}, latest rev={cur_rev}",
+                        "code": 409,
+                        "latest_rev": cur_rev,
+                    }
+                fmt = str(args.get("format") or "").strip().lower()
+                title = str(args.get("title") or "").strip()
+                content = str(args.get("content") or "").strip()
+                sandbox_copy: Path | None = None
+                src_ref = str(args.get("source") or "").strip()
+                if src_ref:
+                    vid = str(args.get("vault") or "").strip()
+                    if vid not in local_services:
+                        return {"error": f"引用库原件时必须指定已授权本地库 vault（{vid}）"}
+                    st_c, info = state._resolve_assistant_local_file(vault_id=vid, source=src_ref)
+                    if st_c != 200:
+                        return {"error": str(info.get("error") or "无权访问原文件")}
+                    vcfg = info["cfg"]
+                    allowed_roots = [vcfg.root, *(rt_p for _, rt_p in vcfg.iter_source_roots())]
+                    sandbox_copy = state.workspaces.copy_source_to_sandbox(
+                        ws_id, info["path"], allowed_roots=allowed_roots
+                    )
+
+                cits_now, _ = pool.snapshot()
+                if fmt == "docx":
+                    sections = args.get("sections")
+                    docx_blocks: list[dict[str, Any]] | None = None
+                    md_body = content
+                    if isinstance(sections, list) and sections:
+                        docx_blocks = []
+                        for sec in sections:
+                            if isinstance(sec, dict):
+                                stitle = str(sec.get("heading") or sec.get("title") or "").strip()
+                                stext = str(sec.get("content") or sec.get("text") or "").strip()
+                                if stitle:
+                                    docx_blocks.append({
+                                        "type": "heading",
+                                        "level": int(sec.get("level") or 2),
+                                        "text": stitle,
+                                    })
+                                if isinstance(sec.get("rows"), list):
+                                    docx_blocks.append({"type": "table", "rows": sec["rows"]})
+                                elif stext:
+                                    docx_blocks.append({"type": "paragraph", "text": stext})
+                    if sandbox_copy is not None and sandbox_copy.suffix.lower() == ".docx" and not md_body and not docx_blocks:
+                        raw_bytes = sandbox_copy.read_bytes()
+                    else:
+                        raw_bytes = build_docx(
+                            title=title,
+                            markdown=md_body,
+                            blocks=docx_blocks,
+                            citations=cits_now,
+                            include_report_header=True,
+                        )
+                elif fmt == "xlsx":
+                    sheets = args.get("sheets")
+                    if sandbox_copy is not None and sandbox_copy.suffix.lower() == ".xlsx" and not sheets and not content:
+                        raw_bytes = sandbox_copy.read_bytes()
+                    else:
+                        eff_sheets = (
+                            list(sheets)
+                            if isinstance(sheets, list) and sheets
+                            else state._markdown_tables_to_sheets(title, content)
+                        )
+                        raw_bytes = build_xlsx(sheets=eff_sheets)
+                elif fmt == "pptx":
+                    slides = args.get("slides")
+                    if sandbox_copy is not None and sandbox_copy.suffix.lower() == ".pptx" and not slides and not content:
+                        raw_bytes = sandbox_copy.read_bytes()
+                    else:
+                        eff_slides = (
+                            list(slides)
+                            if isinstance(slides, list) and slides
+                            else state._markdown_to_slides(title, content)
+                        )
+                        raw_bytes = build_pptx(slides=eff_slides, title=title)
+                else:
+                    return {"error": f"不支持的 Office 格式 '{fmt}'"}
+
+                aid = f"art_{secrets.token_hex(4)}"
+                art_path = state.workspaces.save_artifact(ws_id, aid=aid, ext=fmt, data=raw_bytes, rev=cur_rev)
+                meta_p = art_path.parent / f"{aid}.meta.json"
+                if meta_p.is_file():
+                    try:
+                        m_obj = json.loads(meta_p.read_text(encoding="utf-8"))
+                        if isinstance(m_obj, dict):
+                            m_obj["title"] = title
+                            _atomic_write_json(meta_p, m_obj, private_mode=True)
+                    except (OSError, ValueError):
+                        pass
+                inspect_data = inspect_office_file(art_path)
+                return {
+                    "artifact": {
+                        "kind": "office_build",
+                        "artifact_id": aid,
+                        "aid": aid,
+                        "format": fmt,
+                        "ext": fmt,
+                        "title": title,
+                        "ws_id": ws_id,
+                        "rev": cur_rev,
+                        "bytes": len(raw_bytes),
+                        "inspect": inspect_data,
+                    },
+                    "tool_text": f"已构建 {fmt.upper()} 产物 artifact_id={aid}（{len(raw_bytes)} 字节）。",
+                }
+
+            def _office_patch_cb(args: dict[str, Any]) -> dict[str, Any]:
+                cur_ir = state.workspaces.read_ir(ws_id)
+                cur_rev = int(cur_ir.get("rev") or 0)
+                if args.get("base_rev") is not None and int(args["base_rev"]) != cur_rev:
+                    return {
+                        "error": f"工作区版本冲突: expected base_rev={args['base_rev']}, latest rev={cur_rev}",
+                        "code": 409,
+                        "latest_rev": cur_rev,
+                    }
+                aid = str(args.get("artifact_id") or "").strip()
+                ops = args.get("operations")
+                if not isinstance(ops, list) or not ops:
+                    return {"error": "office_patch 缺少 operations"}
+                art_path = state.workspaces.get_artifact_path(ws_id, aid)
+                if art_path is None:
+                    return {"error": f"工作区未找到产物 '{aid}'"}
+                ext = art_path.suffix.lstrip(".").lower()
+                prev_meta: dict[str, Any] = {}
+                meta_p = art_path.parent / f"{aid}.meta.json"
+                if meta_p.is_file():
+                    try:
+                        loaded = json.loads(meta_p.read_text(encoding="utf-8"))
+                        if isinstance(loaded, dict):
+                            prev_meta = loaded
+                    except (OSError, ValueError):
+                        pass
+                next_art_rev = max(int(prev_meta.get("rev") or 0) + 1, cur_rev + 1)
+                try:
+                    patched_bytes = OOXMLPatchEngine.patch_bytes(art_path.read_bytes(), ext, ops)
+                except (FormulaProtectionError, PatchTargetNotFoundError, ValueError) as exc:
+                    return {"error": str(exc)}
+                state.workspaces.save_artifact(ws_id, aid=aid, ext=ext, data=patched_bytes, rev=next_art_rev)
+                if prev_meta.get("title") and meta_p.is_file():
+                    try:
+                        m_obj = json.loads(meta_p.read_text(encoding="utf-8"))
+                        if isinstance(m_obj, dict):
+                            m_obj["title"] = prev_meta["title"]
+                            _atomic_write_json(meta_p, m_obj, private_mode=True)
+                    except (OSError, ValueError):
+                        pass
+                inspect_data = inspect_office_file(art_path)
+                return {
+                    "artifact": {
+                        "kind": "office_patch",
+                        "artifact_id": aid,
+                        "aid": aid,
+                        "format": ext,
+                        "ext": ext,
+                        "title": str(prev_meta.get("title") or aid),
+                        "ws_id": ws_id,
+                        "rev": next_art_rev,
+                        "bytes": len(patched_bytes),
+                        "inspect": inspect_data,
+                    },
+                    "tool_text": f"已保样式更新 {ext.upper()} 产物 artifact_id={aid}（rev={next_art_rev}，{len(patched_bytes)} 字节）。",
+                }
+
             executor = AgentToolExecutor(
                 pool=pool,
                 vault_meta={m["id"]: m for m in effective_metas},
                 force_omit_query=force_omit_query,
+                session_is_sensitive=session_is_sensitive,
+                supports_vision=rt_supports_vision,
+                vlm_ready=rt_vlm_ready,
+                effective_vlm_base_url=eff_vlm_base_url,
+                vlm_provider=vlm_prov_for_exec,
+                vlm_config=vlm_cfg_for_exec,
                 local_context_fn=_local_ctx,
                 remote_context_fn=_remote_ctx,
                 local_read_fn=_local_read,
@@ -8232,6 +9105,12 @@ def create_console_server(
                 local_search_fn=_local_search,
                 remote_search_fn=_remote_search,
                 local_errata_fn=lambda vid, src: _collect_local_errata_for_source(local_services[vid], src),
+                local_visual_fn=_local_visual,
+                office_inspect_fn=_office_inspect_cb,
+                doc_draft_fn=_doc_draft_cb,
+                doc_patch_fn=_doc_patch_cb,
+                office_build_fn=_office_build_cb,
+                office_patch_fn=_office_patch_cb,
                 on_tool_telemetry=_on_tool_tel,
             )
 
@@ -8253,14 +9132,18 @@ def create_console_server(
 
             try:
                 _send_sse_headers()
-                _write_sse("meta", {
+                meta_ev_payload: dict[str, Any] = {
                     "conv_id": eff_conv_id,
                     "turn_id": turn_id,
                     "incognito": session_is_sensitive,
                     "vault_ids": effective_vids,
                     "excluded_vaults": excluded_vaults,
                     "mode": ask_mode,
-                })
+                    "workspace_id": ws_id,
+                }
+                if ws_is_ephemeral:
+                    meta_ev_payload["ephemeral_ws_id"] = ws_id
+                _write_sse("meta", meta_ev_payload)
 
                 stream_iter = (
                     deep_research_answer(
@@ -8297,6 +9180,10 @@ def create_console_server(
                         stream_read_timeout=state._assistant_stream_timeout,
                         plain_read_timeout=state._assistant_plain_timeout,
                         total_timeout_sec=state._assistant_total_timeout,
+                        workbench_active=workbench_active,
+                        visual_ready=turn_visual_ready,
+                        has_local_vault=bool(local_services),
+                        explicit_visual_focus=explicit_visual_focus,
                     )
                 )
                 for ev_name, payload in stream_iter:
@@ -8308,6 +9195,37 @@ def create_console_server(
                         if isinstance(payload, dict) and isinstance(payload.get("citations"), list):
                             latest_citations = [c for c in payload["citations"] if isinstance(c, dict)]
                         _write_sse("evidence", payload)
+                    elif ev_name == "artifact":
+                        art_out = dict(payload) if isinstance(payload, dict) else {"value": payload}
+                        # Persist forced_draft artifacts from agent_forced into the workspace IR
+                        if str(art_out.get("status") or "").startswith("forced_draft") and "rev" not in art_out:
+                            try:
+                                cur_ir_f = state.workspaces.read_ir(ws_id)
+                                saved_ir = state.workspaces.write_ir(
+                                    ws_id,
+                                    base_rev=int(cur_ir_f.get("rev") or 0),
+                                    blocks=art_out.get("blocks") or [],
+                                    title=str(art_out.get("title") or ""),
+                                    pending_hunks=[],
+                                )
+                                art_out["ws_id"] = ws_id
+                                art_out["rev"] = saved_ir["rev"]
+                                art_out["blocks"] = saved_ir["blocks"]
+                            except Exception:
+                                pass
+                        _write_sse("artifact", art_out)
+                        hunks_to_emit = (
+                            art_out.get("hunks")
+                            if isinstance(art_out.get("hunks"), list)
+                            else ([art_out["hunk"]] if isinstance(art_out.get("hunk"), dict) else [])
+                        )
+                        for h_item in hunks_to_emit:
+                            if isinstance(h_item, dict):
+                                _write_sse("diff_hunk", {
+                                    "ws_id": ws_id,
+                                    "rev": art_out.get("rev"),
+                                    **h_item,
+                                })
                     elif ev_name == "thinking":
                         _write_sse("thinking", {"thinking": bool(payload)})
                     elif ev_name == "delta":
@@ -8328,12 +9246,27 @@ def create_console_server(
                             done_kept_cits = [c for c in raw_kept if isinstance(c, dict)]
                         channel = str(out_done.get("channel") or "stream")
                         retrieval_mode = str(out_done.get("retrieval_mode") or "")
+                        try:
+                            state.workspaces.save_evidence_pool(ws_id, pool)
+                        except Exception:
+                            pass
+                        try:
+                            final_ws_rev = int(state.workspaces.read_ir(ws_id).get("rev") or 0)
+                        except Exception:
+                            final_ws_rev = 0
+                        snap_cits_done, _ = pool.snapshot()
                         out_done.update({
                             "conv_id": eff_conv_id,
                             "turn_id": turn_id,
                             "incognito": session_is_sensitive,
                             "excluded_vaults": excluded_vaults,
+                            "workspace_id": ws_id,
+                            "workspace_rev": final_ws_rev,
                         })
+                        if ws_is_ephemeral:
+                            out_done["ephemeral_ws_id"] = ws_id
+                        if "visual_candidates" not in out_done:
+                            out_done["visual_candidates"] = _extract_visual_candidates(done_kept_cits or snap_cits_done)
                         _write_sse("done", out_done)
                     elif ev_name == "error":
                         is_err = True
@@ -8363,6 +9296,10 @@ def create_console_server(
                 cancel_token.cancel(reason="user")
                 _cleanup_early()
                 self.close_connection = True
+                try:
+                    state.workspaces.save_evidence_pool(ws_id, pool)
+                except Exception:
+                    pass
                 snap_cits, _ = pool.snapshot() if not session_is_sensitive else ([], "")
                 effective_cits = done_kept_cits if done_kept_cits is not None else (snap_cits or latest_citations)
                 if not session_is_sensitive and eff_conv_id and turn_id:
@@ -8671,6 +9608,86 @@ def create_console_server(
                             return
                         self._send_json(st_pp, payload_pp if isinstance(payload_pp, dict) else {"error": "PDF 页面渲染失败"})
                         return
+                    if path == "/api/assistant/workspace":
+                        req_conv = (qs.get("conv_id") or [""])[0]
+                        req_eph = (qs.get("ephemeral_ws_id") or [""])[0]
+                        req_ws = (qs.get("ws_id") or [""])[0]
+                        try:
+                            ws_id, _is_eph = state._resolve_workspace_id(
+                                conv_id=req_conv,
+                                ephemeral_ws_id=req_eph,
+                                ws_id=req_ws,
+                                create_if_missing=not bool(req_eph),
+                            )
+                        except KeyError as exc:
+                            self._send_json(404, {"error": str(exc)})
+                            return
+                        self._send_json(200, state._build_workspace_payload(ws_id))
+                        return
+                    if path == "/api/assistant/workspace-preview":
+                        req_ws = (qs.get("ws_id") or qs.get("ephemeral_ws_id") or qs.get("conv_id") or [""])[0]
+                        req_aid = (qs.get("aid") or qs.get("artifact_id") or [""])[0]
+                        req_rev = (qs.get("rev") or ["0"])[0]
+                        req_file = (qs.get("file") or [""])[0].strip()
+                        req_page = (qs.get("page") or [""])[0].strip()
+                        try:
+                            clean_ws = _validate_ws_id(req_ws)
+                            clean_aid = _validate_aid(req_aid)
+                            rev_i = int(req_rev)
+                            if rev_i < 0:
+                                raise ValueError("rev must be non-negative")
+                        except ValueError as exc:
+                            self._send_json(400, {"error": str(exc)})
+                            return
+                        if req_file and (
+                            "/" in req_file
+                            or "\\" in req_file
+                            or ".." in req_file
+                            or "\x00" in req_file
+                            or not re.match(r"^[A-Za-z0-9._-]+\.png$", req_file)
+                        ):
+                            self._send_json(403, {"error": "非法预览文件名（路径穿越已拦截）"})
+                            return
+                        ws_dir = state.workspaces.get_workspace_dir(clean_ws)
+                        if not ws_dir.is_dir():
+                            self._send_json(404, {"error": f"工作区 '{clean_ws}' 不存在"})
+                            return
+                        pdir = (ws_dir / "previews" / clean_aid / f"rev_{rev_i}").resolve()
+                        if not pdir.is_relative_to(ws_dir.resolve()) or not pdir.is_dir():
+                            self._send_json(404, {"error": "未找到预览图目录"})
+                            return
+                        target_png: Path | None = None
+                        if req_file:
+                            cand = pdir / req_file
+                            if cand.is_symlink() or not cand.resolve().is_relative_to(pdir) or not cand.is_file():
+                                self._send_json(404, {"error": f"预览图 '{req_file}' 不存在"})
+                                return
+                            target_png = cand.resolve()
+                        else:
+                            pages = sorted(p for p in pdir.glob("page-*.png") if p.is_file() and not p.is_symlink())
+                            if req_page:
+                                try:
+                                    page_i = int(req_page)
+                                except ValueError:
+                                    self._send_json(400, {"error": "非法的 page 参数"})
+                                    return
+                                if page_i < 1 or page_i > len(pages):
+                                    self._send_json(404, {"error": f"预览页 {page_i} 不存在"})
+                                    return
+                                target_png = pages[page_i - 1].resolve()
+                            elif pages:
+                                target_png = pages[0].resolve()
+                        if target_png is None or not target_png.is_relative_to(pdir) or not target_png.is_file():
+                            self._send_json(404, {"error": "未找到预览图"})
+                            return
+                        self._send_bytes(
+                            200,
+                            target_png.read_bytes(),
+                            "image/png",
+                            cache_control="private, max-age=300",
+                            extra_headers={"X-Content-Type-Options": "nosniff"},
+                        )
+                        return
                     if path == "/api/integrations/ima/status":
                         self._send_json(200, state.get_ima_status())
                         return
@@ -8792,12 +9809,20 @@ def create_console_server(
             if path.startswith("/api/assistant/") and not self._check_assistant_guard():
                 return
 
-            max_body_bytes = MAX_EXPORT_REPORT_BYTES if path == "/api/assistant/export-report" else 4 * 1024 * 1024
+            max_body_bytes = (
+                MAX_EXPORT_REPORT_BYTES
+                if path in {"/api/assistant/export-report", "/api/assistant/export-artifact"}
+                else 4 * 1024 * 1024
+            )
             body, err = self._read_json_body(max_bytes=max_body_bytes)
             if err is not None or not isinstance(body, dict):
                 status_code = (
                     413
-                    if (path == "/api/assistant/export-report" and err and err.startswith("Payload exceeds "))
+                    if (
+                        path in {"/api/assistant/export-report", "/api/assistant/export-artifact"}
+                        and err
+                        and err.startswith("Payload exceeds ")
+                    )
                     else 400
                 )
                 self._send_json(status_code, {"error": err or "JSON object body required"})
@@ -9082,6 +10107,549 @@ def create_console_server(
                     )
                     return
 
+                if path == "/api/assistant/workspace/save":
+                    try:
+                        ws_id, _ = state._resolve_workspace_id(
+                            conv_id=str(body.get("conv_id") or ""),
+                            ephemeral_ws_id=str(body.get("ephemeral_ws_id") or ""),
+                            ws_id=str(body.get("ws_id") or ""),
+                            create_if_missing=not bool(body.get("ephemeral_ws_id")),
+                        )
+                    except KeyError as exc:
+                        self._send_json(404, {"error": str(exc)})
+                        return
+                    if body.get("base_rev") is None:
+                        self._send_json(400, {"error": "缺少 base_rev 参数"})
+                        return
+                    try:
+                        base_rev = int(body["base_rev"])
+                    except (TypeError, ValueError):
+                        self._send_json(400, {"error": "base_rev 必须为整数"})
+                        return
+                    cur_ir = state.workspaces.read_ir(ws_id)
+                    if isinstance(body.get("blocks"), list):
+                        next_blocks = list(body["blocks"])
+                    elif "content" in body or "markdown" in body:
+                        raw_md = str(body.get("content") if "content" in body else body.get("markdown") or "")
+                        next_blocks = _markdown_to_doc_ir_blocks(raw_md)
+                    else:
+                        next_blocks = list(cur_ir.get("blocks") or [])
+                    next_title = str(body["title"]) if "title" in body and body["title"] is not None else None
+                    next_meta = dict(cur_ir.get("metadata") or {})
+                    if body.get("doc_type"):
+                        next_meta["doc_type"] = str(body["doc_type"]).strip()
+                    try:
+                        state.workspaces.write_ir(
+                            ws_id,
+                            base_rev=base_rev,
+                            blocks=next_blocks,
+                            title=next_title,
+                            metadata=next_meta,
+                        )
+                    except WorkspaceConflictError as exc:
+                        self._send_json(
+                            409,
+                            {"status": "conflict", "error": str(exc), "latest_rev": exc.latest_rev, "rev": exc.latest_rev},
+                        )
+                        return
+                    self._send_json(200, state._build_workspace_payload(ws_id))
+                    return
+
+                if path == "/api/assistant/workspace/diff-action":
+                    try:
+                        ws_id, _ = state._resolve_workspace_id(
+                            conv_id=str(body.get("conv_id") or ""),
+                            ephemeral_ws_id=str(body.get("ephemeral_ws_id") or ""),
+                            ws_id=str(body.get("ws_id") or ""),
+                            create_if_missing=False,
+                        )
+                    except KeyError as exc:
+                        self._send_json(404, {"error": str(exc)})
+                        return
+                    hunk_id = str(body.get("hunk_id") or "").strip()
+                    action = str(body.get("action") or "").strip().lower()
+                    if not hunk_id or action not in {"accept", "reject"}:
+                        self._send_json(400, {"error": "diff-action 需要有效的 hunk_id 与 action (accept|reject)"})
+                        return
+                    if body.get("base_rev") is None:
+                        self._send_json(400, {"error": "缺少 base_rev 参数"})
+                        return
+                    try:
+                        base_rev = int(body["base_rev"])
+                    except (TypeError, ValueError):
+                        self._send_json(400, {"error": "base_rev 必须为整数"})
+                        return
+                    try:
+                        if action == "accept":
+                            state.workspaces.accept_hunk(ws_id, hunk_id, base_rev=base_rev)
+                        else:
+                            state.workspaces.reject_hunk(ws_id, hunk_id, base_rev=base_rev)
+                    except WorkspaceConflictError as exc:
+                        self._send_json(
+                            409,
+                            {"status": "conflict", "error": str(exc), "latest_rev": exc.latest_rev, "rev": exc.latest_rev},
+                        )
+                        return
+                    except KeyError as exc:
+                        self._send_json(404, {"error": str(exc)})
+                        return
+                    self._send_json(200, state._build_workspace_payload(ws_id))
+                    return
+
+                if path == "/api/assistant/workspace/rollback":
+                    try:
+                        ws_id, _ = state._resolve_workspace_id(
+                            conv_id=str(body.get("conv_id") or ""),
+                            ephemeral_ws_id=str(body.get("ephemeral_ws_id") or ""),
+                            ws_id=str(body.get("ws_id") or ""),
+                            create_if_missing=False,
+                        )
+                    except KeyError as exc:
+                        self._send_json(404, {"error": str(exc)})
+                        return
+                    if body.get("target_rev") is None:
+                        self._send_json(400, {"error": "缺少 target_rev 参数"})
+                        return
+                    try:
+                        target_rev = int(body["target_rev"])
+                        base_rev = int(body["base_rev"]) if body.get("base_rev") is not None else None
+                    except (TypeError, ValueError):
+                        self._send_json(400, {"error": "target_rev/base_rev 必须为整数"})
+                        return
+                    try:
+                        state.workspaces.rollback(ws_id, target_rev=target_rev, base_rev=base_rev)
+                    except WorkspaceConflictError as exc:
+                        self._send_json(
+                            409,
+                            {"status": "conflict", "error": str(exc), "latest_rev": exc.latest_rev, "rev": exc.latest_rev},
+                        )
+                        return
+                    except FileNotFoundError as exc:
+                        self._send_json(404, {"error": str(exc)})
+                        return
+                    self._send_json(200, state._build_workspace_payload(ws_id))
+                    return
+
+                if path == "/api/assistant/workspace/import-turn":
+                    try:
+                        ws_id, _ = state._resolve_workspace_id(
+                            conv_id=str(body.get("conv_id") or ""),
+                            ephemeral_ws_id=str(body.get("ephemeral_ws_id") or ""),
+                            ws_id=str(body.get("ws_id") or ""),
+                            create_if_missing=True,
+                        )
+                    except KeyError as exc:
+                        self._send_json(404, {"error": str(exc)})
+                        return
+                    cur_ir = state.workspaces.read_ir(ws_id)
+                    eff_base = (
+                        int(body["base_rev"])
+                        if body.get("base_rev") is not None
+                        else int(cur_ir.get("rev") or 0)
+                    )
+                    raw_text = str(
+                        body.get("answer") or body.get("markdown") or body.get("content") or ""
+                    ).strip()
+                    if not raw_text:
+                        self._send_json(400, {"error": "导入内容为空"})
+                        return
+                    title = str(
+                        body.get("title") or body.get("question") or cur_ir.get("title") or "工作台文稿"
+                    ).strip()[:120]
+                    blocks = _markdown_to_doc_ir_blocks(raw_text)
+                    try:
+                        state.workspaces.write_ir(
+                            ws_id,
+                            base_rev=eff_base,
+                            blocks=blocks,
+                            title=title,
+                            pending_hunks=[],
+                        )
+                    except WorkspaceConflictError as exc:
+                        self._send_json(
+                            409,
+                            {"status": "conflict", "error": str(exc), "latest_rev": exc.latest_rev, "rev": exc.latest_rev},
+                        )
+                        return
+                    raw_cits = body.get("citations")
+                    if isinstance(raw_cits, list) and raw_cits:
+                        cur_pool = state.workspaces.load_evidence_pool(ws_id, pool_cls=EvidencePool)
+                        incoming_pool = EvidencePool.from_snapshot({"items": [c for c in raw_cits if isinstance(c, dict)]})
+                        if not cur_pool._items:
+                            cur_pool = incoming_pool
+                        else:
+                            existing_ns = {int(c["n"]) for c in cur_pool._items if c.get("n") is not None}
+                            for item in incoming_pool._items:
+                                if int(item["n"]) not in existing_ns:
+                                    cur_pool._items.append(item)
+                                    existing_ns.add(int(item["n"]))
+                            cur_pool._next_n = max(
+                                cur_pool._next_n,
+                                max(existing_ns, default=0) + 1,
+                            )
+                        state.workspaces.save_evidence_pool(ws_id, cur_pool)
+                    self._send_json(200, state._build_workspace_payload(ws_id))
+                    return
+
+                if path == "/api/assistant/workspace/save-wiki":
+                    vid = str(body.get("vault_id") or "").strip()
+                    if not vid:
+                        self._send_json(400, {"error": "请选择目标本地知识库"})
+                        return
+                    try:
+                        rec = state.get_vault_record(vid)
+                    except KeyError:
+                        self._send_json(404, {"error": f"未找到知识库 '{vid}'"})
+                        return
+                    if rec.get("kind") == "remote":
+                        self._send_json(403, {"error": "远端只读库禁止写入，请选择本地知识库"})
+                        return
+                    if rec.get("source_type") == "ima":
+                        self._send_json(403, {"error": "ima 只读同步库禁止写入，请选择本地知识库"})
+                        return
+                    try:
+                        ws_id, _ = state._resolve_workspace_id(
+                            conv_id=str(body.get("conv_id") or ""),
+                            ephemeral_ws_id=str(body.get("ephemeral_ws_id") or ""),
+                            ws_id=str(body.get("ws_id") or ""),
+                            create_if_missing=False,
+                        )
+                    except KeyError as exc:
+                        self._send_json(404, {"error": str(exc)})
+                        return
+                    vpath = state.get_vault_path(vid)
+                    vcfg = VaultConfig.load(vpath)
+                    wiki_root_res = vcfg.wiki_root.resolve()
+                    src_root_res = vcfg.sources_root.resolve()
+                    if wiki_root_res == src_root_res or wiki_root_res.is_relative_to(src_root_res):
+                        self._send_json(403, {"error": "禁止写入只读原资料目录 (sources_root)"})
+                        return
+                    vcfg.wiki_root.mkdir(parents=True, exist_ok=True)
+
+                    aid = str(body.get("artifact_id") or body.get("aid") or "").strip() or None
+                    aext = str(body.get("artifact_ext") or "").strip() or None
+                    raw_content = body.get("content")
+                    if aid is None and raw_content is None:
+                        cur_ir = state.workspaces.read_ir(ws_id)
+                        raw_content = state._blocks_to_markdown(
+                            str(cur_ir.get("title") or ""),
+                            list(cur_ir.get("blocks") or []),
+                        ) + "\n"
+                    rel_path = str(body.get("relative_path") or "").strip()
+                    if not rel_path:
+                        raw_name = str(body.get("filename") or body.get("title") or "studio-note").strip()
+                        slug = re.sub(r"[\\/:*?\"<>|\s]+", "-", raw_name).strip(".-_")[:60] or f"studio-note-{secrets.token_hex(3)}"
+                        if aid:
+                            art_p = state.workspaces.get_artifact_path(ws_id, aid, ext=aext)
+                            ext_suf = art_p.suffix if art_p is not None else ".md"
+                            rel_path = slug if slug.endswith(ext_suf) else f"{slug}{ext_suf}"
+                        else:
+                            rel_path = slug if slug.endswith(".md") else f"{slug}.md"
+                    try:
+                        target = state.workspaces.save_to_wiki_root(
+                            ws_id,
+                            wiki_root=vcfg.wiki_root,
+                            relative_path=rel_path,
+                            content=raw_content,
+                            artifact_id=aid,
+                            artifact_ext=aext,
+                            overwrite=bool(body.get("overwrite", False)),
+                        )
+                    except WorkspaceSecurityError as exc:
+                        self._send_json(403, {"error": str(exc)})
+                        return
+                    except FileExistsError as exc:
+                        self._send_json(409, {"error": str(exc)})
+                        return
+                    except FileNotFoundError as exc:
+                        self._send_json(404, {"error": str(exc)})
+                        return
+
+                    rel_in_vault = target.relative_to(vpath).as_posix()
+                    if target.suffix.lower() == ".md":
+                        try:
+                            snapshot_wiki_hashes(vpath, page=rel_in_vault)
+                        except Exception:
+                            pass
+                        rebuild_index(vpath)
+                        state.gateway.upsert_vault(vid, vpath)
+                        state._compile_plan_cache.pop(vid, None)
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "status": "ok",
+                            "vault_id": vid,
+                            "path": rel_in_vault,
+                            "filename": target.name,
+                        },
+                    )
+                    return
+
+                if path == "/api/assistant/workspace/close-ephemeral":
+                    eph_id = str(body.get("ephemeral_ws_id") or body.get("ws_id") or "").strip()
+                    if not eph_id:
+                        self._send_json(400, {"error": "缺少 ephemeral_ws_id"})
+                        return
+                    closed = state.workspaces.close_ephemeral(eph_id)
+                    self._send_json(200, {"ok": True, "closed": bool(closed), "ephemeral_ws_id": eph_id})
+                    return
+
+                if path == "/api/assistant/office-preview":
+                    max_rows = max(1, min(200, int(body.get("max_rows") or 50)))
+                    dpi = max(72, min(240, int(body.get("dpi") or 150)))
+                    max_pages = max(1, min(50, int(body.get("max_pages") or 20)))
+                    aid = str(body.get("artifact_id") or body.get("aid") or "").strip()
+                    vid = str(body.get("vault_id") or "").strip()
+                    src = str(body.get("source") or "").strip()
+                    if aid:
+                        try:
+                            ws_id, _ = state._resolve_workspace_id(
+                                conv_id=str(body.get("conv_id") or ""),
+                                ephemeral_ws_id=str(body.get("ephemeral_ws_id") or ""),
+                                ws_id=str(body.get("ws_id") or ""),
+                                create_if_missing=False,
+                            )
+                        except KeyError as exc:
+                            self._send_json(404, {"error": str(exc)})
+                            return
+                        art_path = state.workspaces.get_artifact_path(ws_id, aid)
+                        if art_path is None:
+                            self._send_json(404, {"error": f"工作区未找到产物 '{aid}'"})
+                            return
+                        art_rev = 0
+                        meta_p = art_path.parent / f"{aid}.meta.json"
+                        if meta_p.is_file():
+                            try:
+                                art_rev = int((json.loads(meta_p.read_text(encoding="utf-8")) or {}).get("rev") or 0)
+                            except (OSError, ValueError):
+                                art_rev = 0
+                        ws_dir = state.workspaces.get_workspace_dir(ws_id)
+                        res_p = render_office_preview(
+                            art_path,
+                            output_dir=ws_dir / "previews",
+                            aid=aid,
+                            rev=art_rev,
+                            max_pages=max_pages,
+                            dpi=dpi,
+                            include_inspect=True,
+                        )
+                        preview_urls = [
+                            f"/api/assistant/workspace-preview?ws_id={quote(ws_id)}&aid={quote(aid)}&rev={art_rev}&file={quote(Path(p).name)}"
+                            for p in (res_p.get("pages") or [])
+                        ]
+                        self._send_json(
+                            200,
+                            {
+                                "status": "ok",
+                                "kind": art_path.suffix.lstrip(".").lower(),
+                                "inspect": res_p.get("inspect"),
+                                "preview_urls": preview_urls,
+                                "fallback_reason": str(res_p.get("reason") or ""),
+                                "message": str(res_p.get("message") or ""),
+                                "degraded": bool(res_p.get("degraded")),
+                                "page_count": len(preview_urls),
+                                "aid": aid,
+                                "rev": art_rev,
+                            },
+                        )
+                        return
+
+                    if vid and src:
+                        st_c, info = state._resolve_assistant_local_file(vault_id=vid, source=src)
+                        if st_c != 200:
+                            self._send_json(st_c, info)
+                            return
+                        if info.get("kind") != "office":
+                            self._send_json(400, {"error": "目标文档不是 Office 文件 (.docx/.xlsx/.pptx)"})
+                            return
+                        fpath = Path(info["path"])
+                        ext = fpath.suffix.lstrip(".").lower()
+                        if info["cfg"].sensitive:
+                            inspect_data = inspect_office_file(fpath, max_rows=max_rows)
+                            self._send_json(
+                                200,
+                                {
+                                    "status": "ok",
+                                    "kind": ext,
+                                    "inspect": inspect_data,
+                                    "preview_urls": [],
+                                    "fallback_reason": "sensitive_vault_inspect_only",
+                                    "message": "敏感知识库仅执行内存级结构化预览",
+                                    "degraded": True,
+                                    "page_count": 0,
+                                },
+                            )
+                            return
+                        preview_ws = "src-preview"
+                        state.workspaces.open_workspace(preview_ws)
+                        norm_src_key = str(info.get("norm_source") or src)
+                        src_aid = f"src_{hashlib.sha256(f'{vid}:{norm_src_key}'.encode('utf-8')).hexdigest()[:12]}"
+                        try:
+                            src_rev = int(fpath.stat().st_mtime_ns // 1_000_000)
+                        except OSError:
+                            src_rev = 0
+                        ws_dir = state.workspaces.get_workspace_dir(preview_ws)
+                        res_p = render_office_preview(
+                            fpath,
+                            output_dir=ws_dir / "previews",
+                            aid=src_aid,
+                            rev=src_rev,
+                            max_pages=max_pages,
+                            dpi=dpi,
+                            include_inspect=True,
+                        )
+                        preview_urls = [
+                            f"/api/assistant/workspace-preview?ws_id={quote(preview_ws)}&aid={quote(src_aid)}&rev={src_rev}&file={quote(Path(p).name)}"
+                            for p in (res_p.get("pages") or [])
+                        ]
+                        self._send_json(
+                            200,
+                            {
+                                "status": "ok",
+                                "kind": ext,
+                                "inspect": res_p.get("inspect"),
+                                "preview_urls": preview_urls,
+                                "fallback_reason": str(res_p.get("reason") or ""),
+                                "message": str(res_p.get("message") or ""),
+                                "degraded": bool(res_p.get("degraded")),
+                                "page_count": len(preview_urls),
+                                "aid": src_aid,
+                                "rev": src_rev,
+                            },
+                        )
+                        return
+
+                    self._send_json(400, {"error": "office-preview 需要 artifact_id 或 vault_id + source"})
+                    return
+
+                if path == "/api/assistant/export-artifact":
+                    from urllib.parse import quote as _url_quote
+
+                    aid = str(body.get("artifact_id") or body.get("aid") or "").strip()
+                    req_fmt = str(body.get("format") or "").strip().lower().lstrip(".")
+                    r_title = str(body.get("title") or "").strip() or "工作台导出"
+                    r_q = str(body.get("question") or "").strip()
+                    raw_cits = body.get("citations")
+                    cits_list = raw_cits if isinstance(raw_cits, list) else []
+
+                    raw_bytes: bytes
+                    ext: str
+                    if aid:
+                        try:
+                            ws_id, _ = state._resolve_workspace_id(
+                                conv_id=str(body.get("conv_id") or ""),
+                                ephemeral_ws_id=str(body.get("ephemeral_ws_id") or ""),
+                                ws_id=str(body.get("ws_id") or ""),
+                                create_if_missing=False,
+                            )
+                        except KeyError as exc:
+                            self._send_json(404, {"error": str(exc)})
+                            return
+                        art_path = state.workspaces.get_artifact_path(ws_id, aid, ext=req_fmt or None)
+                        if art_path is None:
+                            self._send_json(404, {"error": f"工作区未找到产物 '{aid}'"})
+                            return
+                        ext = art_path.suffix.lstrip(".").lower()
+                        if ext not in {"md", "docx", "xlsx", "pptx"}:
+                            self._send_json(400, {"error": f"不支持的导出格式 '{ext}'"})
+                            return
+                        raw_bytes = art_path.read_bytes()
+                    else:
+                        ext = req_fmt or "md"
+                        if ext not in {"md", "docx", "xlsx", "pptx"}:
+                            self._send_json(400, {"error": f"不支持的导出格式 '{ext}'，仅支持 md/docx/xlsx/pptx"})
+                            return
+                        r_md = str(body.get("markdown") or body.get("content") or "").strip()
+                        r_blocks = body.get("blocks") if isinstance(body.get("blocks"), list) else None
+                        if not r_md and not r_blocks and not body.get("sheets") and not body.get("slides"):
+                            if body.get("conv_id") or body.get("ephemeral_ws_id") or body.get("ws_id"):
+                                try:
+                                    ws_id, _ = state._resolve_workspace_id(
+                                        conv_id=str(body.get("conv_id") or ""),
+                                        ephemeral_ws_id=str(body.get("ephemeral_ws_id") or ""),
+                                        ws_id=str(body.get("ws_id") or ""),
+                                        create_if_missing=False,
+                                    )
+                                    cur_ir = state.workspaces.read_ir(ws_id)
+                                    if not body.get("title") and cur_ir.get("title"):
+                                        r_title = str(cur_ir["title"])
+                                    r_blocks = list(cur_ir.get("blocks") or [])
+                                    r_md = state._blocks_to_markdown(r_title, r_blocks)
+                                    if not cits_list:
+                                        ep_pool = state.workspaces.load_evidence_pool(ws_id, pool_cls=EvidencePool)
+                                        cits_list = ep_pool.snapshot()[0]
+                                except KeyError:
+                                    pass
+                        if ext == "md":
+                            if not r_md and r_blocks:
+                                r_md = state._blocks_to_markdown(r_title, r_blocks)
+                            if not r_md:
+                                self._send_json(400, {"error": "导出内容为空"})
+                                return
+                            raw_bytes = build_markdown_report(
+                                title=r_title,
+                                question=r_q,
+                                markdown=r_md,
+                                citations=cits_list,
+                            ).encode("utf-8")
+                        elif ext == "docx":
+                            if not r_md and not r_blocks:
+                                self._send_json(400, {"error": "导出内容为空"})
+                                return
+                            raw_bytes = build_docx(
+                                title=r_title,
+                                question=r_q,
+                                markdown=r_md,
+                                blocks=r_blocks if not r_md else None,
+                                citations=cits_list,
+                                include_report_header=bool(body.get("include_report_header", True)),
+                            )
+                        elif ext == "xlsx":
+                            sheets = body.get("sheets")
+                            if not isinstance(sheets, list) or not sheets:
+                                eff_md = r_md or (state._blocks_to_markdown(r_title, r_blocks) if r_blocks else "")
+                                if not eff_md:
+                                    self._send_json(400, {"error": "缺少 sheets 或可导出的表格内容"})
+                                    return
+                                sheets = state._markdown_tables_to_sheets(r_title, eff_md)
+                            raw_bytes = build_xlsx(sheets=sheets)
+                        else:  # pptx
+                            slides = body.get("slides")
+                            if not isinstance(slides, list) or not slides:
+                                eff_md = r_md or (state._blocks_to_markdown(r_title, r_blocks) if r_blocks else "")
+                                if not eff_md:
+                                    self._send_json(400, {"error": "缺少 slides 或可导出的幻灯片内容"})
+                                    return
+                                slides = state._markdown_to_slides(r_title, eff_md)
+                            raw_bytes = build_pptx(slides=slides, title=r_title)
+
+                    if len(raw_bytes) > MAX_EXPORT_REPORT_BYTES:
+                        self._send_json(
+                            413,
+                            {"error": f"导出产物体积超过 {MAX_EXPORT_REPORT_BYTES // (1024 * 1024)} MiB 上限"},
+                        )
+                        return
+                    ctype_map = {
+                        "md": "text/markdown; charset=utf-8",
+                        "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                        "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                    }
+                    safe_name = re.sub(r"[\\/:*?\"<>|\s]+", "-", r_title).strip(".-_")[:60] or "artifact"
+                    fname = f"{safe_name}.{ext}"
+                    self._send_bytes(
+                        200,
+                        raw_bytes,
+                        ctype_map[ext],
+                        cache_control="no-store",
+                        extra_headers={
+                            "Content-Disposition": f"attachment; filename=\"artifact.{ext}\"; filename*=UTF-8''{_url_quote(fname)}",
+                            "X-Content-Type-Options": "nosniff",
+                        },
+                    )
+                    return
+
                 if path == "/api/vaults/import-url":
                     raw_urls = body.get("urls")
                     if isinstance(raw_urls, str):
@@ -9153,7 +10721,7 @@ def create_console_server(
                     self._send_json(200, res_disc)
                     return
 
-                if path == "/api/assistant/agent-ask":
+                if path in {"/api/assistant/agent-ask", "/api/assistant/agent/ask"}:
                     self._handle_assistant_agent_ask(body=body)
                     return
 
