@@ -919,6 +919,87 @@ class TestDeepResearchVisualCandidates(unittest.TestCase):
             finally:
                 svc.close()
 
+    def test_tool_read_prioritizes_anchored_visual_assets(self) -> None:
+        import tempfile
+        from wiki_context.mcp_server import KBService
+        from wiki_context.scaffold import init_vault
+        from wiki_context.sync import sync_vault
+
+        with tempfile.TemporaryDirectory() as tmp:
+            v = Path(tmp) / "vault"
+            init_vault(v, layout="zh")
+            asset_dir = v / "史料_md" / ".assets" / "spec.md"
+            asset_dir.mkdir(parents=True, exist_ok=True)
+            img_blob = _make_tiny_png(32, 32)
+            asset_entries = []
+            for idx in range(1, 61):
+                fname = f"image{idx}.png"
+                if idx <= 48:
+                    (asset_dir / fname).write_bytes(img_blob)
+                asset_entries.append(
+                    {
+                        "asset_id": fname,
+                        "name": fname,
+                        "mime": "image/png",
+                        "extracted": idx <= 48,
+                        "archive_member": f"word/media/{fname}",
+                    }
+                )
+            lines = [f"第 {i} 行说明文本" for i in range(1, 22)]
+            lines.append("#### C_ZTDX 整体吊弦")
+            lines.append("[附图: image55.png, image56.png]")
+            lines.extend(f"第 {i} 行补充说明" for i in range(24, 31))
+            (v / "史料" / "spec.md").write_text("\n".join(lines), encoding="utf-8")
+            sync_vault(v, force=True, config_dir=None, rebuild=False)
+            sidecar_p = v / "史料_md" / "spec.md.json"
+            sc = json.loads(sidecar_p.read_text(encoding="utf-8"))
+            sc["assets"] = asset_entries
+            sidecar_p.write_text(json.dumps(sc, ensure_ascii=False), encoding="utf-8")
+            sync_vault(v, force=False, config_dir=None, rebuild=True)
+
+            svc = KBService(v)
+            try:
+                res = svc.tool_read({"source": "史料/spec.md", "mode": "lines", "start_line": 20, "end_line": 36})
+                self.assertIn("[附图: image55.png, image56.png]", res.get("text") or "")
+                v_assets = res.get("visual_assets") or []
+                self.assertGreaterEqual(len(v_assets), 2, res)
+                self.assertEqual(v_assets[:2], ["image55.png", "image56.png"])
+            finally:
+                svc.close()
+
+    def test_evidence_pool_merge_preserves_up_to_24_visual_assets(self) -> None:
+        from wiki_context.conversation_store import _strip_citation_for_storage
+
+        pool = tools.EvidencePool()
+        c1, m1 = pool.add_read_result(
+            vault_id="v1",
+            vault_name="主库",
+            source="史料/4C.docx",
+            line_start=18,
+            line_end=50,
+            page_num=None,
+            text="first slice",
+            visual_assets=[f"image{i}.png" for i in range(1, 13)],
+        )
+        self.assertFalse(m1)
+        self.assertEqual(len(c1["visual_assets"]), 12)
+        c2, m2 = pool.add_read_result(
+            vault_id="v1",
+            vault_name="主库",
+            source="史料/4C.docx",
+            line_start=51,
+            line_end=90,
+            page_num=None,
+            text="second slice",
+            visual_assets=["image17.png", "image18.png", "image19.png", "image20.png"],
+        )
+        self.assertTrue(m2)
+        self.assertEqual(len(c2["visual_assets"]), 16)
+        self.assertIn("image17.png", c2["visual_assets"])
+        stored = _strip_citation_for_storage(c2)
+        self.assertEqual(len(stored["visual_assets"]), 16)
+        self.assertIn("image20.png", stored["visual_assets"])
+
 
 if __name__ == "__main__":
     unittest.main()

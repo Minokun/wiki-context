@@ -37,6 +37,7 @@ import { DocumentStudioPane } from "../components/DocumentStudioPane";
 import { RemoteConfirmModal } from "../components/RemoteConfirmModal";
 import { SafeMarkdownView } from "../components/SafeMarkdownView";
 import { VisualAssetStrip } from "../components/VisualAssetStrip";
+import { extractInlineVaultAssetKeys } from "../utils/assistantMarkdown";
 import { makeCitationKey, useAgentChat } from "../hooks/useAgentChat";
 import { copyToClipboard, openCitationViewerWindow, saveExportedFile } from "../platform/adapter";
 import type { AgentCitation, AgentTurn, AssistantConfigResponse, ResearchPlan, WorkbenchJumpPayload } from "../types";
@@ -1644,6 +1645,7 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
                         <VisualAssetStrip
                           citations={turn.citations}
                           suppress={suppress}
+                          excludeKeys={extractInlineVaultAssetKeys(turn.answer, turn.citations)}
                           onJumpToCitation={(cit) => handleClickInlineCitation(turn.id, cit)}
                         />
                       )}

@@ -22,7 +22,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from statistics import median
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from .config import VaultConfig, format_domain_profile
 from .edges import extract_canonical_std_variants, p1_edges_enabled
@@ -58,6 +58,48 @@ def _hit_sort_key(item: dict) -> tuple[float, str, int, int, int]:
         int(item.get("line_end") or 0),
         int(item.get("page_num") or 0),
     )
+
+
+_ANCHOR_IMG_RE = re.compile(r"\[附图:\s*([^\]]+)\]")
+
+
+def select_prioritized_visual_assets(
+    assets: Sequence[dict[str, Any]] | None,
+    *,
+    text_hint: str = "",
+    limit: int = 12,
+) -> list[str]:
+    """Return up to ``limit`` asset IDs, prioritizing figures anchored in ``text_hint``."""
+    if not assets or limit <= 0:
+        return []
+    all_ids: list[str] = []
+    seen_all: set[str] = set()
+    for a in assets:
+        aid = str(a.get("asset_id") or "").strip() if isinstance(a, dict) else ""
+        if aid and aid not in seen_all:
+            seen_all.add(aid)
+            all_ids.append(aid)
+    if not all_ids:
+        return []
+
+    prioritized: list[str] = []
+    seen_prio: set[str] = set()
+    if text_hint:
+        for m in _ANCHOR_IMG_RE.finditer(text_hint):
+            for part in m.group(1).split(","):
+                cand = part.strip()
+                if cand in seen_all and cand not in seen_prio:
+                    seen_prio.add(cand)
+                    prioritized.append(cand)
+                    if len(prioritized) >= limit:
+                        return prioritized
+
+    for aid in all_ids:
+        if aid not in seen_prio:
+            prioritized.append(aid)
+            if len(prioritized) >= limit:
+                break
+    return prioritized
 
 
 _PROJECT_CODE_RE = re.compile(r"\b([A-Z]{2,4}\d{2}-\d{1,3})\b", re.I)
@@ -3542,7 +3584,7 @@ class ContextPackEngine:
                 entry["also_at"] = dups[:4]
             v_assets = assets_map.get(src)
             if v_assets:
-                entry["visual_assets"] = [str(a.get("asset_id") or "") for a in v_assets[:12] if a.get("asset_id")]
+                entry["visual_assets"] = select_prioritized_visual_assets(v_assets, text_hint=content, limit=12)
             out.append(entry)
 
             if (

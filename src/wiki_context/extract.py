@@ -44,7 +44,8 @@ from .state_lock import resolve_external_tool
 
 MAX_ARCHIVE_MEMBER_BYTES = 64 * 1024 * 1024  # 64 MiB zip-bomb guard
 MIN_EMBEDDED_IMAGE_BYTES = 4096             # Skip <4 KiB bullet icons & 1x1 spacers
-MAX_EMBEDDED_ASSETS_PER_DOC = 48
+MAX_EMBEDDED_ASSETS_PER_DOC = 300           # Metadata registration cap (extra assets served on-demand from archive)
+MAX_PREEXTRACT_ASSETS_PER_DOC = 48          # Disk pre-extraction cap under mirrors/.assets/
 SUPPORTED_MEDIA_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 
 
@@ -159,8 +160,28 @@ def _natural_media_sort_key(filename: str) -> list[int | str]:
     return [int(tok) if tok.isdigit() else tok.lower() for tok in re.split(r"(\d+)", filename)]
 
 
-def _collect_zip_media(zf: zipfile.ZipFile, prefix: str, *, min_bytes: int = MIN_EMBEDDED_IMAGE_BYTES) -> list[dict]:
-    candidates: list[zipfile.ZipInfo] = []
+def _stable_media_asset_id(member: str, used: set[str]) -> str:
+    base = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(member).name) or "asset.bin"
+    if base not in used:
+        used.add(base)
+        return base
+    stem = Path(base).stem or "asset"
+    suf = Path(base).suffix
+    idx = 2
+    while f"{stem}-{idx}{suf}" in used:
+        idx += 1
+    cand = f"{stem}-{idx}{suf}"
+    used.add(cand)
+    return cand
+
+
+def _collect_zip_media_map(
+    zf: zipfile.ZipFile,
+    prefix: str,
+    *,
+    min_bytes: int = MIN_EMBEDDED_IMAGE_BYTES,
+) -> dict[str, zipfile.ZipInfo]:
+    out: dict[str, zipfile.ZipInfo] = {}
     for info in zf.infolist():
         if not info.filename.startswith(prefix) or info.is_dir():
             continue
@@ -169,12 +190,19 @@ def _collect_zip_media(zf: zipfile.ZipFile, prefix: str, *, min_bytes: int = MIN
             continue
         if info.file_size < min_bytes or info.file_size > MAX_ARCHIVE_MEMBER_BYTES:
             continue
-        candidates.append(info)
+        out[info.filename] = info
+    return out
+
+
+def _collect_zip_media(zf: zipfile.ZipFile, prefix: str, *, min_bytes: int = MIN_EMBEDDED_IMAGE_BYTES) -> list[dict]:
+    candidates = list(_collect_zip_media_map(zf, prefix, min_bytes=min_bytes).values())
     candidates.sort(key=lambda info: _natural_media_sort_key(info.filename))
     items: list[dict] = []
+    used_ids: set[str] = set()
     for info in candidates[:MAX_EMBEDDED_ASSETS_PER_DOC]:
         ext = Path(info.filename).suffix.lower()
         items.append({
+            "asset_id": _stable_media_asset_id(info.filename, used_ids),
             "archive_member": info.filename,
             "name": Path(info.filename).name,
             "bytes": info.file_size,
@@ -195,7 +223,7 @@ def _mime_for_ext(ext: str) -> str:
 
 
 def extract_archive_assets(source_path: Path, asset_dir: Path, assets_meta: Sequence[dict]) -> list[dict]:
-    """Extract embedded OOXML images referenced in ``assets_meta`` to ``asset_dir``."""
+    """Extract up to ``MAX_PREEXTRACT_ASSETS_PER_DOC`` OOXML images to ``asset_dir`` and retain full metadata."""
     if not assets_meta or not source_path.is_file():
         return []
     saved: list[dict] = []
@@ -203,18 +231,25 @@ def extract_archive_assets(source_path: Path, asset_dir: Path, assets_meta: Sequ
         with zipfile.ZipFile(source_path, "r") as zf:
             names = set(zf.namelist())
             asset_dir.mkdir(parents=True, exist_ok=True)
+            preextracted = 0
             for idx, item in enumerate(assets_meta, 1):
                 member = str(item.get("archive_member") or "")
                 if not member or member not in names:
                     continue
-                data = _read_zip_member(zf, member)
+                raw_aid = str(item.get("asset_id") or "").strip()
                 safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(member).name)
-                out_name = f"fig-{idx:02d}-{safe_name}"
-                out_file = asset_dir / out_name
-                out_file.write_bytes(data)
+                out_name = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_aid) if raw_aid else f"fig-{idx:02d}-{safe_name}"
                 entry = dict(item)
                 entry["asset_id"] = out_name
-                entry["bytes"] = len(data)
+                if preextracted < MAX_PREEXTRACT_ASSETS_PER_DOC:
+                    data = _read_zip_member(zf, member)
+                    out_file = asset_dir / out_name
+                    out_file.write_bytes(data)
+                    entry["bytes"] = len(data)
+                    entry["extracted"] = True
+                    preextracted += 1
+                else:
+                    entry["extracted"] = False
                 saved.append(entry)
     except (OSError, zipfile.BadZipFile, ValueError):
         return saved
@@ -847,6 +882,58 @@ def _extract_docx(path: Path) -> ExtractedDocument:
             root = ET.fromstring(_read_zip_member(zf, "word/document.xml"))
             body = next((c for c in root if _local_name(c.tag) == "body"), root)
 
+            rid_to_member: dict[str, str] = {}
+            if "word/_rels/document.xml.rels" in names:
+                rels_root = ET.fromstring(_read_zip_member(zf, "word/_rels/document.xml.rels"))
+                for rel_el in _find_all_local(rels_root, "Relationship"):
+                    if str(rel_el.attrib.get("TargetMode") or "").strip().lower() == "external":
+                        continue
+                    rid = str(rel_el.attrib.get("Id") or "").strip()
+                    tgt = resolve_opc_target("word", rel_el.attrib.get("Target", ""))
+                    if rid and tgt:
+                        rid_to_member[rid] = tgt
+
+            valid_media_info = _collect_zip_media_map(zf, "word/media/")
+            media_items: list[dict] = []
+            member_to_asset_id: dict[str, str] = {}
+            used_asset_ids: set[str] = set()
+
+            def _register_docx_member(member: str) -> str | None:
+                if member in member_to_asset_id:
+                    return member_to_asset_id[member]
+                info = valid_media_info.get(member)
+                if info is None or len(media_items) >= MAX_EMBEDDED_ASSETS_PER_DOC:
+                    return None
+                aid = _stable_media_asset_id(member, used_asset_ids)
+                member_to_asset_id[member] = aid
+                media_items.append({
+                    "asset_id": aid,
+                    "archive_member": member,
+                    "name": Path(member).name,
+                    "bytes": info.file_size,
+                    "mime": _mime_for_ext(Path(member).suffix.lower()),
+                })
+                return aid
+
+            def _extract_el_image_ids(el: ET.Element) -> list[str]:
+                found: list[str] = []
+                for node in el.iter():
+                    ntag = _local_name(node.tag)
+                    rid = ""
+                    if ntag == "blip":
+                        rid = next((v for k, v in node.attrib.items() if _local_name(k) in {"embed", "link"}), "")
+                    elif ntag == "imagedata":
+                        rid = next((v for k, v in node.attrib.items() if _local_name(k) == "id"), "")
+                    if not rid:
+                        continue
+                    member = rid_to_member.get(rid, "")
+                    if not member:
+                        continue
+                    aid = _register_docx_member(member)
+                    if aid and aid not in found:
+                        found.append(aid)
+                return found
+
             def walk_blocks(container: ET.Element) -> None:
                 nonlocal has_images
                 for child in container:
@@ -881,11 +968,24 @@ def _extract_docx(path: Path) -> ExtractedDocument:
                         for txbx_line in _docx_extract_txbx_paragraphs(child):
                             md_parts.append(f"- [Diagram/Textbox] {txbx_line}")
                             blocks.append({"type": "Text", "content": txbx_line, "format": "text"})
+
+                        p_imgs = _extract_el_image_ids(child)
+                        if p_imgs:
+                            has_images = True
+                            anchor_line = f"[附图: {', '.join(p_imgs)}]"
+                            md_parts.append(anchor_line)
+                            blocks.append({"type": "Text", "content": anchor_line, "format": "text"})
                     elif lname == "tbl":
                         tbl_md = _docx_parse_table(child)
                         if tbl_md:
                             md_parts.append(tbl_md)
                             blocks.append({"type": "Table", "content": tbl_md, "format": "markdown"})
+                        t_imgs = _extract_el_image_ids(child)
+                        if t_imgs:
+                            has_images = True
+                            anchor_line = f"[附图: {', '.join(t_imgs)}]"
+                            md_parts.append(anchor_line)
+                            blocks.append({"type": "Text", "content": anchor_line, "format": "text"})
 
             walk_blocks(body)
 
@@ -911,7 +1011,10 @@ def _extract_docx(path: Path) -> ExtractedDocument:
                 md_parts.append(notes_md)
                 blocks.append({"type": "Text", "content": notes_md, "format": "markdown"})
 
-            media_items = _collect_zip_media(zf, "word/media/")
+            for extra_info in sorted(valid_media_info.values(), key=lambda info: _natural_media_sort_key(info.filename)):
+                if len(media_items) >= MAX_EMBEDDED_ASSETS_PER_DOC:
+                    break
+                _register_docx_member(extra_info.filename)
             if media_items:
                 has_images = True
 
@@ -981,6 +1084,27 @@ def _extract_pptx(path: Path) -> ExtractedDocument:
             visual_pages: list[int] = []
             used_diagrams: set[str] = set()
             used_notes: set[str] = set()
+            valid_ppt_media = _collect_zip_media_map(zf, "ppt/media/")
+            ppt_media_items: list[dict] = []
+            ppt_member_to_aid: dict[str, str] = {}
+            ppt_used_aids: set[str] = set()
+
+            def _register_pptx_member(member: str) -> str | None:
+                if member in ppt_member_to_aid:
+                    return ppt_member_to_aid[member]
+                info = valid_ppt_media.get(member)
+                if info is None or len(ppt_media_items) >= MAX_EMBEDDED_ASSETS_PER_DOC:
+                    return None
+                aid = _stable_media_asset_id(member, ppt_used_aids)
+                ppt_member_to_aid[member] = aid
+                ppt_media_items.append({
+                    "asset_id": aid,
+                    "archive_member": member,
+                    "name": Path(member).name,
+                    "bytes": info.file_size,
+                    "mime": _mime_for_ext(Path(member).suffix.lower()),
+                })
+                return aid
 
             for idx, sfile in enumerate(slide_files):
                 sroot = ET.fromstring(_read_zip_member(zf, sfile))
@@ -1031,12 +1155,33 @@ def _extract_pptx(path: Path) -> ExtractedDocument:
                 s_num = s_num_m.group(1) if s_num_m else str(idx + 1)
                 rels_file = f"ppt/slides/_rels/{Path(sfile).name}.rels"
                 linked_targets: list[str] = []
+                slide_rid_to_target: dict[str, str] = {}
                 if rels_file in names:
                     sr_root = ET.fromstring(_read_zip_member(zf, rels_file))
                     for rel_el in _find_all_local(sr_root, "Relationship"):
+                        if str(rel_el.attrib.get("TargetMode") or "").strip().lower() == "external":
+                            continue
                         tgt = posixpath.normpath(posixpath.join("ppt/slides", rel_el.attrib.get("Target", "")))
+                        rid = str(rel_el.attrib.get("Id") or "").strip()
+                        if rid and tgt:
+                            slide_rid_to_target[rid] = tgt
                         if tgt in names:
                             linked_targets.append(tgt)
+
+                slide_imgs: list[str] = []
+                for node in sroot.iter():
+                    if _local_name(node.tag) == "blip":
+                        rid = next((v for k, v in node.attrib.items() if _local_name(k) in {"embed", "link"}), "")
+                        tgt = slide_rid_to_target.get(rid, "")
+                        if tgt:
+                            aid = _register_pptx_member(tgt)
+                            if aid and aid not in slide_imgs:
+                                slide_imgs.append(aid)
+                for tgt in linked_targets:
+                    if tgt in valid_ppt_media:
+                        aid = _register_pptx_member(tgt)
+                        if aid and aid not in slide_imgs:
+                            slide_imgs.append(aid)
 
                 fallback_diag = f"ppt/diagrams/data{s_num}.xml"
                 if fallback_diag in names and fallback_diag not in linked_targets:
@@ -1076,11 +1221,20 @@ def _extract_pptx(path: Path) -> ExtractedDocument:
                             slide_lines.append(n_txt)
                             blocks.append({"type": "Text", "content": n_txt, "format": "markdown"})
 
+                if slide_imgs:
+                    anchor_line = f"[附图: {', '.join(slide_imgs)}]"
+                    slide_lines.append(anchor_line)
+                    blocks.append({"type": "Text", "content": anchor_line, "format": "text"})
+
                 heading = f"Slide {idx + 1}" + (f": {title_text}" if title_text else "")
                 md_sections.append(f"## {heading}\n\n" + "\n\n".join(slide_lines))
                 pages.append({"page_num": idx, "page_label": heading, "blocks": blocks})
 
-            media_items = _collect_zip_media(zf, "ppt/media/")
+            for extra_info in sorted(valid_ppt_media.values(), key=lambda info: _natural_media_sort_key(info.filename)):
+                if len(ppt_media_items) >= MAX_EMBEDDED_ASSETS_PER_DOC:
+                    break
+                _register_pptx_member(extra_info.filename)
+            media_items = ppt_media_items
             markdown = "\n\n".join(md_sections).strip()
             if markdown:
                 markdown += "\n"

@@ -857,8 +857,8 @@ class AgentLoopTests(unittest.TestCase):
         from wiki_context.assistant import build_evidence_bundle, build_messages
 
         agent_sys = build_agent_system_prompt(_sample_catalog())
-        self.assertIn("严禁按行文顺序重新从 `[1]` 编号", agent_sys)
-        self.assertIn("例如事实来自 `[4]` 必须写 `[4]` 而不能写成 `[1]`", agent_sys)
+        self.assertIn("严禁按行文顺序重新从 [1] 编号", agent_sys)
+        self.assertIn("例如事实来自 [4] 必须写 [4] 而不能写成 [1]", agent_sys)
 
         plain_sys, _ = build_messages(question="测试", evidence_text="[4] 出处: doc.md\n正文")
         self.assertIn("严禁按行文顺序重新从 [1] 编号", plain_sys)

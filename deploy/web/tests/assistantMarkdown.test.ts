@@ -1,9 +1,11 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
+  extractInlineVaultAssetKeys,
   isSafeImageUrl,
   parseInlineTokens,
   parseMarkdownBlocks,
+  parseWctxAssetUrl,
   slugifyHeading,
 } from "../src/utils/assistantMarkdown.ts";
 import { sanitizeSvg } from "../src/components/renderers/svgSanitize.ts";
@@ -219,6 +221,49 @@ describe("assistantMarkdown parser", () => {
     assert.deepEqual(imgTokens, [
       { kind: "image", alt: "架构图", src: "https://cdn.example.com/arch.png" },
       { kind: "text", text: " ![恶意](javascript:alert(1)) ![svg](data:image/svg+xml;base64,PHN2Zz4=)" },
+    ]);
+  });
+
+  it("parses wctx-asset inline vault images safely and extracts inline asset keys", () => {
+    assert.deepEqual(parseWctxAssetUrl("wctx-asset://19/image3.png"), {
+      citationN: 19,
+      asset: "image3.png",
+    });
+    assert.equal(parseWctxAssetUrl("wctx-asset://0/image3.png"), null);
+    assert.equal(parseWctxAssetUrl("wctx-asset://19/../etc/passwd"), null);
+    assert.equal(parseWctxAssetUrl("wctx-asset://19/sub/image3.png"), null);
+    assert.equal(parseWctxAssetUrl("wctx-asset://19/"), null);
+
+    const tokens = parseInlineTokens(
+      "![吊弦示例](wctx-asset://19/image3.png) ![越界](wctx-asset://99/image4.png)",
+      new Set([19]),
+    );
+    assert.deepEqual(tokens, [
+      { kind: "vault_image", alt: "吊弦示例", citationN: 19, asset: "image3.png" },
+      { kind: "text", text: " 越界" },
+    ]);
+
+    const keys = extractInlineVaultAssetKeys(
+      "#### C_CLSDXXJ\n![吊弦示例](wctx-asset://19/image3.png)\n![缺失](wctx-asset://99/image4.png)",
+      [
+        { n: 19, vault_id: "wiki", source: "史料/4C接触网标注规范.docx" },
+        { n: 20, vault_id: "wiki", source: "史料/4C接触网标注规范.docx" },
+      ],
+    );
+    assert.deepEqual(Array.from(keys), ["wiki::史料/4C接触网标注规范.docx::image3.png"]);
+
+    const backtickTokens = parseInlineTokens(
+      "说明 `[1]` ，数组 `arr[1]` 和 `![吊弦](wctx-asset://1/image3.png)` 结束。",
+      new Set([1]),
+    );
+    assert.deepEqual(backtickTokens, [
+      { kind: "text", text: "说明 " },
+      { kind: "citation_group", nums: [1] },
+      { kind: "text", text: " ，数组 " },
+      { kind: "code", text: "arr[1]" },
+      { kind: "text", text: " 和 " },
+      { kind: "vault_image", alt: "吊弦", citationN: 1, asset: "image3.png" },
+      { kind: "text", text: " 结束。" },
     ]);
   });
 });

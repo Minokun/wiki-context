@@ -1,4 +1,4 @@
-import React, { Suspense, useMemo, useState } from "react";
+import React, { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   AlertTriangle,
@@ -8,7 +8,12 @@ import {
   Flame,
   Info,
   Lightbulb,
+  Maximize2,
+  X,
+  ZoomIn,
+  ZoomOut,
 } from "lucide-react";
+import { api } from "../api/client";
 import { copyToClipboard } from "../platform/adapter";
 import type { AgentCitation } from "../types";
 import {
@@ -25,7 +30,7 @@ const LazyMathBlock = React.lazy(() => import("./renderers/LazyMathBlock"));
 const LazyDataTableBlock = React.lazy(() => import("./renderers/LazyDataTableBlock"));
 
 export interface SafeMarkdownViewProps<
-  T extends { n: number; source: string; vault_name?: string } = AgentCitation,
+  T extends { n: number; source: string; vault_id?: string; vault_name?: string; visual_assets?: string[] } = AgentCitation,
 > {
   text: string;
   citations: T[];
@@ -171,8 +176,209 @@ const CALLOUT_STYLES: Record<
   },
 };
 
+interface InlineVaultImageProps<
+  T extends { n: number; source: string; vault_id?: string; vault_name?: string; visual_assets?: string[] },
+> {
+  alt: string;
+  citation: T;
+  asset: string;
+  onClickCitation: (citation: T) => void;
+}
+
+function InlineVaultImage<
+  T extends { n: number; source: string; vault_id?: string; vault_name?: string; visual_assets?: string[] },
+>({ alt, citation, asset, onClickCitation }: InlineVaultImageProps<T>): React.ReactElement | null {
+  const [blobUrl, setBlobUrl] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [lightboxOpen, setLightboxOpen] = useState(false);
+  const [zoomPct, setZoomPct] = useState(100);
+  const dlgRef = useRef<HTMLDialogElement | null>(null);
+
+  const canFetch = Boolean(
+    citation.vault_id &&
+      citation.source &&
+      !citation.source.startsWith("补充/") &&
+      !(Array.isArray(citation.visual_assets) && citation.visual_assets.length === 0),
+  );
+
+  useEffect(() => {
+    if (!canFetch || !citation.vault_id) {
+      setFailed(true);
+      setBlobUrl(null);
+      return;
+    }
+    const ctrl = new AbortController();
+    let active = true;
+    let created = "";
+    setFailed(false);
+    setBlobUrl(null);
+
+    void api
+      .fetchAssistantVisualAssetBlobUrl(citation.vault_id, citation.source, asset, ctrl.signal)
+      .then((url) => {
+        if (!active) {
+          URL.revokeObjectURL(url);
+          return;
+        }
+        created = url;
+        setBlobUrl(url);
+      })
+      .catch(() => {
+        if (!active) return;
+        setFailed(true);
+      });
+
+    return () => {
+      active = false;
+      ctrl.abort();
+      if (created) {
+        URL.revokeObjectURL(created);
+      }
+    };
+  }, [canFetch, citation.vault_id, citation.source, asset]);
+
+  useEffect(() => {
+    const dlg = dlgRef.current;
+    if (!dlg) return;
+    if (lightboxOpen) {
+      setZoomPct(100);
+      if (!dlg.open) dlg.showModal();
+    } else if (dlg.open) {
+      dlg.close();
+    }
+  }, [lightboxOpen]);
+
+  if (!canFetch || failed) {
+    return null;
+  }
+
+  const caption = alt.trim() || asset;
+
+  return (
+    <span className="my-1.5 inline-flex max-w-full flex-col overflow-hidden rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] align-top shadow-2xs">
+      <button
+        type="button"
+        disabled={!blobUrl}
+        onClick={() => blobUrl && setLightboxOpen(true)}
+        title={`[${citation.n}] ${citation.source} · ${asset}`}
+        className="group relative flex min-h-24 min-w-44 max-w-sm items-center justify-center overflow-hidden bg-[var(--bg-muted)]/50 disabled:cursor-wait"
+      >
+        {blobUrl ? (
+          <>
+            <img
+              src={blobUrl}
+              alt={caption}
+              className="max-h-60 w-auto max-w-full object-contain transition-transform duration-200 group-hover:scale-[1.02]"
+            />
+            <span className="absolute right-1.5 top-1.5 rounded-md bg-black/55 p-1 text-white opacity-0 transition-opacity group-hover:opacity-100">
+              <Maximize2 className="h-3 w-3" />
+            </span>
+          </>
+        ) : (
+          <span className="h-28 w-44 animate-pulse bg-[var(--bg-muted)]" />
+        )}
+      </button>
+      <span className="flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] px-2.5 py-1 text-[11px] text-[var(--ink-secondary)]">
+        <span className="truncate">{caption}</span>
+        <button
+          type="button"
+          onClick={() => onClickCitation(citation)}
+          title={`${citation.vault_name ? `${citation.vault_name} · ` : ""}${citation.source}`}
+          className="shrink-0 rounded bg-[var(--accent-soft)] px-1 py-0.5 font-mono text-[10px] font-bold text-[var(--accent)] hover:underline"
+        >
+          [{citation.n}]
+        </button>
+      </span>
+      <dialog
+        ref={dlgRef}
+        onCancel={(e) => {
+          e.preventDefault();
+          setLightboxOpen(false);
+        }}
+        onClick={(e) => {
+          if (e.target === dlgRef.current) setLightboxOpen(false);
+        }}
+        className="m-auto max-h-[90vh] max-w-[92vw] overflow-hidden rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-0 text-[var(--ink-primary)] shadow-2xl backdrop:bg-black/70"
+      >
+        {lightboxOpen && blobUrl && (
+          <div className="flex max-h-[90vh] flex-col">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-subtle)] px-4 py-2.5 text-xs">
+              <div className="flex min-w-0 items-center gap-2">
+                <span className="shrink-0 rounded bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[11px] font-bold text-[var(--accent)]">
+                  [{citation.n}]
+                </span>
+                <span className="truncate font-semibold">{caption}</span>
+                <span className="shrink-0 font-mono text-[11px] text-[var(--ink-muted)]">
+                  {asset}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  title="缩小"
+                  onClick={() => setZoomPct((z) => Math.max(50, z - 25))}
+                  className="rounded-md border border-[var(--border-default)] bg-[var(--bg-subtle)] p-1 text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+                >
+                  <ZoomOut className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  title="重置 100%"
+                  onClick={() => setZoomPct(100)}
+                  className="min-w-11 rounded-md border border-[var(--border-default)] bg-[var(--bg-subtle)] px-2 py-0.5 text-center font-mono text-[10.5px] text-[var(--ink-secondary)]"
+                >
+                  {zoomPct}%
+                </button>
+                <button
+                  type="button"
+                  title="放大"
+                  onClick={() => setZoomPct((z) => Math.min(250, z + 25))}
+                  className="rounded-md border border-[var(--border-default)] bg-[var(--bg-subtle)] p-1 text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+                >
+                  <ZoomIn className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLightboxOpen(false);
+                    onClickCitation(citation);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-md border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-2 py-1 text-[11px] font-semibold text-[var(--accent)] hover:bg-[var(--accent)]/15"
+                >
+                  <ExternalLink className="h-3 w-3" />
+                  <span>跳转原文页</span>
+                </button>
+                <button
+                  type="button"
+                  aria-label="关闭原图预览"
+                  onClick={() => setLightboxOpen(false)}
+                  className="rounded-lg p-1 text-[var(--ink-muted)] hover:bg-[var(--bg-muted)] hover:text-[var(--ink-primary)]"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+            <div className="flex flex-1 items-center justify-center overflow-auto bg-black/5 p-4 dark:bg-black/30">
+              <img
+                src={blobUrl}
+                alt={caption}
+                style={{
+                  width: zoomPct === 100 ? undefined : `${zoomPct}%`,
+                  maxHeight: zoomPct <= 100 ? "76vh" : "none",
+                  maxWidth: zoomPct <= 100 ? "86vw" : "none",
+                }}
+                className="rounded-lg object-contain shadow-md"
+              />
+            </div>
+          </div>
+        )}
+      </dialog>
+    </span>
+  );
+}
+
 export function SafeMarkdownView<
-  T extends { n: number; source: string; vault_name?: string } = AgentCitation,
+  T extends { n: number; source: string; vault_id?: string; vault_name?: string; visual_assets?: string[] } = AgentCitation,
 >({
   text,
   citations,
@@ -225,6 +431,19 @@ export function SafeMarkdownView<
               <LazyMathBlock tex={tok.text} displayMode={false} />
             </Suspense>
           </RendererErrorBoundary>
+        );
+      }
+      if (tok.kind === "vault_image") {
+        const cit = citeMap.get(tok.citationN);
+        if (!cit) return null;
+        return (
+          <InlineVaultImage
+            key={k}
+            alt={tok.alt}
+            citation={cit}
+            asset={tok.asset}
+            onClickCitation={onClickCitation}
+          />
         );
       }
       if (tok.kind === "image") {
@@ -587,6 +806,29 @@ export function SafeMarkdownView<
         );
       }
 
+      const pTokens = parseInlineTokens(blk.text, validNums);
+      const hasVaultImage = pTokens.some((t) => t.kind === "vault_image");
+      if (hasVaultImage) {
+        const onlyImagesAndMeta = pTokens.every(
+          (t) =>
+            t.kind === "vault_image" ||
+            t.kind === "citation_group" ||
+            (t.kind === "text" && !t.text.trim()),
+        );
+        return (
+          <div
+            key={key}
+            className={
+              onlyImagesAndMeta
+                ? "my-1.5 flex flex-wrap items-start gap-2.5"
+                : "whitespace-pre-wrap break-words"
+            }
+          >
+            {renderInline(blk.text, `${key}-p`)}
+            {isLast && cursorEl}
+          </div>
+        );
+      }
       return (
         <p key={key} className="whitespace-pre-wrap break-words">
           {renderInline(blk.text, `${key}-p`)}

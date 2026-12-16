@@ -8,6 +8,7 @@ export type InlineToken =
   | { kind: "strike"; text: string }
   | { kind: "link"; label: string; href: string }
   | { kind: "image"; alt: string; src: string }
+  | { kind: "vault_image"; alt: string; citationN: number; asset: string }
   | { kind: "math_inline"; text: string }
   | { kind: "citation_group"; nums: number[] };
 
@@ -46,6 +47,60 @@ const INLINE_RE =
   /(`[^`\n]+`|!\[[^\]\n]*\]\([^)\s\n]+\)|\[[^\]\n]+\]\([^)\s\n]+\)|~~[^~\n]+~~|\*\*[^*\n]+\*\*|__(?!\s)[^_\n]+(?<!\s)__|\*(?!\s)[^*\n]+(?<!\s)\*|(?<!\\)\$(?!\s)(?:[^$\n\\]|\\.)+?(?<!\s)\$(?!\d)|\[(?:\d+(?:\s*[,，、]\s*\d+)*)\])/g;
 
 const SAFE_DATA_IMAGE_RE = /^data:image\/(?:png|jpe?g|gif|webp|bmp|avif);base64,[A-Za-z0-9+/=]+$/i;
+const WCTX_ASSET_RE = /^wctx-asset:\/\/(\d+)\/([^/?#\\\s]+)$/i;
+
+/** Parse internal `wctx-asset://<citationN>/<asset>` image URLs while blocking path traversal. */
+export function parseWctxAssetUrl(
+  rawSrc: string,
+): { citationN: number; asset: string } | null {
+  const s = rawSrc.trim();
+  const m = s.match(WCTX_ASSET_RE);
+  if (!m) return null;
+  const citationN = Number(m[1]);
+  if (!Number.isInteger(citationN) || citationN <= 0) return null;
+  let asset: string;
+  try {
+    asset = decodeURIComponent(m[2]).trim();
+  } catch {
+    return null;
+  }
+  if (
+    !asset ||
+    asset.length > 200 ||
+    asset.includes("..") ||
+    asset.includes("/") ||
+    asset.includes("\\") ||
+    /[\x00-\x1f]/.test(asset)
+  ) {
+    return null;
+  }
+  return { citationN, asset };
+}
+
+/** Collect `vault_id::source::asset` keys already rendered inline via `wctx-asset://` in `markdown`. */
+export function extractInlineVaultAssetKeys(
+  markdown: string,
+  citations: ReadonlyArray<{ n: number; vault_id?: string; source?: string }>,
+): Set<string> {
+  const keys = new Set<string>();
+  if (!markdown || !citations || citations.length === 0) return keys;
+  const byN = new Map<number, { vault_id?: string; source?: string }>();
+  for (const c of citations) {
+    if (Number.isInteger(c.n) && c.n > 0) {
+      byN.set(c.n, c);
+    }
+  }
+  const re = /!\[[^\]\n]*\]\((wctx-asset:\/\/[^)\s\n]+)\)/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(markdown)) !== null) {
+    const parsed = parseWctxAssetUrl(m[1]);
+    if (!parsed) continue;
+    const cit = byN.get(parsed.citationN);
+    if (!cit || !cit.vault_id || !cit.source) continue;
+    keys.add(`${cit.vault_id}::${cit.source}::${parsed.asset}`);
+  }
+  return keys;
+}
 
 function isSafeHttpUrl(rawHref: string): boolean {
   const s = rawHref.trim();
@@ -181,12 +236,51 @@ export function parseInlineTokens(
     }
     const tok = m[0];
     if (tok.startsWith("`") && tok.endsWith("`") && tok.length >= 2) {
+      const inner = tok.slice(1, -1).trim();
+      if (/^(?:\[\d+(?:\s*[,，、]\s*\d+)*\])+$/.test(inner)) {
+        const nums: number[] = [];
+        for (const dm of inner.matchAll(/\d+/g)) {
+          const n = Number(dm[0]);
+          if (Number.isInteger(n) && n > 0) nums.push(n);
+        }
+        if (nums.length > 0 && nums.every((n) => validCitations.has(n))) {
+          out.push({ kind: "citation_group", nums });
+          last = m.index + tok.length;
+          continue;
+        }
+      }
+      const vaCodeM = inner.match(/^!\[([^\]\n]*)\]\((wctx-asset:\/\/[^)\s\n]+)\)$/i);
+      if (vaCodeM) {
+        const va = parseWctxAssetUrl(vaCodeM[2]);
+        if (va && validCitations.has(va.citationN)) {
+          out.push({
+            kind: "vault_image",
+            alt: vaCodeM[1],
+            citationN: va.citationN,
+            asset: va.asset,
+          });
+          last = m.index + tok.length;
+          continue;
+        }
+      }
       out.push({ kind: "code", text: tok.slice(1, -1) });
     } else if (tok.startsWith("![") && tok.includes("](") && tok.endsWith(")")) {
       const sepIdx = tok.indexOf("](");
       const alt = tok.slice(2, sepIdx);
       const src = tok.slice(sepIdx + 2, -1);
-      if (isSafeImageUrl(src)) {
+      const va = parseWctxAssetUrl(src);
+      if (va) {
+        if (validCitations.has(va.citationN)) {
+          out.push({
+            kind: "vault_image",
+            alt,
+            citationN: va.citationN,
+            asset: va.asset,
+          });
+        } else if (alt.trim()) {
+          pushText(alt.trim());
+        }
+      } else if (isSafeImageUrl(src)) {
         out.push({ kind: "image", alt, src: src.trim() });
       } else {
         pushText(tok);

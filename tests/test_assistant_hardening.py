@@ -456,6 +456,92 @@ class TestPhase3AssistantHardening(unittest.TestCase):
         self.assertIn("前文已定位4C接触网标注规范含附图", forced_req_text)
         self.assertIn("当前轮4C示例图证据内容", forced_req_text)
 
+    def test_followup_agent_injects_prior_evidence_and_emits_referenced_citations_without_tools(self) -> None:
+        from wiki_context.assistant import ToolSupportCache, agent_answer
+
+        pool = EvidencePool()
+        c1_res = pool.add_context_result(
+            "v1",
+            "弓网库",
+            {
+                "primary_hits": [
+                    {
+                        "source": "史料/4C.docx",
+                        "heading": "C_CLSDXXJ",
+                        "line_start": 10,
+                        "line_end": 20,
+                        "content": "#### C_CLSDXXJ\n吊弦线夹缺陷说明。\n[附图: image3.png]",
+                        "visual_assets": ["image3.png"],
+                    }
+                ]
+            },
+        )
+        c2_res = pool.add_context_result(
+            "v1",
+            "弓网库",
+            {
+                "primary_hits": [
+                    {
+                        "source": "史料/other.docx",
+                        "heading": "OTHER",
+                        "line_start": 1,
+                        "line_end": 5,
+                        "content": "无关条目内容。",
+                        "visual_assets": ["image9.png"],
+                    }
+                ]
+            },
+        )
+        self.assertEqual(len(c1_res), 1)
+        self.assertEqual(len(c2_res), 1)
+        n1 = int(c1_res[0][0]["n"])
+        reply = f"#### C_CLSDXXJ\n吊弦线夹说明见 [{n1}]。\n\n![吊弦示例](wctx-asset://{n1}/image3.png)"
+        srv, reqs = _start_mock_llm(reply)
+        tool_calls = 0
+
+        def _exec_tool(_n: str, _a: dict[str, Any], _t: Any) -> dict[str, Any]:
+            nonlocal tool_calls
+            tool_calls += 1
+            return {"tool_text": "", "folded_summary": "", "hits_count": 0, "citations": []}
+
+        try:
+            rt = {
+                "protocol": "openai",
+                "base_url": f"http://127.0.0.1:{srv.server_port}/v1",
+                "model": "mock-m",
+                "api_key": "sk-test",
+            }
+            events = list(
+                agent_answer(
+                    question="把吊弦逐项图文展示",
+                    vault_catalog=[{"id": "v1", "name": "弓网库", "kind": "local", "description": "4C规范"}],
+                    execute_tool=_exec_tool,
+                    fallback_retrieve_all=lambda _q, _t: {},
+                    get_evidence_snapshot=pool.snapshot,
+                    history=[{"q": "4C有哪些部件", "a": f"主要有吊弦线夹 [{n1}]。"}],
+                    llm_runtime=rt,
+                    tool_support_cache=ToolSupportCache(),
+                    has_local_vault=True,
+                )
+            )
+        finally:
+            srv.server_close()
+
+        self.assertEqual(tool_calls, 0)
+        sent_user = reqs[0]["messages"][-1]["content"]
+        self.assertIn("<prior_evidence>", sent_user)
+        self.assertIn(f"[附图: image3.png -> 展示原图请直接粘贴: ![image3.png](wctx-asset://{n1}/image3.png)]", sent_user)
+        sys_p = build_agent_system_prompt([{"id": "v1", "name": "弓网库", "kind": "local", "description": "desc"}])
+        self.assertNotIn("`[n]`", sys_p)
+        self.assertNotIn("`[1]`", sys_p)
+        done = [p for e, p in events if e == "done"][0]
+        self.assertEqual(done["retrieval_mode"], "no_retrieval_followup")
+        self.assertEqual(done["tool_calls"], 0)
+        ev_events = [p for e, p in events if e == "evidence"]
+        self.assertEqual(len(ev_events), 1)
+        emitted_ns = [int(c["n"]) for c in ev_events[0]["citations"]]
+        self.assertEqual(emitted_ns, [n1])
+
 
 if __name__ == "__main__":
     unittest.main()

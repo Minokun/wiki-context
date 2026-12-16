@@ -509,6 +509,80 @@ class TestExtractAndSync(unittest.TestCase):
             self.assertEqual(r3["converted"], 0)
             self.assertEqual(r3["up_to_date"], 1)
 
+    def test_docx_inline_anchors_cap_300_and_zip_ondemand_inspect_visual(self) -> None:
+        import base64
+        import json
+        import zipfile
+        from wiki_context.mcp_server import KBService
+
+        tiny_png = (
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+            b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc`\x00\x00"
+            b"\x00\x02\x00\x01H\xaf\xa4q\x00\x00\x00\x00IEND\xaeB`\x82"
+        ) + (b"\x00" * 5000)
+        with tempfile.TemporaryDirectory() as tmp:
+            v = Path(tmp) / "vault"
+            init_vault(v, layout="zh")
+            doc_path = v / "史料" / "spec.docx"
+            doc_path.parent.mkdir(parents=True, exist_ok=True)
+            doc_xml = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
+                'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+                'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+                "<w:body>"
+                "<w:p><w:r><w:t>C_ITEM1 吊弦线夹</w:t></w:r></w:p>"
+                '<w:p><w:r><w:drawing><a:blip r:embed="rId1"/></w:drawing></w:r></w:p>'
+                "<w:p><w:r><w:t>C_ITEM2 定位管线夹</w:t></w:r></w:p>"
+                '<w:p><w:r><w:drawing><a:blip r:embed="rId2"/></w:drawing></w:r></w:p>'
+                "</w:body></w:document>"
+            )
+            rels_xml = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image1.png"/>'
+                '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image2.png"/>'
+                "</Relationships>"
+            )
+            with zipfile.ZipFile(doc_path, "w") as zf:
+                zf.writestr("[Content_Types].xml", '<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"></Types>')
+                zf.writestr("word/document.xml", doc_xml)
+                zf.writestr("word/_rels/document.xml.rels", rels_xml)
+                for idx in range(1, 61):
+                    zf.writestr(f"word/media/image{idx}.png", tiny_png)
+
+            res = sync_vault(v, force=True, config_dir=None, rebuild=True)
+            self.assertEqual(res["converted"], 1)
+
+            md_text = (v / "史料_md" / "spec.docx.md").read_text(encoding="utf-8")
+            p1 = md_text.find("C_ITEM1")
+            a1 = md_text.find("[附图: image1.png]")
+            p2 = md_text.find("C_ITEM2")
+            a2 = md_text.find("[附图: image2.png]")
+            self.assertTrue(0 <= p1 < a1 < p2 < a2, md_text)
+
+            sidecar = json.loads((v / "史料_md" / "spec.docx.json").read_text(encoding="utf-8"))
+            assets = sidecar.get("assets") or []
+            self.assertEqual(len(assets), 60)
+            extracted_cnt = sum(1 for a in assets if a.get("extracted", True))
+            deferred = [a for a in assets if not a.get("extracted", True)]
+            self.assertEqual(extracted_cnt, 48)
+            self.assertEqual(len(deferred), 12)
+            self.assertTrue(all(a.get("archive_member") for a in deferred))
+
+            svc = KBService(v)
+            try:
+                blocks1, err1 = svc.tool_inspect_visual({"source": "史料/spec.docx", "asset_id": "image1.png"})
+                blocks55, err55 = svc.tool_inspect_visual({"source": "史料/spec.docx", "asset_id": "image55.png"})
+                self.assertFalse(err1, blocks1)
+                self.assertFalse(err55, blocks55)
+                img1 = next(b for b in blocks1 if b.get("type") == "image")
+                img55 = next(b for b in blocks55 if b.get("type") == "image")
+                self.assertEqual(base64.b64decode(img1["data"])[:8], b"\x89PNG\r\n\x1a\n")
+                self.assertEqual(base64.b64decode(img55["data"])[:8], b"\x89PNG\r\n\x1a\n")
+            finally:
+                svc.close()
+
 
 if __name__ == "__main__":
     unittest.main()

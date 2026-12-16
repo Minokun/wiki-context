@@ -78,7 +78,7 @@ def _strip_citation_for_storage(cit: dict[str, Any]) -> dict[str, Any]:
                     s_a = str(raw_a or "").strip()[:200]
                     if s_a and s_a not in vis:
                         vis.append(s_a)
-                    if len(vis) >= 12:
+                    if len(vis) >= 24:
                         break
                 if vis:
                     out[k] = vis

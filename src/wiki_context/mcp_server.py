@@ -25,13 +25,22 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from . import __version__
 from .config import VaultConfig
-from .context import AccessPolicy, ContextPackEngine, Principal, SynonymBook, compile_acl_filter, policy_for_vault
+from .context import (
+    AccessPolicy,
+    ContextPackEngine,
+    Principal,
+    SynonymBook,
+    compile_acl_filter,
+    policy_for_vault,
+    select_prioritized_visual_assets,
+)
 from .memory import _canonical_kind
 from .memory_broker import MemoryBroker, create_vault_broker
 from .policy import mirror_skip_reason
@@ -1155,7 +1164,7 @@ class KBService:
             if dups:
                 item["also_at"] = dups[:3]
                 item["duplicate_count"] = len(dups)
-            vis_ids = self._visual_asset_ids_for_source(snap, src, limit=6)
+            vis_ids = self._visual_asset_ids_for_source(snap, src, text_hint=item["snippet"], limit=6)
             if vis_ids:
                 item["visual_assets"] = vis_ids
             hits.append(item)
@@ -1231,6 +1240,7 @@ class KBService:
         snap: KBSnapshot,
         norm_src: str,
         *,
+        text_hint: str = "",
         limit: int = 12,
     ) -> list[str]:
         v_assets = list(snap.assets_by_source.get(norm_src) or ())
@@ -1238,14 +1248,7 @@ class KBService:
             v_assets = list(snap.assets_by_source.get(norm_src[:-3]) or ())
         elif not v_assets and not norm_src.endswith(".md"):
             v_assets = list(snap.assets_by_source.get(f"{norm_src}.md") or ())
-        out: list[str] = []
-        for a in v_assets:
-            aid = str(a.get("asset_id") or "").strip() if isinstance(a, dict) else ""
-            if aid and aid not in out:
-                out.append(aid)
-            if len(out) >= limit:
-                break
-        return out
+        return select_prioritized_visual_assets(v_assets, text_hint=text_hint, limit=limit)
 
     @classmethod
     def _read_lines_payload(
@@ -1464,18 +1467,19 @@ class KBService:
                 )
 
             page_num = args.get("page_num")
-            vis_ids = self._visual_asset_ids_for_source(snap, norm_src, limit=12)
             if page_num is not None:
                 p_int = int(page_num)
                 found_sc, sc_page = snap.read_page_from_sidecar(norm_src, rel_s, p_int)
                 if found_sc:
                     if sc_page is not None:
+                        p_txt = scrub_secrets(sc_page.get("text") or "")
                         out_p: dict = {
                             "source": norm_src,
                             "page_num": p_int,
                             "page_label": sc_page.get("page_label"),
-                            "text": scrub_secrets(sc_page.get("text") or ""),
+                            "text": p_txt,
                         }
+                        vis_ids = self._visual_asset_ids_for_source(snap, norm_src, text_hint=p_txt, limit=12)
                         if vis_ids:
                             out_p["visual_assets"] = vis_ids
                         return out_p
@@ -1483,12 +1487,14 @@ class KBService:
                 plist = snap.pages_by_source.get(norm_src) or []
                 for p in plist:
                     if p.get("page_num") == p_int:
+                        p_txt = scrub_secrets(p.get("text") or "")
                         out_p = {
                             "source": norm_src,
                             "page_num": p_int,
                             "page_label": p.get("page_label"),
-                            "text": scrub_secrets(p.get("text") or ""),
+                            "text": p_txt,
                         }
+                        vis_ids = self._visual_asset_ids_for_source(snap, norm_src, text_hint=p_txt, limit=12)
                         if vis_ids:
                             out_p["visual_assets"] = vis_ids
                         return out_p
@@ -1509,8 +1515,12 @@ class KBService:
                 max_bytes=max_b,
                 adjustments=adjustments,
             )
-            if vis_ids and "error" not in out_lines:
-                out_lines["visual_assets"] = vis_ids
+            if "error" not in out_lines:
+                vis_ids = self._visual_asset_ids_for_source(
+                    snap, norm_src, text_hint=str(out_lines.get("text") or ""), limit=12
+                )
+                if vis_ids:
+                    out_lines["visual_assets"] = vis_ids
             return out_lines
         except OSError as exc:
             if exc.errno == errno.ELOOP:
@@ -1679,7 +1689,16 @@ class KBService:
 
         chosen = assets[0]
         if req_asset:
-            matched = next((a for a in assets if a.get("asset_id") == req_asset or a.get("name") == req_asset), None)
+            matched = next(
+                (
+                    a
+                    for a in assets
+                    if a.get("asset_id") == req_asset
+                    or a.get("name") == req_asset
+                    or str(a.get("asset_id") or "").endswith(f"-{req_asset}")
+                ),
+                None,
+            )
             if matched is None:
                 return {
                     "error": f"Visual asset '{req_asset}' not found for {norm_src}",
@@ -1687,6 +1706,7 @@ class KBService:
                 }, True
             chosen = matched
 
+        img_bytes: bytes | None = None
         if chosen.get("source_direct"):
             if raw_file is None or s_root is None:
                 return {"error": f"Visual asset source unavailable on disk for {norm_src}"}, True
@@ -1699,21 +1719,45 @@ class KBService:
             jail_root = (self.cfg.mirrors_root / ".assets").resolve()
             target_img = (jail_root / rel_s / aid).resolve()
 
-        if jail_root not in target_img.parents or not target_img.is_file():
-            return {"error": f"Visual asset file missing on disk for {norm_src}"}, True
-
-        try:
-            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-            fd = os.open(str(target_img), flags)
+        if jail_root in target_img.parents and target_img.is_file():
             try:
-                st = os.fstat(fd)
-                if st.st_size > MAX_VISUAL_IMAGE_BYTES:
-                    return {"error": f"Visual asset exceeds {MAX_VISUAL_IMAGE_BYTES} bytes"}, True
-                img_bytes = os.read(fd, st.st_size)
-            finally:
-                os.close(fd)
-        except OSError as exc:
-            return {"error": f"Failed to read visual asset: {exc}"}, True
+                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                fd = os.open(str(target_img), flags)
+                try:
+                    st = os.fstat(fd)
+                    if st.st_size > MAX_VISUAL_IMAGE_BYTES:
+                        return {"error": f"Visual asset exceeds {MAX_VISUAL_IMAGE_BYTES} bytes"}, True
+                    img_bytes = os.read(fd, st.st_size)
+                finally:
+                    os.close(fd)
+            except OSError as exc:
+                return {"error": f"Failed to read visual asset: {exc}"}, True
+        else:
+            # On-demand OOXML archive fallback for documents with >MAX_PREEXTRACT_ASSETS_PER_DOC figures
+            member = str(chosen.get("archive_member") or "").strip()
+            if (
+                not chosen.get("source_direct")
+                and member
+                and not member.startswith("/")
+                and ".." not in member.split("/")
+                and (member.startswith("word/media/") or member.startswith("ppt/media/"))
+                and valid_raw
+                and raw_file is not None
+                and raw_file.suffix.lower() in {".docx", ".pptx"}
+            ):
+                try:
+                    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                    fd = os.open(str(raw_file), flags)
+                    with os.fdopen(fd, "rb") as fh:
+                        with zipfile.ZipFile(fh, "r") as zf:
+                            info = zf.getinfo(member)
+                            if info.file_size > MAX_VISUAL_IMAGE_BYTES:
+                                return {"error": f"Visual asset exceeds {MAX_VISUAL_IMAGE_BYTES} bytes"}, True
+                            img_bytes = zf.read(member)
+                except (KeyError, OSError, zipfile.BadZipFile, ValueError) as exc:
+                    return {"error": f"Failed to read visual asset from archive: {exc}"}, True
+            else:
+                return {"error": f"Visual asset file missing on disk for {norm_src}"}, True
 
         mime = str(chosen.get("mime") or "image/png")
         meta_summary = {

@@ -20,6 +20,7 @@ interface VisualItem {
 interface VisualAssetStripProps {
   citations: AgentCitation[];
   suppress?: boolean;
+  excludeKeys?: ReadonlySet<string>;
   onJumpToCitation?: (cit: AgentCitation) => void;
 }
 
@@ -28,6 +29,7 @@ const DEFAULT_COLLAPSED_ASSETS = 6;
 export const VisualAssetStrip: React.FC<VisualAssetStripProps> = ({
   citations,
   suppress,
+  excludeKeys,
   onJumpToCitation,
 }) => {
   const items = useMemo<VisualItem[]>(() => {
@@ -41,7 +43,7 @@ export const VisualAssetStrip: React.FC<VisualAssetStripProps> = ({
         const asset = String(rawAsset || "").trim();
         if (!asset) continue;
         const key = `${cit.vault_id}::${cit.source}::${asset}`;
-        if (seen.has(key)) continue;
+        if (seen.has(key) || (excludeKeys && excludeKeys.has(key))) continue;
         seen.add(key);
         out.push({
           key,
@@ -58,7 +60,7 @@ export const VisualAssetStrip: React.FC<VisualAssetStripProps> = ({
       }
     }
     return out;
-  }, [citations, suppress]);
+  }, [citations, suppress, excludeKeys]);
 
   const itemsKey = useMemo(() => items.map((it) => it.key).join("\n"), [items]);
   const itemsRef = useRef<VisualItem[]>(items);
@@ -70,12 +72,17 @@ export const VisualAssetStrip: React.FC<VisualAssetStripProps> = ({
   const [lightboxItem, setLightboxItem] = useState<VisualItem | null>(null);
   const [zoomPct, setZoomPct] = useState(100);
   const dlgRef = useRef<HTMLDialogElement | null>(null);
+  const hasInline = Boolean(excludeKeys && excludeKeys.size > 0);
+  const shouldFetch = !hasInline || expanded;
 
   useEffect(() => {
     const curItems = itemsRef.current;
     if (curItems.length === 0) {
       setUrls({});
       setFailed({});
+      return;
+    }
+    if (!shouldFetch) {
       return;
     }
     const ctrl = new AbortController();
@@ -119,7 +126,7 @@ export const VisualAssetStrip: React.FC<VisualAssetStripProps> = ({
         URL.revokeObjectURL(u);
       }
     };
-  }, [itemsKey]);
+  }, [itemsKey, shouldFetch]);
 
   useEffect(() => {
     const dlg = dlgRef.current;
@@ -135,6 +142,21 @@ export const VisualAssetStrip: React.FC<VisualAssetStripProps> = ({
   if (items.length === 0) return null;
   const visibleItems = items.filter((it) => !failed[it.key]);
   if (visibleItems.length === 0) return null;
+
+  if (hasInline && !expanded) {
+    return (
+      <div className="pt-1">
+        <button
+          type="button"
+          onClick={() => setExpanded(true)}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink-secondary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
+        >
+          <ImageIcon className="h-3.5 w-3.5 text-[var(--accent)]" />
+          <span>查看其他关联原图（{visibleItems.length}）</span>
+        </button>
+      </div>
+    );
+  }
 
   const displayedItems = expanded
     ? visibleItems
@@ -167,9 +189,13 @@ export const VisualAssetStrip: React.FC<VisualAssetStripProps> = ({
       <div className="flex items-center justify-between gap-2 text-[11px] font-semibold text-[var(--ink-secondary)]">
         <div className="flex items-center gap-1.5">
           <ImageIcon className="h-3.5 w-3.5 text-[var(--accent)]" />
-          <span>关联原图（{visibleItems.length}）</span>
+          <span>
+            {excludeKeys && excludeKeys.size > 0
+              ? `其他关联原图（${visibleItems.length}）`
+              : `关联原图（${visibleItems.length}）`}
+          </span>
         </div>
-        {visibleItems.length > DEFAULT_COLLAPSED_ASSETS && (
+        {(hasInline || visibleItems.length > DEFAULT_COLLAPSED_ASSETS) && (
           <button
             type="button"
             onClick={() => setExpanded((v) => !v)}

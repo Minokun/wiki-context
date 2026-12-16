@@ -9299,7 +9299,12 @@ def create_console_server(
                         if ws_is_ephemeral:
                             out_done["ephemeral_ws_id"] = ws_id
                         if "visual_candidates" not in out_done:
-                            out_done["visual_candidates"] = _extract_visual_candidates(done_kept_cits or snap_cits_done)
+                            vis_cits = (
+                                latest_citations
+                                if retrieval_mode == "no_retrieval_followup"
+                                else (done_kept_cits or snap_cits_done)
+                            )
+                            out_done["visual_candidates"] = _extract_visual_candidates(vis_cits)
                         _write_sse("done", out_done)
                     elif ev_name == "error":
                         is_err = True
@@ -9334,7 +9339,10 @@ def create_console_server(
                 except Exception:
                     pass
                 snap_cits, _ = pool.snapshot() if not session_is_sensitive else ([], "")
-                effective_cits = done_kept_cits if done_kept_cits is not None else (snap_cits or latest_citations)
+                if retrieval_mode == "no_retrieval_followup":
+                    effective_cits = latest_citations if latest_citations else []
+                else:
+                    effective_cits = done_kept_cits if done_kept_cits is not None else (snap_cits or latest_citations)
                 if not session_is_sensitive and eff_conv_id and turn_id:
                     save_cits = effective_cits
                     state.conversations.finish_turn(
