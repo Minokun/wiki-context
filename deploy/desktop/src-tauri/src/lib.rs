@@ -417,14 +417,27 @@ fn is_windows_reserved_name(stem: &str) -> bool {
     )
 }
 
+fn is_supported_export_ext(ext: &str) -> bool {
+    ext.eq_ignore_ascii_case("md")
+        || ext.eq_ignore_ascii_case("docx")
+        || ext.eq_ignore_ascii_case("xlsx")
+        || ext.eq_ignore_ascii_case("pptx")
+}
+
+fn export_filter_label(ext: &str) -> &'static str {
+    match ext {
+        "docx" => "Word 文档",
+        "xlsx" => "Excel 工作簿",
+        "pptx" => "PowerPoint 演示文稿",
+        _ => "Markdown 文档",
+    }
+}
+
 fn sanitize_export_filename(raw_name: &str, ext: &str) -> String {
     let decoded = decode_utf8_percent(raw_name);
     let mut stem = decoded.trim().to_string();
     if let Some((base, tail)) = stem.rsplit_once('.') {
-        if tail.eq_ignore_ascii_case("md")
-            || tail.eq_ignore_ascii_case("docx")
-            || tail.eq_ignore_ascii_case(ext)
-        {
+        if is_supported_export_ext(tail) || tail.eq_ignore_ascii_case(ext) {
             stem = base.to_string();
         }
     }
@@ -462,7 +475,12 @@ fn sanitize_export_filename(raw_name: &str, ext: &str) -> String {
     format!("{base}.{ext}")
 }
 
-fn finalize_export_dest_path(mut dest_path: PathBuf, ext: &str) -> Result<PathBuf, String> {
+/// Resolves the final export destination path and reports whether the OS native
+/// save dialog already confirmed overwriting an existing file at that exact path.
+fn finalize_export_dest_path(
+    mut dest_path: PathBuf,
+    ext: &str,
+) -> Result<(PathBuf, bool), String> {
     let has_matching_ext = dest_path
         .extension()
         .and_then(|s| s.to_str())
@@ -474,14 +492,57 @@ fn finalize_export_dest_path(mut dest_path: PathBuf, ext: &str) -> Result<PathBu
             .and_then(|s| s.to_str())
             .ok_or_else(|| "无效的保存文件名".to_string())?;
         dest_path.set_file_name(format!("{file_name}.{ext}"));
+        if dest_path.exists() || dest_path.symlink_metadata().is_ok() {
+            return Err(format!(
+                "目标文件已存在，为避免静默覆盖请重新命名或选择其他路径: {}",
+                dest_path.display()
+            ));
+        }
+        return Ok((dest_path, false));
     }
-    if dest_path.exists() {
+    if dest_path.is_dir() {
         return Err(format!(
-            "目标文件已存在，为避免静默覆盖请重新命名或选择其他路径: {}",
+            "目标路径为目录，无法覆盖写入: {}",
             dest_path.display()
         ));
     }
-    Ok(dest_path)
+    let os_confirmed_overwrite = dest_path.exists() || dest_path.symlink_metadata().is_ok();
+    Ok((dest_path, os_confirmed_overwrite))
+}
+
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(ref path) = self.path {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn write_all_and_sync(
+    file: &mut std::fs::File,
+    bytes: &[u8],
+    path: &Path,
+) -> Result<(), String> {
+    file.write_all(bytes)
+        .map_err(|e| format!("写入导出文件失败 {}: {e}", path.display()))?;
+    file.flush()
+        .map_err(|e| format!("刷新导出文件失败 {}: {e}", path.display()))?;
+    file.sync_all()
+        .map_err(|e| format!("落盘导出文件失败 {}: {e}", path.display()))
 }
 
 fn write_export_bytes_no_overwrite(dest_path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -490,10 +551,61 @@ fn write_export_bytes_no_overwrite(dest_path: &Path, bytes: &[u8]) -> Result<(),
         .create_new(true)
         .open(dest_path)
         .map_err(|e| format!("无法写入导出文件 {}: {e}", dest_path.display()))?;
-    file.write_all(bytes)
-        .map_err(|e| format!("写入导出文件失败 {}: {e}", dest_path.display()))?;
-    file.flush()
-        .map_err(|e| format!("刷新导出文件失败 {}: {e}", dest_path.display()))
+    write_all_and_sync(&mut file, bytes, dest_path)
+}
+
+fn write_export_bytes_atomic_overwrite(
+    dest_path: &Path,
+    ext: &str,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let parent = dest_path
+        .parent()
+        .ok_or_else(|| format!("无效的导出目标目录: {}", dest_path.display()))?;
+    let pid = std::process::id();
+    let mut last_err = None;
+
+    for _ in 0..8 {
+        let token = rand::random::<u64>();
+        let tmp_name = format!(".wctx-export-{pid}-{token:016x}.{ext}.tmp");
+        let tmp_path = if parent.as_os_str().is_empty() {
+            PathBuf::from(&tmp_name)
+        } else {
+            parent.join(&tmp_name)
+        };
+
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(mut file) => {
+                let mut guard = TempFileGuard::new(tmp_path.clone());
+                write_all_and_sync(&mut file, bytes, &tmp_path)?;
+                // Drop handle before rename so Windows does not fail with sharing violation.
+                drop(file);
+                std::fs::rename(&tmp_path, dest_path).map_err(|e| {
+                    format!("原子替换目标导出文件失败 {}: {e}", dest_path.display())
+                })?;
+                guard.disarm();
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(e);
+            }
+            Err(e) => {
+                return Err(format!("无法创建临时导出文件 {}: {e}", tmp_path.display()));
+            }
+        }
+    }
+
+    Err(format!(
+        "无法生成唯一临时导出文件 {}: {}",
+        dest_path.display(),
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "重试次数耗尽".to_string())
+    ))
 }
 
 #[tauri::command]
@@ -508,8 +620,8 @@ async fn save_exported_report(
         .and_then(|v| v.to_str().ok())
         .map(|s| s.trim().to_ascii_lowercase())
         .unwrap_or_default();
-    if ext != "md" && ext != "docx" {
-        return Err("不支持的导出格式（仅允许 md 或 docx）".to_string());
+    if !is_supported_export_ext(&ext) {
+        return Err("不支持的导出格式（仅允许 md、docx、xlsx 或 pptx）".to_string());
     }
 
     let raw_bytes = match request.body() {
@@ -531,11 +643,7 @@ async fn save_exported_report(
     let safe_name = sanitize_export_filename(raw_default_name, &ext);
 
     tauri::async_runtime::spawn_blocking(move || {
-        let filter_label = if ext == "docx" {
-            "Word 文档"
-        } else {
-            "Markdown 文档"
-        };
+        let filter_label = export_filter_label(&ext);
         let picked = app
             .dialog()
             .file()
@@ -550,8 +658,12 @@ async fn save_exported_report(
         let path = file_path
             .into_path()
             .map_err(|e| format!("无法解析保存路径: {e}"))?;
-        let dest_path = finalize_export_dest_path(path, &ext)?;
-        write_export_bytes_no_overwrite(&dest_path, &raw_bytes)?;
+        let (dest_path, os_confirmed_overwrite) = finalize_export_dest_path(path, &ext)?;
+        if os_confirmed_overwrite {
+            write_export_bytes_atomic_overwrite(&dest_path, &ext, &raw_bytes)?;
+        } else {
+            write_export_bytes_no_overwrite(&dest_path, &raw_bytes)?;
+        }
         Ok(Some(dest_path.to_string_lossy().into_owned()))
     })
     .await
@@ -618,10 +730,25 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        decode_utf8_percent, finalize_export_dest_path, sanitize_export_filename,
-        validate_ima_scheme_url, write_export_bytes_no_overwrite, MAX_IMA_SCHEME_URL_LEN,
+        decode_utf8_percent, export_filter_label, finalize_export_dest_path,
+        is_supported_export_ext, sanitize_export_filename, validate_ima_scheme_url,
+        write_export_bytes_atomic_overwrite, write_export_bytes_no_overwrite, TempFileGuard,
+        MAX_IMA_SCHEME_URL_LEN,
     };
+    use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_test_dir(prefix: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let tid = format!("{:?}", std::thread::current().id());
+        let clean_tid: String = tid.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+        let dir = std::env::temp_dir().join(format!("{prefix}-{nanos}-{clean_tid}"));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        dir
+    }
 
     #[test]
     fn decodes_utf8_percent_and_preserves_invalid_sequences() {
@@ -633,15 +760,49 @@ mod tests {
     }
 
     #[test]
-    fn sanitizes_filenames_windows_reserved_and_utf8_truncation() {
+    fn supports_all_export_formats_and_sanitizes_filenames() {
+        for ext in ["md", "docx", "xlsx", "pptx"] {
+            assert!(is_supported_export_ext(ext));
+            assert!(is_supported_export_ext(&ext.to_ascii_uppercase()));
+            assert!(!export_filter_label(ext).is_empty());
+        }
+        for bad_ext in ["", "pdf", "html", "exe", "csv"] {
+            assert!(!is_supported_export_ext(bad_ext));
+        }
+
         assert_eq!(
             sanitize_export_filename("%E4%B8%AD%E6%96%87/\\:*?\"<>|\n报告.md", "md"),
             "中文-报告.md"
         );
-        assert_eq!(sanitize_export_filename("CON.docx", "docx"), "report-CON.docx");
+        assert_eq!(
+            sanitize_export_filename("report.md", "xlsx"),
+            "report.xlsx"
+        );
+        assert_eq!(
+            sanitize_export_filename("deck.PPTX", "pptx"),
+            "deck.pptx"
+        );
+        assert_eq!(
+            sanitize_export_filename("CON.docx", "docx"),
+            "report-CON.docx"
+        );
+        assert_eq!(
+            sanitize_export_filename("PRN.xlsx", "xlsx"),
+            "report-PRN.xlsx"
+        );
+        assert_eq!(
+            sanitize_export_filename("AUX.pptx", "pptx"),
+            "report-AUX.pptx"
+        );
         assert_eq!(sanitize_export_filename("nul", "md"), "report-nul.md");
-        assert_eq!(sanitize_export_filename("LPT1.foo", "md"), "report-LPT1.foo.md");
-        assert_eq!(sanitize_export_filename("...___---...", "docx"), "research-report.docx");
+        assert_eq!(
+            sanitize_export_filename("LPT1.foo", "md"),
+            "report-LPT1.foo.md"
+        );
+        assert_eq!(
+            sanitize_export_filename("...___---...", "docx"),
+            "research-report.docx"
+        );
 
         let long_cn = "研".repeat(80);
         let out = sanitize_export_filename(&long_cn, "md");
@@ -649,27 +810,119 @@ mod tests {
     }
 
     #[test]
-    fn appends_extension_and_refuses_to_overwrite_existing_file() {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos();
-        let tmp_dir = std::env::temp_dir().join(format!("wctx-export-test-{nanos}"));
-        std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+    fn appends_extension_and_refuses_silent_overwrite_for_all_formats() {
+        let tmp_dir = make_temp_test_dir("wctx-export-no-overwrite");
 
-        let candidate = tmp_dir.join("report-v1");
-        let resolved = finalize_export_dest_path(candidate, "docx").expect("new path");
-        assert_eq!(resolved, tmp_dir.join("report-v1.docx"));
+        for ext in ["md", "docx", "xlsx", "pptx"] {
+            let stem = format!("report-{ext}");
+            let candidate = tmp_dir.join(&stem);
+            let (resolved, os_confirmed) =
+                finalize_export_dest_path(candidate, ext).expect("new path");
+            assert_eq!(resolved, tmp_dir.join(format!("{stem}.{ext}")));
+            assert!(!os_confirmed);
 
-        write_export_bytes_no_overwrite(&resolved, b"hello").expect("write");
-        let dup_err = finalize_export_dest_path(tmp_dir.join("report-v1"), "docx")
-            .expect_err("must reject existing completed path");
-        assert!(dup_err.contains("已存在"));
+            write_export_bytes_no_overwrite(&resolved, b"hello").expect("write");
+            let dup_err = finalize_export_dest_path(tmp_dir.join(&stem), ext)
+                .expect_err("must reject existing auto-completed path");
+            assert!(dup_err.contains("已存在"));
 
-        let write_err = write_export_bytes_no_overwrite(&resolved, b"overwrite")
-            .expect_err("create_new must refuse overwrite");
-        assert!(write_err.contains("无法写入导出文件"));
-        assert_eq!(std::fs::read(&resolved).expect("read"), b"hello");
+            let write_err = write_export_bytes_no_overwrite(&resolved, b"overwrite")
+                .expect_err("create_new must refuse overwrite");
+            assert!(write_err.contains("无法写入导出文件"));
+            assert_eq!(std::fs::read(&resolved).expect("read"), b"hello");
+        }
+
+        // Different extension is not treated as matching; appending target ext must also refuse overwrite.
+        let cross_existing = tmp_dir.join("sheet.md.xlsx");
+        write_export_bytes_no_overwrite(&cross_existing, b"old-xlsx").expect("write cross");
+        let cross_err = finalize_export_dest_path(tmp_dir.join("sheet.md"), "xlsx")
+            .expect_err("must reject existing path after appending .xlsx");
+        assert!(cross_err.contains("已存在"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn allows_atomic_overwrite_only_when_os_confirmed_matching_extension() {
+        let tmp_dir = make_temp_test_dir("wctx-export-atomic-overwrite");
+
+        for (ext, picked_ext) in [
+            ("md", "md"),
+            ("docx", "DOCX"),
+            ("xlsx", "xlsx"),
+            ("pptx", "PPTX"),
+        ] {
+            let exact_path = tmp_dir.join(format!("confirmed.{picked_ext}"));
+            let (new_path, new_confirmed) =
+                finalize_export_dest_path(exact_path.clone(), ext).expect("new matching ext");
+            assert_eq!(new_path, exact_path);
+            assert!(!new_confirmed);
+
+            write_export_bytes_no_overwrite(&exact_path, b"v1-bytes").expect("initial write");
+
+            let (overwrite_path, os_confirmed) =
+                finalize_export_dest_path(exact_path.clone(), ext)
+                    .expect("existing matching ext should signal OS-confirmed overwrite");
+            assert_eq!(overwrite_path, exact_path);
+            assert!(os_confirmed);
+
+            write_export_bytes_atomic_overwrite(&overwrite_path, ext, b"v2-atomic-bytes")
+                .expect("atomic overwrite");
+            assert_eq!(
+                std::fs::read(&overwrite_path).expect("read overwritten"),
+                b"v2-atomic-bytes"
+            );
+        }
+
+        // Verify no leftover temporary files remain in the target directory.
+        let leftover_temps: Vec<_> = std::fs::read_dir(&tmp_dir)
+            .expect("readdir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".wctx-export-"))
+            .collect();
+        assert!(
+            leftover_temps.is_empty(),
+            "unexpected leftover temp files: {leftover_temps:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn temp_file_guard_cleans_up_on_drop_and_failed_rename() {
+        let tmp_dir = make_temp_test_dir("wctx-export-guard");
+
+        // Direct TempFileGuard drop test
+        let orphan = tmp_dir.join(".wctx-export-test.md.tmp");
+        std::fs::write(&orphan, b"partial").expect("write orphan");
+        assert!(orphan.exists());
+        {
+            let _guard = TempFileGuard::new(orphan.clone());
+        }
+        assert!(!orphan.exists(), "TempFileGuard must delete temp file on drop");
+
+        // Failed rename (target is a non-empty directory) must not leak temp files
+        let blocker_dir = tmp_dir.join("blocked.xlsx");
+        std::fs::create_dir_all(&blocker_dir).expect("mkdir blocker");
+        std::fs::write(blocker_dir.join("inner.txt"), b"keep").expect("write inner");
+
+        let dir_err = finalize_export_dest_path(blocker_dir.clone(), "xlsx")
+            .expect_err("finalize must reject directory");
+        assert!(dir_err.contains("目录"));
+
+        let rename_err = write_export_bytes_atomic_overwrite(&blocker_dir, "xlsx", b"payload")
+            .expect_err("rename over directory must fail");
+        assert!(rename_err.contains("原子替换目标导出文件失败"));
+
+        let leftover_temps: Vec<_> = std::fs::read_dir(&tmp_dir)
+            .expect("readdir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".wctx-export-"))
+            .collect();
+        assert!(
+            leftover_temps.is_empty(),
+            "temp file leaked after failed rename: {leftover_temps:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
