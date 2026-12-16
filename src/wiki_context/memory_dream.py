@@ -31,6 +31,7 @@ from .memory import (
     _is_expired,
     _iso_utc,
     _utc_now,
+    note_file_sha256,
     resolve_project_key,
 )
 from .net import resolve_llm_api_key
@@ -269,8 +270,58 @@ def dream_memory(
         if on_progress:
             on_progress({"stage": "dreaming", "bucket": b_label, "done": idx - 1, "total": total_b})
 
-        by_id = {n.note_id: n for n in b_notes}
-        sys_p, usr_p = _build_dream_prompts(b_label, b_notes, scrub_fn=engine._scrub)
+        fresh_notes: list[MemoryNote] = []
+        expected_file_hashes: dict[str, str] = {}
+        for cand_n in b_notes:
+            try:
+                fhash = note_file_sha256(cand_n.file_path)
+            except OSError:
+                continue
+            parsed_n = engine._parse_markdown_note(cand_n.file_path)
+            if parsed_n is None:
+                continue
+            if parsed_n.note_id != cand_n.note_id:
+                parsed_n = MemoryNote(
+                    note_id=cand_n.note_id,
+                    kind=parsed_n.kind,
+                    status=parsed_n.status,
+                    author=parsed_n.author,
+                    created_at=parsed_n.created_at,
+                    related_sources=parsed_n.related_sources,
+                    tags=parsed_n.tags,
+                    text=parsed_n.text,
+                    file_path=parsed_n.file_path,
+                    tokens=parsed_n.tokens,
+                    scope=parsed_n.scope,
+                    project=parsed_n.project,
+                    agent=parsed_n.agent,
+                    pinned=parsed_n.pinned,
+                    importance=parsed_n.importance,
+                    updated_at=parsed_n.updated_at,
+                    valid_from=parsed_n.valid_from,
+                    valid_until=parsed_n.valid_until,
+                    expires_at=parsed_n.expires_at,
+                    supersedes=parsed_n.supersedes,
+                    superseded_by=parsed_n.superseded_by,
+                    consolidated_into=parsed_n.consolidated_into,
+                    why=parsed_n.why,
+                    triggers=parsed_n.triggers,
+                    entities=parsed_n.entities,
+                    access_count=cand_n.access_count,
+                    last_accessed_at=cand_n.last_accessed_at,
+                    trust_tier=parsed_n.trust_tier,
+                    rejected_options=parsed_n.rejected_options,
+                    extra_fm=parsed_n.extra_fm,
+                )
+            if parsed_n.status != "active":
+                continue
+            fresh_notes.append(parsed_n)
+            expected_file_hashes[cand_n.note_id] = fhash
+        if not fresh_notes:
+            continue
+
+        by_id = {n.note_id: n for n in fresh_notes}
+        sys_p, usr_p = _build_dream_prompts(b_label, fresh_notes, scrub_fn=engine._scrub)
         try:
             raw_resp = caller(sys_p, usr_p)
             plan_obj = _extract_json_object(raw_resp)
@@ -299,7 +350,7 @@ def dream_memory(
             src_notes = [by_id[sid] for sid in src_ids]
             min_tier = min(sn.trust_tier for sn in src_notes)
             max_tier = max(sn.trust_tier for sn in src_notes)
-            if min_tier < TRUST_TIER_CONFIRMED and max_tier >= TRUST_TIER_CONFIRMED:
+            if min_tier != max_tier:
                 continue
 
             cand_kind = str(m.get("kind") or src_notes[0].kind).strip().lower()
@@ -324,8 +375,8 @@ def dream_memory(
             raw_m_pinned = bool(m.get("pinned")) if isinstance(m.get("pinned"), bool) else any(sn.pinned for sn in src_notes)
             m_pinned = raw_m_pinned if min_tier >= TRUST_TIER_CONFIRMED else False
 
-            merged_source_ids.update(src_ids)
             if dry_run:
+                merged_source_ids.update(src_ids)
                 merged_out.append({
                     "bucket": b_label,
                     "source_ids": src_ids,
@@ -337,35 +388,37 @@ def dream_memory(
                 superseded_ids.extend(src_ids)
                 continue
 
-            new_note, _meta = engine.save(
-                merged_text,
-                kind=cand_kind,
-                scope=b_scope,
-                project=b_proj,
-                related_sources=all_srcs,
-                tags=all_tags,
-                triggers=all_trigs,
-                entities=all_ents,
-                why=m_why,
-                author="dream",
-                pinned=m_pinned,
-                auto_merge=False,
-                trust_tier=min_tier,
-            )
-            for sid in src_ids:
-                if engine.update_status(
-                    sid,
-                    "superseded",
-                    superseded_by=new_note.note_id,
-                    consolidated_into=new_note.note_id,
-                    reason=f"dream-merged into {new_note.note_id}",
-                    caller_trust_tier=min_tier,
-                ):
-                    superseded_ids.append(sid)
+            try:
+                new_note, merged_sids = engine.merge_notes(
+                    source_ids=src_ids,
+                    merged_text=merged_text,
+                    kind=cand_kind,
+                    scope=b_scope,
+                    project=b_proj,
+                    related_sources=all_srcs,
+                    tags=all_tags,
+                    triggers=all_trigs,
+                    entities=all_ents,
+                    why=m_why,
+                    author="dream",
+                    pinned=m_pinned,
+                    trust_tier=min_tier,
+                    expected_file_hashes={
+                        sid: expected_file_hashes[sid]
+                        for sid in src_ids
+                        if sid in expected_file_hashes
+                    },
+                )
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{b_label} merge {src_ids}: {exc}")
+                continue
+
+            merged_source_ids.update(merged_sids)
+            superseded_ids.extend(merged_sids)
             merged_out.append({
                 "bucket": b_label,
                 "new_id": new_note.note_id,
-                "source_ids": src_ids,
+                "source_ids": list(merged_sids),
                 "merged_text": new_note.text,
                 "kind": new_note.kind,
                 "triggers": list(new_note.triggers),
@@ -395,12 +448,19 @@ def dream_memory(
                 continue
 
             if not dry_run:
-                engine.update_note(
-                    nid,
-                    triggers=new_trigs,
-                    entities=new_ents,
-                    tags=new_tags,
-                )
+                try:
+                    upd_res = engine.update_note(
+                        nid,
+                        triggers=new_trigs,
+                        entities=new_ents,
+                        tags=new_tags,
+                        expected_file_hash=expected_file_hashes.get(nid),
+                    )
+                    if upd_res is None:
+                        continue
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"{b_label} enrich {nid}: {exc}")
+                    continue
             enriched_out.append({
                 "id": nid,
                 "bucket": b_label,
@@ -854,15 +914,20 @@ def enrich_memory_note(
 ) -> dict[str, Any]:
     """Enrich an existing saved memory note non-destructively using LLM metadata inference."""
     note = engine.get_note(note_id)
-    if note is None:
+    if note is None or not note.file_path.is_file():
         raise KeyError(f"Memory note '{note_id}' not found")
+    try:
+        expected_hash = note_file_sha256(note.file_path)
+    except OSError as exc:
+        raise KeyError(f"Memory note '{note_id}' unreadable") from exc
+    fresh_note = engine._parse_markdown_note(note.file_path) or note
 
     draft = draft_memory_fields(
-        note.text,
+        fresh_note.text,
         is_global=not engine.flat_layout,
-        scope=note.scope,
-        project=note.project,
-        existing_kind=note.kind,
+        scope=fresh_note.scope,
+        project=fresh_note.project,
+        existing_kind=fresh_note.kind,
         llm_fn=llm_fn,
         model=model,
         base_url=base_url,
@@ -874,31 +939,31 @@ def enrich_memory_note(
         scrub_fn=engine._scrub,
     )
 
-    new_kind = draft["kind"] if auto_kind else note.kind
+    new_kind = draft["kind"] if auto_kind else fresh_note.kind
     new_triggers = (
         list(draft["triggers"])
         if overwrite_existing
-        else _clean_str_list([*note.triggers, *draft["triggers"]], limit=20)
+        else _clean_str_list([*fresh_note.triggers, *draft["triggers"]], limit=20)
     )
     new_entities = (
         list(draft["entities"])
         if overwrite_existing
-        else _clean_str_list([*note.entities, *draft["entities"]], limit=16)
+        else _clean_str_list([*fresh_note.entities, *draft["entities"]], limit=16)
     )
     new_tags = (
         list(draft["tags"])
         if overwrite_existing
-        else _clean_str_list([*note.tags, *draft["tags"]], limit=16, tag_mode=True)
+        else _clean_str_list([*fresh_note.tags, *draft["tags"]], limit=16, tag_mode=True)
     )
-    new_why = draft["why"] if (overwrite_existing or not note.why) else note.why
+    new_why = draft["why"] if (overwrite_existing or not fresh_note.why) else fresh_note.why
     if engine.flat_layout:
-        new_pinned = note.pinned
-    elif note.trust_tier < TRUST_TIER_CONFIRMED:
+        new_pinned = fresh_note.pinned
+    elif fresh_note.trust_tier < TRUST_TIER_CONFIRMED:
         new_pinned = False
     elif auto_pinned:
-        new_pinned = True if (new_kind in CORE_MEMORY_KINDS or note.pinned or draft["pinned"]) else False
+        new_pinned = True if (new_kind in CORE_MEMORY_KINDS or fresh_note.pinned or draft["pinned"]) else False
     else:
-        new_pinned = note.pinned
+        new_pinned = fresh_note.pinned
 
     updated = engine.update_note(
         note_id,
@@ -908,6 +973,7 @@ def enrich_memory_note(
         tags=new_tags,
         why=new_why,
         pinned=new_pinned,
+        expected_file_hash=expected_hash,
     )
     if updated is None:
         raise KeyError(f"Memory note '{note_id}' not found")

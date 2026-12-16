@@ -12,6 +12,7 @@ import {
   computeVaultSelectionState,
   isVaultPoolSelectable,
   pickDefaultSelectedVaults,
+  reconcileVaultSelection,
   type VaultPoolEntry,
 } from "../utils/assistantPoolRules";
 
@@ -71,6 +72,7 @@ export function useAgentChat(options: {
   const activeConvIdRef = useRef(activeConvId);
   activeConvIdRef.current = activeConvId;
   const userTouchedSelectionRef = useRef(false);
+  const knownSelectableIdsRef = useRef<string[]>([]);
 
   const poolEntries = useMemo<VaultPoolEntry[]>(() => {
     const vmap = assistantConfig?.vaults || {};
@@ -128,18 +130,15 @@ export function useAgentChat(options: {
 
   useEffect(() => {
     if (!assistantConfig) return;
-    setSelectedVaultIds((prev) => {
-      if (!userTouchedSelectionRef.current && prev.length === 0) {
-        return pickDefaultSelectedVaults(poolEntries);
-      }
-      const nextState = computeVaultSelectionState(poolEntries, prev, {
+    const prevKnown = knownSelectableIdsRef.current;
+    const nextKnown = poolEntries.filter((v) => isVaultPoolSelectable(v)).map((v) => v.id);
+    knownSelectableIdsRef.current = nextKnown;
+    setSelectedVaultIds((prev) =>
+      reconcileVaultSelection(poolEntries, prev, prevKnown, {
+        userTouchedSelection: userTouchedSelectionRef.current,
         isPersistedConversation: isPersistedConv,
-      });
-      if (nextState.validSelectedIds.length === 0 && !userTouchedSelectionRef.current) {
-        return pickDefaultSelectedVaults(poolEntries);
-      }
-      return nextState.validSelectedIds;
-    });
+      }).selectedIds,
+    );
   }, [assistantConfig, poolEntries, isPersistedConv]);
 
   useEffect(() => {

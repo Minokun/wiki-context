@@ -36,6 +36,11 @@ IMA_MEDIA_TYPE_NOTE = 11
 DEFAULT_MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024  # 50 MB per remote file
 DEFAULT_MAX_FOLDER_DEPTH = 10
 DEFAULT_MAX_PAGES_PER_FOLDER = 100
+IMA_RATE_LIMIT_CODES = frozenset({20002})
+IMA_PERM_DENIED_CODES = frozenset({220030})
+DEFAULT_REQUEST_INTERVAL = 0.15
+DEFAULT_MAX_RETRIES = 4
+DEFAULT_RETRY_BASE_DELAY = 0.8
 
 
 class ImaOpenApiError(RuntimeError):
@@ -152,6 +157,9 @@ class ImaClient:
         base_url: str = IMA_OPENAPI_BASE,
         timeout: float = 25.0,
         opener: urllib.request.OpenerDirector | None = None,
+        request_interval: float = DEFAULT_REQUEST_INTERVAL,
+        max_retries: int = DEFAULT_MAX_RETRIES,
+        retry_base_delay: float = DEFAULT_RETRY_BASE_DELAY,
     ) -> None:
         self.client_id = str(client_id or "").strip()
         self.api_key = str(api_key or "").strip()
@@ -160,6 +168,10 @@ class ImaClient:
         self.base_url = str(base_url or IMA_OPENAPI_BASE).rstrip("/")
         self.timeout = float(timeout)
         self._opener = opener
+        self.request_interval = max(0.0, float(request_interval))
+        self.max_retries = max(0, int(max_retries))
+        self.retry_base_delay = max(0.0, float(retry_base_delay))
+        self._last_request_monotonic: float = 0.0
 
     def _headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
         h = {
@@ -182,51 +194,89 @@ class ImaClient:
     def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         url = f"{self.base_url}/{path.lstrip('/')}"
         raw_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(url, data=raw_body, headers=self._headers(), method="POST")
-        try:
-            with self._urlopen(req) as resp:
-                status = getattr(resp, "status", 200)
-                data_bytes = resp.read()
-        except urllib.error.HTTPError as exc:
-            err_body = ""
+        last_exc: ImaOpenApiError | None = None
+
+        for attempt in range(self.max_retries + 1):
+            if self.request_interval > 0 and self._last_request_monotonic > 0:
+                elapsed = time.monotonic() - self._last_request_monotonic
+                if elapsed < self.request_interval:
+                    time.sleep(self.request_interval - elapsed)
+
+            req = urllib.request.Request(url, data=raw_body, headers=self._headers(), method="POST")
+            retryable = False
             try:
-                err_body = exc.read().decode("utf-8", errors="replace")[:300]
-            except Exception:
-                pass
-            if exc.code in (401, 403):
-                raise ImaOpenApiError(
-                    f"ima 凭证校验失败（HTTP {exc.code}），请检查 Client ID 与 API Key 是否正确或已撤销",
+                with self._urlopen(req) as resp:
+                    status = getattr(resp, "status", 200)
+                    data_bytes = resp.read()
+                self._last_request_monotonic = time.monotonic()
+            except urllib.error.HTTPError as exc:
+                self._last_request_monotonic = time.monotonic()
+                err_body = ""
+                try:
+                    err_body = exc.read().decode("utf-8", errors="replace")[:300]
+                except Exception:
+                    pass
+                if exc.code in (401, 403):
+                    raise ImaOpenApiError(
+                        f"ima 凭证校验失败（HTTP {exc.code}），请检查 Client ID 与 API Key 是否正确或已撤销",
+                        status_code=exc.code,
+                    ) from exc
+                last_exc = ImaOpenApiError(
+                    f"ima 接口请求失败（HTTP {exc.code}）：{err_body or exc.reason}",
                     status_code=exc.code,
-                ) from exc
-            raise ImaOpenApiError(
-                f"ima 接口请求失败（HTTP {exc.code}）：{err_body or exc.reason}",
-                status_code=exc.code,
-            ) from exc
-        except urllib.error.URLError as exc:
-            raise ImaOpenApiError(f"无法连接腾讯 ima 服务器：{exc.reason}") from exc
-        except TimeoutError as exc:
-            raise ImaOpenApiError("连接腾讯 ima 超时，请检查网络状态") from exc
+                )
+                retryable = exc.code in (429, 502, 503, 504)
+            except urllib.error.URLError as exc:
+                self._last_request_monotonic = time.monotonic()
+                raise ImaOpenApiError(f"无法连接腾讯 ima 服务器：{exc.reason}") from exc
+            except TimeoutError:
+                self._last_request_monotonic = time.monotonic()
+                last_exc = ImaOpenApiError("连接腾讯 ima 超时，请检查网络状态")
+                retryable = True
+            else:
+                try:
+                    parsed = json.loads(data_bytes.decode("utf-8", errors="replace"))
+                except json.JSONDecodeError as exc:
+                    raise ImaOpenApiError(f"ima 接口返回非 JSON 内容（HTTP {status}）", status_code=status) from exc
 
-        try:
-            parsed = json.loads(data_bytes.decode("utf-8", errors="replace"))
-        except json.JSONDecodeError as exc:
-            raise ImaOpenApiError(f"ima 接口返回非 JSON 内容（HTTP {status}）", status_code=status) from exc
+                if not isinstance(parsed, dict):
+                    raise ImaOpenApiError("ima 接口返回结构异常", status_code=status)
 
-        if not isinstance(parsed, dict):
-            raise ImaOpenApiError("ima 接口返回结构异常", status_code=status)
+                code = parsed.get("code")
+                if code is not None and int(code) != 0:
+                    api_code = int(code)
+                    msg = str(parsed.get("msg") or parsed.get("message") or f"错误码 {code}")
+                    last_exc = ImaOpenApiError(
+                        f"ima OpenAPI 返回错误（code={code}）：{msg}",
+                        status_code=status,
+                        api_code=api_code,
+                    )
+                    if api_code in IMA_RATE_LIMIT_CODES:
+                        retryable = True
+                    else:
+                        raise last_exc
+                else:
+                    data = parsed.get("data")
+                    return data if isinstance(data, dict) else parsed
 
-        code = parsed.get("code")
-        if code is not None and int(code) != 0:
-            msg = str(parsed.get("msg") or parsed.get("message") or f"错误码 {code}")
-            raise ImaOpenApiError(f"ima OpenAPI 返回错误（code={code}）：{msg}", status_code=status, api_code=int(code))
+            if retryable and attempt < self.max_retries:
+                delay = self.retry_base_delay * (2**attempt)
+                if delay > 0:
+                    time.sleep(delay)
+                continue
+            assert last_exc is not None
+            raise last_exc
 
-        data = parsed.get("data")
-        return data if isinstance(data, dict) else parsed
+        assert last_exc is not None
+        raise last_exc
 
     def list_knowledge_bases(self, *, limit: int = 50) -> list[dict[str, Any]]:
         """List accessible personal & shared knowledge bases, merging both endpoints."""
         by_id: dict[str, dict[str, Any]] = {}
         errors: list[str] = []
+        succeeded = False
+        addable_limit = max(1, min(int(limit or 50), 50))
+        search_limit = max(1, min(int(limit or 20), 20))
 
         def _ingest_list(items: Any) -> None:
             if not isinstance(items, list):
@@ -258,12 +308,22 @@ class ImaClient:
                 if prev is None or (not prev.get("description") and desc) or (rec["knowledge_count"] > prev.get("knowledge_count", 0)):
                     by_id[kb_id] = rec
 
-        # 1. Primary endpoint: get_addable_knowledge_base_list
+        # 1. Primary endpoint: get_addable_knowledge_base_list (official limit range: 1..50)
         try:
             cursor = ""
             for _ in range(20):
-                data = self._post("wiki/v1/get_addable_knowledge_base_list", {"cursor": cursor, "limit": limit})
-                _ingest_list(data.get("info_list") or data.get("knowledge_base_list") or data.get("list") or [])
+                data = self._post(
+                    "wiki/v1/get_addable_knowledge_base_list",
+                    {"cursor": cursor, "limit": addable_limit},
+                )
+                succeeded = True
+                _ingest_list(
+                    data.get("addable_knowledge_base_list")
+                    or data.get("info_list")
+                    or data.get("knowledge_base_list")
+                    or data.get("list")
+                    or []
+                )
                 next_cursor = str(data.get("next_cursor") or data.get("cursor") or "").strip()
                 is_end = bool(data.get("is_end"))
                 if is_end or not next_cursor or next_cursor == cursor:
@@ -272,14 +332,15 @@ class ImaClient:
         except ImaOpenApiError as exc:
             errors.append(str(exc))
 
-        # 2. Secondary endpoint: search_knowledge_base (discovers shared/read-only KBs too)
+        # 2. Secondary endpoint: search_knowledge_base (official limit range: 1..20)
         try:
             cursor = ""
             for _ in range(20):
                 data = self._post(
                     "wiki/v1/search_knowledge_base",
-                    {"query": "", "cursor": cursor, "limit": limit},
+                    {"query": "", "cursor": cursor, "limit": search_limit},
                 )
+                succeeded = True
                 _ingest_list(data.get("info_list") or data.get("knowledge_base_list") or data.get("list") or [])
                 next_cursor = str(data.get("next_cursor") or data.get("cursor") or "").strip()
                 is_end = bool(data.get("is_end"))
@@ -289,7 +350,7 @@ class ImaClient:
         except ImaOpenApiError as exc:
             errors.append(str(exc))
 
-        if not by_id and errors:
+        if not by_id and not succeeded and errors:
             raise ImaOpenApiError(errors[0])
 
         return sorted(by_id.values(), key=lambda x: x["name"].lower())
@@ -311,6 +372,7 @@ class ImaClient:
         visited_folders: set[str] = {""}
         queue: deque[tuple[str, list[str], int]] = deque([("", [], 0)])
 
+        list_limit = max(1, min(int(limit or 50), 50))
         while queue:
             folder_id, folder_path, depth = queue.popleft()
             cursor = ""
@@ -318,41 +380,48 @@ class ImaClient:
                 payload: dict[str, Any] = {
                     "knowledge_base_id": kb_id,
                     "cursor": cursor,
-                    "limit": limit,
+                    "limit": list_limit,
                 }
                 if folder_id:
                     payload["folder_id"] = folder_id
                 data = self._post("wiki/v1/get_knowledge_list", payload)
                 raw_list = data.get("knowledge_list") or data.get("info_list") or data.get("list") or []
+                raw_folders = data.get("folder_list") or []
+                combined: list[Any] = []
                 if isinstance(raw_list, list):
-                    for raw in raw_list:
-                        if not isinstance(raw, dict):
-                            continue
-                        media_id = str(raw.get("media_id") or raw.get("id") or "").strip()
-                        media_type = raw.get("media_type")
-                        try:
-                            mt_int = int(media_type) if media_type is not None else 0
-                        except (TypeError, ValueError):
-                            mt_int = 0
-                        title = str(raw.get("title") or raw.get("name") or "").strip()
+                    combined.extend(raw_list)
+                if isinstance(raw_folders, list):
+                    combined.extend(raw_folders)
+                for raw in combined:
+                    if not isinstance(raw, dict):
+                        continue
+                    media_id = str(raw.get("media_id") or raw.get("id") or "").strip()
+                    raw_folder_id = str(raw.get("folder_id") or "").strip()
+                    media_type = raw.get("media_type")
+                    try:
+                        mt_int = int(media_type) if media_type is not None else 0
+                    except (TypeError, ValueError):
+                        mt_int = 0
+                    title = str(raw.get("title") or raw.get("name") or "").strip()
 
-                        if mt_int == IMA_MEDIA_TYPE_FOLDER or bool(raw.get("is_folder")):
-                            sub_fid = media_id or str(raw.get("folder_id") or "").strip()
-                            if sub_fid and sub_fid not in visited_folders and depth < max_depth:
-                                visited_folders.add(sub_fid)
-                                seg = _sanitize_segment(title, fallback=f"folder-{sub_fid[:8]}")
-                                queue.append((sub_fid, [*folder_path, seg], depth + 1))
-                            continue
+                    is_official_folder = bool(raw_folder_id) and not media_id
+                    if mt_int == IMA_MEDIA_TYPE_FOLDER or bool(raw.get("is_folder")) or is_official_folder:
+                        sub_fid = raw_folder_id or media_id
+                        if sub_fid and sub_fid not in visited_folders and depth < max_depth:
+                            visited_folders.add(sub_fid)
+                            seg = _sanitize_segment(title, fallback=f"folder-{sub_fid[:8]}")
+                            queue.append((sub_fid, [*folder_path, seg], depth + 1))
+                        continue
 
-                        if not media_id or media_id in seen_media:
-                            continue
-                        seen_media.add(media_id)
-                        enriched = dict(raw)
-                        enriched["media_id"] = media_id
-                        enriched["media_type"] = mt_int
-                        enriched["title"] = title or f"文档-{media_id[:8]}"
-                        enriched["folder_path"] = list(folder_path)
-                        items.append(enriched)
+                    if not media_id or media_id in seen_media:
+                        continue
+                    seen_media.add(media_id)
+                    enriched = dict(raw)
+                    enriched["media_id"] = media_id
+                    enriched["media_type"] = mt_int
+                    enriched["title"] = title or f"文档-{media_id[:8]}"
+                    enriched["folder_path"] = list(folder_path)
+                    items.append(enriched)
 
                 next_cursor = str(data.get("next_cursor") or data.get("cursor") or "").strip()
                 is_end = bool(data.get("is_end"))
@@ -440,6 +509,25 @@ def _extract_download_info(media_info: dict[str, Any]) -> tuple[str, dict[str, s
     return url, headers
 
 
+def _is_anti_bot_html_page(url: str, raw_bytes: bytes, content_type: str) -> str | None:
+    """Detect WeChat/anti-bot verification gate HTML so we never index captcha pages as real docs."""
+    ctype_low = str(content_type or "").lower()
+    url_low = str(url or "").lower()
+    url_path = url_low.split("?", 1)[0]
+    if "html" not in ctype_low and not url_path.endswith((".html", ".htm")) and "mp.weixin.qq.com" not in url_low:
+        return None
+    text = raw_bytes[:65536].decode("utf-8", errors="replace")
+    if "环境异常" in text and (
+        "完成验证后即可继续访问" in text
+        or "wappoc_appmsgcaptcha" in text
+        or "去验证" in text
+    ):
+        return "该微信公众号文章触发了微信环境验证拦截，暂无法直接抓取正文，请通过原链接或腾讯 ima 客户端查看"
+    if "mp.weixin.qq.com" in url_low and "访问过于频繁" in text:
+        return "该微信公众号文章访问受限（访问过于频繁），暂无法直接抓取正文，请通过原链接或腾讯 ima 客户端查看"
+    return None
+
+
 def _extract_note_id(item: dict[str, Any], media_info: dict[str, Any] | None = None) -> str:
     for obj in (media_info or {}, item):
         if not isinstance(obj, dict):
@@ -457,9 +545,57 @@ def _extract_note_id(item: dict[str, Any], media_info: dict[str, Any] | None = N
         nid = str(obj.get("note_id") or "").strip()
         if nid:
             return nid
-    if item.get("media_type") == IMA_MEDIA_TYPE_NOTE:
-        return str(item.get("media_id") or "").strip()
+        url_info = obj.get("url_info")
+        if isinstance(url_info, dict):
+            raw_u = str(url_info.get("url") or "").strip()
+            if raw_u.lower().startswith("chrome://note"):
+                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(raw_u).query)
+                docid = str((qs.get("docid") or [""])[0] or "").strip()
+                if docid:
+                    return docid
     return ""
+
+
+def _build_note_or_stub_bytes(
+    client: ImaClient,
+    *,
+    note_id: str,
+    title: str,
+    media_id: str,
+    kb_id: str,
+    kb_name: str,
+    media_type: int,
+    source_url: str,
+    update_time: str,
+    abstract: str = "",
+) -> tuple[bytes, bool]:
+    try:
+        doc_resp = client.get_note_content(note_id, target_content_format=0)
+    except ImaOpenApiError as exc:
+        if exc.api_code in {210005, 210011, 210034}:
+            md = _format_note_markdown(
+                title=title,
+                body=abstract or f"（来自腾讯 ima 知识库「{kb_name}」，非本人创建的共享笔记暂不支持导出正文）",
+                media_id=media_id,
+                kb_id=kb_id,
+                media_type=media_type,
+                source_url=source_url,
+                updated_at=update_time,
+                sync_quality="stub_only",
+            )
+            return md.encode("utf-8"), True
+        raise
+    body = _extract_note_text(doc_resp)
+    md = _format_note_markdown(
+        title=title,
+        body=body,
+        media_id=media_id,
+        kb_id=kb_id,
+        media_type=media_type,
+        source_url=source_url,
+        updated_at=update_time,
+    )
+    return md.encode("utf-8"), False
 
 
 def sync_ima_kb_to_vault(
@@ -502,6 +638,8 @@ def sync_ima_kb_to_vault(
     stub_count = 0
     stub_items: list[dict[str, Any]] = []
     errors: list[str] = []
+    consecutive_perm_denied = 0
+    real_content_count = 0
 
     for idx, item in enumerate(remote_items, start=1):
         media_id = str(item.get("media_id") or "").strip()
@@ -538,6 +676,8 @@ def sync_ima_kb_to_vault(
                             "title": title,
                             "rel_path": old_rel,
                         })
+                else:
+                    real_content_count += 1
                 continue
 
         try:
@@ -548,46 +688,87 @@ def sync_ima_kb_to_vault(
             media_info: dict[str, Any] | None = None
 
             if mt == IMA_MEDIA_TYPE_NOTE and note_id:
-                doc_resp = client.get_note_content(note_id, target_content_format=0)
-                body = _extract_note_text(doc_resp)
-                md = _format_note_markdown(
+                abstract = str(item.get("abstract") or item.get("summary") or item.get("highlight_content") or "").strip()
+                raw_bytes, is_stub = _build_note_or_stub_bytes(
+                    client,
+                    note_id=note_id,
                     title=title,
-                    body=body,
                     media_id=media_id,
                     kb_id=kb_id,
+                    kb_name=kb_name,
                     media_type=mt,
                     source_url=source_url,
-                    updated_at=update_time,
+                    update_time=update_time,
+                    abstract=abstract,
                 )
-                raw_bytes = md.encode("utf-8")
                 ext = ".md"
             else:
                 try:
                     media_info = client.get_media_info(media_id)
-                except ImaOpenApiError:
+                    consecutive_perm_denied = 0
+                except ImaOpenApiError as exc:
+                    if exc.api_code in IMA_RATE_LIMIT_CODES or exc.status_code in (401, 403, 429, 500, 502, 503, 504):
+                        raise
+                    if exc.api_code in IMA_PERM_DENIED_CODES:
+                        consecutive_perm_denied += 1
+                        if real_content_count == 0 and (
+                            ("订阅知识库" in str(exc) and consecutive_perm_denied >= 3)
+                            or consecutive_perm_denied >= 5
+                        ):
+                            abort_exc = ImaOpenApiError(
+                                f"腾讯 ima 官方接口限制：知识库「{kb_name}」为订阅/受限知识库，无法导出原文（{exc}）。仅支持同步你自己创建的个人知识库或具备导出权限的知识库。",
+                                status_code=exc.status_code,
+                                api_code=exc.api_code,
+                            )
+                            setattr(abort_exc, "_abort_sync", True)
+                            raise abort_exc from exc
                     media_info = None
+
+                if isinstance(media_info, dict) and mt == 0 and media_info.get("media_type") is not None:
+                    try:
+                        mt = int(media_info.get("media_type") or 0)
+                    except (TypeError, ValueError):
+                        pass
 
                 resolved_note_id = _extract_note_id(item, media_info)
                 dl_url, dl_headers = _extract_download_info(media_info or {})
+                dl_is_http = dl_url.lower().startswith(("http://", "https://"))
 
-                if resolved_note_id and not dl_url:
-                    doc_resp = client.get_note_content(resolved_note_id, target_content_format=0)
-                    body = _extract_note_text(doc_resp)
-                    md = _format_note_markdown(
+                if resolved_note_id and (mt == IMA_MEDIA_TYPE_NOTE or not dl_is_http):
+                    abstract = str(item.get("abstract") or item.get("summary") or item.get("highlight_content") or "").strip()
+                    raw_bytes, is_stub = _build_note_or_stub_bytes(
+                        client,
+                        note_id=resolved_note_id,
                         title=title,
-                        body=body,
                         media_id=media_id,
                         kb_id=kb_id,
+                        kb_name=kb_name,
                         media_type=mt,
                         source_url=source_url,
-                        updated_at=update_time,
+                        update_time=update_time,
+                        abstract=abstract,
                     )
-                    raw_bytes = md.encode("utf-8")
                     ext = ".md"
-                elif dl_url:
+                elif dl_is_http:
                     dl_bytes, ctype = client.download_signed_url(dl_url, extra_headers=dl_headers)
-                    ext = _extract_ext_from_url_or_mime(dl_url, ctype, title)
-                    raw_bytes = dl_bytes
+                    anti_bot_reason = _is_anti_bot_html_page(dl_url, dl_bytes, ctype)
+                    if anti_bot_reason is not None:
+                        is_stub = True
+                        md = _format_note_markdown(
+                            title=title,
+                            body=f"（{anti_bot_reason}）",
+                            media_id=media_id,
+                            kb_id=kb_id,
+                            media_type=mt,
+                            source_url=source_url or dl_url,
+                            updated_at=update_time,
+                            sync_quality="stub_only",
+                        )
+                        raw_bytes = md.encode("utf-8")
+                        ext = ".md"
+                    else:
+                        ext = _extract_ext_from_url_or_mime(dl_url, ctype, title)
+                        raw_bytes = dl_bytes
                 else:
                     # Graceful metadata stub if neither download URL nor note content is exposed
                     is_stub = True
@@ -656,8 +837,12 @@ def sync_ima_kb_to_vault(
                         "title": title,
                         "rel_path": candidate_rel,
                     })
+            else:
+                real_content_count += 1
             next_state[media_id] = state_entry
         except Exception as exc:
+            if getattr(exc, "_abort_sync", False):
+                raise
             failed += 1
             errors.append(f"{title}: {exc}")
             # Preserve previous state on transient error so we don't delete good local mirror

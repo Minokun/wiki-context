@@ -865,6 +865,21 @@ def sync_vault(
             }
             mirrors_root_resolved = cfg.mirrors_root.resolve()
             assets_root_resolved = (cfg.mirrors_root / ".assets").resolve()
+            active_mirror_paths: set[Path] = set()
+            for rem_rel, rem_entry in manifest.items():
+                cand_list = [f"{rem_rel}.md", f"{rem_rel}.json"]
+                if isinstance(rem_entry, dict):
+                    for key in ("mirror", "output", "json"):
+                        val = rem_entry.get(key)
+                        if val:
+                            cand_list.append(str(val))
+                for rel_item in cand_list:
+                    c_path = _resolve_mirror_candidate(cfg, rel_item)
+                    if c_path is not None:
+                        try:
+                            active_mirror_paths.add(c_path.resolve())
+                        except OSError:
+                            pass
 
             for rel, entry in pruned_entries:
                 md_candidates: list[Path] = []
@@ -878,7 +893,7 @@ def sync_vault(
                             md_candidates.append(cand)
                 if Path(rel).suffix.lower() in {".txt", ".md", ".markdown", ".rst"}:
                     stem_rel = Path(rel).with_suffix("").as_posix()
-                    if stem_rel not in remaining_stems:
+                    if stem_rel not in remaining_stems and stem_rel not in manifest:
                         stem_cand = _resolve_mirror_candidate(cfg, f"{stem_rel}.md")
                         if stem_cand is not None and stem_cand not in md_candidates:
                             md_candidates.append(stem_cand)
@@ -893,6 +908,11 @@ def sync_vault(
                         json_candidates.append(cand_j)
 
                 for cand_md in md_candidates:
+                    try:
+                        if cand_md.resolve() in active_mirror_paths:
+                            continue
+                    except OSError:
+                        pass
                     if cand_md.is_file():
                         backup = cfg.mirrors_root / ".previous" / f"{rel}.md"
                         backup.parent.mkdir(parents=True, exist_ok=True)
@@ -903,6 +923,8 @@ def sync_vault(
                     try:
                         resolved_target = target_f.resolve()
                     except OSError:
+                        continue
+                    if resolved_target in active_mirror_paths:
                         continue
                     if mirrors_root_resolved in resolved_target.parents and resolved_target.is_file():
                         resolved_target.unlink(missing_ok=True)

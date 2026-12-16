@@ -1278,6 +1278,19 @@ def plan_compilation(
         if h and src_ref in covered_sources:
             covered_hashes.add(h)
 
+    ima_stub_rels: set[str] = set()
+    ima_state_p = cfg.root / ".ima_sync_state.json"
+    if ima_state_p.is_file():
+        try:
+            ima_state = json.loads(ima_state_p.read_text(encoding="utf-8"))
+            ima_items = ima_state.get("items") if isinstance(ima_state, dict) else None
+            if isinstance(ima_items, dict):
+                for meta in ima_items.values():
+                    if isinstance(meta, dict) and meta.get("is_stub") and meta.get("rel_path"):
+                        ima_stub_rels.add(str(meta["rel_path"]).replace("\\", "/").lstrip("/"))
+        except Exception:
+            pass
+
     has_non_csv_doc = any(
         PurePosixPath(s).suffix.lower() not in {".csv", ".tsv"}
         for s in covered_sources
@@ -1286,13 +1299,15 @@ def plan_compilation(
     for src_rel, entry in sorted(manifest.items()):
         if not isinstance(entry, dict):
             continue
+        norm_rel = src_rel.replace("\\", "/").lstrip("/")
+        if norm_rel in ima_stub_rels:
+            continue
         m_rel = str(entry.get("mirror") or f"{src_rel}.md").lstrip("/")
         m_path = cfg.mirrors_root / m_rel
         if not m_path.is_file() or mirror_skip_reason(m_path, m_rel, cfg=cfg, manifest_entry=entry) is not None:
             continue
         if _compile_skip_reason(src_rel, cfg, include_images=include_images, skip_csv=False) is not None:
             continue
-        norm_rel = src_rel.replace("\\", "/").lstrip("/")
         is_csv = PurePosixPath(norm_rel).suffix.lower() in {".csv", ".tsv"}
         if not is_csv:
             has_non_csv_doc = True

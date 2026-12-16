@@ -449,6 +449,7 @@ class TestAssistant(unittest.TestCase):
 
     def test_g3_authorization_sensitive_remote_redirect_and_rollback(self) -> None:
         # 1. Unenabled vault -> 403 and 0 LLM requests
+        self._api("/api/assistant/config", {"vault_id": "kb-main", "enabled": False})
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             self._ask_sse({"vault_id": "kb-main", "question": "限流"})
         ctx.exception.close()

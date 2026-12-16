@@ -29,6 +29,7 @@ from urllib.parse import parse_qs, urlparse
 from . import __version__
 from .context import PrefixACLPolicy, Principal
 from .mcp_server import KBService, handle_jsonrpc_message
+from .search import IndexUnavailableError
 from .telemetry import apply_secret_scrub
 from .time_utils import iso_shanghai, parse_iso_shanghai
 
@@ -811,7 +812,10 @@ class GatewayRoutesMixin:
                     raw_def = self.gateway.default_vault_id
                 for vid, svc in items:
                     if user.can_access_vault(vid):
-                        st = svc.tool_status()
+                        try:
+                            st = svc.tool_status()
+                        except IndexUnavailableError:
+                            continue
                         vaults_stat[vid] = {
                             "name": svc.cfg.name,
                             "generation_id": st["generation_id"],
@@ -874,7 +878,10 @@ class GatewayRoutesMixin:
             visible = []
             for vid, svc in items:
                 if user.can_access_vault(vid):
-                    st = svc.tool_status()
+                    try:
+                        st = svc.tool_status()
+                    except IndexUnavailableError:
+                        continue
                     is_sens = bool(svc.cfg.sensitive)
                     eff_egress = resolve_effective_llm_egress(tok_pol, vault_sensitive=is_sens)
                     dp_raw = getattr(svc.cfg, "domain_profile", None)
@@ -938,7 +945,10 @@ class GatewayRoutesMixin:
                 for vid, svc in items:
                     if not user.can_access_vault(vid):
                         continue
-                    st = svc.tool_status()
+                    try:
+                        st = svc.tool_status()
+                    except IndexUnavailableError:
+                        continue
                     is_sens = bool(svc.cfg.sensitive)
                     eff_egress = resolve_effective_llm_egress(tok_pol, vault_sensitive=is_sens)
                     dp_raw = getattr(svc.cfg, "domain_profile", None)

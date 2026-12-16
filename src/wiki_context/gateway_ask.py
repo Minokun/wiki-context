@@ -1315,6 +1315,8 @@ class GatewayAskManager:
                     elif ev_name == "error":
                         return False, saw_thinking_this_pass, str(payload or "生成失败")
                     elif ev_name == "done":
+                        if isinstance(payload, dict) and isinstance(payload.get("kept_citations"), list):
+                            latest_citations = [c for c in payload["kept_citations"] if isinstance(c, dict)]
                         return True, saw_thinking_this_pass, ""
                 return False, saw_thinking_this_pass, "上游流提前结束"
 
@@ -1523,6 +1525,8 @@ class GatewayAskManager:
                             return False, saw_thinking_this_pass, str(payload.get("error") or "生成失败")
                         return False, saw_thinking_this_pass, str(payload or "生成失败")
                     elif ev_name == "done":
+                        if isinstance(payload, dict) and isinstance(payload.get("kept_citations"), list):
+                            latest_citations = [c for c in payload["kept_citations"] if isinstance(c, dict)]
                         return True, saw_thinking_this_pass, ""
                 return False, saw_thinking_this_pass, "上游流提前结束"
 

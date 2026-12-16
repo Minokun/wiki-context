@@ -1293,6 +1293,8 @@ class TestAssistantConsoleService(unittest.TestCase):
             self.state.gateway.upsert_vault("dup-sens", v_dup_sens)
 
         # 3a. None enabled -> 403
+        self._api("/api/assistant/config", {"vault_id": "dup-ok", "enabled": False})
+        self._api("/api/assistant/config", {"vault_id": "dup-sens", "enabled": False})
         with self.assertRaises(urllib.error.HTTPError) as ctx_unauth:
             self._agent_ask_sse({"vault_ids": ["local-ok"], "question": "查 @同名研发库"})
         ctx_unauth.exception.close()
@@ -1326,6 +1328,8 @@ class TestAssistantConsoleService(unittest.TestCase):
         self.assertIn("@rem-allow", err_body["error"])
 
     def test_q4_research_plan_isolation_slot_release_and_skip_stage1_passthrough(self) -> None:
+        self._connect_remote_as("rem-allow", "rem_pub", "tok_allow")
+        self._api("/api/assistant/config", {"vault_id": "rem-allow", "enabled": True})
         self._api("/api/assistant/config", {"vault_id": "local-ok", "enabled": True})
         # 1. Sensitive isolation: cloud LLM + local-sens or local-sens + rem-allow must be rejected with 403
         with self.assertRaises(urllib.error.HTTPError) as ctx_mix:
@@ -1378,6 +1382,68 @@ class TestAssistantConsoleService(unittest.TestCase):
         done = next(p for n, p in evs if n == "done")
         self.assertEqual(done["research_plan"]["title"], "自定义深研大纲")
         self.assertEqual(done["chars"], len(deltas))
+
+    def test_auto_enable_on_vault_connect_respects_sensitivity_and_egress(self) -> None:
+        # 1. Newly onboarded non-sensitive local vault is auto-enabled and authorized when LLM is ready
+        new_local_src = self.root / "new_local_src"
+        new_local_src.mkdir(parents=True)
+        (new_local_src / "guide.md").write_text("# 新手指南\n默认配置说明。\n", encoding="utf-8")
+        ob_ok = self.state.onboard_and_register(path=str(new_local_src), vault_id="auto-local-ok", name="自动开启库", layout="zh", auto_compile=False)
+        self.assertEqual(ob_ok["vault_id"], "auto-local-ok")
+
+        # 2. Sensitive existing local vault onboarded while assistant LLM is cloud must NOT be auto-enabled
+        self._api("/api/assistant/llm", {
+            "mode": "custom",
+            "base_url": "https://api.example.com/v1",
+            "model": "cloud-qa",
+            "api_key": "sk-cloud-auto-test",
+        })
+        new_sens_ws = self.root / "new_sens_ws"
+        init_vault(new_sens_ws, name="敏感新库", layout="zh")
+        vcfg = json.loads((new_sens_ws / "vault.json").read_text(encoding="utf-8"))
+        vcfg["sensitive"] = True
+        (new_sens_ws / "vault.json").write_text(json.dumps(vcfg), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"WCTX_USER": "local_owner", "WCTX_INTERNAL_MODEL": "1"}):
+            self.state.onboard_and_register(path=str(new_sens_ws), vault_id="auto-local-sens", name="敏感新库", layout="zh", auto_compile=False, storage_mode="in_place")
+
+        # 3. Remote gateway connection auto-enables allow, leaves forbid & undeclared disabled
+        self.state.connect_remote_gateway(
+            gateway_url=self.spy_gw.base_url,
+            token="tok_allow",
+            selected_remote_ids=["rem_pub"],
+        )
+        # Connect forbid and undeclared on the same gateway with distinct local IDs via connect_remote_gateway
+        # First verify rem_pub with tok_allow is enabled, then test forbid & undeclared with isolated gateway tokens
+        cfg_cloud = self._api("/api/assistant/config")
+        self.assertTrue(cfg_cloud["vaults"]["auto-local-ok"]["enabled"])
+        self.assertTrue(cfg_cloud["vaults"]["auto-local-ok"]["authorized"])
+        self.assertFalse(cfg_cloud["vaults"]["auto-local-sens"]["enabled"])
+        self.assertFalse(cfg_cloud["vaults"]["auto-local-sens"]["authorized"])
+        self.assertTrue(cfg_cloud["vaults"]["rem_pub"]["enabled"])
+        self.assertTrue(cfg_cloud["vaults"]["rem_pub"]["authorized"])
+
+        # Test forbid & undeclared remote vaults do NOT auto-enable, while only_local auto-enables only under local LLM
+        state2 = ConsoleState(config_dir=self.root / "cfg_auto_remote", client_home=self.fake_home, enable_watcher=False)
+        self.addCleanup(state2.close)
+        state2.save_llm_compiler_config({"provider": "local", "base_url": self.llm.base_url, "model": "mock-agent", "api_key": "sk-local"})
+        state2.connect_remote_gateway(gateway_url=self.spy_gw.base_url, token="tok_forbid", selected_remote_ids=["rem_pub"])
+        cfg2_forbid = state2.get_assistant_config()
+        self.assertFalse(cfg2_forbid["vaults"]["rem_pub"]["enabled"])
+
+        state3 = ConsoleState(config_dir=self.root / "cfg_auto_undec", client_home=self.fake_home, enable_watcher=False)
+        self.addCleanup(state3.close)
+        state3.save_llm_compiler_config({"provider": "local", "base_url": self.llm.base_url, "model": "mock-agent", "api_key": "sk-local"})
+        state3.connect_remote_gateway(gateway_url=self.spy_gw.base_url, token="tok_legacy", selected_remote_ids=["rem_pub"])
+        cfg3_undec = state3.get_assistant_config()
+        self.assertFalse(cfg3_undec["vaults"]["rem_pub"]["enabled"])
+
+        state4 = ConsoleState(config_dir=self.root / "cfg_auto_local_only", client_home=self.fake_home, enable_watcher=False)
+        self.addCleanup(state4.close)
+        state4.save_llm_compiler_config({"provider": "local", "base_url": self.llm.base_url, "model": "mock-agent", "api_key": "sk-local"})
+        state4.connect_remote_gateway(gateway_url=self.spy_gw.base_url, token="tok_local", selected_remote_ids=["rem_pub"])
+        cfg4_local = state4.get_assistant_config()
+        self.assertTrue(cfg4_local["vaults"]["rem_pub"]["enabled"])
+        self.assertTrue(cfg4_local["vaults"]["rem_pub"]["authorized"])
 
 
 if __name__ == "__main__":

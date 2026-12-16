@@ -16,6 +16,7 @@ import {
   groupCitationsByVault,
   isVaultPoolSelectable,
   pickDefaultSelectedVaults,
+  reconcileVaultSelection,
   resolveBootOrCalibrationTab,
   shouldDefaultToAskTab,
   shouldOfferDeepResearchEscalation,
@@ -575,5 +576,57 @@ describe("Citation badges & highlight splitting", () => {
     assert.equal(split.before, "# Title\nLine 2");
     assert.equal(split.highlighted, "");
     assert.equal(split.after, "");
+  });
+});
+
+describe("reconcileVaultSelection auto-selection for newly authorized vaults", () => {
+  const NEW_IMA: VaultPoolEntry = {
+    id: "wiki-ima",
+    name: "全世界的知识库",
+    kind: "local",
+    sensitive: false,
+    llm_egress: "allow",
+    authorized: true,
+  };
+
+  it("auto-selects newly authorized vaults when user has not touched selection", () => {
+    const res = reconcileVaultSelection([LOCAL_NORM, REM_ALLOW, NEW_IMA], [LOCAL_NORM.id, REM_ALLOW.id], [LOCAL_NORM.id, REM_ALLOW.id], {
+      userTouchedSelection: false,
+      isPersistedConversation: false,
+    });
+    assert.deepEqual(res.selectedIds, [LOCAL_NORM.id, REM_ALLOW.id, NEW_IMA.id]);
+    assert.deepEqual(res.nextKnownSelectableIds, [LOCAL_NORM.id, REM_ALLOW.id, NEW_IMA.id]);
+  });
+
+  it("appends newly authorized vault without re-checking a previously unchecked vault", () => {
+    const res = reconcileVaultSelection([LOCAL_NORM, REM_ALLOW, NEW_IMA], [LOCAL_NORM.id], [LOCAL_NORM.id, REM_ALLOW.id], {
+      userTouchedSelection: true,
+      isPersistedConversation: false,
+    });
+    assert.deepEqual(res.selectedIds, [LOCAL_NORM.id, NEW_IMA.id]);
+  });
+
+  it("does not auto-append newly authorized vaults in persisted conversations", () => {
+    const res = reconcileVaultSelection([LOCAL_NORM, REM_ALLOW, NEW_IMA], [LOCAL_NORM.id], [LOCAL_NORM.id, REM_ALLOW.id], {
+      userTouchedSelection: true,
+      isPersistedConversation: true,
+    });
+    assert.deepEqual(res.selectedIds, [LOCAL_NORM.id]);
+  });
+
+  it("respects cross-pool isolation when local sensitive vault is selected", () => {
+    const NEW_REM: VaultPoolEntry = {
+      id: "rem-new",
+      name: "新远端库",
+      kind: "remote",
+      sensitive: false,
+      llm_egress: "allow",
+      authorized: true,
+    };
+    const res = reconcileVaultSelection([LOCAL_SENS, NEW_REM], [LOCAL_SENS.id], [LOCAL_SENS.id], {
+      userTouchedSelection: true,
+      isPersistedConversation: false,
+    });
+    assert.deepEqual(res.selectedIds, [LOCAL_SENS.id]);
   });
 });

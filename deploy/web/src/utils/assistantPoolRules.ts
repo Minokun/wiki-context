@@ -242,6 +242,42 @@ export function pickDefaultSelectedVaults(vaults: VaultPoolEntry[]): string[] {
   return [authorized[0].id];
 }
 
+/** Reconcile active vault selection when assistantConfig updates, auto-including newly authorized vaults when compatible. */
+export function reconcileVaultSelection(
+  vaults: VaultPoolEntry[],
+  prevSelectedIds: string[],
+  knownSelectableIds: string[],
+  options: { userTouchedSelection: boolean; isPersistedConversation: boolean },
+): { selectedIds: string[]; nextKnownSelectableIds: string[] } {
+  const currentSelectableIds = vaults.filter((v) => isVaultPoolSelectable(v)).map((v) => v.id);
+  if (!options.userTouchedSelection && !options.isPersistedConversation) {
+    return {
+      selectedIds: pickDefaultSelectedVaults(vaults),
+      nextKnownSelectableIds: currentSelectableIds,
+    };
+  }
+  const knownSet = new Set(knownSelectableIds);
+  const newlySelectableIds =
+    !options.isPersistedConversation && knownSelectableIds.length > 0
+      ? currentSelectableIds.filter((id) => !knownSet.has(id))
+      : [];
+  const candidateIds =
+    newlySelectableIds.length > 0 ? Array.from(new Set([...prevSelectedIds, ...newlySelectableIds])) : prevSelectedIds;
+  const nextState = computeVaultSelectionState(vaults, candidateIds, {
+    isPersistedConversation: options.isPersistedConversation,
+  });
+  if (nextState.validSelectedIds.length === 0 && !options.userTouchedSelection) {
+    return {
+      selectedIds: pickDefaultSelectedVaults(vaults),
+      nextKnownSelectableIds: currentSelectableIds,
+    };
+  }
+  return {
+    selectedIds: nextState.validSelectedIds,
+    nextKnownSelectableIds: currentSelectableIds,
+  };
+}
+
 /** Format 0-based page_num -> 1-based human display, or Lstart-Lend line range cleanly. */
 export function formatCitationLocation(cit: CitationLocatable): string {
   if (cit.page_num !== null && cit.page_num !== undefined && Number.isFinite(Number(cit.page_num))) {

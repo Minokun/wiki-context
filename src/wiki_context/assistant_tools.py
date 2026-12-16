@@ -1293,8 +1293,9 @@ class AgentToolExecutor:
         }
 
     def fallback_retrieve_all(self, question: str, cancel_token: CancelToken) -> dict[str, Any]:
-        """Degraded retrieval across all authorized vaults (isolated per-vault error tolerance)."""
+        """Degraded retrieval across all authorized vaults (isolated per-vault, round-robin pooled)."""
         errors: list[dict[str, str]] = []
+        per_vault_queues: list[tuple[str, str, list[dict[str, Any]]]] = []
         for vault_id, vmeta in self.vault_meta.items():
             if cancel_token.is_cancelled:
                 raise AssistantCancelled("请求已取消")
@@ -1316,11 +1317,68 @@ class AgentToolExecutor:
                     errors.append({"vault": vault_id, "error": err_msg})
                     continue
                 norm = self._normalize_context_result(raw, is_remote=is_remote)
-                self.pool.add_context_result(vault_id, vault_name, norm)
+                queued_items: list[dict[str, Any]] = []
+                for m in norm.get("memory_hits") or []:
+                    if not isinstance(m, dict):
+                        continue
+                    queued_items.append({
+                        "layer": "memory",
+                        "source": memory_hit_source(m),
+                        "line_start": None,
+                        "line_end": None,
+                        "page_num": None,
+                        "note_id": str(m.get("id") or m.get("note_id") or "").strip(),
+                        "heading": f"记忆/{str(m.get('kind') or 'note').strip()}",
+                        "snippet": str(m.get("text") or m.get("content") or "").strip(),
+                        "errata_pins": m.get("errata_pins") if isinstance(m.get("errata_pins"), list) else [],
+                        "visual_assets": [],
+                        "origin_sources": None,
+                    })
+                for layer, _orig_idx, item in order_wiki_and_primary_hits(
+                    norm.get("wiki_hits"),
+                    norm.get("primary_hits"),
+                ):
+                    queued_items.append({
+                        "layer": layer,
+                        "source": str(item.get("source") or ""),
+                        "line_start": item.get("line_start"),
+                        "line_end": item.get("line_end"),
+                        "page_num": item.get("page_num"),
+                        "note_id": "",
+                        "heading": str(item.get("heading") or ""),
+                        "snippet": str(item.get("content") or item.get("snippet") or ""),
+                        "errata_pins": item.get("errata_pins") if isinstance(item.get("errata_pins"), list) else [],
+                        "visual_assets": item.get("visual_assets") if isinstance(item.get("visual_assets"), list) else [],
+                        "origin_sources": (
+                            (item.get("origin_sources") if isinstance(item.get("origin_sources"), list) else None)
+                            or (item.get("sources") if isinstance(item.get("sources"), list) else None)
+                            if layer == "wiki"
+                            else None
+                        ),
+                    })
+                if queued_items:
+                    per_vault_queues.append((vault_id, vault_name, queued_items))
             except AssistantCancelled:
                 raise
             except Exception as exc:
                 errors.append({"vault": vault_id, "error": str(exc)})
+
+        if per_vault_queues:
+            pos = 0
+            with self.pool._lock:
+                while True:
+                    progressed = False
+                    for vault_id, vault_name, q_items in per_vault_queues:
+                        if pos < len(q_items):
+                            self.pool._add_or_merge_unlocked(
+                                vault_id=vault_id,
+                                vault_name=vault_name,
+                                **q_items[pos],
+                            )
+                            progressed = True
+                    if not progressed:
+                        break
+                    pos += 1
 
         cits, ev_text = self.pool.snapshot()
         return {

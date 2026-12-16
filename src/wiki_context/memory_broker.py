@@ -24,13 +24,14 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from .memory import (
     CORE_MEMORY_KINDS,
     TRUST_TIER_CONFIRMED,
     MemoryEngine,
     MemoryNote,
+    _canonical_kind,
     is_incognito_active,
     load_privacy_policy,
     project_display_name,
@@ -224,13 +225,17 @@ class MemoryBroker:
 
     def _filter(self, hits: list[tuple[MemoryNote, float]], *, passive: bool) -> list[tuple[MemoryNote, float]]:
         blocked = [p.strip().lower() for p in load_privacy_policy(config_dir=self.config_dir).get("private_projects", ()) if str(p).strip()]
+        unknown_agent = (self.client_name or "").strip().lower() in {"", "unknown", "cli"}
         out: list[tuple[MemoryNote, float]] = []
         for n, sc in hits:
-            if n.scope == "agent" and n.agent != self.client_name:
+            if n.scope == "agent" and (unknown_agent or n.agent != self.client_name):
                 continue
             if passive and n.trust_tier < TRUST_TIER_CONFIRMED:
                 continue
-            if blocked and _project_blocked(n.project, blocked):
+            if blocked and (
+                _project_blocked(n.project, blocked)
+                or _project_blocked(str((n.extra_fm or {}).get("project_path") or ""), blocked)
+            ):
                 continue
             out.append((n, sc))
         return out
@@ -392,6 +397,40 @@ class MemoryBroker:
         core = [x for x in hits if x[0].pinned or x[0].kind in CORE_MEMORY_KINDS]
         proj = [x for x in hits if x not in core and x[0].scope == "project"]
         return [self.to_block(n, sc) for n, sc in (core + proj)[: max(1, int(limit))]]
+
+    def by_id(
+        self,
+        note_ids: Sequence[str],
+        *,
+        include_history: bool = False,
+        kind: str | None = None,
+        tags: Sequence[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Look up specific note IDs filtered by agent, privacy policy, status, kind, and tags."""
+        eng = self.engine
+        if not self.has_store or eng is None:
+            return []
+        req_kind = _canonical_kind(kind) if (kind and kind not in {"", "all"}) else ""
+        req_tags = {t.strip().lower() for t in (tags or ()) if str(t).strip()}
+        matched: list[tuple[MemoryNote, float]] = []
+        seen: set[str] = set()
+        for raw_id in note_ids:
+            nid = str(raw_id or "").strip()
+            if not nid or nid in seen:
+                continue
+            seen.add(nid)
+            note = eng.get_note(nid)
+            if note is None:
+                continue
+            if not include_history and note.status != "active":
+                continue
+            if req_kind and _canonical_kind(note.kind) != req_kind:
+                continue
+            if req_tags and not (req_tags <= {t.lower() for t in note.tags}):
+                continue
+            matched.append((note, 1.0))
+        filtered = self._filter(matched, passive=False)
+        return [self.to_block(n, sc) for n, sc in filtered]
 
 
 __all__ = [

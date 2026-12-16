@@ -12,12 +12,44 @@ use tauri_plugin_autostart::MacosLauncher;
 use tauri_plugin_dialog::DialogExt;
 
 const MAX_EXPORT_REPORT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_IMA_SCHEME_URL_LEN: usize = 4096;
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ImaAuthCredentialsEvent {
     client_id: String,
     api_key: String,
+}
+
+fn validate_ima_scheme_url(url: &tauri::Url) -> Result<String, String> {
+    if !url.scheme().eq_ignore_ascii_case("imacopilot") {
+        return Err(format!("不支持的协议: {}", url.scheme()));
+    }
+    let raw = url.as_str();
+    if raw.is_empty() || raw.len() > MAX_IMA_SCHEME_URL_LEN {
+        return Err("ima 协议链接长度无效".to_string());
+    }
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("ima 协议链接包含非法控制字符".to_string());
+    }
+    Ok(raw.to_string())
+}
+
+fn open_external_ima_scheme(url: &tauri::Url) -> Result<(), String> {
+    let raw = validate_ima_scheme_url(url)?;
+    #[cfg(target_os = "macos")]
+    let status = std::process::Command::new("open").arg(&raw).spawn();
+    #[cfg(target_os = "windows")]
+    let status = std::process::Command::new("rundll32.exe")
+        .arg("url.dll,FileProtocolHandler")
+        .arg(&raw)
+        .spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let status = std::process::Command::new("xdg-open").arg(&raw).spawn();
+
+    status
+        .map(|_| ())
+        .map_err(|e| format!("无法唤起腾讯 ima 客户端: {e}"))
 }
 
 const IMA_AUTH_HELPER_SCRIPT: &str = r##"
@@ -86,13 +118,50 @@ const IMA_AUTH_HELPER_SCRIPT: &str = r##"
     } catch (_) {}
   }
 
+  function parseLabeledCredentials(raw) {
+    var text = String(raw || "");
+    if (!text) return null;
+    var cidMatch = text.match(/(?:Client\s*ID|ima-openapi-clientid)\s*[:：]\s*["']?([^\s"']{4,})["']?/i);
+    var keyMatch = text.match(/(?:API\s*Key|ima-openapi-apikey)\s*[:：]\s*["']?([^\s"']{4,})["']?/i);
+    if (!cidMatch && !keyMatch) return null;
+    return {
+      clientId: cidMatch && cidMatch[1] ? cidMatch[1].trim() : "",
+      apiKey: keyMatch && keyMatch[1] ? keyMatch[1].trim() : ""
+    };
+  }
+
+  function applyPastedCredentials(e) {
+    var raw = e && e.clipboardData ? e.clipboardData.getData("text/plain") : "";
+    var parsed = parseLabeledCredentials(raw);
+    if (!parsed) return;
+    if (e && e.preventDefault) e.preventDefault();
+    var cidEl = document.getElementById("wctx-ima-cid");
+    var keyEl = document.getElementById("wctx-ima-key");
+    if (parsed.clientId) {
+      captured.clientId = parsed.clientId;
+      userEdited.clientId = true;
+      if (cidEl) cidEl.value = parsed.clientId;
+    }
+    if (parsed.apiKey) {
+      captured.apiKey = parsed.apiKey;
+      userEdited.apiKey = true;
+      if (keyEl) keyEl.value = parsed.apiKey;
+    }
+    renderBar();
+  }
+
+  function launchImaDesktopClient() {
+    var target = "https://ima.qq.com/agent-interface?launchChannel=10000162";
+    window.location.href = "imacopilot://open?url=" + target + "&opentab=" + encodeURIComponent(target) + "&launchChannel=10000162";
+  }
+
   function sendBack() {
     var cidInput = document.getElementById("wctx-ima-cid");
     var keyInput = document.getElementById("wctx-ima-key");
     var cid = (cidInput && cidInput.value ? cidInput.value : captured.clientId).trim();
     var key = (keyInput && keyInput.value ? keyInput.value : captured.apiKey).trim();
     if (!cid || !key) {
-      alert("请先在页面中登录并生成 API Key，或将 Client ID 与 API Key 填入下方助手输入框。");
+      alert("请先在页面中点击「获取API Key」唤起腾讯 ima 客户端生成密钥，再将复制的凭证粘贴到下方助手输入框。");
       return;
     }
     window.location.href = "https://wctx-ima-callback.localhost/?client_id=" + encodeURIComponent(cid) + "&api_key=" + encodeURIComponent(key);
@@ -104,19 +173,23 @@ const IMA_AUTH_HELPER_SCRIPT: &str = r##"
     if (!bar) {
       bar = document.createElement("div");
       bar.id = "wctx-ima-helper-bar";
-      bar.style.cssText = "position:fixed;right:16px;bottom:16px;z-index:2147483647;width:320px;background:#0f172a;color:#f8fafc;border:1px solid #334155;border-radius:12px;padding:12px;box-shadow:0 12px 32px rgba(0,0,0,.35);font:12px/1.4 -apple-system,BlinkMacSystemFont,sans-serif;";
+      bar.style.cssText = "position:fixed;right:16px;bottom:16px;z-index:2147483647;width:336px;background:#0f172a;color:#f8fafc;border:1px solid #334155;border-radius:12px;padding:12px;box-shadow:0 12px 32px rgba(0,0,0,.35);font:12px/1.4 -apple-system,BlinkMacSystemFont,sans-serif;";
       bar.innerHTML =
         '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;font-weight:700;">' +
         '<span>wiki-context ima 授权助手</span>' +
-        '<span id="wctx-ima-status" style="font-size:11px;color:#38bdf8;">等待登录生成密钥</span>' +
+        '<span id="wctx-ima-status" style="font-size:11px;color:#38bdf8;">等待唤起 ima 生成密钥</span>' +
         '</div>' +
         '<div style="display:flex;flex-direction:column;gap:6px;">' +
-        '<input id="wctx-ima-cid" placeholder="Client ID（自动识别或手动粘贴）" style="width:100%;box-sizing:border-box;padding:6px 8px;border-radius:6px;border:1px solid #475569;background:#1e293b;color:#f8fafc;font-family:monospace;font-size:11px;" />' +
-        '<input id="wctx-ima-key" type="password" placeholder="API Key（生成后自动识别或粘贴）" style="width:100%;box-sizing:border-box;padding:6px 8px;border-radius:6px;border:1px solid #475569;background:#1e293b;color:#f8fafc;font-family:monospace;font-size:11px;" />' +
+        '<input id="wctx-ima-cid" placeholder="Client ID（可直接粘贴「一键复制」全文）" style="width:100%;box-sizing:border-box;padding:6px 8px;border-radius:6px;border:1px solid #475569;background:#1e293b;color:#f8fafc;font-family:monospace;font-size:11px;" />' +
+        '<input id="wctx-ima-key" type="password" placeholder="API Key（粘贴后自动拆分两项）" style="width:100%;box-sizing:border-box;padding:6px 8px;border-radius:6px;border:1px solid #475569;background:#1e293b;color:#f8fafc;font-family:monospace;font-size:11px;" />' +
         '<button id="wctx-ima-submit" type="button" style="padding:7px 10px;border:none;border-radius:8px;background:#2563eb;color:#fff;font-weight:600;cursor:pointer;">一键回传并保存到 wiki-context</button>' +
+        '<button id="wctx-ima-launch" type="button" style="padding:6px 10px;border:1px solid #475569;border-radius:8px;background:#1e293b;color:#e2e8f0;font-weight:500;cursor:pointer;">唤起腾讯 ima 客户端</button>' +
         '</div>';
       document.body.appendChild(bar);
       document.getElementById("wctx-ima-submit").addEventListener("click", sendBack);
+      document.getElementById("wctx-ima-launch").addEventListener("click", launchImaDesktopClient);
+      document.getElementById("wctx-ima-cid").addEventListener("paste", applyPastedCredentials);
+      document.getElementById("wctx-ima-key").addEventListener("paste", applyPastedCredentials);
       document.getElementById("wctx-ima-cid").addEventListener("input", function() {
         userEdited.clientId = true;
         renderBar();
@@ -193,6 +266,12 @@ fn open_ima_auth_window(app: tauri::AppHandle) -> Result<(), String> {
                     if let Some(win) = app_handle.get_webview_window("ima-auth") {
                         let _ = win.close();
                     }
+                }
+                return false;
+            }
+            if url.scheme().eq_ignore_ascii_case("imacopilot") {
+                if let Err(err) = open_external_ima_scheme(url) {
+                    eprintln!("[wiki-context] failed to launch ima scheme: {err}");
                 }
                 return false;
             }
@@ -540,7 +619,7 @@ pub fn run() {
 mod tests {
     use super::{
         decode_utf8_percent, finalize_export_dest_path, sanitize_export_filename,
-        write_export_bytes_no_overwrite,
+        validate_ima_scheme_url, write_export_bytes_no_overwrite, MAX_IMA_SCHEME_URL_LEN,
     };
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -593,5 +672,33 @@ mod tests {
         assert_eq!(std::fs::read(&resolved).expect("read"), b"hello");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn validates_imacopilot_scheme_urls_strictly() {
+        let valid = tauri::Url::parse(
+            "imacopilot://open?url=https://ima.qq.com/agent-interface?launchChannel=10000162&opentab=https%3A%2F%2Fima.qq.com%2Fagent-interface%3FlaunchChannel%3D10000162&launchChannel=10000162",
+        )
+        .expect("valid url");
+        assert!(validate_ima_scheme_url(&valid).is_ok());
+
+        let upper = tauri::Url::parse("IMACOPILOT://open").expect("upper scheme");
+        assert!(validate_ima_scheme_url(&upper).is_ok());
+
+        for bad in [
+            "https://ima.qq.com/agent-interface",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+        ] {
+            let parsed = tauri::Url::parse(bad).expect("parseable non-ima url");
+            assert!(validate_ima_scheme_url(&parsed).is_err(), "must reject {bad}");
+        }
+
+        let oversized = format!(
+            "imacopilot://open?url={}",
+            "a".repeat(MAX_IMA_SCHEME_URL_LEN + 1)
+        );
+        let parsed_oversized = tauri::Url::parse(&oversized).expect("oversized url");
+        assert!(validate_ima_scheme_url(&parsed_oversized).is_err());
     }
 }

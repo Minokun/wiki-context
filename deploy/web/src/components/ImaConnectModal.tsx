@@ -13,6 +13,7 @@ import {
 import { api } from "../api/client";
 import { isTauriRuntime, openImaAuthWindow } from "../platform/adapter";
 import type { ImaKbItem, ImaStatusResponse } from "../types";
+import { parseImaClipboardCredentials } from "../utils/imaCredentials";
 
 interface ImaConnectModalProps {
   open: boolean;
@@ -126,6 +127,18 @@ export const ImaConnectModal: React.FC<ImaConnectModalProps> = ({
     }
   };
 
+  const handleCredentialPaste = (e: React.ClipboardEvent<HTMLInputElement>) => {
+    const raw = e.clipboardData.getData("text/plain");
+    const parsed = parseImaClipboardCredentials(raw);
+    if (!parsed) return;
+    e.preventDefault();
+    if (parsed.clientId) setClientId(parsed.clientId);
+    if (parsed.apiKey) setApiKey(parsed.apiKey);
+    if (parsed.clientId && parsed.apiKey) {
+      onToast("info", "已自动识别并填入 Client ID 与 API Key");
+    }
+  };
+
   const handleOpenAuthLogin = async () => {
     try {
       if (unlistenRef.current) {
@@ -140,7 +153,10 @@ export const ImaConnectModal: React.FC<ImaConnectModalProps> = ({
       });
       unlistenRef.current = res.unlisten;
       if (res.mode === "desktop") {
-        onToast("info", "已打开 ima 授权窗口，扫码登录并生成密钥后点击右下角「一键回传」即可");
+        onToast(
+          "info",
+          "已打开 ima 引导窗口：点击「获取API Key」将唤起腾讯 ima 客户端生成密钥，复制后粘贴到右侧助手或下方任意输入框即可自动填入",
+        );
       } else {
         onToast("info", "已在新标签页打开 ima 开发者页面，复制 Client ID 与 API Key 后粘贴到下方");
         setShowManualForm(true);
@@ -298,7 +314,8 @@ export const ImaConnectModal: React.FC<ImaConnectModalProps> = ({
                     type="text"
                     value={clientId}
                     onChange={(e) => setClientId(e.target.value)}
-                    placeholder="粘贴 ima-openapi-clientid"
+                    onPaste={handleCredentialPaste}
+                    placeholder="粘贴 ima-openapi-clientid 或「一键复制」全文"
                     className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-subtle)] px-2.5 py-1.5 font-mono text-xs"
                   />
                 </label>
@@ -308,14 +325,15 @@ export const ImaConnectModal: React.FC<ImaConnectModalProps> = ({
                     type="password"
                     value={apiKey}
                     onChange={(e) => setApiKey(e.target.value)}
-                    placeholder="粘贴 ima-openapi-apikey"
+                    onPaste={handleCredentialPaste}
+                    placeholder="粘贴 ima-openapi-apikey 或「一键复制」全文"
                     className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-subtle)] px-2.5 py-1.5 font-mono text-xs"
                   />
                 </label>
               </div>
               <div className="flex items-center justify-between gap-2 pt-1">
                 <span className="text-[11px] text-[var(--ink-muted)]">
-                  仅保存至本机 0600 权限文件，不上传任何第三方服务器
+                  在腾讯 ima 客户端点击「一键复制」后，粘贴到任意输入框即可自动拆分填入；仅保存至本机 0600 权限文件
                 </span>
                 <button
                   type="button"

@@ -23,14 +23,14 @@ import re
 import sqlite3
 import threading
 from contextlib import closing, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Iterator, Sequence
 
 from .config import VaultConfig
 from .freshness import parse_wiki_frontmatter, split_frontmatter
 from .search import encode_fts_token, tokenize, tokenize_query
-from .state_lock import atomic_write_text, file_lock
+from .state_lock import atomic_write_text, file_lock, replace_with_retry
 from .telemetry import apply_secret_scrub
 from .time_utils import (
     iso_shanghai,
@@ -1031,6 +1031,69 @@ def _is_expired(expires_at: str, now: dt.datetime) -> bool:
     return bool(dt_exp is not None and dt_exp <= now)
 
 
+class MemoryCASConflictError(RuntimeError):
+    """Raised when a Markdown note changed on disk between read and locked commit."""
+
+
+def note_file_sha256(path: Path) -> str:
+    """Return the lowercase hex SHA-256 digest of a Markdown note's raw bytes."""
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.bak.tmp")
+    try:
+        tmp.write_bytes(data)
+        replace_with_retry(tmp, path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+class _FileRollbackGuard:
+    """Restore snapshotted files and remove newly created files if a multi-file op fails."""
+
+    def __init__(self) -> None:
+        self._snapshots: dict[Path, bytes | None] = {}
+        self._order: list[Path] = []
+        self._committed = False
+
+    def snapshot(self, path: Path) -> None:
+        if path in self._snapshots:
+            return
+        try:
+            self._snapshots[path] = path.read_bytes() if path.is_file() else None
+        except OSError:
+            self._snapshots[path] = None
+        self._order.append(path)
+
+    def track_created(self, path: Path) -> None:
+        if path in self._snapshots:
+            return
+        self._snapshots[path] = None
+        self._order.append(path)
+
+    def commit(self) -> None:
+        self._committed = True
+
+    def rollback(self) -> None:
+        if self._committed:
+            return
+        for path in reversed(self._order):
+            raw = self._snapshots.get(path)
+            try:
+                if raw is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    _atomic_write_bytes(path, raw)
+            except OSError:
+                pass
+
+
 class MemoryEngine:
     """Thread-safe, WAL-SQLite FTS5-backed Markdown Memory Engine.
 
@@ -1062,6 +1125,7 @@ class MemoryEngine:
         self._cached_sig: str = ""
         self._notes_by_id: dict[str, MemoryNote] = {}
         self._wiki_refs_cache: dict[str, tuple[int, tuple[str, ...]]] = {}
+        self._id_collisions: list[dict[str, str]] = []
 
     # -- Filesystem scanning & Markdown parsing ----------------------------- #
 
@@ -1619,19 +1683,49 @@ class MemoryEngine:
                     if rel_p not in disk_rel_map:
                         self._delete_sql_row(con, old_id)
 
+                # Seed active ID ownership from unchanged rows so stem fallback collisions
+                # across directories never silently overwrite each other in SQLite.
+                active_owners: dict[str, str] = {}
+                collisions: list[dict[str, str]] = []
+                for rel_p, (_p, mtime_ns) in disk_rel_map.items():
+                    prev = existing_rows.get(rel_p)
+                    if prev is not None and prev[1] == mtime_ns and not force_rebuild:
+                        owner_id = prev[0]
+                        if owner_id not in active_owners:
+                            active_owners[owner_id] = rel_p
+
                 for rel_p, (p, mtime_ns) in disk_rel_map.items():
                     prev = existing_rows.get(rel_p)
                     if prev is not None and prev[1] == mtime_ns and not force_rebuild:
                         continue
                     note = self._parse_markdown_note(p)
                     if note is None:
-                        if prev is not None:
+                        if prev is not None and active_owners.get(prev[0]) in {None, rel_p}:
                             self._delete_sql_row(con, prev[0])
                         continue
-                    if prev is not None and prev[0] != note.note_id:
+                    eff_id = note.note_id
+                    if eff_id in active_owners and active_owners[eff_id] != rel_p:
+                        orig_id = eff_id
+                        owner_rel = active_owners[orig_id]
+                        salt = hashlib.sha256(rel_p.encode("utf-8")).hexdigest()[:6]
+                        eff_id = f"{orig_id}--{salt}"
+                        suffix_idx = 1
+                        while eff_id in active_owners and active_owners[eff_id] != rel_p:
+                            eff_id = f"{orig_id}--{salt}-{suffix_idx}"
+                            suffix_idx += 1
+                        collisions.append({
+                            "id": orig_id,
+                            "assigned_id": eff_id,
+                            "path": rel_p,
+                            "collides_with": owner_rel,
+                        })
+                        note = replace(note, note_id=eff_id)
+                    active_owners[note.note_id] = rel_p
+                    if prev is not None and prev[0] != note.note_id and active_owners.get(prev[0]) in {None, rel_p}:
                         self._delete_sql_row(con, prev[0])
                     self._upsert_sql_row(con, note, mtime_ns)
 
+                self._id_collisions = collisions
                 con.execute(
                     "INSERT OR REPLACE INTO meta(key, value) VALUES('last_sync_sig', ?)",
                     (sig,),
@@ -2312,10 +2406,12 @@ class MemoryEngine:
                 tie_score = jaccard + (0.2 if shared_ent else 0.0)
                 conflicts.append((0, conf, tie_score, n, rel_info))
 
-        if best_merge is not None:
-            return best_merge, []
-
-        conflicts.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+        filtered_conflicts = (
+            [c for c in conflicts if c[3].note_id != best_merge.note_id]
+            if best_merge is not None
+            else conflicts
+        )
+        filtered_conflicts.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
         sim_out = [
             {
                 "id": n.note_id,
@@ -2328,8 +2424,10 @@ class MemoryEngine:
                 "trust_tier": n.trust_tier,
                 "pinned": n.pinned,
             }
-            for _, _, _, n, rel_info in conflicts[:3]
+            for _, _, _, n, rel_info in filtered_conflicts[:3]
         ]
+        if best_merge is not None:
+            return best_merge, sim_out
         return None, sim_out
 
     # -- Conflict Queue & Resolution (.conflicts.jsonl) --------------------- #
@@ -2426,6 +2524,7 @@ class MemoryEngine:
         eff_tier: int,
         author_clean: str,
         from_inbox: bool = False,
+        guard_pinned: bool = False,
     ) -> tuple[MemoryNote | None, dict[str, Any] | None, dict[str, str]]:
         sup_cands = [
             s for s in similar_existing
@@ -2454,10 +2553,25 @@ class MemoryEngine:
             return None, None, {old_id: "trust_tier_guard"}
 
         is_auto_origin = from_inbox or author_clean in {"harvester", "dream"}
-        if is_auto_origin and old_note.pinned and old_note.kind in CORE_MEMORY_KINDS:
-            return None, None, {old_id: "pinned_core_guard"}
+        if (is_auto_origin or guard_pinned) and old_note.pinned:
+            reason = "pinned_core_guard" if old_note.kind in CORE_MEMORY_KINDS else "pinned_guard"
+            return None, None, {old_id: reason}
 
         return old_note, dict(top), {}
+
+    @staticmethod
+    def _merge_skipped_conflict_entry(merge_target: MemoryNote) -> dict[str, Any]:
+        return {
+            "id": merge_target.note_id,
+            "kind": merge_target.kind,
+            "text": merge_target.text[:220],
+            "updated_at": to_shanghai_iso(merge_target.updated_at or merge_target.created_at),
+            "relation": "conflict",
+            "confidence": 0.85,
+            "reason": "similar_merge_skipped",
+            "trust_tier": merge_target.trust_tier,
+            "pinned": merge_target.pinned,
+        }
 
     def list_conflicts(self, *, status: str = "open", project: str = "") -> list[dict[str, Any]]:
         """List detected write-time memory conflicts with note summaries."""
@@ -2557,13 +2671,23 @@ class MemoryEngine:
                     new_note = notes_map.get(new_id)
                     old_note = notes_map.get(old_id)
                     if dec in {"replace", "discard_new"}:
+                        rb_guard = _FileRollbackGuard()
+                        if dec == "replace":
+                            if old_note is None or not old_note.file_path.is_file():
+                                raise ValueError(f"Old note not found for conflict replace: {old_id}")
+                            if new_note is None or not new_note.file_path.is_file():
+                                raise ValueError(f"New note not found for conflict replace: {new_id}")
+                            if old_note.status != "active":
+                                raise ValueError(f"Cannot replace non-active old note '{old_id}' (status={old_note.status})")
+                            if new_note.status != "active":
+                                raise ValueError(f"Cannot promote non-active new note '{new_id}' (status={new_note.status})")
+                            rb_guard.snapshot(old_note.file_path)
+                            rb_guard.snapshot(new_note.file_path)
+                            rb_guard.snapshot(self._conflicts_path)
                         self._begin_immediate(con)
                         try:
                             if dec == "replace":
-                                if old_note is None or not old_note.file_path.is_file():
-                                    raise ValueError(f"Old note not found for conflict replace: {old_id}")
-                                if new_note is None or not new_note.file_path.is_file():
-                                    raise ValueError(f"New note not found for conflict replace: {new_id}")
+                                assert old_note is not None and new_note is not None
                                 sup_old = MemoryNote(
                                     note_id=old_note.note_id,
                                     kind=old_note.kind,
@@ -2682,6 +2806,8 @@ class MemoryEngine:
                             self._commit(con)
                         except Exception:
                             self._rollback(con)
+                            if dec == "replace":
+                                rb_guard.rollback()
                             raise
 
                         self._notes_by_id = notes_map
@@ -2694,7 +2820,16 @@ class MemoryEngine:
                     rec["resolved_at"] = now_iso
                     rec["resolution_reason"] = clean_reason or dec
                     records[idx] = rec
-                    self._save_conflicts_unlocked(records)
+                    try:
+                        self._save_conflicts_unlocked(records)
+                    except Exception:
+                        if dec == "replace":
+                            rb_guard.rollback()
+                            self._notes_by_id = {}
+                            self._cached_sig = ""
+                        raise
+                    if dec == "replace":
+                        rb_guard.commit()
                     return {
                         "resolved": True,
                         "conflict_id": cid,
@@ -2726,6 +2861,7 @@ class MemoryEngine:
         supersedes: str = "",
         auto_merge: bool = True,
         auto_supersede: bool = False,
+        guard_pinned_auto_supersede: bool = False,
         trust_tier: int | None = None,
         extra_fm: dict[str, Any] | None = None,
         rejected_options: Sequence[str] | None = None,
@@ -2892,6 +3028,8 @@ class MemoryEngine:
                         old_target = notes_map.get(supersedes)
                         if old_target is None or not old_target.file_path.is_file():
                             raise ValueError(f"Superseded memory note not found: {supersedes}")
+                        if old_target.status != "active":
+                            raise ValueError(f"Cannot supersede non-active memory note: {supersedes}")
                         if eff_tier < old_target.trust_tier:
                             raise PermissionError(
                                 f"Cannot supersede trust_tier={old_target.trust_tier} memory with trust_tier={eff_tier}"
@@ -2995,7 +3133,21 @@ class MemoryEngine:
                                         reactivate_archived=True,
                                     )
                                 self._write_core_file_locked(list(notes_map.values()))
-                            return merged_note, {"action": "merged", "similar_existing": []}
+                            rem_sim = [s for s in similar_existing if s.get("id") != merged_note.note_id]
+                            merge_meta: dict[str, Any] = {"action": "merged", "similar_existing": rem_sim}
+                            if rem_sim:
+                                cids = self._record_conflicts_unlocked(
+                                    new_note=merged_note,
+                                    similar_existing=rem_sim,
+                                    now_utc=now_utc,
+                                )
+                                if cids:
+                                    merge_meta["conflict_ids"] = cids
+                            return merged_note, merge_meta
+
+                        if merge_target is not None:
+                            if all(s.get("id") != merge_target.note_id for s in similar_existing):
+                                similar_existing = [self._merge_skipped_conflict_entry(merge_target), *similar_existing][:4]
 
                         if auto_supersede and similar_existing:
                             sel_old, sel_info, blocked_reasons = self._select_auto_supersede_candidate(
@@ -3004,6 +3156,7 @@ class MemoryEngine:
                                 eff_tier=eff_tier,
                                 author_clean=author_clean,
                                 from_inbox=False,
+                                guard_pinned=guard_pinned_auto_supersede,
                             )
                             if sel_old is not None:
                                 old_target = sel_old
@@ -3054,6 +3207,12 @@ class MemoryEngine:
                         rejected_options=tuple(clean_rejected),
                         extra_fm=eff_extra_fm,
                     )
+                    rb_guard = _FileRollbackGuard() if old_target is not None else None
+                    if rb_guard is not None:
+                        assert old_target is not None
+                        rb_guard.track_created(out_path)
+                        rb_guard.snapshot(old_target.file_path)
+                        rb_guard.snapshot(self._conflicts_path)
                     mtime_ns = self._write_note_file(new_note)
 
                     action = "created"
@@ -3099,8 +3258,12 @@ class MemoryEngine:
                             notes_map[sup_old.note_id] = sup_old
                             action = "superseded"
                         self._commit(con)
+                        if rb_guard is not None:
+                            rb_guard.commit()
                     except Exception:
                         self._rollback(con)
+                        if rb_guard is not None:
+                            rb_guard.rollback()
                         raise
 
                     self._notes_by_id = notes_map
@@ -3144,6 +3307,7 @@ class MemoryEngine:
         superseded_by: str = "",
         reason: str = "",
         caller_trust_tier: int | None = None,
+        expected_file_hash: str | None = None,
     ) -> bool:
         if new_status not in VALID_MEMORY_STATUSES:
             raise ValueError(f"Invalid status: {new_status}")
@@ -3160,6 +3324,10 @@ class MemoryEngine:
                     if caller_trust_tier is not None and _normalize_trust_tier(caller_trust_tier) < target.trust_tier:
                         raise PermissionError(
                             f"Cannot change status of trust_tier={target.trust_tier} memory with caller_trust_tier={caller_trust_tier}"
+                        )
+                    if expected_file_hash and note_file_sha256(target.file_path) != expected_file_hash:
+                        raise MemoryCASConflictError(
+                            f"Memory note '{note_id}' changed on disk before status update"
                         )
                     why_new = target.why
                     if reason:
@@ -3233,6 +3401,7 @@ class MemoryEngine:
         caller_trust_tier: int | None = None,
         extra_fm: dict[str, Any] | None = None,
         rejected_options: Sequence[str] | None = None,
+        expected_file_hash: str | None = None,
     ) -> MemoryNote | None:
         if not self.root_dir.exists():
             return None
@@ -3244,6 +3413,10 @@ class MemoryEngine:
                     target = notes_map.get(note_id)
                     if target is None or not target.file_path.is_file():
                         return None
+                    if expected_file_hash and note_file_sha256(target.file_path) != expected_file_hash:
+                        raise MemoryCASConflictError(
+                            f"Memory note '{note_id}' changed on disk before update"
+                        )
                     eff_caller_tier = _normalize_trust_tier(
                         caller_trust_tier if caller_trust_tier is not None else trust_tier,
                         default=target.trust_tier,
@@ -3309,11 +3482,7 @@ class MemoryEngine:
 
                     new_dir = self._target_dir_for(new_scope, new_project, target.agent)
                     new_path = new_dir / target.file_path.name
-                    if new_path != target.file_path and target.file_path.is_file():
-                        try:
-                            target.file_path.unlink()
-                        except OSError:
-                            pass
+                    cross_dir_move = new_path != target.file_path
 
                     upd = MemoryNote(
                         note_id=target.note_id,
@@ -3362,7 +3531,17 @@ class MemoryEngine:
                         self._commit(con)
                     except Exception:
                         self._rollback(con)
+                        if cross_dir_move:
+                            try:
+                                new_path.unlink(missing_ok=True)
+                            except OSError:
+                                pass
                         raise
+                    if cross_dir_move and target.file_path.is_file():
+                        try:
+                            target.file_path.unlink()
+                        except OSError:
+                            pass
                     notes_map[upd.note_id] = upd
                     self._notes_by_id = notes_map
                     self._cached_sig = self._compute_disk_signature()[0]
@@ -3392,6 +3571,7 @@ class MemoryEngine:
                             f"Cannot delete trust_tier={target.trust_tier} memory with caller_trust_tier={caller_trust_tier}"
                         )
                     try:
+                        old_bytes = target.file_path.read_bytes()
                         target.file_path.unlink()
                     except OSError:
                         return False
@@ -3401,6 +3581,10 @@ class MemoryEngine:
                         self._commit(con)
                     except Exception:
                         self._rollback(con)
+                        try:
+                            _atomic_write_bytes(target.file_path, old_bytes)
+                        except OSError:
+                            pass
                         raise
                     notes_map.pop(note_id, None)
                     self._notes_by_id = notes_map
@@ -3408,6 +3592,185 @@ class MemoryEngine:
                     if not self.flat_layout:
                         self._write_core_file_locked(list(notes_map.values()))
                     return True
+
+    def merge_notes(
+        self,
+        *,
+        source_ids: Sequence[str],
+        merged_text: str,
+        kind: str,
+        scope: str,
+        project: str = "",
+        related_sources: Sequence[str] = (),
+        tags: Sequence[str] = (),
+        triggers: Sequence[str] = (),
+        entities: Sequence[str] = (),
+        why: str = "dream-consolidated",
+        author: str = "dream",
+        pinned: bool = False,
+        trust_tier: int = TRUST_TIER_CONFIRMED,
+        expected_file_hashes: dict[str, str] | None = None,
+    ) -> tuple[MemoryNote, list[str]]:
+        """Atomically create a consolidated note and mark all active source notes superseded."""
+        clean_src_ids = list(dict.fromkeys(str(s).strip() for s in source_ids if str(s).strip()))
+        if len(clean_src_ids) < 2:
+            raise ValueError("merge_notes requires at least two unique source_ids")
+        clean_text = self._scrub((merged_text or "").strip())
+        if not clean_text:
+            raise ValueError("Merged memory text must not be empty")
+        k_norm = (kind or "fact").strip().lower()
+        if k_norm not in VALID_MEMORY_KINDS:
+            raise ValueError(f"Unsupported memory kind '{kind}'")
+        eff_tier = _normalize_trust_tier(trust_tier, default=TRUST_TIER_CONFIRMED)
+        now_utc = _utc_now()
+        now_iso = _iso_utc(now_utc)
+        self.root_dir.mkdir(parents=True, exist_ok=True)
+        with file_lock(self._lock_path, blocking=True):
+            with self._lock:
+                con, notes_map = self._sync_locked()
+                with closing(con):
+                    src_notes: list[MemoryNote] = []
+                    rb_guard = _FileRollbackGuard()
+                    for sid in clean_src_ids:
+                        sn = notes_map.get(sid)
+                        if sn is None or not sn.file_path.is_file():
+                            raise ValueError(f"Source note not found for merge: {sid}")
+                        if sn.status != "active":
+                            raise ValueError(f"Source note '{sid}' is not active (status={sn.status})")
+                        if eff_tier < sn.trust_tier:
+                            raise PermissionError(
+                                f"Cannot merge trust_tier={sn.trust_tier} note '{sid}' with trust_tier={eff_tier}"
+                            )
+                        exp_h = (expected_file_hashes or {}).get(sid)
+                        if exp_h and note_file_sha256(sn.file_path) != exp_h:
+                            raise MemoryCASConflictError(
+                                f"Source note '{sid}' changed on disk before merge"
+                            )
+                        rb_guard.snapshot(sn.file_path)
+                        src_notes.append(sn)
+
+                    sc_norm = "vault" if self.flat_layout else (scope or "global").strip().lower()
+                    if sc_norm not in VALID_MEMORY_SCOPES:
+                        raise ValueError(f"Invalid scope: {scope}")
+                    proj_norm = self._scrub(project.strip()) if sc_norm == "project" else ""
+                    agent_norm = src_notes[0].agent if sc_norm == "agent" else ""
+                    norm_srcs = tuple(
+                        (
+                            self.cfg.normalize_memory_ref(self._scrub(str(s).strip()))
+                            if self.cfg is not None
+                            else self._scrub(str(s).strip())
+                        )
+                        for s in related_sources
+                        if str(s).strip()
+                    )
+                    clean_tags = tuple(_clean_str_list([self._scrub(str(x)) for x in tags], limit=16, tag_mode=True))
+                    clean_triggers = tuple(_clean_str_list([self._scrub(str(x)) for x in triggers], limit=20))
+                    clean_entities = tuple(_clean_str_list([self._scrub(str(x)) for x in entities], limit=16))
+                    clean_why = self._scrub((why or "dream-consolidated").strip())
+                    eff_pinned = bool(pinned) if eff_tier >= TRUST_TIER_CONFIRMED else False
+                    toks = self._note_token_set(
+                        text=clean_text,
+                        why=clean_why,
+                        triggers=clean_triggers,
+                        entities=clean_entities,
+                        tags=clean_tags,
+                        related_sources=norm_srcs,
+                    )
+
+                    ts_slug = slug_shanghai(now_utc)
+                    digest = hashlib.sha256(
+                        f"{ts_slug}:merge:{','.join(clean_src_ids)}:{clean_text}".encode("utf-8")
+                    ).hexdigest()[:6]
+                    new_id = f"mem-{ts_slug}-{digest}"
+                    target_dir = self._target_dir_for(sc_norm, proj_norm, agent_norm)
+                    out_path = target_dir / f"{new_id}.md"
+                    while out_path.exists():
+                        digest = hashlib.sha256(f"{new_id}:{os.urandom(4).hex()}".encode("utf-8")).hexdigest()[:6]
+                        new_id = f"mem-{ts_slug}-{digest}"
+                        out_path = target_dir / f"{new_id}.md"
+
+                    new_note = MemoryNote(
+                        note_id=new_id,
+                        kind=k_norm,
+                        status="active",
+                        author=self._scrub((author or "dream").strip())[:64] or "dream",
+                        created_at=now_iso,
+                        related_sources=norm_srcs,
+                        tags=clean_tags,
+                        text=clean_text,
+                        file_path=out_path,
+                        tokens=toks,
+                        scope=sc_norm,
+                        project=proj_norm,
+                        agent=agent_norm,
+                        pinned=eff_pinned,
+                        importance=max(sn.importance for sn in src_notes),
+                        updated_at=now_iso,
+                        valid_from=now_iso,
+                        valid_until="",
+                        why=clean_why,
+                        triggers=clean_triggers,
+                        entities=clean_entities,
+                        trust_tier=eff_tier,
+                    )
+                    rb_guard.track_created(out_path)
+                    self._begin_immediate(con)
+                    try:
+                        new_mtime = self._write_note_file(new_note)
+                        self._upsert_sql_row(con, new_note, new_mtime)
+                        notes_map[new_note.note_id] = new_note
+                        for sn in src_notes:
+                            sup_sn = MemoryNote(
+                                note_id=sn.note_id,
+                                kind=sn.kind,
+                                status="superseded",
+                                author=sn.author,
+                                created_at=sn.created_at,
+                                related_sources=sn.related_sources,
+                                tags=sn.tags,
+                                text=sn.text,
+                                file_path=sn.file_path,
+                                tokens=sn.tokens,
+                                scope=sn.scope,
+                                project=sn.project,
+                                agent=sn.agent,
+                                pinned=False,
+                                importance=sn.importance,
+                                updated_at=now_iso,
+                                valid_from=sn.valid_from or sn.created_at,
+                                valid_until=now_iso,
+                                expires_at=sn.expires_at,
+                                supersedes=sn.supersedes,
+                                superseded_by=new_note.note_id,
+                                consolidated_into=new_note.note_id,
+                                why=(
+                                    f"{sn.why} | superseded: dream-merged into {new_note.note_id}".strip(" |")
+                                    if sn.why
+                                    else f"superseded: dream-merged into {new_note.note_id}"
+                                ),
+                                triggers=sn.triggers,
+                                entities=sn.entities,
+                                access_count=sn.access_count,
+                                last_accessed_at=sn.last_accessed_at,
+                                trust_tier=sn.trust_tier,
+                                rejected_options=sn.rejected_options,
+                                extra_fm=sn.extra_fm,
+                            )
+                            smtime = self._write_note_file(sup_sn)
+                            self._upsert_sql_row(con, sup_sn, smtime)
+                            notes_map[sup_sn.note_id] = sup_sn
+                        self._commit(con)
+                        rb_guard.commit()
+                    except Exception:
+                        self._rollback(con)
+                        rb_guard.rollback()
+                        raise
+
+                    self._notes_by_id = notes_map
+                    self._cached_sig = self._compute_disk_signature()[0]
+                    if not self.flat_layout:
+                        self._write_core_file_locked(list(notes_map.values()))
+                    return new_note, clean_src_ids
 
     # -- Isolated .inbox/ review queue & 30-day rejected fingerprint log --- #
 
@@ -3643,6 +4006,8 @@ class MemoryEngine:
                         old_target = notes_map.get(eff_supersedes)
                         if old_target is None or not old_target.file_path.is_file():
                             raise ValueError(f"Superseded memory note not found: {eff_supersedes}")
+                        if old_target.status != "active":
+                            raise ValueError(f"Cannot supersede non-active memory note: {eff_supersedes}")
                     else:
                         merge_target, similar_existing = self._find_dedup_and_conflicts(
                             con=con,
@@ -3730,11 +4095,19 @@ class MemoryEngine:
                                         reactivate_archived=False,
                                     )
                                 self._write_core_file_locked(list(notes_map.values()))
-                            return merged_note, {
+                            rem_sim = [s for s in similar_existing if s.get("id") != merged_note.note_id]
+                            app_meta: dict[str, Any] = {
                                 "action": "approved_merged",
                                 "from_inbox_id": nid,
                                 "merged_into": merged_note.note_id,
                             }
+                            if rem_sim:
+                                app_meta["similar_existing"] = rem_sim
+                            return merged_note, app_meta
+
+                        if merge_target is not None:
+                            if all(s.get("id") != merge_target.note_id for s in similar_existing):
+                                similar_existing = [self._merge_skipped_conflict_entry(merge_target), *similar_existing][:4]
 
                         if auto_supersede and similar_existing:
                             sel_old, sel_info, blocked_reasons = self._select_auto_supersede_candidate(
@@ -3793,6 +4166,12 @@ class MemoryEngine:
                         rejected_options=src_note.rejected_options,
                         extra_fm=dict(src_note.extra_fm or {}),
                     )
+                    rb_guard = _FileRollbackGuard() if old_target is not None else None
+                    if rb_guard is not None:
+                        assert old_target is not None
+                        rb_guard.track_created(out_path)
+                        rb_guard.snapshot(old_target.file_path)
+                        rb_guard.snapshot(self._conflicts_path)
                     mtime_ns = self._write_note_file(approved_note)
                     action = "approved"
                     self._begin_immediate(con)
@@ -3837,8 +4216,12 @@ class MemoryEngine:
                             notes_map[sup_old.note_id] = sup_old
                             action = "approved_superseded"
                         self._commit(con)
+                        if rb_guard is not None:
+                            rb_guard.commit()
                     except Exception:
                         self._rollback(con)
+                        if rb_guard is not None:
+                            rb_guard.rollback()
                         raise
 
                     try:
@@ -4377,6 +4760,7 @@ class MemoryEngine:
             "thin_triggers_count": len(thin_triggers),
             "thin_triggers": thin_triggers[:30],
             "duplicate_clusters": dup_clusters,
+            "id_collisions": list(self._id_collisions),
             "dangling_sources": dangling_sources,
             "stale_episodes": stale_episodes[:30],
             "open_conflicts_count": len(self.list_conflicts(status="open")),

@@ -1127,6 +1127,16 @@ class AgentLoopTests(unittest.TestCase):
             ["第一条结论已启用缓存 [1]。", "第二条结论包含超时阈值 [2]。"],
         )
 
+    def test_prompts_forbid_exposing_internal_storage_terms(self) -> None:
+        from wiki_context.assistant import DEEP_RESEARCH_REPORT_SYSTEM_PROMPT, build_messages
+
+        agent_sys = build_agent_system_prompt(_sample_catalog())
+        plain_sys, _ = build_messages(question="有什么资料", evidence_text="[1] 出处: a.md\n内容")
+        for prompt in (agent_sys, plain_sys, DEEP_RESEARCH_REPORT_SYSTEM_PROMPT):
+            self.assertIn("严禁复述或暴露", prompt)
+            self.assertIn("四层架构", prompt)
+            self.assertIn("FTS5", prompt)
+
 
 if __name__ == "__main__":
     unittest.main()

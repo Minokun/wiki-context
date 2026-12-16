@@ -135,7 +135,7 @@ from .scaffold import (
     relink_source_path,
     unmount_source_folder,
 )
-from .search import is_excluded_source, route as route_query
+from .search import IndexUnavailableError, is_excluded_source, route as route_query
 from .state_lock import (
     atomic_write_json,
     clear_daemon_info,
@@ -452,6 +452,27 @@ class _StateTx:
     save_console: bool = True
     save_remotes: bool = False
     save_tokens: bool = False
+
+
+def _enable_vault_in_tx(
+    tx: _StateTx,
+    vid: str,
+    *,
+    base_url: str,
+    model: str,
+) -> None:
+    """Auto-enable a vault in ``assistant.enabled_vaults`` inside ``_mutate_state``."""
+    asst = dict(tx.console.get("assistant")) if isinstance(tx.console.get("assistant"), dict) else {}
+    ev = dict(asst.get("enabled_vaults")) if isinstance(asst.get("enabled_vaults"), dict) else {}
+    if vid not in ev or not isinstance(ev.get(vid), dict):
+        ev[vid] = {
+            "base_url": base_url,
+            "model": model,
+            "enabled_at": _now_iso(),
+        }
+        asst["enabled_vaults"] = ev
+        asst.setdefault("disabled", False)
+        tx.console["assistant"] = asst
 
 
 def _is_undeclared_confirmed(
@@ -1085,7 +1106,7 @@ def build_standalone_gateway_context(
                     cdata = loaded
             except (OSError, ValueError):
                 pass
-        sec_path = cfg_dir / "llm_secrets.json"
+        sec_path = cfg_dir / "llm_secret.json"
         sec: dict[str, Any] = {}
         if sec_path.is_file():
             try:
@@ -1099,7 +1120,8 @@ def build_standalone_gateway_context(
         asst_cfg = (cdata.get("assistant") or {}).get("llm") if isinstance(cdata.get("assistant"), dict) else {}
         use_custom = isinstance(asst_cfg, dict) and str(asst_cfg.get("mode") or "").strip().lower() == "custom"
         cfg = asst_cfg if use_custom else comp_cfg
-        provider = str(cfg.get("provider") or "deepseek").strip().lower()
+        raw_prov = cfg.get("provider")
+        provider = (raw_prov.strip().lower() if isinstance(raw_prov, str) else "") or "deepseek"
         if provider not in preset_map:
             provider = "custom"
         preset = preset_map[provider]
@@ -1108,9 +1130,21 @@ def build_standalone_gateway_context(
             protocol = "openai"
         base_url = str(cfg.get("base_url") or preset["base_url"] or "").strip().rstrip("/")
         model = str(cfg.get("model") or preset["model"] or "").strip()
-        max_tokens = max(256, min(16384, int(cfg.get("max_tokens") or 4096)))
+        raw_mt = cfg.get("max_tokens")
+        if isinstance(raw_mt, bool) or raw_mt is None:
+            raw_max_tokens = 4096
+        else:
+            try:
+                raw_max_tokens = int(raw_mt) or 4096
+            except (TypeError, ValueError, OverflowError):
+                raw_max_tokens = 4096
+        max_tokens = max(256, min(16384, raw_max_tokens))
         disable_thinking = bool(cfg.get("disable_thinking", provider == "local"))
-        comp_base = str(comp_cfg.get("base_url") or preset_map.get(str(comp_cfg.get("provider") or "deepseek"), preset)["base_url"] or "").strip().rstrip("/")
+        raw_comp_prov = comp_cfg.get("provider")
+        comp_prov = (raw_comp_prov.strip().lower() if isinstance(raw_comp_prov, str) else "") or "deepseek"
+        if comp_prov not in preset_map:
+            comp_prov = "custom"
+        comp_base = str(comp_cfg.get("base_url") or preset_map[comp_prov]["base_url"] or "").strip().rstrip("/")
         saved_comp_key = str(sec.get("api_key") or "").strip()
         saved_asst_key = str(sec.get("assistant_api_key") or "").strip()
         env_key = resolve_llm_api_key(base_url, protocol=protocol) if base_url else ""
@@ -2687,7 +2721,17 @@ class ConsoleState:
                 except Exception:
                     svc = None
 
+            st: dict[str, Any] | None = None
+            lst: dict[str, Any] | None = None
             if svc is not None:
+                try:
+                    st = svc.tool_status()
+                    lst = svc.tool_list({"limit": 300})
+                except IndexUnavailableError:
+                    st = None
+                    lst = None
+
+            if svc is not None and st is not None and lst is not None:
                 st = svc.tool_status()
                 lst = svc.tool_list({"limit": 300})
                 storage = self._get_vault_storage_bytes(vid, cfg, str(st.get("generation_id") or ""), st)
@@ -2916,12 +2960,23 @@ class ConsoleState:
                     "added_at": _now_iso(),
                 }
 
+            rt_asst = self._resolve_assistant_llm_runtime()
+            cur_base = str(rt_asst.get("base_url") or "").strip().rstrip("/")
+            cur_model = str(rt_asst.get("model") or "").strip()
+            try:
+                is_sens = bool(VaultConfig.load(registered_path).sensitive)
+            except Exception:
+                is_sens = False
+            should_auto_enable = (not is_sens) or bool(cur_base and is_local_llm_url(cur_base))
+
             def _append_onboard(tx: _StateTx) -> None:
                 vaults = list(tx.console.get("vaults") or [])
                 if any(isinstance(v, dict) and str(v.get("id")) == vid for v in vaults):
                     raise ValueError(f"知识库 ID '{vid}' 已存在，请更换一个标识")
                 vaults.append(new_record)
                 tx.console["vaults"] = vaults
+                if should_auto_enable:
+                    _enable_vault_in_tx(tx, vid, base_url=cur_base, model=cur_model)
 
             self._mutate_state(_append_onboard)
 
@@ -3222,6 +3277,9 @@ class ConsoleState:
         if not cid or not akey:
             raise ValueError("尚未连接腾讯 ima，请先保存 Client ID 与 API Key")
         display_name = str(kb_name or "").strip() or f"ima-{kid[:8]}"
+        rt_asst = self._resolve_assistant_llm_runtime()
+        cur_base = str(rt_asst.get("base_url") or "").strip().rstrip("/")
+        cur_model = str(rt_asst.get("model") or "").strip()
 
         def _mut_register(tx: _StateTx) -> tuple[str, Path, bool]:
             vaults = list(tx.console.get("vaults") or [])
@@ -3250,10 +3308,13 @@ class ConsoleState:
                 "ima_last_synced_at": "",
             })
             tx.console["vaults"] = vaults
+            _enable_vault_in_tx(tx, new_vid, base_url=cur_base, model=cur_model)
             return new_vid, vdir, True
 
         vid, vpath, created = self._mutate_state(_mut_register)
-        self.gateway.upsert_vault(vid, vpath)
+        cfg_check = VaultConfig.load(vpath)
+        if (cfg_check.index_root / "current.json").is_file() or (cfg_check.index_root / "bm25.sqlite").is_file():
+            self.gateway.upsert_vault(vid, vpath)
 
         job_rec: dict[str, Any] | None = None
         sync_res: dict[str, Any] | None = None
@@ -3326,6 +3387,11 @@ class ConsoleState:
         if not chosen:
             raise ValueError("请至少勾选一个要接入的远程知识库")
 
+        rt_asst = self._resolve_assistant_llm_runtime()
+        cur_base = str(rt_asst.get("base_url") or "").strip().rstrip("/")
+        cur_model = str(rt_asst.get("model") or "").strip()
+        cur_local = bool(cur_base and is_local_llm_url(cur_base))
+
         def _mut_connect(tx: _StateTx) -> list[dict[str, Any]]:
             data = tx.console
             vaults = list(data.get("vaults") or [])
@@ -3385,6 +3451,13 @@ class ConsoleState:
                         "cached_supports_search": bool(rv.get("supports_search") is True),
                         "added_at": _now_iso(),
                     })
+                    is_sens = bool(rv.get("sensitive") is True)
+                    eff_egress = resolve_effective_llm_egress(
+                        str(rv.get("llm_egress") or ""),
+                        vault_sensitive=is_sens,
+                    )
+                    if (eff_egress == "allow" and not is_sens) or (eff_egress == "only_local" and cur_local):
+                        _enable_vault_in_tx(tx, local_id, base_url=cur_base, model=cur_model)
                 creds[local_id] = {"token": clean_tok, "updated_at": _now_iso()}
                 out_conn.append({
                     "id": local_id,
@@ -7752,8 +7825,16 @@ def create_console_server(
 
             for vid, _vrec, vpath, vcfg in local_specs:
                 svc = state.gateway.services.get(vid) or state.gateway.upsert_vault(vid, vpath)
+                try:
+                    st = svc.tool_status()
+                except IndexUnavailableError:
+                    excluded_vaults.append({
+                        "id": vid,
+                        "name": vcfg.name or vid,
+                        "error": "知识库索引尚未生成（可能仍在同步中）",
+                    })
+                    continue
                 local_services[vid] = svc
-                st = svc.tool_status()
                 meta = {
                     "id": vid,
                     "name": vcfg.name or vid,
@@ -8157,6 +8238,7 @@ def create_console_server(
             started = time.monotonic()
             delta_buf: list[str] = []
             latest_citations: list[dict[str, Any]] = []
+            done_kept_cits: list[dict[str, Any]] | None = None
             channel = "none"
             retrieval_mode = ""
             final_status = "error"
@@ -8241,6 +8323,9 @@ def create_console_server(
                     elif ev_name == "done":
                         final_status = "done"
                         out_done = dict(payload) if isinstance(payload, dict) else {}
+                        raw_kept = out_done.pop("kept_citations", None)
+                        if isinstance(raw_kept, list):
+                            done_kept_cits = [c for c in raw_kept if isinstance(c, dict)]
                         channel = str(out_done.get("channel") or "stream")
                         retrieval_mode = str(out_done.get("retrieval_mode") or "")
                         out_done.update({
@@ -8278,9 +8363,10 @@ def create_console_server(
                 cancel_token.cancel(reason="user")
                 _cleanup_early()
                 self.close_connection = True
+                snap_cits, _ = pool.snapshot() if not session_is_sensitive else ([], "")
+                effective_cits = done_kept_cits if done_kept_cits is not None else (snap_cits or latest_citations)
                 if not session_is_sensitive and eff_conv_id and turn_id:
-                    snap_cits, _ = pool.snapshot()
-                    save_cits = snap_cits or latest_citations
+                    save_cits = effective_cits
                     state.conversations.finish_turn(
                         conv_id=eff_conv_id,
                         turn_id=turn_id,
@@ -8303,7 +8389,7 @@ def create_console_server(
                     "route": retrieval_mode,
                     "elapsed_ms": elapsed_ms,
                     "wiki_count": 0,
-                    "primary_count": len(latest_citations),
+                    "primary_count": len(effective_cits),
                     "memory_count": 0,
                     "acl_filtered_count": 0,
                     "missing_concepts": [],

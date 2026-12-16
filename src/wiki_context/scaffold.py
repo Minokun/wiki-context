@@ -185,7 +185,6 @@ def init_vault(
     (root / "synonyms.json").write_text(json.dumps(synonyms_tmpl, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     if lay == "zh":
-        src_desc = f"只读映射外部源目录 `{resolved_source_dir}`（逻辑路径 `史料/`）" if resolved_source_dir else "`史料/` 为只读原始事实源"
         catalog_md = (
             f"# 目录\n\n## 入口\n\n- [[知识库总览]] —— {vault_name}总览与收录边界。\n\n"
             "## 专题页面\n\n<!-- 新增页面后在此登记：- [[页面名]] —— 一句话说明 -->\n"
@@ -193,15 +192,14 @@ def init_vault(
         log_md = (
             f"# 日志\n\n## {today}\n"
             "| 时间 | 动作 | 涉及页面/资料 | 说明 |\n| --- | --- | --- | --- |\n"
-            f"| {now_hm} | init | vault.json; 目录.md; 知识库/知识库总览.md | 初始化四层知识库结构 |\n"
+            f"| {now_hm} | init | vault.json; 目录.md; 知识库/知识库总览.md | 初始化知识库结构 |\n"
         )
         overview_md = (
             f"---\ntitle: \"知识库总览\"\ntype: index\nstatus: reviewed\nupdated: {today}\nsources: []\n---\n\n"
-            f"# 知识库总览\n\n## 概览\n\n本库为「{vault_name}」，采用四层架构：{src_desc}，`史料_md/` 为结构化派生镜像与 FTS5 索引，`知识库/` 为持续编译维护的综述页，`记忆/` 为勘误与实战洞察。\n\n"
+            f"# 知识库总览\n\n## 概览\n\n本页为「{vault_name}」的内容总览入口，收录并汇总本库中的各类文档、专题综述与补充笔记；完整专题清单请参见目录页。\n\n"
             "## 关联页面\n\n[[目录.md]]\n"
         )
     else:
-        src_desc = f"read-only external source root `{resolved_source_dir}` (logical prefix `sources/`)" if resolved_source_dir else "`sources/` holds immutable raw documents"
         catalog_md = (
             f"# Index\n\n## Entrypoint\n\n- [[Overview]] — Scope and navigation guide for {vault_name}.\n\n"
             "## Topics\n\n<!-- Register compiled Wiki pages here: - [[Page Title]] — One-line summary -->\n"
@@ -209,13 +207,11 @@ def init_vault(
         log_md = (
             f"# Log\n\n## {today}\n"
             "| Time | Action | Targets | Notes |\n| --- | --- | --- | --- |\n"
-            f"| {now_hm} | init | vault.json; index.md; wiki/Overview.md | Initialized four-layer vault |\n"
+            f"| {now_hm} | init | vault.json; index.md; wiki/Overview.md | Initialized vault |\n"
         )
         overview_md = (
             f"---\ntitle: \"Overview\"\ntype: index\nstatus: reviewed\nupdated: {today}\nsources: []\n---\n\n"
-            f"# Overview\n\n## Summary\n\n`{vault_name}` follows the four-layer Compiled Wiki architecture: "
-            f"{src_desc}, `mirrors/` holds extracted Markdown + SQLite FTS5 indexes, "
-            "`wiki/` holds synthesized topic pages with verifiable provenance, and `notes/` stores operational memory and source-anchored errata.\n\n"
+            f"# Overview\n\n## Summary\n\nThis is the content overview entrypoint for `{vault_name}`. Browse the index page for compiled topic summaries and source collections.\n\n"
             "## Related Pages\n\n[[index.md]]\n"
         )
 
@@ -608,7 +604,7 @@ def _scaffold_missing_files(
         if not any((root / wiki_d).glob("*.md")):
             (root / wiki_d / overview_name).write_text(
                 f"---\ntitle: \"知识库总览\"\ntype: index\nstatus: reviewed\nupdated: {today}\nsources: []\n---\n\n"
-                f"# 知识库总览\n\n## 概览\n\n本库为「{vault_name}」，采用四层架构：`史料/` 为只读原件，`史料_md/` 为派生镜像与 FTS5 索引，`知识库/` 为综述页，`记忆/` 为勘误与实战洞察。\n",
+                f"# 知识库总览\n\n## 概览\n\n本页为「{vault_name}」的内容总览入口，收录并汇总本库中的各类文档、专题综述与补充笔记；完整专题清单请参见目录页。\n",
                 encoding="utf-8",
             )
     else:
@@ -626,7 +622,7 @@ def _scaffold_missing_files(
         if not any((root / wiki_d).glob("*.md")):
             (root / wiki_d / overview_name).write_text(
                 f"---\ntitle: \"Overview\"\ntype: index\nstatus: reviewed\nupdated: {today}\nsources: []\n---\n\n"
-                f"# Overview\n\n## Summary\n\n`{vault_name}` uses the four-layer Compiled Wiki architecture.\n",
+                f"# Overview\n\n## Summary\n\nThis is the content overview entrypoint for `{vault_name}`. Browse the index page for compiled topic summaries and source collections.\n",
                 encoding="utf-8",
             )
 

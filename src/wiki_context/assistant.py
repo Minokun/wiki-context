@@ -328,14 +328,13 @@ def order_wiki_and_primary_hits(
     return combined
 
 
-def build_evidence_bundle(result_obj: dict[str, Any]) -> tuple[list[dict[str, Any]], str]:
-    """Extract numbered citations and scrubbed prompt text from target-principal hits only.
+def _build_evidence_pairs(result_obj: dict[str, Any]) -> list[tuple[dict[str, Any], str]]:
+    """Build ordered ``(citation, formatted_block)`` pairs from target-principal hits only.
 
     Strictly ignores ``context_markdown``, ``plan_debug``, ``acl_shadow_blocked``,
     and ``admin_baseline``.
     """
-    citations: list[dict[str, Any]] = []
-    blocks: list[str] = []
+    pairs: list[tuple[dict[str, Any], str]] = []
 
     def _append_errata(lines: list[str], item: dict[str, Any]) -> None:
         pins = item.get("errata_pins")
@@ -351,37 +350,257 @@ def build_evidence_bundle(result_obj: dict[str, Any]) -> tuple[list[dict[str, An
     for i, m in enumerate(mems):
         if not isinstance(m, dict):
             continue
-        n = len(citations) + 1
+        n = len(pairs) + 1
         src = memory_hit_source(m)
         kind = str(m.get("kind") or "note")
         text = str(m.get("text") or "").strip()
-        citations.append({"n": n, "layer": "memory", "idx": i, "source": src})
+        cit = {"n": n, "layer": "memory", "idx": i, "source": src}
         lines = [f"[{n}] 出处: {src}（记忆/{kind}）"]
         if text:
             lines.append(text)
         _append_errata(lines, m)
-        blocks.append(apply_secret_scrub("\n".join(lines)))
+        pairs.append((cit, apply_secret_scrub("\n".join(lines))))
 
     for layer, orig_idx, item in order_wiki_and_primary_hits(
         result_obj.get("wiki_hits"),
         result_obj.get("primary_hits"),
     ):
-        n = len(citations) + 1
+        n = len(pairs) + 1
         src = str(item.get("source") or "").strip()
         heading = str(item.get("heading") or "").strip()
         if layer == "wiki":
             content = str(item.get("content") or "").strip()
         else:
             content = str(item.get("content") or item.get("snippet") or "").strip()
-        citations.append({"n": n, "layer": layer, "idx": orig_idx, "source": src})
+        cit = {"n": n, "layer": layer, "idx": orig_idx, "source": src}
         hdr = f"[{n}] 出处: {src}" + (f" · {heading}" if heading else "")
         lines = [hdr]
         if content:
             lines.append(content)
         _append_errata(lines, item)
-        blocks.append(apply_secret_scrub("\n".join(lines)))
+        pairs.append((cit, apply_secret_scrub("\n".join(lines))))
 
-    return citations, "\n\n".join(blocks)
+    return pairs
+
+
+def build_evidence_bundle(result_obj: dict[str, Any]) -> tuple[list[dict[str, Any]], str]:
+    """Extract numbered citations and scrubbed prompt text from target-principal hits only.
+
+    Strictly ignores ``context_markdown``, ``plan_debug``, ``acl_shadow_blocked``,
+    and ``admin_baseline``.
+    """
+    pairs = _build_evidence_pairs(result_obj)
+    return [c for c, _ in pairs], "\n\n".join(b for _, b in pairs)
+
+
+def _extract_citation_blocks(
+    cits: list[dict[str, Any]],
+    ev_text: str,
+) -> list[tuple[dict[str, Any], str]]:
+    """Pair citations with their rendered evidence blocks without requiring `snippet`."""
+    parsed_by_n: dict[int, str] = {}
+    if ev_text:
+        for chunk in re.split(r"\n\n(?=\[\d+\](?:\s|\(|$))", ev_text.strip()):
+            m = re.match(r"^\[(\d+)\](?:\s|\(|$)", chunk.strip())
+            if m:
+                parsed_by_n[int(m.group(1))] = chunk.strip()
+
+    pairs: list[tuple[dict[str, Any], str]] = []
+    for raw_c in cits:
+        if not isinstance(raw_c, dict):
+            continue
+        c = dict(raw_c)
+        if "snippet" in c and c.get("snippet") is not None:
+            blk = format_evidence_entry(c, str(c.get("snippet") or ""))
+        else:
+            raw_n = c.get("n")
+            try:
+                n_int = int(raw_n) if raw_n is not None else -1
+            except (TypeError, ValueError):
+                n_int = -1
+            if n_int in parsed_by_n:
+                blk = apply_secret_scrub(parsed_by_n[n_int])
+            else:
+                fallback_body = str(c.get("content") or c.get("text") or "").strip()
+                blk = format_evidence_entry(c, fallback_body)
+        pairs.append((c, blk))
+    return pairs
+
+
+def _order_indices_for_trim(
+    pairs: list[tuple[dict[str, Any], str]],
+    *,
+    round_robin_by_vault: bool = False,
+) -> list[int]:
+    if not round_robin_by_vault or len(pairs) <= 1:
+        return list(range(len(pairs)))
+    groups: dict[str, list[int]] = {}
+    for idx, (cit, _blk) in enumerate(pairs):
+        vid = str(cit.get("vault_id") or "")
+        groups.setdefault(vid, []).append(idx)
+    if len(groups) <= 1:
+        return list(range(len(pairs)))
+    buckets = list(groups.values())
+    ordered: list[int] = []
+    pos = 0
+    while True:
+        progressed = False
+        for grp in buckets:
+            if pos < len(grp):
+                ordered.append(grp[pos])
+                progressed = True
+        if not progressed:
+            break
+        pos += 1
+    return ordered
+
+
+def _trim_pairs_to_budget(
+    pairs: list[tuple[dict[str, Any], str]],
+    *,
+    target_cap: int,
+    measure_fn: Callable[[str, bool], int],
+    round_robin_by_vault: bool = False,
+) -> tuple[list[dict[str, Any]], str, bool, bool]:
+    """Fit ``(citation, block)`` pairs into ``target_cap`` tokens while preserving ``[n]`` order."""
+    if not pairs:
+        return [], "", True, False
+    full_ev = "\n\n".join(b for _, b in pairs)
+    if measure_fn(full_ev, True) <= target_cap:
+        return [dict(c) for c, _ in pairs], full_ev, True, False
+    if measure_fn(full_ev, False) <= target_cap:
+        return [dict(c) for c, _ in pairs], full_ev, False, False
+
+    ordered = _order_indices_for_trim(pairs, round_robin_by_vault=round_robin_by_vault)
+    lo, hi = 1, len(ordered) - 1
+    best_m = 1
+    if hi >= 1:
+        while lo <= hi:
+            mid_m = (lo + hi) // 2
+            kept_idx = sorted(ordered[:mid_m])
+            cand_ev = "\n\n".join(pairs[i][1] for i in kept_idx)
+            if measure_fn(cand_ev, False) <= target_cap:
+                best_m = mid_m
+                lo = mid_m + 1
+            else:
+                hi = mid_m - 1
+
+    kept_idx = sorted(ordered[:best_m])
+    kept_cits = [dict(pairs[i][0]) for i in kept_idx]
+    kept_blocks = [pairs[i][1] for i in kept_idx]
+    rebuilt_ev = "\n\n".join(kept_blocks)
+
+    if len(kept_cits) == 1 and measure_fn(rebuilt_ev, False) > target_cap:
+        c0 = dict(kept_cits[0])
+        if "snippet" in c0 and c0.get("snippet") is not None:
+            raw_snip = str(c0.get("snippet") or "")
+            s_lo, s_hi = 0, len(raw_snip)
+            best_snip = ""
+            while s_lo <= s_hi:
+                s_mid = (s_lo + s_hi) // 2
+                cand_ev = format_evidence_entry(c0, raw_snip[:s_mid])
+                if measure_fn(cand_ev, False) <= target_cap:
+                    best_snip = raw_snip[:s_mid]
+                    s_lo = s_mid + 1
+                else:
+                    s_hi = s_mid - 1
+            c0["snippet"] = best_snip
+            rebuilt_ev = format_evidence_entry(c0, best_snip)
+        else:
+            raw_blk = kept_blocks[0]
+            s_lo, s_hi = 0, len(raw_blk)
+            best_blk = ""
+            while s_lo <= s_hi:
+                s_mid = (s_lo + s_hi) // 2
+                if measure_fn(raw_blk[:s_mid], False) <= target_cap:
+                    best_blk = raw_blk[:s_mid]
+                    s_lo = s_mid + 1
+                else:
+                    s_hi = s_mid - 1
+            rebuilt_ev = best_blk
+        kept_cits = [c0]
+
+    return kept_cits, rebuilt_ev, False, True
+
+
+def _compact_vault_catalog(vault_catalog: list[dict[str, Any]], level: int) -> list[dict[str, Any]]:
+    """Trim verbose descriptions in ``vault_catalog`` before dropping any vault IDs."""
+    if level <= 0:
+        return [dict(v) if isinstance(v, dict) else v for v in vault_catalog]
+    out: list[dict[str, Any]] = []
+    for item in vault_catalog:
+        if not isinstance(item, dict):
+            continue
+        slim = {
+            "id": item.get("id"),
+            "name": item.get("name"),
+            "supports_search": item.get("supports_search", True),
+        }
+        if item.get("docs") is not None:
+            slim["docs"] = item.get("docs")
+        if level == 1:
+            dp = item.get("domain_profile")
+            if isinstance(dp, dict) and dp.get("domain"):
+                slim["domain_profile"] = {"domain": dp.get("domain")}
+            if item.get("manual_description"):
+                slim["manual_description"] = str(item.get("manual_description") or "")[:60]
+        out.append(slim)
+    return out
+
+
+def _format_turn_history(
+    history: list[dict[str, Any]] | None,
+    *,
+    max_turns: int = 3,
+    max_q_chars: int = 600,
+    max_a_chars: int = 600,
+    include_cited_sources: bool = True,
+) -> list[dict[str, str]]:
+    """Unified bounded cross-turn history formatter across answer, agent, and Stage 3 paths."""
+    msgs: list[dict[str, str]] = []
+    recent = [h for h in (history or []) if isinstance(h, dict)][-max(1, int(max_turns)):]
+    for turn in recent:
+        hq = apply_secret_scrub(str(turn.get("q") or turn.get("question") or "").strip()[:max_q_chars])
+        raw_a = str(turn.get("a") or turn.get("answer") or "").strip()
+        ha = apply_secret_scrub(raw_a[:max_a_chars])
+        t_status = str(turn.get("status") or "").strip().lower()
+        t_err = apply_secret_scrub(str(turn.get("error") or "").strip()[:160])
+        is_interrupted = t_status in {"error", "timeout", "cancelled"} or bool(t_err)
+        if not hq:
+            continue
+        src_labels: list[str] = []
+        if include_cited_sources:
+            cited = turn.get("cited_sources") or turn.get("citations") or []
+            if isinstance(cited, list):
+                for c in cited[:6]:
+                    if isinstance(c, dict):
+                        vlabel = str(c.get("vault_name") or c.get("vault_id") or "").strip()
+                        s = str(c.get("source") or "").strip()
+                        h = str(c.get("heading") or "").strip()
+                        ls, le, pn = c.get("line_start"), c.get("line_end"), c.get("page_num")
+                        loc = f"L{ls}-L{le}" if ls is not None and le is not None else (f"Page {int(pn) + 1}" if pn is not None else "")
+                        head_s = f"[{vlabel}] {s}" if vlabel and s else s
+                        piece = " | ".join(x for x in (head_s, h, loc) if x)
+                        if piece and piece not in src_labels:
+                            src_labels.append(piece)
+                    elif isinstance(c, str) and c.strip():
+                        if c.strip() not in src_labels:
+                            src_labels.append(c.strip())
+        if not ha and not is_interrupted and not src_labels:
+            continue
+        if is_interrupted or not ha:
+            if ha:
+                ha = apply_secret_scrub(
+                    f"{ha}\n[上轮回答因模型或网络异常中断，未能输出完整；若用户说「继续」，请衔接上轮问题与来源继续完成]"
+                )
+            else:
+                ha = "[上轮回答因模型或网络异常中断，未能完成最终作答；若用户说「继续」或追问，请基于上轮问题与已定位来源继续检索并直接回答]"
+        if src_labels:
+            label_tag = "上轮已定位来源" if (is_interrupted or not raw_a) else "上轮已引用来源"
+            ha = apply_secret_scrub(f"{ha}\n[{label_tag}: {'; '.join(src_labels)}]")
+        msgs.append({"role": "user", "content": hq})
+        msgs.append({"role": "assistant", "content": ha})
+    return msgs
 
 
 def build_messages(
@@ -401,27 +620,17 @@ def build_messages(
         "2. 只能依据 <evidence> 中的编号条目回答问题，禁止补充未经证据支持的猜测。\n"
         "3. 小节用 # 标题（避免纯加粗伪标题）；正文中除 # 标题、分隔线与代码块内部外，每一行（含导语、要点、表格数据行与总结）末尾都必须严格使用 <evidence> 中对应证据开头的原始编号 [n]（严禁按行文顺序重新从 [1] 编号，例如事实来自 [4] 必须写 [4] 而不能写成 [1]）；多条并排写成 [2][5]，勿写 [2, 5] 或 [2-5]，禁发无 [n] 过渡或总结句。\n"
         "4. 若某条证据附带 [人工勘误]，涉及该点时以人工勘误为准。\n"
-        f"5. 若 <evidence> 不足以回答当前问题，请直接输出固定句：「{FIXED_NO_HIT_TEXT}」。"
+        "5. 面向用户作答时直接呈现资料主题与实质内容，严禁复述或暴露系统底层存储分层与内部实现术语（如「四层架构」、史料/、史料_md/、知识库/、记忆/、sources/、mirrors/、FTS5、派生镜像、编译综述页等），也不要把内部库 ID 当作标题展示。\n"
+        f"6. 若 <evidence> 不足以回答当前问题，请直接输出固定句：「{FIXED_NO_HIT_TEXT}」。"
     ) + extra_suffix
 
-    msgs: list[dict[str, str]] = []
-    recent = [h for h in (history or []) if isinstance(h, dict)][-3:]
-    for turn in recent:
-        hq = apply_secret_scrub(str(turn.get("q") or turn.get("question") or "").strip())
-        ha = apply_secret_scrub(str(turn.get("a") or turn.get("answer") or "").strip()[:600])
-        t_status = str(turn.get("status") or "").strip().lower()
-        t_err = apply_secret_scrub(str(turn.get("error") or "").strip()[:160])
-        is_interrupted = t_status in {"error", "timeout", "cancelled"} or bool(t_err)
-        if not hq:
-            continue
-        if not ha and not is_interrupted:
-            continue
-        if is_interrupted and not ha:
-            ha = "[上轮回答因模型或网络异常中断，尚未完成最终回复；若用户说「继续」，请衔接上轮问题继续回答]"
-        elif is_interrupted and ha:
-            ha = f"{ha}\n[上轮回答在输出中途因异常中断；若用户说「继续」，请衔接上轮问题继续完成]"
-        msgs.append({"role": "user", "content": hq})
-        msgs.append({"role": "assistant", "content": ha})
+    msgs = _format_turn_history(
+        history,
+        max_turns=3,
+        max_q_chars=600,
+        max_a_chars=600,
+        include_cited_sources=True,
+    )
 
     clean_q = apply_secret_scrub((question or "").strip())
     missing = [apply_secret_scrub(str(m).strip()) for m in (missing_concepts or []) if str(m).strip()]
@@ -794,6 +1003,16 @@ def answer(
         return
 
     hist_list = [h for h in (history or []) if isinstance(h, dict)]
+    base_sys_chk, base_msgs_chk = build_messages(
+        question=q_clean,
+        evidence_text="",
+        history=None,
+        extra_system_instruction=extra_system_instruction,
+    )
+    if estimate_tokens(base_sys_chk) + estimate_tokens(json.dumps(base_msgs_chk, ensure_ascii=False)) >= AGENT_INPUT_TOKEN_GUARD - 1024:
+        yield ("error", "问题过长，超出上下文预算上限，请精简后再试")
+        return
+
     expanded_terms: list[str] | None = None
     if hist_list:
         prev_q = str(hist_list[-1].get("q") or hist_list[-1].get("question") or "").strip()
@@ -811,13 +1030,36 @@ def answer(
         return
 
     result_obj = raw_inspect.get("result") if isinstance(raw_inspect.get("result"), dict) else raw_inspect
-    citations, evidence_text = build_evidence_bundle(result_obj)
+    missing_concepts = [str(x).strip() for x in (result_obj.get("missing_concepts") or []) if str(x).strip()]
+    vault_denied = bool(raw_inspect.get("vault_denied"))
+
+    pairs = _build_evidence_pairs(result_obj)
+    eff_hist: list[dict[str, str]] | None = hist_list
+    if pairs and not vault_denied:
+        def _measure_single(cand_ev: str, use_hist: bool) -> int:
+            s_p, m_p = build_messages(
+                question=q_clean,
+                evidence_text=cand_ev,
+                history=hist_list if use_hist else None,
+                missing_concepts=missing_concepts,
+                extra_system_instruction=extra_system_instruction,
+            )
+            return estimate_tokens(s_p) + estimate_tokens(json.dumps(m_p, ensure_ascii=False))
+
+        citations, evidence_text, keep_hist, _ev_trunc = _trim_pairs_to_budget(
+            pairs,
+            target_cap=AGENT_INPUT_TOKEN_GUARD,
+            measure_fn=_measure_single,
+            round_robin_by_vault=False,
+        )
+        eff_hist = hist_list if keep_hist else None
+    else:
+        citations = [c for c, _ in pairs]
+        evidence_text = "\n\n".join(b for _, b in pairs)
+
     evidence_payload = dict(raw_inspect)
     evidence_payload["citations"] = citations
     yield ("evidence", evidence_payload)
-
-    missing_concepts = [str(x).strip() for x in (result_obj.get("missing_concepts") or []) if str(x).strip()]
-    vault_denied = bool(raw_inspect.get("vault_denied"))
 
     if not citations or vault_denied:
         no_hit = FIXED_NO_HIT_TEXT
@@ -858,7 +1100,7 @@ def answer(
     sys_prompt, messages = build_messages(
         question=q_clean,
         evidence_text=evidence_text,
-        history=hist_list,
+        history=eff_hist,
         missing_concepts=missing_concepts,
         extra_system_instruction=extra_system_instruction,
     )
@@ -1184,7 +1426,8 @@ def build_agent_system_prompt(
         "3. 查证事实须先按目录领域与「不适用」筛选目标库，跨库问题可同轮并行调 `kb_context`（带 `focus_terms`）；精确关键词枚举或 `kb_context` 未命中时再用 `kb_search`（标明不支持者改用 `kb_context`）；需看长文后半段或明细时可用 `kb_read` 一次读 120-200 行或先看 `outline`。已有 `[n]` 证据足够作答时立即停止调工具；寒暄或纯格式整理可直接回复。\n"
         "4. 仅依据证据编号作答，严禁猜测。小节用 `#` 标题（避免纯加粗伪标题）；除 `#` 标题、分隔线与代码块内部外，正文每一行（含导语、要点、表格行与总结）末尾都必须标注原始编号 `[n]`（严禁按行文顺序重新从 `[1]` 编号，例如事实来自 `[4]` 必须写 `[4]` 而不能写成 `[1]`）；多条并排写 `[2][5]`，勿写 `[2, 5]` 或 `[2-5]`；禁发无 `[n]` 句。\n"
         "5. 证据附带 `[人工勘误]` 时，涉及该点以人工勘误为准。\n"
-        f"6. 检索后仍不足以回答时，直接输出固定句：「{FIXED_NO_HIT_TEXT}」。\n\n"
+        "6. 面向用户作答时直接呈现资料主题、分类与实质内容，严禁复述或暴露系统底层存储分层与内部实现术语（如「四层架构」、`史料/`、`史料_md/`、`知识库/`、`记忆/`、`sources/`、`mirrors/`、`wiki/`、`notes/`、`FTS5`、派生镜像、只读原始事实源、编译综述页、`.docx.md`/`.jpg.md` 等）；标题与正文中提及知识库请使用显示名称，不要直接暴露内部库 ID（除非用户主动询问）。\n"
+        f"7. 检索后仍不足以回答时，直接输出固定句：「{FIXED_NO_HIT_TEXT}」。\n\n"
         "可用知识库目录：\n"
         f"{catalog_block}"
     ) + extra_suffix
@@ -2104,48 +2347,13 @@ def _cancel_error_payload(reason: str, total_timeout_sec: float) -> dict[str, st
 
 def _format_turn_history_for_agent(history: list[dict[str, Any]] | None) -> list[dict[str, str]]:
     """Build cross-turn history strictly stripping reasoning_content and preserving interrupted turns."""
-    msgs: list[dict[str, str]] = []
-    recent = [h for h in (history or []) if isinstance(h, dict)][-3:]
-    for turn in recent:
-        hq = apply_secret_scrub(str(turn.get("q") or turn.get("question") or "").strip())
-        ha = apply_secret_scrub(str(turn.get("a") or turn.get("answer") or "").strip()[:600])
-        t_status = str(turn.get("status") or "").strip().lower()
-        t_err = apply_secret_scrub(str(turn.get("error") or "").strip()[:160])
-        is_interrupted = t_status in {"error", "timeout", "cancelled"} or bool(t_err)
-        if not hq:
-            continue
-        cited = turn.get("cited_sources") or turn.get("citations") or []
-        src_labels: list[str] = []
-        if isinstance(cited, list):
-            for c in cited[:6]:
-                if isinstance(c, dict):
-                    vlabel = str(c.get("vault_name") or c.get("vault_id") or "").strip()
-                    s = str(c.get("source") or "").strip()
-                    h = str(c.get("heading") or "").strip()
-                    ls, le, pn = c.get("line_start"), c.get("line_end"), c.get("page_num")
-                    loc = f"L{ls}-L{le}" if ls is not None and le is not None else (f"Page {int(pn) + 1}" if pn is not None else "")
-                    head_s = f"[{vlabel}] {s}" if vlabel and s else s
-                    piece = " | ".join(x for x in (head_s, h, loc) if x)
-                    if piece and piece not in src_labels:
-                        src_labels.append(piece)
-                elif isinstance(c, str) and c.strip():
-                    if c.strip() not in src_labels:
-                        src_labels.append(c.strip())
-        if not ha and not is_interrupted and not src_labels:
-            continue
-        if is_interrupted or not ha:
-            if ha:
-                ha = apply_secret_scrub(
-                    f"{ha}\n[上轮回答因模型或网络异常中断，未能输出完整；若用户说「继续」，请衔接上轮问题与来源继续完成]"
-                )
-            else:
-                ha = "[上轮回答因模型或网络异常中断，未能完成最终作答；若用户说「继续」或追问，请基于上轮问题与已定位来源继续检索并直接回答]"
-        if src_labels:
-            label_tag = "上轮已定位来源" if (is_interrupted or not str(turn.get("a") or turn.get("answer") or "").strip()) else "上轮已引用来源"
-            ha = apply_secret_scrub(f"{ha}\n[{label_tag}: {'; '.join(src_labels)}]")
-        msgs.append({"role": "user", "content": hq})
-        msgs.append({"role": "assistant", "content": ha})
-    return msgs
+    return _format_turn_history(
+        history,
+        max_turns=3,
+        max_q_chars=600,
+        max_a_chars=600,
+        include_cited_sources=True,
+    )
 
 
 class _StreamingCiteFilter:
@@ -2339,9 +2547,6 @@ def agent_answer(
         return
 
     hist_list = [h for h in (history or []) if isinstance(h, dict)]
-    prior_turn_msgs = _format_turn_history_for_agent(hist_list)
-    has_prior_success = bool(prior_turn_msgs)
-    sys_prompt = build_agent_system_prompt(vault_catalog, extra_system_instruction=extra_system_instruction)
     disable_thinking = bool(llm_runtime.get("disable_thinking", False))
     agent_max_tokens = _agent_initial_max_tokens(llm_runtime)
     answer_max_tokens = _initial_max_tokens(llm_runtime)
@@ -2349,6 +2554,45 @@ def agent_answer(
     tools_schema_tokens = estimate_tokens(
         json.dumps(_to_anthropic_tools(AGENT_TOOL_SCHEMAS) if is_anthropic else AGENT_TOOL_SCHEMAS, ensure_ascii=False)
     )
+
+    q_msg_only = {"role": "user", "content": apply_secret_scrub(q_clean)}
+    forced_base_sys, forced_base_msgs = build_messages(
+        question=q_clean,
+        evidence_text="",
+        history=None,
+        extra_system_instruction=extra_system_instruction,
+    )
+    forced_base_tok = estimate_tokens(forced_base_sys) + estimate_tokens(
+        json.dumps(forced_base_msgs, ensure_ascii=False)
+    )
+    if estimate_tokens(q_clean) > 256 and forced_base_tok >= max(input_token_guard, AGENT_INPUT_TOKEN_GUARD) - 1024:
+        yield ("error", {"code": "input_too_large", "error": "问题过长，超出上下文预算上限，请精简后再试"})
+        return
+
+    prior_turn_msgs = _format_turn_history_for_agent(hist_list)
+    has_prior_success = bool(prior_turn_msgs)
+    eff_catalog = list(vault_catalog)
+    sys_prompt = build_agent_system_prompt(eff_catalog, extra_system_instruction=extra_system_instruction)
+
+    def _round1_est(cur_sys: str, cur_hist: list[dict[str, str]]) -> int:
+        base_m = [*cur_hist, q_msg_only] if is_anthropic else [{"role": "system", "content": cur_sys}, *cur_hist, q_msg_only]
+        return (estimate_tokens(cur_sys) if is_anthropic else 0) + tools_schema_tokens + estimate_tokens(
+            json.dumps(base_m, ensure_ascii=False)
+        )
+
+    eff_r1_guard = max(input_token_guard, 2048) if input_token_guard < 2048 else input_token_guard
+    if _round1_est(sys_prompt, prior_turn_msgs) >= eff_r1_guard:
+        prior_turn_msgs = []
+    for cmp_lvl in (1, 2):
+        if _round1_est(sys_prompt, prior_turn_msgs) < eff_r1_guard:
+            break
+        eff_catalog = _compact_vault_catalog(eff_catalog, cmp_lvl)
+        sys_prompt = build_agent_system_prompt(eff_catalog, extra_system_instruction=extra_system_instruction)
+
+    if _round1_est(sys_prompt, prior_turn_msgs) >= max(eff_r1_guard, AGENT_INPUT_TOKEN_GUARD):
+        yield ("error", {"code": "input_too_large", "error": "问题或知识库目录过长，超出单轮输入预算上限，请精简后再试"})
+        return
+
     use_two_phase = prepare_tool is not None and commit_tool is not None
 
     ev_q: queue.Queue[tuple[str, Any]] = queue.Queue()
@@ -2382,6 +2626,7 @@ def agent_answer(
             return out
 
         def _run_forced_or_degraded(retrieval_mode: str, degraded_reason: str = "") -> dict[str, Any]:
+            raw_fb: dict[str, Any] | None = None
             if retrieval_mode == "degraded":
                 if token.is_cancelled:
                     raise AssistantCancelled("请求已取消")
@@ -2396,13 +2641,43 @@ def agent_answer(
                     ev_text = raw_fb["evidence_text"]
                 else:
                     cits, ev_text = build_evidence_bundle(fb_obj)
-                ev_payload = dict(raw_fb)
-                ev_payload["citations"] = cits
-                _emit("evidence", ev_payload)
             else:
                 cits, ev_text = _snapshot_evidence()
 
-            if not cits or not ev_text.strip():
+            kept_cits: list[dict[str, Any]] = []
+            ev_truncated = False
+            use_hist = True
+            if cits and ev_text.strip():
+                pairs = _extract_citation_blocks(cits, ev_text)
+                if pairs:
+                    forced_cap = min(max(input_token_guard, 2048), AGENT_INPUT_TOKEN_GUARD)
+                    if forced_cap >= AGENT_INPUT_TOKEN_GUARD:
+                        forced_cap = 21_400
+
+                    def _measure_forced(cand_ev: str, keep_h: bool) -> int:
+                        s_p, m_p = build_messages(
+                            question=q_clean,
+                            evidence_text=cand_ev,
+                            history=hist_list if keep_h else None,
+                            extra_system_instruction=extra_system_instruction,
+                        )
+                        return estimate_tokens(s_p) + estimate_tokens(json.dumps(m_p, ensure_ascii=False))
+
+                    kept_cits, ev_text, use_hist, ev_truncated = _trim_pairs_to_budget(
+                        pairs,
+                        target_cap=forced_cap,
+                        measure_fn=_measure_forced,
+                        round_robin_by_vault=True,
+                    )
+                else:
+                    kept_cits = [dict(c) for c in cits if isinstance(c, dict)]
+
+            if retrieval_mode == "degraded":
+                ev_payload = dict(raw_fb or {})
+                ev_payload["citations"] = kept_cits
+                _emit("evidence", ev_payload)
+
+            if not kept_cits or not ev_text.strip():
                 _emit("delta", FIXED_NO_HIT_TEXT)
                 return {
                     "channel": "none",
@@ -2413,16 +2688,19 @@ def agent_answer(
                     "degraded_reason": degraded_reason,
                     "rounds": rounds_executed,
                     "tool_calls": total_tool_calls,
+                    "evidence_truncated": ev_truncated,
+                    "evidence_kept_count": len(kept_cits),
+                    "kept_citations": kept_cits,
                 }
 
             ans_sys, ans_msgs = build_messages(
                 question=q_clean,
                 evidence_text=ev_text,
-                history=hist_list,
+                history=hist_list if use_hist else None,
                 extra_system_instruction=extra_system_instruction,
             )
             valid_forced_cites: set[int] = set()
-            for c in cits:
+            for c in kept_cits:
                 if isinstance(c, dict) and c.get("n") is not None:
                     try:
                         valid_forced_cites.add(int(c["n"]))
@@ -2466,6 +2744,9 @@ def agent_answer(
                 "degraded_reason": degraded_reason,
                 "rounds": rounds_executed,
                 "tool_calls": total_tool_calls,
+                "evidence_truncated": ev_truncated,
+                "evidence_kept_count": len(kept_cits),
+                "kept_citations": kept_cits,
             }
 
         try:
@@ -2923,7 +3204,8 @@ DEEP_RESEARCH_REPORT_SYSTEM_PROMPT = (
     "1. 严格零幻觉：除 # 标题与分隔线外，正文每一行（含摘要、列表项、表格数据行与总结句）末尾都必须紧跟 [1]、[2] 标注对应证据编号，禁止输出无引用过渡句或总结句；绝不编造证据池中不存在的数字或来源。\n"
     "2. 结构清晰：包含「## 执行摘要」「## 专题深度分析（按拟定大纲分节）」「## 关键对比与结论」（适合对比时使用 Markdown 表格）「## 证据缺口与待补充项」。\n"
     "3. 忠实保留勘误：如证据中包含人工勘误（errata），必须优先采信并在文中明确说明。\n"
-    "4. 信息密度高：避免空泛套话，直接提炼可落地的具体条款、数字、机制与差异。"
+    "4. 信息密度高：避免空泛套话，直接提炼可落地的具体条款、数字、机制与差异。\n"
+    "5. 隐藏系统内部实现：严禁复述或暴露底层存储分层与技术术语（如「四层架构」、史料/、史料_md/、知识库/、记忆/、FTS5、派生镜像、编译综述页或内部库 ID），统一使用知识库显示名称并聚焦实质内容。"
 )
 
 
@@ -3297,6 +3579,11 @@ def deep_research_answer(
     hist_list = [h for h in (history or []) if isinstance(h, dict)]
     eff_timeout = max(float(total_timeout_sec or 180.0), 120.0)
 
+    q_tok = estimate_tokens(apply_secret_scrub(q_clean))
+    if q_tok >= AGENT_INPUT_TOKEN_GUARD - 2048:
+        yield ("error", {"code": "input_too_large", "error": "研究主题过长，超出上下文预算上限，请精简后再试"})
+        return
+
     ev_q: queue.Queue[tuple[str, Any]] = queue.Queue()
     total_chars = 0
 
@@ -3655,75 +3942,31 @@ def deep_research_answer(
                     "请输出完整的 Markdown 深度研究报告："
                 )
 
-            def _build_hist_msgs() -> list[dict[str, Any]]:
-                out_h: list[dict[str, Any]] = []
-                for h in hist_list[-2:]:
-                    hq = str(h.get("q") or "").strip()
-                    ha = str(h.get("a") or "").strip()
-                    if hq and ha:
-                        out_h.append({"role": "user", "content": apply_secret_scrub(hq)})
-                        out_h.append({"role": "assistant", "content": apply_secret_scrub(ha[:500])})
-                return out_h
+            def _build_hist_msgs() -> list[dict[str, str]]:
+                return _format_turn_history(
+                    hist_list,
+                    max_turns=2,
+                    max_q_chars=600,
+                    max_a_chars=500,
+                    include_cited_sources=True,
+                )
 
             sys_tok = estimate_tokens(DEEP_RESEARCH_REPORT_SYSTEM_PROMPT)
-            kept_cits = [dict(c) for c in cits if isinstance(c, dict)]
-            evidence_truncated = False
-            report_msgs = [*_build_hist_msgs(), {"role": "user", "content": _build_report_user(ev_text)}]
-            est_report_input = estimate_tokens(json.dumps(report_msgs, ensure_ascii=False)) + sys_tok
+            pairs = _extract_citation_blocks(cits, ev_text)
 
-            if est_report_input >= AGENT_INPUT_TOKEN_GUARD:
-                # Step 1: Drop cross-turn history first
-                report_msgs = [{"role": "user", "content": _build_report_user(ev_text)}]
-                est_report_input = estimate_tokens(json.dumps(report_msgs, ensure_ascii=False)) + sys_tok
+            def _measure_dr(cand_ev: str, use_hist: bool) -> int:
+                hist_part = _build_hist_msgs() if use_hist else []
+                msgs_cand = [*hist_part, {"role": "user", "content": _build_report_user(cand_ev)}]
+                return estimate_tokens(json.dumps(msgs_cand, ensure_ascii=False)) + sys_tok
 
-            if est_report_input >= AGENT_INPUT_TOKEN_GUARD and kept_cits:
-                # Step 2: Decrement complete prefix cits[:m] and rebuild via format_evidence_entry (never split by \n\n)
-                evidence_truncated = True
-                target_cap = 21_400
-                lo, hi = 1, len(kept_cits) - 1
-                best_m = 1
-                if hi >= 1:
-                    while lo <= hi:
-                        mid_m = (lo + hi) // 2
-                        cand_ev = "\n\n".join(
-                            format_evidence_entry(c, str(c.get("snippet") or ""))
-                            for c in kept_cits[:mid_m]
-                        )
-                        cand_msgs = [{"role": "user", "content": _build_report_user(cand_ev)}]
-                        cand_tok = estimate_tokens(json.dumps(cand_msgs, ensure_ascii=False)) + sys_tok
-                        if cand_tok <= target_cap:
-                            best_m = mid_m
-                            lo = mid_m + 1
-                        else:
-                            hi = mid_m - 1
-                kept_cits = kept_cits[:best_m]
-                rebuilt_ev = "\n\n".join(
-                    format_evidence_entry(c, str(c.get("snippet") or ""))
-                    for c in kept_cits
-                )
-                report_msgs = [{"role": "user", "content": _build_report_user(rebuilt_ev)}]
-                est_report_input = estimate_tokens(json.dumps(report_msgs, ensure_ascii=False)) + sys_tok
-
-                if est_report_input > target_cap and len(kept_cits) == 1:
-                    c0 = dict(kept_cits[0])
-                    raw_snip = str(c0.get("snippet") or "")
-                    s_lo, s_hi = 0, len(raw_snip)
-                    best_snip = ""
-                    while s_lo <= s_hi:
-                        s_mid = (s_lo + s_hi) // 2
-                        cand_snip = raw_snip[:s_mid]
-                        cand_ev = format_evidence_entry(c0, cand_snip)
-                        cand_msgs = [{"role": "user", "content": _build_report_user(cand_ev)}]
-                        cand_tok = estimate_tokens(json.dumps(cand_msgs, ensure_ascii=False)) + sys_tok
-                        if cand_tok <= target_cap:
-                            best_snip = cand_snip
-                            s_lo = s_mid + 1
-                        else:
-                            s_hi = s_mid - 1
-                    c0["snippet"] = best_snip
-                    kept_cits = [c0]
-                    rebuilt_ev = format_evidence_entry(c0, best_snip)
-                    report_msgs = [{"role": "user", "content": _build_report_user(rebuilt_ev)}]
+            kept_cits, rebuilt_ev, keep_hist, evidence_truncated = _trim_pairs_to_budget(
+                pairs,
+                target_cap=21_400,
+                measure_fn=_measure_dr,
+                round_robin_by_vault=True,
+            )
+            hist_part = _build_hist_msgs() if keep_hist else []
+            report_msgs = [*hist_part, {"role": "user", "content": _build_report_user(rebuilt_ev)}]
 
             valid_stage3_cites: set[int] = set()
             for c in kept_cits:
@@ -3774,6 +4017,7 @@ def deep_research_answer(
                     "tool_calls": total_tool_calls,
                     "evidence_truncated": evidence_truncated,
                     "evidence_kept_count": len(kept_cits),
+                    "kept_citations": kept_cits,
                     "research_plan": {
                         "title": report_title,
                         "outline": outline,
