@@ -10,11 +10,15 @@
     "test": "node --test tests/*.test.ts"
   },
   "dependencies": {
+    "@tanstack/react-table": "^9.3.1",
     "@tauri-apps/api": "^2.2.0",
     "@tauri-apps/plugin-dialog": "^2.2.0",
     "@tauri-apps/plugin-process": "^2.4.0",
     "@tauri-apps/plugin-updater": "^2.14.1",
+    "echarts": "^6.1.0",
+    "katex": "^0.19.1",
     "lucide-react": "^0.475.0",
+    "mermaid": "^12.4.1",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },
