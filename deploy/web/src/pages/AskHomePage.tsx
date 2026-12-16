@@ -21,6 +21,7 @@ import {
   PanelRightOpen,
   Plus,
   RefreshCw,
+  ScanEye,
   Search,
   Send,
   ShieldAlert,
@@ -32,6 +33,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api/client";
+import { DocumentStudioPane } from "../components/DocumentStudioPane";
 import { RemoteConfirmModal } from "../components/RemoteConfirmModal";
 import { SafeMarkdownView } from "../components/SafeMarkdownView";
 import { VisualAssetStrip } from "../components/VisualAssetStrip";
@@ -54,6 +56,11 @@ import {
   shouldOfferDeepResearchEscalation,
   type AtMentionMatch,
 } from "../utils/assistantPoolRules";
+import {
+  isSparsePdfCitation,
+  resolveAskLayoutMode,
+  shouldOfferStudioHydration,
+} from "../utils/documentStudio";
 
 interface ResearchPlanEditorCardProps {
   heading: string;
@@ -344,6 +351,25 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
     retryTurn,
     stopStreaming,
     readCitation,
+    ephemeralWsId,
+    workspace,
+    workspaceLoading,
+    workspaceSaving,
+    workspaceConflict,
+    studioState,
+    workbenchActive,
+    openStudio,
+    closeStudio,
+    setStudioTab,
+    refreshWorkspace,
+    startSelectionRewrite,
+    cancelSelectionRewrite,
+    submitSelectionRewrite,
+    saveWorkspaceBlocks,
+    applyDiffHunk,
+    rollbackWorkspaceRev,
+    hydrateTurnToStudio,
+    saveWorkspaceToWikiVault,
   } = useAgentChat({
     assistantConfig,
     assistantSupported,
@@ -356,6 +382,11 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
 
   const [input, setInput] = useState("");
   const [rightOpen, setRightOpen] = useState(true);
+  const [rightDockTab, setRightDockTab] = useState<"studio" | "citations">("citations");
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [viewportWidth, setViewportWidth] = useState<number>(() =>
+    typeof window !== "undefined" ? window.innerWidth : 1440,
+  );
   const [copiedTurnId, setCopiedTurnId] = useState("");
   const [exportingKey, setExportingKey] = useState("");
   const [togglingVid, setTogglingVid] = useState("");
@@ -376,6 +407,8 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
   const [llmSaving, setLlmSaving] = useState(false);
   const [llmTesting, setLlmTesting] = useState(false);
   const [llmTestMsg, setLlmTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [llmSupportsVision, setLlmSupportsVision] = useState(false);
+  const [llmVlmMode, setLlmVlmMode] = useState<string>("inherit_compiler");
   const [modalState, setModalState] = useState<{
     open: boolean;
     mode: "confirm" | "description";
@@ -413,12 +446,48 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
       setLlmApiKey("");
       setLlmClearKey(false);
       setLlmDisableThinking(Boolean(assistantConfig?.disable_thinking));
+      setLlmSupportsVision(Boolean(assistantConfig?.supports_vision));
+      setLlmVlmMode(String(assistantConfig?.vlm_mode || "inherit_compiler"));
       setLlmTestMsg(null);
       if (!dlg.open) dlg.showModal();
     } else if (dlg.open) {
       dlg.close();
     }
   }, [llmModalOpen, assistantConfig]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onResize = () => setViewportWidth(window.innerWidth);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
+  const layoutSpec = useMemo(
+    () => resolveAskLayoutMode(viewportWidth, workbenchActive),
+    [viewportWidth, workbenchActive],
+  );
+
+  const prevWorkbenchActiveRef = useRef(workbenchActive);
+  useEffect(() => {
+    if (!prevWorkbenchActiveRef.current && workbenchActive) {
+      setRightDockTab("studio");
+      if (layoutSpec.useDrawer) {
+        setDrawerOpen(true);
+      }
+    }
+    prevWorkbenchActiveRef.current = workbenchActive;
+  }, [workbenchActive, layoutSpec.useDrawer]);
+
+  useEffect(() => {
+    if (!layoutSpec.useDrawer || !drawerOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setDrawerOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [layoutSpec.useDrawer, drawerOpen]);
 
   const handleSelectMentionVault = (vid: string, vname: string) => {
     const applied = applyVaultMentionSelection(poolEntries, selectedVaultIds, vid, {
@@ -648,12 +717,25 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
   const handleClickInlineCitation = (turnId: string, cit: AgentCitation) => {
     setSelectedTurnForCitations(turnId);
     setRightOpen(true);
+    setRightDockTab("citations");
+    if (layoutSpec.useDrawer) {
+      setDrawerOpen(true);
+    }
     const key = makeCitationKey(cit);
     setActiveCitationKey(key);
     void readCitation(cit);
     setTimeout(() => {
       citationCardRefs.current[key]?.scrollIntoView({ behavior: "smooth", block: "nearest" });
     }, 60);
+  };
+
+  const handleVlmDeepReadCitation = (cit: AgentCitation) => {
+    const pageLabel =
+      cit.page_num !== null && cit.page_num !== undefined
+        ? `第 ${Number(cit.page_num) + 1} 页`
+        : "关键页面";
+    const prompt = `请调用视觉读图工具 (kb_inspect_visual) 深入查看知识库「${cit.vault_name || cit.vault_id}」中的 PDF 原件「${cit.source}」（${pageLabel}），识别其中可能缺失的文字、表格、尺寸参数或图示并给出完整解读。`;
+    void sendQuestion(prompt, "fast", undefined, { explicitVisualFocus: true });
   };
 
   const handleSubmit = () => {
@@ -724,60 +806,345 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
 
   const llmReady = Boolean(assistantConfig?.llm_ready);
   const activeModalVault = modalState.vaultId ? assistantConfig?.vaults?.[modalState.vaultId] : undefined;
+  const localVaultOptions = useMemo(
+    () => localVaultItems.map(({ id, info }) => ({ id, name: info.name || id })),
+    [localVaultItems],
+  );
+  const hasStudioContent = Boolean(
+    workspace && ((workspace.blocks?.length || 0) > 0 || (workspace.artifacts?.length || 0) > 0),
+  );
+  const citationsCount = activeCitationTurn?.citations.length || 0;
+
+  const renderCitationsPanelBody = () => (
+    <div className="flex-1 space-y-4 overflow-y-auto p-3">
+      {groupedCitations.length === 0 ? (
+        <div className="rounded-xl border border-dashed border-[var(--border-default)] px-3 py-8 text-center text-[11px] text-[var(--ink-muted)]">
+          提问并引用资料后，这里将按知识库分组列出全部出处并支持重读原文。
+        </div>
+      ) : (
+        groupedCitations.map((group) => (
+          <div key={group.vaultId} className="space-y-2">
+            <div className="flex items-center justify-between px-1 text-[11px] font-bold text-[var(--ink-secondary)]">
+              <span className="truncate">{group.vaultName}</span>
+              <span className="font-mono text-[var(--ink-muted)]">{group.citations.length}</span>
+            </div>
+            <div className="space-y-2">
+              {group.citations.map((cit) => {
+                const key = makeCitationKey(cit);
+                const isActive = activeCitationKey === key;
+                const loc = formatCitationLocation(cit);
+                const liveRead = citationReads[key];
+                const readRes = liveRead?.result;
+                const badge = classifyCitationBadge(cit.source, cit.layer);
+                const baseName = cit.source.split("/").pop() || cit.source;
+                const vaultKind = assistantConfig?.vaults?.[cit.vault_id]?.kind;
+                const canOpenNative =
+                  cit.layer !== "memory" && !cit.source.startsWith("补充/") && vaultKind !== "remote";
+                const showVlmDeepRead = vaultKind !== "remote" && isSparsePdfCitation(cit);
+                const originSources = Array.isArray(cit.origin_sources) ? cit.origin_sources.filter(Boolean) : [];
+                const badgeCls =
+                  badge.kind === "pdf"
+                    ? "bg-rose-500/12 text-rose-700 dark:text-rose-300"
+                    : badge.kind === "image"
+                      ? "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
+                      : badge.kind === "wiki"
+                        ? "bg-indigo-500/12 text-indigo-700 dark:text-indigo-300"
+                        : badge.kind === "memory"
+                          ? "bg-amber-500/12 text-amber-700 dark:text-amber-300"
+                          : "bg-[var(--bg-muted)] text-[var(--ink-secondary)]";
+                return (
+                  <div
+                    key={`${key}-${cit.n}`}
+                    ref={(el) => {
+                      citationCardRefs.current[key] = el;
+                    }}
+                    className={`rounded-xl border p-2.5 text-xs transition-colors ${
+                      isActive
+                        ? "border-[var(--accent)] bg-[var(--bg-surface)] shadow-xs"
+                        : "border-[var(--border-default)] bg-[var(--bg-surface)] hover:border-[var(--accent)]/60"
+                    }`}
+                  >
+                    <div
+                      role="button"
+                      tabIndex={0}
+                      title="点击打开出处并定位原文"
+                      onClick={() => openCitationInViewer(cit)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          openCitationInViewer(cit);
+                        }
+                      }}
+                      className="cursor-pointer rounded-lg outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="rounded bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[10px] font-bold text-[var(--accent)]">
+                              [{cit.n}]
+                            </span>
+                            <span className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${badgeCls}`}>
+                              {badge.label}
+                            </span>
+                            {loc && (
+                              <span className="font-mono text-[10px] text-[var(--ink-muted)]">{loc}</span>
+                            )}
+                          </div>
+                          <div className="mt-1 truncate font-semibold text-[var(--ink-primary)] hover:text-[var(--accent)]" title={cit.source}>
+                            {baseName}
+                          </div>
+                          {baseName !== cit.source && (
+                            <div className="truncate font-mono text-[10px] text-[var(--ink-muted)]" title={cit.source}>
+                              {cit.source}
+                            </div>
+                          )}
+                          {cit.heading && (
+                            <div className="truncate text-[11px] text-[var(--ink-secondary)]">{cit.heading}</div>
+                          )}
+                        </div>
+                      </div>
+
+                      {cit.snippet && !readRes && (
+                        <p className="mt-1.5 line-clamp-3 whitespace-pre-wrap text-[11px] leading-relaxed text-[var(--ink-secondary)]">
+                          {cit.snippet}
+                        </p>
+                      )}
+                    </div>
+
+                    {originSources.length > 0 && (
+                      <div className="mt-1.5 flex flex-wrap items-center gap-1 border-t border-[var(--border-subtle)]/70 pt-1.5">
+                        <span className="text-[10px] font-medium text-[var(--ink-muted)]">原资料:</span>
+                        {originSources.slice(0, 4).map((orig) => {
+                          const origName = orig.split("/").pop() || orig;
+                          return (
+                            <button
+                              key={`${key}-orig-${orig}`}
+                              type="button"
+                              title={`直接查看原资料：${orig}`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openCitationInViewer(cit, orig);
+                              }}
+                              className="max-w-[155px] truncate rounded-md border border-[var(--border-default)] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--ink-secondary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                            >
+                              {origName}
+                            </button>
+                          );
+                        })}
+                        {originSources.length > 4 && (
+                          <span className="text-[10px] text-[var(--ink-muted)]">+{originSources.length - 4}</span>
+                        )}
+                      </div>
+                    )}
+
+                    {cit.errata_pins && cit.errata_pins.length > 0 && (
+                      <div className="mt-1.5 space-y-1">
+                        {cit.errata_pins.map((ep, idx) => (
+                          <div
+                            key={`${key}-ep-${idx}`}
+                            className="rounded border border-amber-200 bg-amber-50/70 px-2 py-1 text-[10px] text-amber-900 dark:border-amber-800 dark:bg-amber-950/35 dark:text-amber-200"
+                          >
+                            [人工勘误] {ep.text}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {readRes && (
+                      <div className="mt-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-2 text-[11px]">
+                        {readRes.status === "ok" ? (
+                          <div className="max-h-48 overflow-y-auto whitespace-pre-wrap font-mono text-[10.5px] leading-relaxed text-[var(--ink-primary)]">
+                            {readRes.content || readRes.text || "（空白片段）"}
+                          </div>
+                        ) : (
+                          <div className="text-rose-600 dark:text-rose-400">
+                            {readRes.error || "当前权限或网络状态不允许重读原文"}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-1.5 text-[11px]">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={liveRead?.loading}
+                          title="打开原文查看器并定位到引用出处"
+                          onClick={() => openCitationInViewer(cit)}
+                          className="inline-flex items-center gap-1 font-medium text-[var(--ink-secondary)] hover:text-[var(--accent)] disabled:opacity-50"
+                        >
+                          <Eye className="h-3 w-3" />
+                          <span>{liveRead?.loading ? "读取中..." : "查看出处"}</span>
+                        </button>
+                        {showVlmDeepRead && (
+                          <button
+                            type="button"
+                            disabled={streaming || planning}
+                            title="触发内置 VLM 视觉模型直接深读此 PDF 页面图"
+                            onClick={() => handleVlmDeepReadCitation(cit)}
+                            className="inline-flex items-center gap-1 rounded bg-indigo-500/12 px-1.5 py-0.5 text-[10.5px] font-semibold text-indigo-700 hover:bg-indigo-500/20 disabled:opacity-50 dark:text-indigo-300"
+                          >
+                            <ScanEye className="h-3 w-3" />
+                            <span>VLM 深读此页</span>
+                          </button>
+                        )}
+                        {canOpenNative && (
+                          <button
+                            type="button"
+                            title="使用系统默认程序打开原资料文件"
+                            onClick={() => void handleOpenSourceFileNative(cit)}
+                            className="inline-flex items-center gap-1 font-medium text-[var(--ink-secondary)] hover:text-[var(--accent)]"
+                          >
+                            <FolderOpen className="h-3 w-3" />
+                            <span>打开原文件</span>
+                          </button>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onJumpWorkbenchCitation(
+                            buildWorkbenchJumpPayload(cit, activeCitationTurn?.question || ""),
+                          )
+                        }
+                        className="inline-flex items-center gap-1 font-medium text-[var(--accent)] hover:underline"
+                      >
+                        <span>检索测试</span>
+                        <ExternalLink className="h-3 w-3" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        ))
+      )}
+    </div>
+  );
+
+  const renderStudioPane = () => (
+    <DocumentStudioPane
+      workspace={workspace}
+      convId={activeConvId || undefined}
+      ephemeralWsId={ephemeralWsId || undefined}
+      studioState={studioState}
+      loading={workspaceLoading}
+      saving={workspaceSaving}
+      streaming={streaming}
+      conflict={workspaceConflict}
+      citations={activeCitationTurn?.citations || []}
+      localVaults={localVaultOptions}
+      onClose={() => {
+        closeStudio();
+        if (layoutSpec.useDrawer && !rightOpen) {
+          setDrawerOpen(false);
+        } else if (layoutSpec.useDrawer && rightOpen) {
+          setRightDockTab("citations");
+        }
+      }}
+      onSetTab={setStudioTab}
+      onRefreshWorkspace={refreshWorkspace}
+      onSaveBlocks={saveWorkspaceBlocks}
+      onApplyDiffHunk={applyDiffHunk}
+      onRollbackRev={rollbackWorkspaceRev}
+      onStartSelectionRewrite={startSelectionRewrite}
+      onCancelSelectionRewrite={cancelSelectionRewrite}
+      onSubmitSelectionRewrite={submitSelectionRewrite}
+      onSaveToWiki={saveWorkspaceToWikiVault}
+      onClickCitation={(cit) =>
+        handleClickInlineCitation(activeCitationTurn?.id || turns[turns.length - 1]?.id || "", cit)
+      }
+      onToast={onToast}
+    />
+  );
 
   return (
-    <div className="flex min-h-0 flex-1 overflow-hidden bg-[var(--bg-surface)]">
-      {/* Left Rail: Conversation History (248px) */}
-      <aside className="hidden w-[248px] shrink-0 flex-col border-r border-[var(--border-default)] bg-[var(--bg-sidebar)] md:flex">
-        <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-3 py-2.5">
-          <div className="flex items-center gap-1.5 text-xs font-bold text-[var(--ink-primary)]">
-            <History className="h-3.5 w-3.5 text-[var(--accent)]" />
-            <span>对话历史</span>
-          </div>
-          <button
-            type="button"
-            onClick={() => startNewChat()}
-            className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 py-1 text-[11px] font-semibold text-white shadow-2xs hover:bg-[var(--accent-hover)]"
-          >
-            <Plus className="h-3 w-3" />
-            新对话
-          </button>
-        </div>
-
-        {isIncognito && (
-          <div className="mx-2.5 mt-2.5 rounded-xl border border-amber-200 bg-amber-50/80 px-2.5 py-2 text-[11px] text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/30 dark:text-amber-200">
-            <div className="flex items-center gap-1.5 font-semibold">
-              <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
-              <span>当前为无痕会话</span>
-            </div>
-            <p className="mt-0.5 leading-relaxed opacity-90">
-              含敏感或仅本机库，对话与检索词不保存至本机历史文件。
-            </p>
-          </div>
-        )}
-
-        <div className="px-2.5 pt-2">
-          <div className="flex items-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-1 focus-within:border-[var(--accent)]">
-            <Search className="h-3 w-3 shrink-0 text-[var(--ink-muted)]" />
-            <input
-              type="text"
-              value={historyQuery}
-              onChange={(e) => setHistoryQuery(e.target.value)}
-              placeholder="搜索历史标题或提问..."
-              className="min-w-0 flex-1 bg-transparent text-[11px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none"
-            />
-            {historyQuery && (
-              <button
-                type="button"
-                aria-label="清空历史搜索"
-                onClick={() => setHistoryQuery("")}
-                className="text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+    <div className="relative flex min-h-0 flex-1 overflow-hidden bg-[var(--bg-surface)]">
+      {/* Left Rail: Conversation History (240px full, or 48px collapsed strip at 1024-1367px when studio is open) */}
+      <aside
+        className={`hidden shrink-0 flex-col border-r border-[var(--border-default)] bg-[var(--bg-sidebar)] transition-[width] duration-150 md:flex ${
+          layoutSpec.collapseLeftRail ? "w-[48px]" : "w-[240px]"
+        }`}
+      >
+        {layoutSpec.collapseLeftRail ? (
+          <div className="flex flex-1 flex-col items-center gap-2 py-2.5">
+            <button
+              type="button"
+              title="新对话"
+              onClick={() => startNewChat()}
+              className="flex h-8 w-8 items-center justify-center rounded-lg bg-[var(--accent)] text-white shadow-2xs hover:bg-[var(--accent-hover)]"
+            >
+              <Plus className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              title="收起工作台以展开历史列表"
+              onClick={() => closeStudio()}
+              className="flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--ink-secondary)] hover:text-[var(--accent)]"
+            >
+              <History className="h-4 w-4" />
+            </button>
+            {isIncognito && (
+              <span
+                title="当前为无痕会话"
+                className="flex h-7 w-7 items-center justify-center rounded-lg bg-amber-500/15 text-amber-700 dark:text-amber-300"
               >
-                <X className="h-3 w-3" />
-              </button>
+                <ShieldAlert className="h-3.5 w-3.5" />
+              </span>
             )}
           </div>
-        </div>
+        ) : (
+          <>
+            <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-3 py-2.5">
+              <div className="flex items-center gap-1.5 text-xs font-bold text-[var(--ink-primary)]">
+                <History className="h-3.5 w-3.5 text-[var(--accent)]" />
+                <span>对话历史</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => startNewChat()}
+                className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 py-1 text-[11px] font-semibold text-white shadow-2xs hover:bg-[var(--accent-hover)]"
+              >
+                <Plus className="h-3 w-3" />
+                新对话
+              </button>
+            </div>
+
+            {isIncognito && (
+              <div className="mx-2.5 mt-2.5 rounded-xl border border-amber-200 bg-amber-50/80 px-2.5 py-2 text-[11px] text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/30 dark:text-amber-200">
+                <div className="flex items-center gap-1.5 font-semibold">
+                  <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+                  <span>当前为无痕会话</span>
+                </div>
+                <p className="mt-0.5 leading-relaxed opacity-90">
+                  含敏感或仅本机库，对话与检索词不保存至本机历史文件。
+                </p>
+              </div>
+            )}
+
+            <div className="px-2.5 pt-2">
+              <div className="flex items-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-1 focus-within:border-[var(--accent)]">
+                <Search className="h-3 w-3 shrink-0 text-[var(--ink-muted)]" />
+                <input
+                  type="text"
+                  value={historyQuery}
+                  onChange={(e) => setHistoryQuery(e.target.value)}
+                  placeholder="搜索历史标题或提问..."
+                  className="min-w-0 flex-1 bg-transparent text-[11px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none"
+                />
+                {historyQuery && (
+                  <button
+                    type="button"
+                    aria-label="清空历史搜索"
+                    onClick={() => setHistoryQuery("")}
+                    className="text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                )}
+              </div>
+            </div>
 
         <div className="flex-1 space-y-1 overflow-y-auto p-2.5">
           {historyList.length === 0 ? (
@@ -911,6 +1278,8 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
             })
           )}
         </div>
+          </>
+        )}
       </aside>
 
       {/* Center Stage: Chat Thread + Scope Bar + Composer */}
@@ -986,12 +1355,55 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => setRightOpen((v) => !v)}
+              onClick={() => {
+                if (layoutSpec.useDrawer) {
+                  if (drawerOpen && rightDockTab === "studio" && workbenchActive) {
+                    setDrawerOpen(false);
+                  } else {
+                    openStudio();
+                    setRightDockTab("studio");
+                    setDrawerOpen(true);
+                  }
+                } else if (workbenchActive) {
+                  closeStudio();
+                } else {
+                  openStudio();
+                  setRightDockTab("studio");
+                }
+              }}
+              title={workbenchActive ? "收起活文档工作台" : "展开活文档工作台"}
+              className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors ${
+                workbenchActive
+                  ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                  : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+              }`}
+            >
+              <FileText className="h-3.5 w-3.5" />
+              <span>工作台{hasStudioContent && workspace ? ` r${workspace.rev}` : ""}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (layoutSpec.useDrawer) {
+                  if (drawerOpen && rightDockTab === "citations") {
+                    setDrawerOpen(false);
+                  } else {
+                    setRightOpen(true);
+                    setRightDockTab("citations");
+                    setDrawerOpen(true);
+                  }
+                } else if (layoutSpec.useRightTabs && workbenchActive) {
+                  setRightOpen(true);
+                  setRightDockTab((prev) => (prev === "citations" ? "studio" : "citations"));
+                } else {
+                  setRightOpen((v) => !v);
+                }
+              }}
               title={rightOpen ? "收起出处面板" : "展开出处面板"}
               className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
             >
               {rightOpen ? <PanelRightClose className="h-3.5 w-3.5" /> : <PanelRightOpen className="h-3.5 w-3.5" />}
-              <span>出处 ({activeCitationTurn?.citations.length || 0})</span>
+              <span>出处 ({citationsCount})</span>
             </button>
           </div>
         </div>
@@ -1229,12 +1641,16 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
 
                       {/* Inline Visual Assets from Citations */}
                       {!turn.streaming && turn.citations.length > 0 && !suppress && (
-                        <VisualAssetStrip citations={turn.citations} suppress={suppress} />
+                        <VisualAssetStrip
+                          citations={turn.citations}
+                          suppress={suppress}
+                          onJumpToCitation={(cit) => handleClickInlineCitation(turn.id, cit)}
+                        />
                       )}
 
                       {/* Turn Footer Actions */}
                       {!turn.streaming && (turn.answer || (turn.citations.length > 0 && !suppress)) && (
-                        <div className="flex items-center justify-between pt-1 text-[11px] text-[var(--ink-muted)]">
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px] text-[var(--ink-muted)]">
                           <div className="flex flex-wrap items-center gap-2">
                             {turn.citations.length > 0 && !suppress && (
                               <button
@@ -1242,10 +1658,25 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
                                 onClick={() => {
                                   setSelectedTurnForCitations(turn.id);
                                   setRightOpen(true);
+                                  setRightDockTab("citations");
+                                  if (layoutSpec.useDrawer) {
+                                    setDrawerOpen(true);
+                                  }
                                 }}
                                 className="font-medium text-[var(--accent)] hover:underline"
                               >
                                 查看 {turn.citations.length} 条出处
+                              </button>
+                            )}
+                            {shouldOfferStudioHydration(turn) && (
+                              <button
+                                type="button"
+                                disabled={workspaceLoading}
+                                onClick={() => void hydrateTurnToStudio(turn)}
+                                className="inline-flex items-center gap-1 rounded-md border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-2 py-0.5 text-[10.5px] font-semibold text-[var(--accent)] hover:bg-[var(--accent)]/15 disabled:opacity-50"
+                              >
+                                <PanelRightOpen className="h-3 w-3" />
+                                <span>在工作台打开</span>
                               </button>
                             )}
                             {(turn.mode === "deep_research" || turn.retrieval_mode === "deep_research") && (
@@ -1723,211 +2154,141 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
         </div>
       </main>
 
-      {/* Right Rail: Grouped Citations & Live Reader (320px) */}
-      {rightOpen && (
-        <aside className="hidden w-[320px] shrink-0 flex-col border-l border-[var(--border-default)] bg-[var(--bg-sidebar)] lg:flex">
+      {/* Right Panels: Three-tier Responsive Layout */}
+      {/* Tier 1 (< 1024px): Slide-over Drawer */}
+      {layoutSpec.useDrawer && drawerOpen && (
+        <>
+          <div
+            aria-hidden="true"
+            onClick={() => setDrawerOpen(false)}
+            className="fixed inset-0 z-30 bg-black/40 backdrop-blur-[1px]"
+          />
+          <aside
+            role="dialog"
+            aria-label="工作台与出处抽屉"
+            className="fixed inset-y-0 right-0 z-40 flex w-[min(94vw,460px)] flex-col border-l border-[var(--border-default)] bg-[var(--bg-sidebar)] shadow-2xl"
+          >
+            <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2">
+              <div className="inline-flex rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] p-0.5 text-xs">
+                <button
+                  type="button"
+                  onClick={() => {
+                    openStudio();
+                    setRightDockTab("studio");
+                  }}
+                  className={`rounded-md px-2.5 py-1 font-semibold ${
+                    rightDockTab === "studio"
+                      ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                      : "text-[var(--ink-secondary)]"
+                  }`}
+                >
+                  活文档工作台
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRightDockTab("citations")}
+                  className={`rounded-md px-2.5 py-1 font-semibold ${
+                    rightDockTab === "citations"
+                      ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                      : "text-[var(--ink-secondary)]"
+                  }`}
+                >
+                  出处核验 ({citationsCount})
+                </button>
+              </div>
+              <button
+                type="button"
+                aria-label="关闭抽屉"
+                onClick={() => setDrawerOpen(false)}
+                className="rounded-lg p-1 text-[var(--ink-muted)] hover:bg-[var(--bg-muted)] hover:text-[var(--ink-primary)]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+              {rightDockTab === "studio" ? renderStudioPane() : renderCitationsPanelBody()}
+            </div>
+          </aside>
+        </>
+      )}
+
+      {/* Tier 2 (1024px - 1367px): Tabbed Dock when Studio is active, or Citation Rail */}
+      {!layoutSpec.useDrawer && layoutSpec.useRightTabs && (workbenchActive || rightOpen) && (
+        <aside
+          className={`flex shrink-0 flex-col border-l border-[var(--border-default)] bg-[var(--bg-sidebar)] ${
+            workbenchActive ? "w-[440px]" : "w-[320px]"
+          }`}
+        >
+          {workbenchActive ? (
+            <>
+              <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-1.5 text-xs">
+                <div className="inline-flex rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setRightDockTab("studio")}
+                    className={`rounded-md px-2.5 py-1 text-[11px] font-semibold ${
+                      rightDockTab === "studio"
+                        ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                        : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+                    }`}
+                  >
+                    活文档工作台
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRightOpen(true);
+                      setRightDockTab("citations");
+                    }}
+                    className={`rounded-md px-2.5 py-1 text-[11px] font-semibold ${
+                      rightDockTab === "citations"
+                        ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                        : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+                    }`}
+                  >
+                    出处核验 ({citationsCount})
+                  </button>
+                </div>
+              </div>
+              <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+                {rightDockTab === "studio" ? renderStudioPane() : renderCitationsPanelBody()}
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-3.5 py-2.5">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-[var(--ink-primary)]">
+                  <BookOpen className="h-3.5 w-3.5 text-[var(--accent)]" />
+                  <span>出处与原文核验</span>
+                </div>
+                <span className="rounded bg-[var(--bg-muted)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--ink-secondary)]">
+                  {citationsCount} 条
+                </span>
+              </div>
+              {renderCitationsPanelBody()}
+            </>
+          )}
+        </aside>
+      )}
+
+      {/* Tier 3 (>= 1368px): Comfortable Side-by-Side Split */}
+      {!layoutSpec.useDrawer && !layoutSpec.useRightTabs && workbenchActive && (
+        <aside className="flex w-[420px] shrink-0 flex-col border-l border-[var(--border-default)] bg-[var(--bg-surface)] xl:w-[460px]">
+          {renderStudioPane()}
+        </aside>
+      )}
+      {!layoutSpec.useDrawer && !layoutSpec.useRightTabs && rightOpen && (
+        <aside className="flex w-[300px] shrink-0 flex-col border-l border-[var(--border-default)] bg-[var(--bg-sidebar)] xl:w-[320px]">
           <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-3.5 py-2.5">
             <div className="flex items-center gap-1.5 text-xs font-bold text-[var(--ink-primary)]">
               <BookOpen className="h-3.5 w-3.5 text-[var(--accent)]" />
               <span>出处与原文核验</span>
             </div>
             <span className="rounded bg-[var(--bg-muted)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--ink-secondary)]">
-              {activeCitationTurn?.citations.length || 0} 条
+              {citationsCount} 条
             </span>
           </div>
-
-          <div className="flex-1 space-y-4 overflow-y-auto p-3">
-            {groupedCitations.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-[var(--border-default)] px-3 py-8 text-center text-[11px] text-[var(--ink-muted)]">
-                提问并引用资料后，这里将按知识库分组列出全部出处并支持重读原文。
-              </div>
-            ) : (
-              groupedCitations.map((group) => (
-                <div key={group.vaultId} className="space-y-2">
-                  <div className="flex items-center justify-between px-1 text-[11px] font-bold text-[var(--ink-secondary)]">
-                    <span className="truncate">{group.vaultName}</span>
-                    <span className="font-mono text-[var(--ink-muted)]">{group.citations.length}</span>
-                  </div>
-                  <div className="space-y-2">
-                    {group.citations.map((cit) => {
-                      const key = makeCitationKey(cit);
-                      const isActive = activeCitationKey === key;
-                      const loc = formatCitationLocation(cit);
-                      const liveRead = citationReads[key];
-                      const readRes = liveRead?.result;
-                      const badge = classifyCitationBadge(cit.source, cit.layer);
-                      const baseName = cit.source.split("/").pop() || cit.source;
-                      const vaultKind = assistantConfig?.vaults?.[cit.vault_id]?.kind;
-                      const canOpenNative =
-                        cit.layer !== "memory" && !cit.source.startsWith("补充/") && vaultKind !== "remote";
-                      const originSources = Array.isArray(cit.origin_sources) ? cit.origin_sources.filter(Boolean) : [];
-                      const badgeCls =
-                        badge.kind === "pdf"
-                          ? "bg-rose-500/12 text-rose-700 dark:text-rose-300"
-                          : badge.kind === "image"
-                            ? "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
-                            : badge.kind === "wiki"
-                              ? "bg-indigo-500/12 text-indigo-700 dark:text-indigo-300"
-                              : badge.kind === "memory"
-                                ? "bg-amber-500/12 text-amber-700 dark:text-amber-300"
-                                : "bg-[var(--bg-muted)] text-[var(--ink-secondary)]";
-                      return (
-                        <div
-                          key={`${key}-${cit.n}`}
-                          ref={(el) => {
-                            citationCardRefs.current[key] = el;
-                          }}
-                          className={`rounded-xl border p-2.5 text-xs transition-colors ${
-                            isActive
-                              ? "border-[var(--accent)] bg-[var(--bg-surface)] shadow-xs"
-                              : "border-[var(--border-default)] bg-[var(--bg-surface)] hover:border-[var(--accent)]/60"
-                          }`}
-                        >
-                          <div
-                            role="button"
-                            tabIndex={0}
-                            title="点击打开出处并定位原文"
-                            onClick={() => openCitationInViewer(cit)}
-                            onKeyDown={(e) => {
-                              if (e.key === "Enter" || e.key === " ") {
-                                e.preventDefault();
-                                openCitationInViewer(cit);
-                              }
-                            }}
-                            className="cursor-pointer rounded-lg outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-                          >
-                            <div className="flex items-start justify-between gap-2">
-                              <div className="min-w-0 flex-1">
-                                <div className="flex flex-wrap items-center gap-1.5">
-                                  <span className="rounded bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[10px] font-bold text-[var(--accent)]">
-                                    [{cit.n}]
-                                  </span>
-                                  <span className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${badgeCls}`}>
-                                    {badge.label}
-                                  </span>
-                                  {loc && (
-                                    <span className="font-mono text-[10px] text-[var(--ink-muted)]">{loc}</span>
-                                  )}
-                                </div>
-                                <div className="mt-1 truncate font-semibold text-[var(--ink-primary)] hover:text-[var(--accent)]" title={cit.source}>
-                                  {baseName}
-                                </div>
-                                {baseName !== cit.source && (
-                                  <div className="truncate font-mono text-[10px] text-[var(--ink-muted)]" title={cit.source}>
-                                    {cit.source}
-                                  </div>
-                                )}
-                                {cit.heading && (
-                                  <div className="truncate text-[11px] text-[var(--ink-secondary)]">{cit.heading}</div>
-                                )}
-                              </div>
-                            </div>
-
-                            {cit.snippet && !readRes && (
-                              <p className="mt-1.5 line-clamp-3 whitespace-pre-wrap text-[11px] leading-relaxed text-[var(--ink-secondary)]">
-                                {cit.snippet}
-                              </p>
-                            )}
-                          </div>
-
-                          {originSources.length > 0 && (
-                            <div className="mt-1.5 flex flex-wrap items-center gap-1 border-t border-[var(--border-subtle)]/70 pt-1.5">
-                              <span className="text-[10px] font-medium text-[var(--ink-muted)]">原资料:</span>
-                              {originSources.slice(0, 4).map((orig) => {
-                                const origName = orig.split("/").pop() || orig;
-                                return (
-                                  <button
-                                    key={`${key}-orig-${orig}`}
-                                    type="button"
-                                    title={`直接查看原资料：${orig}`}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      openCitationInViewer(cit, orig);
-                                    }}
-                                    className="max-w-[155px] truncate rounded-md border border-[var(--border-default)] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--ink-secondary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
-                                  >
-                                    {origName}
-                                  </button>
-                                );
-                              })}
-                              {originSources.length > 4 && (
-                                <span className="text-[10px] text-[var(--ink-muted)]">+{originSources.length - 4}</span>
-                              )}
-                            </div>
-                          )}
-
-                          {cit.errata_pins && cit.errata_pins.length > 0 && (
-                            <div className="mt-1.5 space-y-1">
-                              {cit.errata_pins.map((ep, idx) => (
-                                <div
-                                  key={`${key}-ep-${idx}`}
-                                  className="rounded border border-amber-200 bg-amber-50/70 px-2 py-1 text-[10px] text-amber-900 dark:border-amber-800 dark:bg-amber-950/35 dark:text-amber-200"
-                                >
-                                  [人工勘误] {ep.text}
-                                </div>
-                              ))}
-                            </div>
-                          )}
-
-                          {readRes && (
-                            <div className="mt-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-2 text-[11px]">
-                              {readRes.status === "ok" ? (
-                                <div className="max-h-48 overflow-y-auto whitespace-pre-wrap font-mono text-[10.5px] leading-relaxed text-[var(--ink-primary)]">
-                                  {readRes.content || readRes.text || "（空白片段）"}
-                                </div>
-                              ) : (
-                                <div className="text-rose-600 dark:text-rose-400">
-                                  {readRes.error || "当前权限或网络状态不允许重读原文"}
-                                </div>
-                              )}
-                            </div>
-                          )}
-
-                          <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-1.5 text-[11px]">
-                            <div className="flex items-center gap-2.5">
-                              <button
-                                type="button"
-                                disabled={liveRead?.loading}
-                                title="打开原文查看器并定位到引用出处"
-                                onClick={() => openCitationInViewer(cit)}
-                                className="inline-flex items-center gap-1 font-medium text-[var(--ink-secondary)] hover:text-[var(--accent)] disabled:opacity-50"
-                              >
-                                <Eye className="h-3 w-3" />
-                                <span>{liveRead?.loading ? "读取中..." : "查看出处"}</span>
-                              </button>
-                              {canOpenNative && (
-                                <button
-                                  type="button"
-                                  title="使用系统默认程序打开原资料文件"
-                                  onClick={() => void handleOpenSourceFileNative(cit)}
-                                  className="inline-flex items-center gap-1 font-medium text-[var(--ink-secondary)] hover:text-[var(--accent)]"
-                                >
-                                  <FolderOpen className="h-3 w-3" />
-                                  <span>打开原文件</span>
-                                </button>
-                              )}
-                            </div>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                onJumpWorkbenchCitation(
-                                  buildWorkbenchJumpPayload(cit, activeCitationTurn?.question || ""),
-                                )
-                              }
-                              className="inline-flex items-center gap-1 font-medium text-[var(--accent)] hover:underline"
-                            >
-                              <span>检索测试</span>
-                              <ExternalLink className="h-3 w-3" />
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              ))
-            )}
-          </div>
+          {renderCitationsPanelBody()}
         </aside>
       )}
 
@@ -2073,6 +2434,40 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
             </div>
           )}
 
+          <div className="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/50 p-3">
+            <div className="flex items-center justify-between">
+              <span className="font-semibold text-[var(--ink-primary)]">视觉读图策略 (VLM)</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setLlmModalOpen(false);
+                  onOpenAgentConfig();
+                }}
+                className="text-[11px] font-medium text-[var(--accent)] hover:underline"
+              >
+                详细 VLM 参数
+              </button>
+            </div>
+            <label className="flex items-center gap-2 text-[11px] text-[var(--ink-secondary)]">
+              <input
+                type="checkbox"
+                checked={llmSupportsVision}
+                onChange={(e) => setLlmSupportsVision(e.target.checked)}
+              />
+              当前问答主模型支持视觉 (supports_vision)
+            </label>
+            <select
+              value={llmVlmMode}
+              onChange={(e) => setLlmVlmMode(e.target.value)}
+              className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs"
+            >
+              <option value="inherit_compiler">继承编译器 VLM 设置</option>
+              <option value="reuse_main">复用问答主模型读图</option>
+              <option value="custom">自定义独立问答 VLM（需在全局模型设置中填写端点）</option>
+              <option value="disabled">禁用问答读图</option>
+            </select>
+          </div>
+
           {llmTestMsg && (
             <div
               className={`rounded-lg px-2.5 py-1.5 text-[11px] ${
@@ -2141,7 +2536,11 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
                   try {
                     const ok = await updateAssistantLlm(
                       llmMode === "inherit"
-                        ? { mode: "inherit" }
+                        ? {
+                            mode: "inherit",
+                            supports_vision: llmSupportsVision,
+                            vlm_mode: llmVlmMode,
+                          }
                         : {
                             mode: "custom",
                             protocol: llmProtocol,
@@ -2150,6 +2549,8 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
                             ...(llmApiKey.trim() ? { api_key: llmApiKey.trim() } : {}),
                             ...(llmClearKey ? { clear_api_key: true } : {}),
                             disable_thinking: llmDisableThinking,
+                            supports_vision: llmSupportsVision,
+                            vlm_mode: llmVlmMode,
                           },
                     );
                     if (ok) setLlmModalOpen(false);
