@@ -825,6 +825,43 @@ class TestDeepResearchVisualCandidates(unittest.TestCase):
         self.assertEqual(vcands[0]["source"], "arch.pdf")
         self.assertEqual(vcands[0]["page_num"], 0)
 
+    def test_studio_layout_prompt_prefix_cache_invariance_and_template_path_ban(self) -> None:
+        base_prompt = asst.build_agent_system_prompt(
+            _sample_catalog(),
+            active_tools=asst.AGENT_TOOL_SCHEMAS,
+        )
+        self.assertNotIn("办公排版与汇报结构规范", base_prompt)
+        self.assertNotIn("工作台工具补充", base_prompt)
+
+        studio_prompt = asst.build_agent_system_prompt(
+            _sample_catalog(),
+            active_tools=list(asst.AGENT_TOOL_SCHEMAS) + list(asst.AGENT_STUDIO_TOOL_SCHEMAS),
+        )
+        self.assertIn("办公排版与汇报结构规范", studio_prompt)
+        self.assertIn("工作台工具补充", studio_prompt)
+
+        # Verify raw template_path is strictly forbidden in office_build
+        pool = tools.EvidencePool()
+        ex = tools.AgentToolExecutor(
+            pool=pool,
+            vault_meta={"v1": {"id": "v1", "name": "主库", "kind": "local"}},
+            local_context_fn=lambda vid, q, ft, mt: {"wiki_hits": [], "primary_hits": [], "memory_hits": []},
+        )
+        bad_tpl = ex.execute(
+            "office_build",
+            {"format": "pptx", "title": "母版测试", "template_path": "/etc/passwd"},
+            asst.CancelToken(),
+        )
+        self.assertTrue(bad_tpl.get("error"))
+        self.assertIn("template_path", bad_tpl["error"])
+
+        bad_aid = ex.execute(
+            "office_build",
+            {"format": "pptx", "title": "母版测试", "template_artifact_id": "../escape"},
+            asst.CancelToken(),
+        )
+        self.assertTrue(bad_aid.get("error"))
+
 
 if __name__ == "__main__":
     unittest.main()

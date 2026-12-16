@@ -539,7 +539,7 @@ _TEXT_SOURCE_EXTS = frozenset({
 })
 _MARKDOWN_SOURCE_EXTS = frozenset({".md", ".markdown", ".mdx"})
 _IMAGE_SOURCE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg"})
-_OFFICE_SOURCE_EXTS = frozenset({".docx", ".pptx", ".xlsx", ".xls", ".doc", ".ppt"})
+_OFFICE_SOURCE_EXTS = frozenset({".docx", ".pptx", ".potx", ".xlsx", ".xls", ".doc", ".ppt"})
 _SOURCE_MIME_MAP: dict[str, str] = {
     ".pdf": "application/pdf",
     ".png": "image/png",
@@ -8991,8 +8991,41 @@ def create_console_server(
                         raw_bytes = build_xlsx(sheets=eff_sheets)
                 elif fmt == "pptx":
                     slides = args.get("slides")
-                    if sandbox_copy is not None and sandbox_copy.suffix.lower() == ".pptx" and not slides and not content:
-                        raw_bytes = sandbox_copy.read_bytes()
+                    tpl_aid = str(args.get("template_artifact_id") or "").strip()
+                    template_bytes: bytes | None = None
+                    if sandbox_copy is not None:
+                        sb_ext = sandbox_copy.suffix.lower()
+                        if sb_ext == ".pptx" and not slides and not content:
+                            raw_bytes = sandbox_copy.read_bytes()
+                        elif sb_ext in {".pptx", ".potx"}:
+                            template_bytes = sandbox_copy.read_bytes()
+                            eff_slides = (
+                                list(slides)
+                                if isinstance(slides, list) and slides
+                                else state._markdown_to_slides(title, content)
+                            )
+                            raw_bytes = build_pptx(
+                                slides=eff_slides,
+                                title=title,
+                                template_bytes=template_bytes,
+                            )
+                        else:
+                            return {"error": f"PPTX 母版仅支持 .pptx 或 .potx 原件（当前为 '{sb_ext or '未知'}'）"}
+                    elif tpl_aid:
+                        tpl_path = state.workspaces.get_artifact_path(ws_id, tpl_aid, ext="pptx")
+                        if tpl_path is None:
+                            return {"error": f"当前工作区未找到母版产物 '{tpl_aid}'"}
+                        template_bytes = tpl_path.read_bytes()
+                        eff_slides = (
+                            list(slides)
+                            if isinstance(slides, list) and slides
+                            else state._markdown_to_slides(title, content)
+                        )
+                        raw_bytes = build_pptx(
+                            slides=eff_slides,
+                            title=title,
+                            template_bytes=template_bytes,
+                        )
                     else:
                         eff_slides = (
                             list(slides)

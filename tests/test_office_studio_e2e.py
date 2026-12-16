@@ -21,7 +21,8 @@ from typing import Any
 
 from wiki_context.console import ConsoleState, create_console_server
 from wiki_context.extract import extract_document
-from wiki_context.ooxml_builder import build_xlsx
+from wiki_context.ooxml_builder import build_pptx, build_xlsx
+from wiki_context.ooxml_patch import optional_office_available
 
 PNG_1X1 = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
@@ -59,6 +60,9 @@ class _ScriptedAnthropicAndVlmHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
 
     def _handle_anthropic(self, body: dict[str, Any]) -> None:
+        if self.__class__.mode == "potx_template_flow":
+            self._handle_potx_flow(body)
+            return
         msgs = body.get("messages") or []
         has_tool_result = any(
             isinstance(m.get("content"), list)
@@ -130,6 +134,95 @@ class _ScriptedAnthropicAndVlmHandler(http.server.BaseHTTPRequestHandler):
         ]
         self._send_sse_anthropic(events)
 
+    def _handle_potx_flow(self, body: dict[str, Any]) -> None:
+        msgs = body.get("messages") or []
+        tool_rounds = sum(
+            1
+            for m in msgs
+            if isinstance(m.get("content"), list)
+            and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in m["content"])
+        )
+        if tool_rounds == 0:
+            # Round 1: build pptx using sandboxed .potx source + reject raw template_path + reject unauthorized vault
+            events = [
+                ("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "tu_potx", "name": "office_build", "input": {}}}),
+                ("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": json.dumps({
+                    "format": "pptx",
+                    "title": "母版汇报",
+                    "vault": "e2e-kb",
+                    "source": "史料/corp_template.potx",
+                    "slides": [{
+                        "title": "母版第一页",
+                        "bullets": ["沙盒母版注入成功"],
+                        "chart": {"type": "bar", "title": "指标", "categories": ["A", "B"], "series": [{"name": "数值", "values": [10, 20]}]},
+                    }],
+                }, ensure_ascii=False)}}),
+                ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+                ("content_block_start", {"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "tu_bad_path", "name": "office_build", "input": {}}}),
+                ("content_block_delta", {"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": json.dumps({
+                    "format": "pptx",
+                    "title": "越权测试",
+                    "template_path": "/etc/passwd",
+                })}}),
+                ("content_block_stop", {"type": "content_block_stop", "index": 1}),
+                ("content_block_start", {"type": "content_block_start", "index": 2, "content_block": {"type": "tool_use", "id": "tu_bad_vault", "name": "office_build", "input": {}}}),
+                ("content_block_delta", {"type": "content_block_delta", "index": 2, "delta": {"type": "input_json_delta", "partial_json": json.dumps({
+                    "format": "pptx",
+                    "title": "未授权库测试",
+                    "vault": "unauthorized-kb",
+                    "source": "史料/corp_template.potx",
+                })}}),
+                ("content_block_stop", {"type": "content_block_stop", "index": 2}),
+                ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "tool_use"}}),
+                ("message_stop", {"type": "message_stop"}),
+            ]
+            self._send_sse_anthropic(events)
+            return
+
+        if tool_rounds == 1:
+            # Extract artifact_id created by tu_potx and verify rejections arrived in tool_results
+            first_aid = ""
+            saw_tpl_err = False
+            saw_vault_err = False
+            for m in msgs:
+                if not isinstance(m.get("content"), list):
+                    continue
+                for b in m["content"]:
+                    if isinstance(b, dict) and b.get("type") == "tool_result":
+                        txt = str(b.get("content") or "")
+                        if b.get("tool_use_id") == "tu_potx":
+                            m_aid = re.search(r"artifact_id=(art_[A-Za-z0-9_]+)", txt)
+                            if m_aid:
+                                first_aid = m_aid.group(1)
+                        elif b.get("tool_use_id") == "tu_bad_path":
+                            saw_tpl_err = "template_path" in txt
+                        elif b.get("tool_use_id") == "tu_bad_vault":
+                            saw_vault_err = "未授权" in txt or "unauthorized" in txt.lower()
+            assert first_aid and saw_tpl_err and saw_vault_err, (first_aid, saw_tpl_err, saw_vault_err)
+            events = [
+                ("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "tu_reuse", "name": "office_build", "input": {}}}),
+                ("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": json.dumps({
+                    "format": "pptx",
+                    "title": "工作区复用母版汇报",
+                    "template_artifact_id": first_aid,
+                    "slides": [{"title": "复用母版页", "bullets": ["工作区产物母版复用成功"]}],
+                }, ensure_ascii=False)}}),
+                ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+                ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "tool_use"}}),
+                ("message_stop", {"type": "message_stop"}),
+            ]
+            self._send_sse_anthropic(events)
+            return
+
+        events = [
+            ("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+            ("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "已完成沙盒 .potx 母版与工作区复用构建 [1]。"}}),
+            ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+            ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn"}}),
+            ("message_stop", {"type": "message_stop"}),
+        ]
+        self._send_sse_anthropic(events)
+
     def _send_sse_anthropic(self, events: list[tuple[str, dict[str, Any]]]) -> None:
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -158,6 +251,7 @@ class TestOfficeStudioE2E(unittest.TestCase):
         self._td = tempfile.TemporaryDirectory()
         self.root = Path(self._td.name)
         _ScriptedAnthropicAndVlmHandler.requests = []
+        _ScriptedAnthropicAndVlmHandler.mode = "studio_flow"
         self.mock_llm = _MockServer(("127.0.0.1", 0), _ScriptedAnthropicAndVlmHandler)
         self.mock_t = threading.Thread(target=self.mock_llm.serve_forever, daemon=True)
         self.mock_t.start()
@@ -331,6 +425,56 @@ class TestOfficeStudioE2E(unittest.TestCase):
         self.assertTrue(eph_dir.is_dir())
         self._api("/api/assistant/workspace/close-ephemeral", {"ephemeral_ws_id": eph_id})
         self.assertFalse(eph_dir.exists())
+
+    def test_office_build_sandboxed_potx_and_template_artifact_e2e(self) -> None:
+        base_pptx = build_pptx(slides=[{"title": "母版", "bullets": ["占位"]}])
+        potx_buf = io.BytesIO()
+        with zipfile.ZipFile(io.BytesIO(base_pptx), "r") as zin, zipfile.ZipFile(potx_buf, "w", zipfile.ZIP_DEFLATED) as zout:
+            for info in zin.infolist():
+                raw = zin.read(info.filename)
+                if info.filename == "[Content_Types].xml":
+                    raw = (
+                        raw.decode("utf-8")
+                        .replace("presentationml.presentation.main+xml", "presentationml.template.main+xml")
+                        .encode("utf-8")
+                    )
+                elif info.filename == "ppt/theme/theme1.xml":
+                    raw = raw.decode("utf-8").replace("2563EB", "AA11BB").encode("utf-8")
+                zout.writestr(info.filename, raw, compress_type=info.compress_type)
+        potx_path = self.kb_dir / "史料" / "corp_template.potx"
+        potx_path.write_bytes(potx_buf.getvalue())
+
+        _ScriptedAnthropicAndVlmHandler.mode = "potx_template_flow"
+        evs = self._sse("/api/assistant/agent-ask", {
+            "vault_ids": ["e2e-kb"],
+            "workbench_active": True,
+            "question": "请使用企业母版生成汇报 pptx",
+        })
+        self.assertEqual(evs[-1][0], "done")
+        meta = next(p for n, p in evs if n == "meta")
+        conv_id = meta["conv_id"]
+
+        ws = self._api(f"/api/assistant/workspace?conv_id={conv_id}")
+        pptx_arts = [a for a in ws["artifacts"] if a.get("ext") == "pptx"]
+        self.assertEqual(len(pptx_arts), 2)
+
+        for art in pptx_arts:
+            art_file = self.state.workspaces.get_artifact_path(ws["ws_id"], art["aid"], ext="pptx")
+            self.assertIsNotNone(art_file)
+            assert art_file is not None
+            with zipfile.ZipFile(art_file, "r") as zf:
+                self.assertIsNone(zf.testzip())
+                if optional_office_available().get("python-pptx"):
+                    self.assertIn("AA11BB", zf.read("ppt/theme/theme1.xml").decode("utf-8"))
+            ext = extract_document(art_file)
+            self.assertTrue(ext.usable)
+
+        if optional_office_available().get("python-pptx"):
+            first_art = next(a for a in pptx_arts if a.get("title") == "母版汇报")
+            first_file = self.state.workspaces.get_artifact_path(ws["ws_id"], first_art["aid"], ext="pptx")
+            assert first_file is not None
+            with zipfile.ZipFile(first_file, "r") as zf1:
+                self.assertIn("ppt/charts/chart1.xml", zf1.namelist())
 
 
 if __name__ == "__main__":

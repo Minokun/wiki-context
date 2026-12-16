@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from .extract import MAX_ARCHIVE_MEMBER_BYTES, _collect_zip_media
+from .ooxml_patch import resolve_opc_target
 from .state_lock import atomic_write_json, resolve_external_tool
 
 DEFAULT_PREVIEW_TIMEOUT_SEC = 30.0
@@ -235,7 +236,7 @@ def _inspect_xlsx(zf: zipfile.ZipFile, path: Path, *, max_rows: int = DEFAULT_XL
     if "xl/workbook.xml" in names and "xl/_rels/workbook.xml.rels" in names:
         rels_root = ET.fromstring(_read_zip_member(zf, "xl/_rels/workbook.xml.rels"))
         rid_map = {
-            r.attrib.get("Id", ""): posixpath.normpath(posixpath.join("xl", r.attrib.get("Target", "").lstrip("/")))
+            r.attrib.get("Id", ""): resolve_opc_target("xl", r.attrib.get("Target", ""))
             for r in _find_all_local(rels_root, "Relationship")
         }
         wb_root = ET.fromstring(_read_zip_member(zf, "xl/workbook.xml"))
@@ -362,7 +363,7 @@ def _inspect_pptx(zf: zipfile.ZipFile, path: Path) -> dict[str, Any]:
     if "ppt/presentation.xml" in names and "ppt/_rels/presentation.xml.rels" in names:
         rels_root = ET.fromstring(_read_zip_member(zf, "ppt/_rels/presentation.xml.rels"))
         rid_map = {
-            r.attrib.get("Id", ""): posixpath.normpath(posixpath.join("ppt", r.attrib.get("Target", "").lstrip("/")))
+            r.attrib.get("Id", ""): resolve_opc_target("ppt", r.attrib.get("Target", ""))
             for r in _find_all_local(rels_root, "Relationship")
         }
         pres_root = ET.fromstring(_read_zip_member(zf, "ppt/presentation.xml"))

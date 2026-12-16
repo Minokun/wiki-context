@@ -50,7 +50,7 @@ DEFAULT_EPHEMERAL_IDLE_SEC = 30 * 60.0        # 30 minutes idle timeout
 _SAFE_WS_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SAFE_AID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
 _SUPPORTED_ARTIFACT_EXTS = frozenset({"docx", "xlsx", "pptx", "md", "pdf"})
-_ARCHIVE_EXTS = frozenset({".docx", ".xlsx", ".pptx", ".zip"})
+_ARCHIVE_EXTS = frozenset({".docx", ".xlsx", ".pptx", ".potx", ".zip"})
 _REMOTE_URI_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 
 _LIVE_MANAGERS: weakref.WeakSet[SessionWorkspaceManager] = weakref.WeakSet()

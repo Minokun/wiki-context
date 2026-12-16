@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import Any, Sequence
 from xml.sax.saxutils import escape as _xml_escape
 
+from .ooxml_patch import optional_office_available
+
 _XML_ILLEGAL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _INLINE_TOKEN_RE = re.compile(r"(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\([^)]+\)|(?<!\*)\*[^*\n]+\*(?!\*))")
 
@@ -609,8 +611,12 @@ _XLSX_STYLES_XML = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
     <xf numFmtId="0" fontId="0" fillId="0" borderId="0"/>
   </cellStyleXfs>
   <cellXfs count="2">
-    <xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0"/>
-    <xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1"/>
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1">
+      <alignment wrapText="1" vertical="center"/>
+    </xf>
+    <xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1">
+      <alignment wrapText="1" vertical="center"/>
+    </xf>
   </cellXfs>
   <cellStyles count="1">
     <cellStyle name="Normal" xfId="0" builtinId="0"/>
@@ -655,13 +661,331 @@ def _display_width(val: Any) -> float:
     return w
 
 
+def _estimate_wrapped_lines(val: Any, units_per_line: float) -> int:
+    """Estimate rendered line count using display width (CJK=2, ASCII=1)."""
+    txt = str(val if val is not None else "")
+    if not txt:
+        return 1
+    cap = max(1.0, float(units_per_line))
+    total = 0
+    for seg in txt.split("\n"):
+        total += max(1, math.ceil(_display_width(seg) / cap))
+    return max(1, total)
+
+
+_XLSX_NUMBER_FORMAT_ALIASES: dict[str, str] = {
+    "percent": "0.0%",
+    "percentage": "0.0%",
+    "currency": "¥#,##0.00",
+    "cny": "¥#,##0.00",
+    "usd": "$#,##0.00",
+    "integer": "#,##0",
+    "int": "#,##0",
+    "decimal": "#,##0.00",
+    "float": "#,##0.00",
+    "date": "yyyy-mm-dd",
+}
+
+
+def _resolve_number_format(fmt: Any) -> str:
+    s = str(fmt or "").strip()
+    return _XLSX_NUMBER_FORMAT_ALIASES.get(s.lower(), s)
+
+
+def _sheet_needs_openpyxl(sheets: Sequence[dict[str, Any]]) -> bool:
+    return any(
+        isinstance(sh, dict)
+        and (
+            bool(sh.get("charts"))
+            or bool(sh.get("conditional_formats"))
+            or bool(sh.get("number_formats"))
+        )
+        for sh in sheets
+    )
+
+
+def _ensure_workbook_full_calc(raw_bytes: bytes) -> bytes:
+    """Guarantee ``xl/workbook.xml`` declares ``fullCalcOnLoad="1"`` after openpyxl save."""
+    with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zin:
+        if "xl/workbook.xml" not in zin.namelist():
+            return raw_bytes
+        wb_xml = zin.read("xl/workbook.xml").decode("utf-8", errors="replace")
+        if 'fullCalcOnLoad="1"' in wb_xml:
+            return raw_bytes
+        if "<calcPr" in wb_xml:
+            wb_xml = re.sub(
+                r"<calcPr\b([^/>]*)(/?)>",
+                lambda m: f'<calcPr{m.group(1)} fullCalcOnLoad="1"{m.group(2)}>',
+                wb_xml,
+                count=1,
+            )
+        else:
+            wb_xml = wb_xml.replace("</workbook>", '<calcPr fullCalcOnLoad="1"/></workbook>', 1)
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+            for info in zin.infolist():
+                payload = wb_xml.encode("utf-8") if info.filename == "xl/workbook.xml" else zin.read(info.filename)
+                zout.writestr(info.filename, payload, compress_type=info.compress_type)
+        return out.getvalue()
+
+
+def _build_xlsx_openpyxl(*, sheets: Sequence[dict[str, Any]]) -> bytes:
+    """Optional Track-B ``openpyxl`` builder supporting charts, conditional formatting & number formats."""
+    from openpyxl import Workbook
+    from openpyxl.chart import BarChart, LineChart, PieChart, Reference
+    from openpyxl.formatting.rule import CellIsRule, ColorScaleRule, DataBarRule
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from openpyxl.utils import column_index_from_string, get_column_letter
+    from openpyxl.utils.cell import range_boundaries
+
+    wb = Workbook()
+    default_ws = wb.active
+    wb.remove(default_ws)
+    wb.calculation.fullCalcOnLoad = True
+
+    thin_side = Side(style="thin", color="D1D5DB")
+    cell_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+    body_font = Font(name="Calibri", size=11, color="1F2937")
+    hdr_font = Font(name="Calibri", size=11, bold=True, color="111827")
+    hdr_fill = PatternFill(fill_type="solid", fgColor="EFF6FF")
+    cell_align = Alignment(wrap_text=True, vertical="center")
+
+    seen_names_lower: set[str] = set()
+    for s_idx, sh in enumerate(sheets, start=1):
+        if not isinstance(sh, dict):
+            raise ValueError(f"Sheet at index {s_idx - 1} must be a dict")
+        sname = _sanitize_sheet_name(str(sh.get("name") or f"Sheet{s_idx}"), seen_names_lower, s_idx)
+        ws = wb.create_sheet(title=sname)
+
+        headers = [str(h) for h in (sh.get("headers") or [])]
+        raw_rows = [list(r) for r in (sh.get("rows") or [])]
+        freeze_top = bool(sh.get("freeze_top_row", True))
+        merges = [str(m).strip() for m in (sh.get("merges") or []) if str(m).strip()]
+
+        all_rows: list[tuple[bool, list[Any]]] = []
+        if headers:
+            all_rows.append((True, headers))
+        for r in raw_rows:
+            all_rows.append((False, r))
+
+        max_cols = max((len(r) for _, r in all_rows), default=0)
+        col_max_lens = [8.0] * max_cols
+        for _, r in all_rows:
+            for c_i, val in enumerate(r):
+                if val is not None:
+                    col_max_lens[c_i] = max(col_max_lens[c_i], _display_width(val))
+
+        explicit_widths = sh.get("col_widths")
+        col_widths: list[float] = []
+        for c_i in range(max_cols):
+            width = min(50.0, max(10.0, col_max_lens[c_i] + 3.0))
+            if isinstance(explicit_widths, (list, tuple)) and c_i < len(explicit_widths):
+                width = max(4.0, float(explicit_widths[c_i]))
+            elif isinstance(explicit_widths, dict):
+                if c_i in explicit_widths:
+                    width = max(4.0, float(explicit_widths[c_i]))
+                elif str(c_i) in explicit_widths:
+                    width = max(4.0, float(explicit_widths[str(c_i)]))
+            col_widths.append(width)
+            ws.column_dimensions[get_column_letter(c_i + 1)].width = round(width, 2)
+
+        for r_idx, (is_header, row_vals) in enumerate(all_rows, start=1):
+            max_lines = 1
+            for c_i, val in enumerate(row_vals):
+                if val is None:
+                    continue
+                cell = ws.cell(row=r_idx, column=c_i + 1, value=val)
+                cell.border = cell_border
+                cell.alignment = cell_align
+                if is_header:
+                    cell.font = hdr_font
+                    cell.fill = hdr_fill
+                else:
+                    cell.font = body_font
+                if isinstance(val, str) and not (val.startswith("=") and len(val) > 1):
+                    col_w = col_widths[c_i] if c_i < len(col_widths) else 12.0
+                    max_lines = max(max_lines, _estimate_wrapped_lines(val, max(6.0, col_w - 2.0)))
+            if is_header or max_lines > 1:
+                ws.row_dimensions[r_idx].height = round(
+                    min(180.0, max(22.0 if is_header else 18.0, max_lines * 15.0 + 6.0)),
+                    1,
+                )
+
+        if freeze_top and all_rows:
+            ws.freeze_panes = "A2"
+
+        for m in merges:
+            try:
+                ws.merge_cells(m)
+            except ValueError:
+                pass
+
+        data_start_row = 2 if headers else 1
+        last_row = max(data_start_row, len(all_rows))
+
+        # Apply adaptive number formats (by column letter, 0-based index, header name, or cell coordinate)
+        num_fmts = sh.get("number_formats")
+        if isinstance(num_fmts, dict) and all_rows:
+            header_to_col = {str(h): idx + 1 for idx, h in enumerate(headers)}
+            for key, raw_fmt in num_fmts.items():
+                fmt_code = _resolve_number_format(raw_fmt)
+                if not fmt_code:
+                    continue
+                k_str = str(key).strip()
+                if re.fullmatch(r"[A-Za-z]{1,3}\d+", k_str):
+                    ws[k_str.upper()].number_format = fmt_code
+                    continue
+                target_col: int | None = None
+                if isinstance(key, int) or k_str.isdigit():
+                    target_col = int(k_str) + 1
+                elif k_str in header_to_col:
+                    target_col = header_to_col[k_str]
+                elif re.fullmatch(r"[A-Za-z]{1,3}", k_str):
+                    target_col = column_index_from_string(k_str.upper())
+                if target_col is not None and 1 <= target_col <= max(1, max_cols):
+                    for rr in range(data_start_row, last_row + 1):
+                        ws.cell(row=rr, column=target_col).number_format = fmt_code
+
+        # Apply conditional formatting rules
+        cond_fmts = sh.get("conditional_formats")
+        if isinstance(cond_fmts, list) and all_rows:
+            for cf in cond_fmts:
+                if not isinstance(cf, dict):
+                    continue
+                cf_range = str(cf.get("range") or "").strip()
+                if not cf_range and cf.get("col") is not None:
+                    c_raw = str(cf["col"]).strip()
+                    col_l = get_column_letter(int(c_raw) + 1) if c_raw.isdigit() else c_raw.upper()
+                    cf_range = f"{col_l}{data_start_row}:{col_l}{last_row}"
+                if not cf_range:
+                    continue
+                cf_type = str(cf.get("type") or "data_bar").strip().lower()
+                if cf_type == "data_bar":
+                    color_hex = str(cf.get("color") or "2563EB").lstrip("#") or "2563EB"
+                    ws.conditional_formatting.add(
+                        cf_range,
+                        DataBarRule(start_type="min", end_type="max", color=color_hex),
+                    )
+                elif cf_type == "color_scale":
+                    low_c = str(cf.get("start_color") or "DC2626").lstrip("#")
+                    mid_c = str(cf.get("mid_color") or "FACC15").lstrip("#")
+                    high_c = str(cf.get("end_color") or "16A34A").lstrip("#")
+                    if cf.get("two_color"):
+                        rule = ColorScaleRule(
+                            start_type="min", start_color=low_c,
+                            end_type="max", end_color=high_c,
+                        )
+                    else:
+                        rule = ColorScaleRule(
+                            start_type="min", start_color=low_c,
+                            mid_type="percentile", mid_value=50, mid_color=mid_c,
+                            end_type="max", end_color=high_c,
+                        )
+                    ws.conditional_formatting.add(cf_range, rule)
+                elif cf_type == "cell_is":
+                    op = str(cf.get("operator") or "greaterThan").strip()
+                    vals = cf.get("formula") or ([cf["value"]] if "value" in cf else ["0"])
+                    f_list = [str(v) for v in (vals if isinstance(vals, (list, tuple)) else [vals])]
+                    fill_c = str(cf.get("fill_color") or "FEE2E2").lstrip("#")
+                    font_c = str(cf.get("font_color") or "991B1B").lstrip("#")
+                    ws.conditional_formatting.add(
+                        cf_range,
+                        CellIsRule(
+                            operator=op,
+                            formula=f_list,
+                            fill=PatternFill(fill_type="solid", fgColor=fill_c),
+                            font=Font(color=font_c),
+                        ),
+                    )
+
+        # Apply native openpyxl charts
+        charts = sh.get("charts")
+        if isinstance(charts, list) and all_rows and max_cols >= 2:
+            for ch_idx, ch in enumerate(charts):
+                if not isinstance(ch, dict):
+                    continue
+                ctype = str(ch.get("type") or "bar").strip().lower()
+                if ctype == "line":
+                    chart_obj = LineChart()
+                elif ctype == "pie":
+                    chart_obj = PieChart()
+                else:
+                    chart_obj = BarChart()
+                    chart_obj.type = "bar" if ctype == "bar_horizontal" else "col"
+
+                if ch.get("title"):
+                    chart_obj.title = str(ch["title"])
+                chart_obj.style = 10
+
+                data_range = str(ch.get("data_range") or "").strip()
+                cats_range = str(ch.get("categories_range") or "").strip()
+                has_titles = bool(headers)
+                if data_range:
+                    min_c, min_r, max_c, max_r = range_boundaries(data_range)
+                    if ctype == "pie":
+                        max_c = min_c
+                    data_ref = Reference(ws, min_col=min_c, min_row=min_r, max_col=max_c, max_row=max_r)
+                    chart_obj.add_data(data_ref, titles_from_data=has_titles)
+                    if cats_range:
+                        c_min_c, c_min_r, c_max_c, c_max_r = range_boundaries(cats_range)
+                        cats_ref = Reference(ws, min_col=c_min_c, min_row=c_min_r, max_col=c_max_c, max_row=c_max_r)
+                        chart_obj.set_categories(cats_ref)
+                else:
+                    cat_col_0 = int(ch.get("categories_col", ch.get("category_col", 0)))
+                    raw_dcols = ch.get("data_cols")
+                    if isinstance(raw_dcols, (list, tuple)) and raw_dcols:
+                        d_cols_0 = [int(c) for c in raw_dcols]
+                    else:
+                        d_cols_0 = [c for c in range(max_cols) if c != cat_col_0]
+                    if ctype == "pie" and len(d_cols_0) > 1:
+                        d_cols_0 = d_cols_0[:1]
+                    for dc in d_cols_0:
+                        if 0 <= dc < max_cols:
+                            col_ref = Reference(
+                                ws,
+                                min_col=dc + 1,
+                                min_row=1 if has_titles else data_start_row,
+                                max_col=dc + 1,
+                                max_row=last_row,
+                            )
+                            chart_obj.add_data(col_ref, titles_from_data=has_titles)
+                    if 0 <= cat_col_0 < max_cols:
+                        cats_ref = Reference(
+                            ws,
+                            min_col=cat_col_0 + 1,
+                            min_row=data_start_row,
+                            max_col=cat_col_0 + 1,
+                            max_row=last_row,
+                        )
+                        chart_obj.set_categories(cats_ref)
+
+                anchor = str(ch.get("anchor") or "").strip().upper()
+                if not anchor:
+                    anchor = f"{get_column_letter(max_cols + 2)}{2 + ch_idx * 16}"
+                ws.add_chart(chart_obj, anchor)
+
+    out_buf = io.BytesIO()
+    wb.save(out_buf)
+    return _ensure_workbook_full_calc(out_buf.getvalue())
+
+
 def build_xlsx(
     *,
     sheets: Sequence[dict[str, Any]],
+    use_openpyxl: bool | None = None,
 ) -> bytes:
-    """Build a multi-sheet ``.xlsx`` workbook with column widths, frozen top row, values & formulas."""
+    """Build a multi-sheet ``.xlsx`` workbook with column widths, wrapText, frozen top row, values & formulas.
+
+    When ``optional_office_available()["openpyxl"]`` is ``True`` and either ``use_openpyxl=True``
+    or a sheet specifies ``charts``, ``conditional_formats``, or ``number_formats``, upgrades cleanly
+    to native ``openpyxl`` charts and formatting; otherwise uses the pure-stdlib builder.
+    """
     if not sheets:
         raise ValueError("build_xlsx requires at least one sheet definition")
+
+    want_openpyxl = (use_openpyxl is True) or (use_openpyxl is None and _sheet_needs_openpyxl(sheets))
+    if want_openpyxl and optional_office_available().get("openpyxl"):
+        return _build_xlsx_openpyxl(sheets=sheets)
 
     sst_strings: list[str] = []
     sst_index: dict[str, int] = {}
@@ -704,6 +1028,7 @@ def build_xlsx(
                     col_max_lens[c_i] = max(col_max_lens[c_i], _display_width(val))
 
         explicit_widths = sh.get("col_widths")
+        col_widths: list[float] = []
         cols_xml_parts: list[str] = []
         for c_i in range(max_cols):
             width = min(50.0, max(10.0, col_max_lens[c_i] + 3.0))
@@ -714,6 +1039,7 @@ def build_xlsx(
                     width = max(4.0, float(explicit_widths[c_i]))
                 elif str(c_i) in explicit_widths:
                     width = max(4.0, float(explicit_widths[str(c_i)]))
+            col_widths.append(width)
             cols_xml_parts.append(
                 f'<col min="{c_i + 1}" max="{c_i + 1}" width="{width:.2f}" customWidth="1"/>'
             )
@@ -722,6 +1048,7 @@ def build_xlsx(
         for r_idx, (is_header, row_vals) in enumerate(all_rows, start=1):
             style_id = "1" if is_header else "0"
             cells_xml: list[str] = []
+            max_lines = 1
             for c_i, val in enumerate(row_vals):
                 if val is None:
                     continue
@@ -736,10 +1063,16 @@ def build_xlsx(
                         formula = _safe_xml(s_val[1:])
                         cells_xml.append(f'<c r="{coord}" s="{style_id}"><f>{formula}</f></c>')
                     else:
+                        col_w = col_widths[c_i] if c_i < len(col_widths) else 12.0
+                        max_lines = max(max_lines, _estimate_wrapped_lines(s_val, max(6.0, col_w - 2.0)))
                         ss_id = _intern_string(s_val)
                         cells_xml.append(f'<c r="{coord}" t="s" s="{style_id}"><v>{ss_id}</v></c>')
             if cells_xml:
-                rows_xml_parts.append(f'<row r="{r_idx}">{"".join(cells_xml)}</row>')
+                if is_header or max_lines > 1:
+                    row_ht = min(180.0, max(22.0 if is_header else 18.0, max_lines * 15.0 + 6.0))
+                    rows_xml_parts.append(f'<row r="{r_idx}" ht="{row_ht:.1f}" customHeight="1">{"".join(cells_xml)}</row>')
+                else:
+                    rows_xml_parts.append(f'<row r="{r_idx}">{"".join(cells_xml)}</row>')
 
         pane_xml = (
             '<pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/>'
@@ -966,11 +1299,121 @@ def _pptx_table_xml(shape_id: int, rows: Sequence[Sequence[Any]], *, y_emu: int)
     )
 
 
+def _extract_primary_chart_spec(slide: dict[str, Any]) -> dict[str, Any] | None:
+    chart = slide.get("chart")
+    if isinstance(chart, dict) and (chart.get("categories") or chart.get("series")):
+        return chart
+    charts = slide.get("charts")
+    if isinstance(charts, list):
+        for ch in charts:
+            if isinstance(ch, dict) and (ch.get("categories") or ch.get("series")):
+                return ch
+    return None
+
+
+def _chart_spec_to_table(chart_spec: dict[str, Any] | None) -> list[list[Any]]:
+    """Convert a chart dict into a fallback table so Track-A stdlib mode preserves chart data."""
+    if not isinstance(chart_spec, dict):
+        return []
+    cats = [str(c) for c in (chart_spec.get("categories") or [])]
+    series_list = [s for s in (chart_spec.get("series") or []) if isinstance(s, dict)]
+    if not cats and not series_list:
+        return []
+    if not series_list:
+        return [["项目"], *([c] for c in cats)]
+    header = ["类别"] + [str(s.get("name") or f"系列{i + 1}") for i, s in enumerate(series_list)]
+    n_rows = max(len(cats), max((len(s.get("values") or []) for s in series_list), default=0))
+    rows: list[list[Any]] = [header]
+    for idx in range(n_rows):
+        row: list[Any] = [cats[idx] if idx < len(cats) else f"#{idx + 1}"]
+        for s in series_list:
+            vals = s.get("values") or []
+            row.append(vals[idx] if idx < len(vals) else "")
+        rows.append(row)
+    return rows
+
+
+def _pptx_item_lines(items: list[tuple[str, str]], units_per_line: float) -> int:
+    return sum(_estimate_wrapped_lines(txt, units_per_line) for _, txt in items)
+
+
+def _paginate_pptx_slides(slide_list: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Apply pure-stdlib overflow protection: shrink body font (18->15->13pt) then split continuation slides."""
+    out: list[dict[str, Any]] = []
+    for raw_slide in slide_list:
+        slide = dict(raw_slide)
+        title = str(slide.get("title") or "").strip()
+        bullets = [str(b) for b in (slide.get("bullets") or []) if str(b).strip()]
+        paragraphs = [str(p) for p in (slide.get("paragraphs") or []) if str(p).strip()]
+        has_extra = bool(slide.get("table") or _extract_primary_chart_spec(slide))
+
+        items: list[tuple[str, str]] = [("bullet", b) for b in bullets] + [("para", p) for p in paragraphs]
+        if not items:
+            out.append(slide)
+            continue
+
+        tiers = (
+            (1800, 64.0 if has_extra else 68.0, 5 if has_extra else 11),
+            (1500, 76.0 if has_extra else 82.0, 6 if has_extra else 13),
+            (1300, 86.0 if has_extra else 92.0, 7 if has_extra else 15),
+        )
+        chosen_sz: int | None = None
+        for sz_val, u_per_line, max_lines in tiers:
+            if _pptx_item_lines(items, u_per_line) <= max_lines:
+                chosen_sz = sz_val
+                break
+
+        if chosen_sz is not None:
+            if chosen_sz != 1800:
+                slide["_body_font_sz"] = chosen_sz
+            out.append(slide)
+            continue
+
+        # Overflow exceeds 13pt budget: split across continuation slides using clean 15pt density.
+        first_u, first_max = 76.0 if has_extra else 82.0, 6 if has_extra else 13
+        cont_u, cont_max = 82.0, 13
+        pages: list[list[tuple[str, str]]] = []
+        cur_page: list[tuple[str, str]] = []
+        cur_lines = 0
+        for kind, txt in items:
+            is_first = not pages
+            u_lim = first_u if is_first else cont_u
+            l_lim = first_max if is_first else cont_max
+            item_lines = _estimate_wrapped_lines(txt, u_lim)
+            if cur_page and cur_lines + item_lines > l_lim:
+                pages.append(cur_page)
+                cur_page = [(kind, txt)]
+                cur_lines = _estimate_wrapped_lines(txt, cont_u)
+            else:
+                cur_page.append((kind, txt))
+                cur_lines += item_lines
+        if cur_page:
+            pages.append(cur_page)
+
+        for p_idx, p_items in enumerate(pages):
+            p_slide = dict(slide) if p_idx == 0 else {}
+            if p_idx == 0:
+                p_slide["title"] = title
+            else:
+                base_title = title or "汇报内容"
+                p_slide["title"] = f"{base_title}（续）" if p_idx == 1 else f"{base_title}（续 {p_idx}）"
+                p_slide.pop("table", None)
+                p_slide.pop("chart", None)
+                p_slide.pop("charts", None)
+                p_slide.pop("notes", None)
+            p_slide["bullets"] = [t for k, t in p_items if k == "bullet"]
+            p_slide["paragraphs"] = [t for k, t in p_items if k == "para"]
+            p_slide["_body_font_sz"] = 1500
+            out.append(p_slide)
+    return out
+
+
 def _pptx_slide_xml(slide: dict[str, Any]) -> str:
     title = str(slide.get("title") or "").strip()
     bullets = [str(b) for b in (slide.get("bullets") or []) if str(b).strip()]
     paragraphs = [str(p) for p in (slide.get("paragraphs") or []) if str(p).strip()]
-    table = slide.get("table") or []
+    table = slide.get("table") or _chart_spec_to_table(_extract_primary_chart_spec(slide))
+    font_sz = int(slide.get("_body_font_sz") or 1800)
 
     shapes: list[str] = []
     next_id = 2
@@ -987,7 +1430,7 @@ def _pptx_slide_xml(slide: dict[str, Any]) -> str:
             '<a:xfrm><a:off x="685800" y="365760"/><a:ext cx="10800000" cy="914400"/></a:xfrm>'
             '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>'
             "</p:spPr>"
-            "<p:txBody><a:bodyPr/><a:lstStyle/>"
+            "<p:txBody><a:bodyPr wrap=\"square\"><a:normAutofit/></a:bodyPr><a:lstStyle/>"
             "<a:p><a:r>"
             '<a:rPr lang="zh-CN" sz="2800" b="1"><a:solidFill><a:srgbClr val="111827"/></a:solidFill></a:rPr>'
             f'<a:t xml:space="preserve">{_safe_xml(title)}</a:t>'
@@ -1005,14 +1448,14 @@ def _pptx_slide_xml(slide: dict[str, Any]) -> str:
             "<a:p>"
             '<a:pPr marL="285750" indent="-285750"><a:buChar char="•"/></a:pPr>'
             "<a:r>"
-            '<a:rPr lang="zh-CN" sz="1800"><a:solidFill><a:srgbClr val="1F2937"/></a:solidFill></a:rPr>'
+            f'<a:rPr lang="zh-CN" sz="{font_sz}"><a:solidFill><a:srgbClr val="1F2937"/></a:solidFill></a:rPr>'
             f'<a:t xml:space="preserve">{_safe_xml(b)}</a:t>'
             "</a:r></a:p>"
         )
     for p in paragraphs:
         body_paras.append(
             "<a:p><a:r>"
-            '<a:rPr lang="zh-CN" sz="1800"><a:solidFill><a:srgbClr val="1F2937"/></a:solidFill></a:rPr>'
+            f'<a:rPr lang="zh-CN" sz="{font_sz}"><a:solidFill><a:srgbClr val="1F2937"/></a:solidFill></a:rPr>'
             f'<a:t xml:space="preserve">{_safe_xml(p)}</a:t>'
             "</a:r></a:p>"
         )
@@ -1028,7 +1471,7 @@ def _pptx_slide_xml(slide: dict[str, Any]) -> str:
             f'<a:xfrm><a:off x="685800" y="{body_y}"/><a:ext cx="10800000" cy="{body_h}"/></a:xfrm>'
             '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>'
             "</p:spPr>"
-            f"<p:txBody><a:bodyPr/><a:lstStyle/>{''.join(body_paras)}</p:txBody>"
+            f'<p:txBody><a:bodyPr wrap="square"><a:normAutofit/></a:bodyPr><a:lstStyle/>{"".join(body_paras)}</p:txBody>'
             "</p:sp>"
         )
         next_id += 1
@@ -1078,18 +1521,296 @@ def _pptx_notes_slide_xml(notes_text: str) -> str:
     )
 
 
+def _normalize_pptx_template_bytes(template_bytes: bytes) -> bytes:
+    """Rewrite ``.potx`` template main content-type to presentation main content-type in memory."""
+    old_ct = "application/vnd.openxmlformats-officedocument.presentationml.template.main+xml"
+    new_ct = "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"
+    with zipfile.ZipFile(io.BytesIO(template_bytes), "r") as zin:
+        if "[Content_Types].xml" not in zin.namelist():
+            return template_bytes
+        ct_xml = zin.read("[Content_Types].xml").decode("utf-8", errors="replace")
+        if old_ct not in ct_xml:
+            return template_bytes
+        rewritten = ct_xml.replace(old_ct, new_ct).encode("utf-8")
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+            for info in zin.infolist():
+                payload = rewritten if info.filename == "[Content_Types].xml" else zin.read(info.filename)
+                zout.writestr(info.filename, payload, compress_type=info.compress_type)
+        return out.getvalue()
+
+
+def _pptx_remove_placeholder_shape(shape_obj: Any) -> None:
+    el = shape_obj._element
+    parent = el.getparent()
+    if parent is not None:
+        parent.remove(el)
+
+
+def _build_pptx_python_pptx(
+    *,
+    slides: Sequence[dict[str, Any]],
+    title: str = "",
+    template_bytes: bytes | None = None,
+) -> bytes:
+    """Optional Track-B ``python-pptx`` builder supporting corporate `.potx`/`.pptx` templates & native charts."""
+    from pptx import Presentation
+    from pptx.chart.data import CategoryChartData
+    from pptx.dml.color import RGBColor
+    from pptx.enum.chart import XL_CHART_TYPE
+    from pptx.enum.shapes import PP_PLACEHOLDER
+    from pptx.util import Inches, Pt
+
+    if template_bytes is not None:
+        norm_bytes = _normalize_pptx_template_bytes(template_bytes)
+        prs = Presentation(io.BytesIO(norm_bytes))
+        sld_id_lst = prs.slides._sldIdLst
+        for sld_id in list(sld_id_lst):
+            r_id = sld_id.rId
+            prs.part.drop_rel(r_id)
+            sld_id_lst.remove(sld_id)
+    else:
+        prs = Presentation()
+        prs.slide_width = Inches(13.333)
+        prs.slide_height = Inches(7.5)
+
+    slide_w = int(prs.slide_width)
+    slide_h = int(prs.slide_height)
+    title_ph_types = {PP_PLACEHOLDER.TITLE, PP_PLACEHOLDER.CENTER_TITLE}
+    body_ph_types = {PP_PLACEHOLDER.BODY, PP_PLACEHOLDER.OBJECT}
+
+    def _pick_layout(is_cover: bool) -> Any:
+        layouts = list(prs.slide_layouts)
+        if not layouts:
+            raise ValueError("Template presentation contains no slide layouts")
+        if is_cover:
+            for lo in layouts:
+                ph_types = {ph.placeholder_format.type for ph in lo.placeholders}
+                if ph_types & title_ph_types:
+                    return lo
+            return layouts[0]
+        for lo in layouts:
+            ph_types = {ph.placeholder_format.type for ph in lo.placeholders}
+            if (ph_types & title_ph_types) and (ph_types & body_ph_types):
+                return lo
+        return layouts[1] if len(layouts) > 1 else layouts[0]
+
+    for idx, sl in enumerate(slides):
+        sl_title = str(sl.get("title") or "").strip()
+        bullets = [str(b) for b in (sl.get("bullets") or []) if str(b).strip()]
+        paragraphs = [str(p) for p in (sl.get("paragraphs") or []) if str(p).strip()]
+        table = sl.get("table") or []
+        chart_spec = _extract_primary_chart_spec(sl)
+        notes = str(sl.get("notes") or "").strip()
+        has_text = bool(bullets or paragraphs)
+        is_cover = idx == 0 and bool(sl_title) and not has_text and not table and not chart_spec
+
+        slide_obj = prs.slides.add_slide(_pick_layout(is_cover))
+        font_pt = Pt(max(11.0, float(sl.get("_body_font_sz") or 1800) / 100.0))
+
+        # Populate title placeholder or add clean fallback textbox
+        title_shape = getattr(slide_obj.shapes, "title", None)
+        if title_shape is not None:
+            if sl_title:
+                title_shape.text = sl_title
+            else:
+                _pptx_remove_placeholder_shape(title_shape)
+        elif sl_title:
+            tb = slide_obj.shapes.add_textbox(Inches(0.6), Inches(0.35), slide_w - Inches(1.2), Inches(0.85))
+            p0 = tb.text_frame.paragraphs[0]
+            r0 = p0.add_run()
+            r0.text = sl_title
+            r0.font.size = Pt(26)
+            r0.font.bold = True
+
+        # Find reusable body/object placeholder and remove unused placeholders
+        body_shape = None
+        unused_placeholders: list[Any] = []
+        for ph in slide_obj.placeholders:
+            if ph == title_shape:
+                continue
+            pht = ph.placeholder_format.type
+            if body_shape is None and pht in body_ph_types:
+                body_shape = ph
+            else:
+                unused_placeholders.append(ph)
+
+        for ph in unused_placeholders:
+            if getattr(ph.placeholder_format, "type", None) not in title_ph_types:
+                _pptx_remove_placeholder_shape(ph)
+
+        margin_x = Inches(0.65)
+        top_y = Inches(1.45) if sl_title else Inches(0.65)
+        avail_w = slide_w - 2 * margin_x
+        avail_h = slide_h - top_y - Inches(0.55)
+
+        if has_text:
+            if chart_spec is not None:
+                # Split side-by-side: text on left half, chart on right half
+                text_w = int(avail_w * 0.46)
+                text_h = avail_h
+                if body_shape is not None:
+                    body_shape.left = margin_x
+                    body_shape.top = top_y
+                    body_shape.width = text_w
+                    body_shape.height = text_h
+                    target_tf = body_shape.text_frame
+                else:
+                    tb = slide_obj.shapes.add_textbox(margin_x, top_y, text_w, text_h)
+                    target_tf = tb.text_frame
+            elif table:
+                text_h = int(avail_h * 0.45)
+                if body_shape is not None:
+                    body_shape.left = margin_x
+                    body_shape.top = top_y
+                    body_shape.width = avail_w
+                    body_shape.height = text_h
+                    target_tf = body_shape.text_frame
+                else:
+                    tb = slide_obj.shapes.add_textbox(margin_x, top_y, avail_w, text_h)
+                    target_tf = tb.text_frame
+            else:
+                if body_shape is not None:
+                    target_tf = body_shape.text_frame
+                else:
+                    tb = slide_obj.shapes.add_textbox(margin_x, top_y, avail_w, avail_h)
+                    target_tf = tb.text_frame
+
+            target_tf.clear()
+            target_tf.word_wrap = True
+            first_para = True
+            for b in bullets:
+                p = target_tf.paragraphs[0] if first_para else target_tf.add_paragraph()
+                first_para = False
+                p.level = 0
+                r = p.add_run()
+                r.text = f"• {b}"
+                r.font.size = font_pt
+            for para_txt in paragraphs:
+                p = target_tf.paragraphs[0] if first_para else target_tf.add_paragraph()
+                first_para = False
+                r = p.add_run()
+                r.text = para_txt
+                r.font.size = font_pt
+        elif body_shape is not None:
+            _pptx_remove_placeholder_shape(body_shape)
+
+        # Render optional table
+        if table:
+            clean_rows = [list(r) for r in table if isinstance(r, (list, tuple))]
+            ncols = max((len(r) for r in clean_rows), default=0)
+            if clean_rows and ncols > 0:
+                tbl_top = (top_y + int(avail_h * 0.48)) if has_text else top_y
+                tbl_w = int(avail_w * 0.48) if chart_spec and not has_text else avail_w
+                row_h = min(Inches(0.55), int((slide_h - tbl_top - Inches(0.45)) / max(1, len(clean_rows))))
+                tbl_h = max(Inches(0.8), row_h * len(clean_rows))
+                tbl_shape = slide_obj.shapes.add_table(len(clean_rows), ncols, margin_x, tbl_top, tbl_w, tbl_h)
+                tbl_obj = tbl_shape.table
+                for r_i, row in enumerate(clean_rows):
+                    for c_i in range(ncols):
+                        val_str = str(row[c_i] if c_i < len(row) and row[c_i] is not None else "")
+                        cell = tbl_obj.cell(r_i, c_i)
+                        cell.text = val_str
+                        cell.fill.solid()
+                        cell.fill.fore_color.rgb = RGBColor(0xEF, 0xF6, 0xFF) if r_i == 0 else RGBColor(0xFF, 0xFF, 0xFF)
+                        for p in cell.text_frame.paragraphs:
+                            for r in p.runs:
+                                r.font.size = Pt(12)
+                                r.font.bold = (r_i == 0)
+                                r.font.color.rgb = RGBColor(0x1F, 0x29, 0x37)
+
+        # Render native <c:chart>
+        if chart_spec is not None:
+            cats = [str(c) for c in (chart_spec.get("categories") or [])]
+            series_list = [s for s in (chart_spec.get("series") or []) if isinstance(s, dict)]
+            if cats and series_list:
+                chart_data = CategoryChartData()
+                chart_data.categories = cats
+                ctype_str = str(chart_spec.get("type") or "bar").strip().lower()
+                xl_type = {
+                    "bar": XL_CHART_TYPE.COLUMN_CLUSTERED,
+                    "column": XL_CHART_TYPE.COLUMN_CLUSTERED,
+                    "bar_horizontal": XL_CHART_TYPE.BAR_CLUSTERED,
+                    "line": XL_CHART_TYPE.LINE_MARKERS,
+                    "pie": XL_CHART_TYPE.PIE,
+                }.get(ctype_str, XL_CHART_TYPE.COLUMN_CLUSTERED)
+                active_series = series_list[:1] if xl_type == XL_CHART_TYPE.PIE else series_list
+                for s_i, s_item in enumerate(active_series):
+                    raw_vals = s_item.get("values") or []
+                    num_vals: list[float] = []
+                    for k in range(len(cats)):
+                        v = raw_vals[k] if k < len(raw_vals) else 0.0
+                        try:
+                            fv = float(v)
+                            num_vals.append(fv if math.isfinite(fv) else 0.0)
+                        except (TypeError, ValueError):
+                            num_vals.append(0.0)
+                    chart_data.add_series(str(s_item.get("name") or f"系列{s_i + 1}"), num_vals)
+
+                if has_text or table:
+                    ch_left = margin_x + int(avail_w * 0.50)
+                    ch_w = int(avail_w * 0.50)
+                else:
+                    ch_left = margin_x
+                    ch_w = avail_w
+                ch_shape = slide_obj.shapes.add_chart(xl_type, ch_left, top_y, ch_w, avail_h, chart_data)
+                ch_obj = ch_shape.chart
+                ch_obj.has_legend = True
+                if chart_spec.get("title"):
+                    ch_obj.has_title = True
+                    ch_obj.chart_title.text_frame.text = str(chart_spec["title"])
+                if xl_type == XL_CHART_TYPE.PIE and ch_obj.plots:
+                    ch_obj.plots[0].has_data_labels = True
+                    ch_obj.plots[0].data_labels.show_percentage = True
+
+        if notes:
+            slide_obj.notes_slide.notes_text_frame.text = notes
+
+    out_buf = io.BytesIO()
+    prs.save(out_buf)
+    return out_buf.getvalue()
+
+
+def build_pptx_with_template(
+    *,
+    slides: Sequence[dict[str, Any]],
+    title: str = "",
+    template_bytes: bytes | None = None,
+    auto_paginate: bool = True,
+) -> bytes:
+    """Build ``.pptx`` using ``python-pptx`` when ``[office]`` is installed, falling back to pure stdlib."""
+    return build_pptx(
+        slides=slides,
+        title=title,
+        template_bytes=template_bytes,
+        auto_paginate=auto_paginate,
+    )
+
+
 def build_pptx(
     *,
     slides: Sequence[dict[str, Any]],
     title: str = "",
+    template_bytes: bytes | None = None,
+    auto_paginate: bool = True,
 ) -> bytes:
-    """Build a multi-slide ``.pptx`` presentation with titles, bullets, tables & speaker notes."""
+    """Build a multi-slide ``.pptx`` presentation with overflow protection, optional templates & native charts."""
     slide_list = [dict(s) for s in slides if isinstance(s, dict)]
     if not slide_list:
         if title:
             slide_list = [{"title": title, "bullets": []}]
         else:
             raise ValueError("build_pptx requires at least one slide definition")
+    if auto_paginate:
+        slide_list = _paginate_pptx_slides(slide_list)
+
+    has_chart = any(_extract_primary_chart_spec(sl) is not None for sl in slide_list)
+    if (template_bytes is not None or has_chart) and optional_office_available().get("python-pptx"):
+        return _build_pptx_python_pptx(
+            slides=slide_list,
+            title=title,
+            template_bytes=template_bytes,
+        )
 
     pres_rels: list[str] = [
         '<Relationship Id="rIdMaster1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="slideMasters/slideMaster1.xml"/>',

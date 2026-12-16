@@ -2057,6 +2057,8 @@ class AgentToolExecutor:
             if not bid or op not in {"replace", "insert_after", "delete"}:
                 return {"direct_result": {"tool_text": "Error: doc_patch requires block_id and valid op.", "error": "doc_patch 参数不合法", "hits_count": 0}}
         elif tool_name == "office_build":
+            if "template_path" in args and args.get("template_path") is not None:
+                return {"direct_result": {"tool_text": "Error: raw template_path is forbidden; use vault+source or template_artifact_id.", "error": "禁止裸传 template_path，请改用 vault+source 或 template_artifact_id", "hits_count": 0}}
             fmt = str(args.get("format") or "").strip().lower()
             title = str(args.get("title") or "").strip()
             if fmt not in {"docx", "xlsx", "pptx"} or not title:
@@ -2064,6 +2066,9 @@ class AgentToolExecutor:
             src = str(args.get("source") or "").strip()
             if src and ".." in src.replace("\\", "/").split("/"):
                 return {"direct_result": {"tool_text": "Error: invalid source path.", "error": "无效的 source 路径", "hits_count": 0}}
+            tpl_aid = str(args.get("template_artifact_id") or "").strip()
+            if tpl_aid and (".." in tpl_aid or "/" in tpl_aid or "\\" in tpl_aid):
+                return {"direct_result": {"tool_text": "Error: invalid template_artifact_id.", "error": "无效的 template_artifact_id", "hits_count": 0}}
         elif tool_name == "office_patch":
             aid = str(args.get("artifact_id") or "").strip()
             ops = args.get("operations")

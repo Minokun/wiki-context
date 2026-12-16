@@ -84,6 +84,16 @@ def _local_name(tag: str) -> str:
     return tag.rsplit("}", 1)[-1] if "}" in tag else tag
 
 
+def resolve_opc_target(base_dir: str, target: str) -> str:
+    """Resolve an ECMA-376 OPC relationship ``Target`` (leading ``/`` is package-root relative)."""
+    t = str(target or "").strip().replace("\\", "/")
+    if not t:
+        return ""
+    if t.startswith("/"):
+        return posixpath.normpath(t.lstrip("/"))
+    return posixpath.normpath(posixpath.join(base_dir, t))
+
+
 def _split_qname(tag: str) -> tuple[str | None, str]:
     if tag.startswith("{"):
         uri, local = tag[1:].split("}", 1)
@@ -538,9 +548,7 @@ class OOXMLPatchEngine:
             if "ppt/presentation.xml" in names and "ppt/_rels/presentation.xml.rels" in names:
                 rels_root, _, _ = _parse_xml_with_ns(zf.read("ppt/_rels/presentation.xml.rels"))
                 rid_map = {
-                    r.attrib.get("Id", ""): posixpath.normpath(
-                        posixpath.join("ppt", r.attrib.get("Target", "").lstrip("/"))
-                    )
+                    r.attrib.get("Id", ""): resolve_opc_target("ppt", r.attrib.get("Target", ""))
                     for r in rels_root.iter()
                     if _local_name(r.tag) == "Relationship"
                 }
@@ -678,9 +686,7 @@ class OOXMLPatchEngine:
                 rels_root, _, _ = _parse_xml_with_ns(wb_rels_bytes)
                 for r in rels_root.iter():
                     if _local_name(r.tag) == "Relationship":
-                        rid_map[r.attrib.get("Id", "")] = posixpath.normpath(
-                            posixpath.join("xl", r.attrib.get("Target", "").lstrip("/"))
-                        )
+                        rid_map[r.attrib.get("Id", "")] = resolve_opc_target("xl", r.attrib.get("Target", ""))
 
             sheets: list[tuple[str, str]] = []
             for sh in wb_root.iter():

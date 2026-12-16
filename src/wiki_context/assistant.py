@@ -1396,10 +1396,19 @@ AGENT_STUDIO_TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "title": {"type": "string", "description": "文档/工作簿/演示文稿标题。"},
                     "content": {"type": "string", "description": "可选正文或摘要文本。"},
                     "sections": {"type": "array", "items": {"type": "object"}, "description": "可选 .docx 章节列表。"},
-                    "sheets": {"type": "array", "items": {"type": "object"}, "description": "可选 .xlsx 工作表定义列表。"},
-                    "slides": {"type": "array", "items": {"type": "object"}, "description": "可选 .pptx 幻灯片列表。"},
-                    "vault": {"type": "string", "description": "引用库原件时必传，用于权限校验。"},
-                    "source": {"type": "string", "description": "可选引用的知识库原件相对路径（须同时传 vault）。"},
+                    "sheets": {
+                        "type": "array",
+                        "items": {"type": "object"},
+                        "description": "可选 .xlsx 工作表定义列表（可含 charts/conditional_formats/number_formats）。",
+                    },
+                    "slides": {
+                        "type": "array",
+                        "items": {"type": "object"},
+                        "description": "可选 .pptx 幻灯片列表（可含 chart: {type, title, categories, series}）。",
+                    },
+                    "vault": {"type": "string", "description": "引用库原件或母版时必传，用于权限校验。"},
+                    "source": {"type": "string", "description": "可选引用的知识库原件或母版（.potx/.pptx）相对路径（须同时传 vault）。"},
+                    "template_artifact_id": {"type": "string", "description": "可选当前会话工作区已有 .pptx 产物 ID 作为母版（禁止裸传本地路径）。"},
                     "base_rev": {"type": "integer", "description": "可选乐观锁版本号（CAS）。"},
                 },
                 "required": ["format", "title"],
@@ -1427,6 +1436,16 @@ AGENT_STUDIO_TOOL_SCHEMAS: list[dict[str, Any]] = [
         },
     },
 ]
+
+STUDIO_OFFICE_LAYOUT_PROMPT = (
+    "办公排版与汇报结构规范：\n"
+    "- `.pptx` 演示文稿：遵循每页单一核心论点原则；每页 `bullets` 建议 `<= 5` 条、每条 `<= 25` 个汉字（或 `<= 18` 个英文词）、"
+    "单页正文总字数建议 `<= 140` 字；优先使用对比表（`table`）或原生图表数据（`chart: {type, title, categories, series}`）替代大段纯文字堆砌；"
+    "内容超载时主动拆分续页，并将详细论证与 `[n]` 出处放入 `notes` 演讲者备注。\n"
+    "- `.docx` 报告文档：保持清晰的一/二/三级标题层级（`#` / `##` / `###`），先给执行摘要再展开分节论证，数据对比优先组织为结构化表格，并保留 `[n]` 原始引用编号与文末参考来源。\n"
+    "- `.xlsx` 数据表格：保持规范化二维表头列定义（配合 `freeze_top_row: true`），汇总/均值/同比等计算列优先写入动态公式（`=SUM(...)`、`=AVERAGE(...)`）而非硬编码死数字；"
+    "分析型工作表可按需附带 `charts`、`conditional_formats` 与 `number_formats`。"
+)
 
 _VISUAL_INTENT_ZH_RE = re.compile(
     r"(?:看图|读图|识图|原图|附图|插图|配图|截图|图片|照片|图纸|图表|扫描件|扫描版|"
@@ -1688,7 +1707,8 @@ def build_agent_system_prompt(
     if any(n in AGENT_STUDIO_TOOL_NAMES for n in tool_names):
         tool_hints.append(
             "工作台工具补充：本轮已启用文档/Office 工具（`doc_draft`/`doc_patch`/`office_inspect`/`office_build`/`office_patch`），"
-            "读取库原件时 `office_inspect` 与 `office_build` 必须传入 `vault` 走权限校验。"
+            "读取库原件时 `office_inspect` 与 `office_build` 必须传入 `vault` 走权限校验。\n"
+            f"{STUDIO_OFFICE_LAYOUT_PROMPT}"
         )
     hint_suffix = ("\n\n" + "\n".join(tool_hints)) if tool_hints else ""
     extra_suffix = f"\n\n{extra_clean}" if extra_clean else ""

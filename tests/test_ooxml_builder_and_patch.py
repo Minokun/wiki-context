@@ -15,11 +15,21 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from unittest import mock
+
 from wiki_context.extract import extract_document  # noqa: E402
-from wiki_context.ooxml_builder import build_docx, build_pptx, build_xlsx  # noqa: E402
+from wiki_context.office_preview import inspect_office_file  # noqa: E402
+from wiki_context.ooxml_builder import (  # noqa: E402
+    _normalize_pptx_template_bytes,
+    build_docx,
+    build_pptx,
+    build_pptx_with_template,
+    build_xlsx,
+)
 from wiki_context.ooxml_patch import (  # noqa: E402
     FormulaProtectionError,
     OOXMLPatchEngine,
+    optional_office_available,
 )
 from wiki_context.report_export import build_docx_report, build_markdown_report  # noqa: E402
 
@@ -334,6 +344,217 @@ class TestOOXMLBuilderAndPatch(unittest.TestCase):
         for t in threads:
             t.join()
         self.assertEqual(errors, [])
+
+    def test_pptx_overflow_protection_shrinks_and_paginates(self) -> None:
+        dense_bullets = [
+            f"第 {i} 条技术指标说明：接触网动态检测系统在高速巡检场景下的精密成像与误差标定流程规范（分段序号 {i}）。"
+            for i in range(1, 13)
+        ]
+        # Medium-dense slide should shrink font size rather than splitting prematurely
+        medium_pptx = build_pptx(
+            slides=[{"title": "字号自适应页", "bullets": dense_bullets[:7]}],
+        )
+        with zipfile.ZipFile(io.BytesIO(medium_pptx), "r") as zf_med:
+            self.assertIsNone(zf_med.testzip())
+            s1_xml = zf_med.read("ppt/slides/slide1.xml").decode("utf-8")
+            self.assertIn("<a:normAutofit/>", s1_xml)
+            self.assertTrue('sz="1500"' in s1_xml or 'sz="1300"' in s1_xml)
+
+        # Very dense slide + 10+ slides complex deck splits into continuation slides without data loss
+        complex_slides = [{"title": "高密度要点拆分页", "bullets": dense_bullets, "notes": "详细证据 [1][2]"}]
+        for idx in range(2, 11):
+            complex_slides.append({"title": f"分节汇报 {idx}", "bullets": [f"要点 {idx}-A", f"要点 {idx}-B"]})
+        pptx_bytes = build_pptx(slides=complex_slides, title="复杂巡检汇报")
+        with tempfile.TemporaryDirectory() as td:
+            out_path = Path(td) / "overflow_deck.pptx"
+            out_path.write_bytes(pptx_bytes)
+            with zipfile.ZipFile(out_path, "r") as zf_out:
+                self.assertIsNone(zf_out.testzip())
+                slide_files = [n for n in zf_out.namelist() if n.startswith("ppt/slides/slide") and n.endswith(".xml")]
+                self.assertGreater(len(slide_files), 10)
+            ext = extract_document(out_path)
+            self.assertTrue(ext.usable)
+            self.assertIn("（续）", ext.markdown)
+            for item in dense_bullets:
+                self.assertIn(item[:24], ext.markdown)
+
+    def test_xlsx_wrap_text_and_multiline_row_height(self) -> None:
+        long_cell = "第一行：接触网导高检测技术要求与参数边界；\n第二行：超限告警判定阈值 ±2mm 与复核规范说明。"
+        xlsx_bytes = build_xlsx(
+            sheets=[
+                {
+                    "name": "WrapCheck",
+                    "headers": ["指标名称", "详细说明"],
+                    "rows": [["导高检测精度", long_cell], ["短行", "OK"]],
+                    "col_widths": [16.0, 24.0],
+                }
+            ]
+        )
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "wrap.xlsx"
+            p.write_bytes(xlsx_bytes)
+            with zipfile.ZipFile(p, "r") as zf:
+                self.assertIsNone(zf.testzip())
+                styles = zf.read("xl/styles.xml").decode("utf-8")
+                self.assertIn('wrapText="1"', styles)
+                s1 = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+                self.assertIn('customHeight="1"', s1)
+                self.assertRegex(s1, r'<row r="2" ht="[3-9]\d\.\d|1\d\d\.\d" customHeight="1"')
+            ext = extract_document(p)
+            self.assertTrue(ext.usable)
+            self.assertIn("超限告警判定阈值", ext.markdown)
+
+    def test_potx_template_normalization_and_pptx_charts_with_fallback(self) -> None:
+        # Build a synthetic .potx from stdlib build_pptx with template.main+xml and custom theme accent color #AA11BB
+        base_pptx = build_pptx(slides=[{"title": "母版占位页", "bullets": ["样本内容"]}])
+        buf = io.BytesIO()
+        with zipfile.ZipFile(io.BytesIO(base_pptx), "r") as zin, zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zout:
+            for info in zin.infolist():
+                raw = zin.read(info.filename)
+                if info.filename == "[Content_Types].xml":
+                    txt = raw.decode("utf-8").replace(
+                        "presentationml.presentation.main+xml",
+                        "presentationml.template.main+xml",
+                    )
+                    raw = txt.encode("utf-8")
+                elif info.filename == "ppt/theme/theme1.xml":
+                    txt = raw.decode("utf-8").replace("2563EB", "AA11BB")
+                    raw = txt.encode("utf-8")
+                zout.writestr(info.filename, raw, compress_type=info.compress_type)
+        potx_bytes = buf.getvalue()
+
+        # Verify pure-stdlib Content_Types normalizer works cleanly
+        norm_bytes = _normalize_pptx_template_bytes(potx_bytes)
+        with zipfile.ZipFile(io.BytesIO(norm_bytes), "r") as zn:
+            self.assertIsNone(zn.testzip())
+            self.assertIn("presentationml.presentation.main+xml", zn.read("[Content_Types].xml").decode("utf-8"))
+
+        chart_slides = [
+            {"title": "月度巡检缺陷统计"},
+            {
+                "title": "季度缺陷趋势",
+                "bullets": ["Q3 起高频巡检收敛显著", "核心线路告警下降 35%"],
+                "chart": {
+                    "type": "bar",
+                    "title": "季度缺陷数",
+                    "categories": ["Q1", "Q2", "Q3", "Q4"],
+                    "series": [{"name": "柔性缺陷", "values": [42, 38, 25, 19]}],
+                },
+                "notes": "图表数据来源：台账 [1]。",
+            },
+            {
+                "title": "故障类型占比",
+                "chart": {
+                    "type": "pie",
+                    "title": "占比分析",
+                    "categories": ["拉出值", "导高", "磨耗"],
+                    "series": [{"name": "占比", "values": [45, 35, 20]}],
+                },
+            },
+        ]
+
+        # 1. Forced Track-A zero-dep fallback preserves chart data as table
+        with mock.patch(
+            "wiki_context.ooxml_builder.optional_office_available",
+            return_value={"python-docx": False, "openpyxl": False, "python-pptx": False},
+        ):
+            fb_bytes = build_pptx_with_template(slides=chart_slides, title="降级验证", template_bytes=potx_bytes)
+        with tempfile.TemporaryDirectory() as td:
+            fb_p = Path(td) / "fallback.pptx"
+            fb_p.write_bytes(fb_bytes)
+            with zipfile.ZipFile(fb_p, "r") as zfb:
+                self.assertIsNone(zfb.testzip())
+            ext_fb = extract_document(fb_p)
+            self.assertTrue(ext_fb.usable)
+            self.assertIn("柔性缺陷", ext_fb.markdown)
+
+        # 2. Track-B [office] native python-pptx template + native chart path when installed
+        if optional_office_available().get("python-pptx"):
+            rich_bytes = build_pptx_with_template(slides=chart_slides, title="母版图表汇报", template_bytes=potx_bytes)
+            with tempfile.TemporaryDirectory() as td:
+                rp = Path(td) / "templated.pptx"
+                rp.write_bytes(rich_bytes)
+                with zipfile.ZipFile(rp, "r") as zf_r:
+                    self.assertIsNone(zf_r.testzip())
+                    names = zf_r.namelist()
+                    self.assertIn("ppt/charts/chart1.xml", names)
+                    self.assertIn("ppt/charts/chart2.xml", names)
+                    self.assertIn("AA11BB", zf_r.read("ppt/theme/theme1.xml").decode("utf-8"))
+                ext_r = extract_document(rp)
+                self.assertTrue(ext_r.usable)
+                self.assertIn("季度缺陷趋势", ext_r.markdown)
+                insp_r = inspect_office_file(rp)
+                self.assertEqual(insp_r["format"], "pptx")
+                self.assertEqual(insp_r["slide_count"], 3)
+
+    def test_xlsx_openpyxl_charts_cf_numfmt_and_fallback(self) -> None:
+        rich_sheets = [
+            {
+                "name": "KPI指标",
+                "headers": ["季度", "检测里程", "缺陷率", "同比增量"],
+                "rows": [
+                    ["Q1", 1200, 0.042, "=B2-1000"],
+                    ["Q2", 1450, 0.031, "=B3-B2"],
+                    ["Q3", 1680, 0.024, "=B4-B3"],
+                ],
+                "number_formats": {"检测里程": "integer", "缺陷率": "percent", "D": "#,##0"},
+                "conditional_formats": [
+                    {"type": "data_bar", "col": 1, "color": "2563EB"},
+                    {"type": "color_scale", "range": "C2:C4"},
+                    {"type": "cell_is", "range": "D2:D4", "operator": "greaterThan", "formula": ["200"]},
+                ],
+                "charts": [
+                    {"type": "bar", "title": "里程增长", "categories_col": 0, "data_cols": [1, 3]},
+                    {"type": "line", "title": "缺陷率走势", "categories_col": 0, "data_cols": [2]},
+                    {"type": "pie", "title": "里程分布", "categories_col": 0, "data_cols": [1]},
+                ],
+            }
+        ]
+
+        # 1. Track-A forced zero-dep fallback succeeds cleanly
+        with mock.patch(
+            "wiki_context.ooxml_builder.optional_office_available",
+            return_value={"python-docx": False, "openpyxl": False, "python-pptx": False},
+        ):
+            fb_xlsx = build_xlsx(sheets=rich_sheets)
+        with tempfile.TemporaryDirectory() as td:
+            fp = Path(td) / "fb.xlsx"
+            fp.write_bytes(fb_xlsx)
+            with zipfile.ZipFile(fp, "r") as zfb:
+                self.assertIsNone(zfb.testzip())
+            insp_fb = inspect_office_file(fp)
+            self.assertTrue(insp_fb["sheets"][0]["has_formulas"])
+
+        # 2. Track-B [office] openpyxl native chart + CF + numFmt path when installed
+        if optional_office_available().get("openpyxl"):
+            rich_xlsx = build_xlsx(sheets=rich_sheets)
+            with tempfile.TemporaryDirectory() as td:
+                rp = Path(td) / "rich.xlsx"
+                rp.write_bytes(rich_xlsx)
+                with zipfile.ZipFile(rp, "r") as zf_r:
+                    self.assertIsNone(zf_r.testzip())
+                    names = zf_r.namelist()
+                    self.assertIn("xl/charts/chart1.xml", names)
+                    self.assertIn("xl/charts/chart2.xml", names)
+                    self.assertIn("xl/charts/chart3.xml", names)
+                    self.assertIn("<conditionalFormatting", zf_r.read("xl/worksheets/sheet1.xml").decode("utf-8"))
+                    self.assertIn('fullCalcOnLoad="1"', zf_r.read("xl/workbook.xml").decode("utf-8"))
+                insp = inspect_office_file(rp)
+                self.assertEqual(insp["format"], "xlsx")
+                self.assertEqual(insp["sheets"][0]["name"], "KPI指标")
+                self.assertTrue(insp["sheets"][0]["has_formulas"])
+                ext = extract_document(rp)
+                self.assertTrue(ext.usable)
+                self.assertIn("检测里程", ext.markdown)
+
+                # Confirm OOXMLPatchEngine remains strictly stdlib & preserves formulas/fidelity
+                patched_rich = OOXMLPatchEngine.patch_xlsx_bytes(
+                    rich_xlsx,
+                    [{"sheet": "KPI指标", "cell": "B2", "value": 1300}],
+                )
+                with zipfile.ZipFile(io.BytesIO(patched_rich), "r") as zfp:
+                    self.assertIsNone(zfp.testzip())
+                    self.assertEqual(zfp.read("xl/charts/chart1.xml"), zipfile.ZipFile(rp, "r").read("xl/charts/chart1.xml"))
 
 
 if __name__ == "__main__":
