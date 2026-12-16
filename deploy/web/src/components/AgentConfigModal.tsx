@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { Check, ChevronDown, ChevronRight, Cpu, Eye, KeyRound, Loader2, X, Zap } from "lucide-react";
 import { api } from "../api/client";
-import type { LlmCompilerStatus } from "../types";
+import type { AssistantConfigResponse, LlmCompilerStatus } from "../types";
 
 interface AgentConfigModalProps {
   open: boolean;
@@ -101,9 +101,20 @@ export const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; msg: string } | null>(null);
 
+  // Assistant-side VLM configuration
+  const [asstCfg, setAsstCfg] = useState<AssistantConfigResponse | null>(null);
+  const [asstSupportsVision, setAsstSupportsVision] = useState(false);
+  const [asstVlmMode, setAsstVlmMode] = useState<string>("inherit_compiler");
+  const [asstVlmProtocol, setAsstVlmProtocol] = useState<string>("openai");
+  const [asstVlmBaseUrl, setAsstVlmBaseUrl] = useState<string>("");
+  const [asstVlmModel, setAsstVlmModel] = useState<string>("");
+  const [asstVlmApiKey, setAsstVlmApiKey] = useState<string>("");
+  const [asstClearVlmKey, setAsstClearVlmKey] = useState(false);
+
   const keyOptional = provider === "local" || isLoopbackUrl(baseUrl);
   const vlmEffBaseUrl = vlmBaseUrl.trim() || baseUrl.trim();
   const vlmKeyOptional = isLoopbackUrl(vlmEffBaseUrl);
+  const asstVlmKeyOptional = isLoopbackUrl(asstVlmBaseUrl.trim() || asstCfg?.base_url || baseUrl.trim());
 
   useEffect(() => {
     if (!open || !llmCompiler) return;
@@ -128,6 +139,28 @@ export const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
     setShowVisionOcr(false);
     setApiKeyInput("");
     setTestResult(null);
+
+    let active = true;
+    void api
+      .getAssistantConfig({ skipRemoteProbe: true })
+      .then((res) => {
+        if (!active || !res.supported || res.forbidden || !res.config) return;
+        const c = res.config;
+        setAsstCfg(c);
+        setAsstSupportsVision(Boolean(c.supports_vision));
+        setAsstVlmMode(String(c.vlm_mode || "inherit_compiler"));
+        setAsstVlmProtocol(String(c.vlm_protocol || "openai"));
+        setAsstVlmBaseUrl(String(c.vlm_base_url || ""));
+        setAsstVlmModel(String(c.vlm_model || ""));
+        setAsstVlmApiKey("");
+        setAsstClearVlmKey(false);
+      })
+      .catch(() => {
+        // Non-fatal if assistant config endpoint unavailable
+      });
+    return () => {
+      active = false;
+    };
   }, [open, llmCompiler]);
 
   useEffect(() => {
@@ -179,8 +212,37 @@ export const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
         ocr_cmd: ocrCmd.trim(),
         asr_cmd: asrCmd.trim(),
       });
+      if (asstCfg) {
+        await api
+          .updateAssistantLlm({
+            mode: asstCfg.llm_mode === "custom" ? "custom" : "inherit",
+            ...(asstCfg.llm_mode === "custom"
+              ? {
+                  provider: asstCfg.provider,
+                  protocol: asstCfg.protocol === "anthropic" ? "anthropic" : "openai",
+                  base_url: asstCfg.base_url,
+                  model: asstCfg.model,
+                  max_tokens: asstCfg.max_tokens,
+                  disable_thinking: asstCfg.disable_thinking,
+                }
+              : {}),
+            supports_vision: asstSupportsVision,
+            vlm_mode: asstVlmMode,
+            ...(asstVlmMode === "custom"
+              ? {
+                  vlm_protocol: asstVlmProtocol,
+                  vlm_base_url: asstVlmBaseUrl.trim(),
+                  vlm_model: asstVlmModel.trim(),
+                  ...(asstVlmApiKey.trim() ? { vlm_api_key: asstVlmApiKey.trim() } : {}),
+                  ...(asstClearVlmKey ? { clear_vlm_api_key: true } : {}),
+                }
+              : {}),
+          })
+          .catch(() => undefined);
+      }
       setApiKeyInput("");
       setVlmApiKeyInput("");
+      setAsstVlmApiKey("");
       onToast(
         "success",
         saved.ready
@@ -597,6 +659,141 @@ export const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
                 </div>
               )}
             </div>
+          </div>
+
+          {/* Assistant-Side Visual (VLM) Reading Policy */}
+          <div className="space-y-3 rounded-xl border border-[var(--border-default)] bg-[var(--bg-subtle)] p-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 font-bold text-[var(--ink-primary)]">
+                <Eye className="h-3.5 w-3.5 text-[var(--accent)]" />
+                <span>问答侧视觉读图配置 (Assistant VLM)</span>
+              </div>
+              {asstCfg && (
+                <span
+                  className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                    asstCfg.vlm_ready || asstCfg.visual_ready_for_session
+                      ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300"
+                      : "bg-[var(--bg-muted)] text-[var(--ink-muted)]"
+                  }`}
+                >
+                  {asstCfg.vlm_ready || asstCfg.visual_ready_for_session ? "视觉读图就绪" : "纯文本模式"}
+                </span>
+              )}
+            </div>
+
+            <label className="flex cursor-pointer items-start gap-2.5">
+              <input
+                type="checkbox"
+                name="assistant_supports_vision"
+                checked={asstSupportsVision}
+                onChange={(e) => setAsstSupportsVision(e.target.checked)}
+                className="mt-0.5 size-4 shrink-0 cursor-pointer"
+              />
+              <div className="min-w-0 flex-1">
+                <div className="font-semibold text-[var(--ink-primary)]">
+                  问答主模型原生支持视觉 (supports_vision)
+                </div>
+                <div className="mt-0.5 text-[var(--ink-muted)]">
+                  开启后，支持将 PDF 页面图或架构原图直接注入当前问答会话；若主模型为纯文本，请在下方选择独立 VLM 旁路。
+                </div>
+              </div>
+            </label>
+
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              {[
+                { id: "inherit_compiler", title: "继承编译器 VLM", desc: "跟随上方整理侧 VLM 设置" },
+                { id: "reuse_main", title: "复用问答主模型", desc: "直接调用当前问答主模型读图" },
+                { id: "custom", title: "自定义独立 VLM", desc: "为问答单独指定多模态模型" },
+                { id: "disabled", title: "禁用问答读图", desc: "仅使用纯文本检索与文字摘要" },
+              ].map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setAsstVlmMode(opt.id)}
+                  className={`rounded-xl border px-3 py-2 text-left transition-colors ${
+                    asstVlmMode === opt.id
+                      ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                      : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--ink-secondary)] hover:border-[var(--border-strong)]"
+                  }`}
+                >
+                  <div className="font-bold">{opt.title}</div>
+                  <div className="mt-0.5 text-[10.5px] opacity-80">{opt.desc}</div>
+                </button>
+              ))}
+            </div>
+
+            {asstVlmMode === "custom" && (
+              <div className="space-y-2.5 rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-3">
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  <div>
+                    <label className="mb-1 block font-medium text-[var(--ink-secondary)]">
+                      问答 VLM 接口类型
+                    </label>
+                    <select
+                      value={asstVlmProtocol}
+                      onChange={(e) => setAsstVlmProtocol(e.target.value)}
+                      className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--ink-primary)]"
+                    >
+                      <option value="openai">OpenAI 兼容接口</option>
+                      <option value="anthropic">Anthropic 接口</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="mb-1 block font-medium text-[var(--ink-secondary)]">
+                      问答 VLM 模型名称
+                    </label>
+                    <input
+                      value={asstVlmModel}
+                      onChange={(e) => setAsstVlmModel(e.target.value)}
+                      placeholder="如 qwen-vl-max / gpt-4o / qwen2.5vl"
+                      className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-subtle)] px-2.5 py-1.5 font-mono text-xs text-[var(--ink-primary)] focus:border-[var(--accent)] focus:outline-none"
+                    />
+                  </div>
+                </div>
+                <div>
+                  <label className="mb-1 block font-medium text-[var(--ink-secondary)]">
+                    问答 VLM 接口地址 (Base URL)
+                  </label>
+                  <input
+                    value={asstVlmBaseUrl}
+                    onChange={(e) => setAsstVlmBaseUrl(e.target.value)}
+                    placeholder="如 http://127.0.0.1:8080/v1 或 https://dashscope.aliyuncs.com/compatible-mode/v1"
+                    className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-subtle)] px-2.5 py-1.5 font-mono text-xs text-[var(--ink-primary)] focus:border-[var(--accent)] focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <div className="mb-1 flex items-center justify-between">
+                    <label className="font-medium text-[var(--ink-secondary)]">
+                      问答 VLM API Key{asstVlmKeyOptional ? "（本地模型可留空）" : "（可选）"}
+                    </label>
+                    {asstCfg?.has_vlm_api_key && (
+                      <label className="inline-flex items-center gap-1 text-[11px] text-[var(--ink-muted)]">
+                        <input
+                          type="checkbox"
+                          checked={asstClearVlmKey}
+                          onChange={(e) => setAsstClearVlmKey(e.target.checked)}
+                        />
+                        清除 ({asstCfg.vlm_api_key_masked || "已配"})
+                      </label>
+                    )}
+                  </div>
+                  <input
+                    type="password"
+                    disabled={asstClearVlmKey}
+                    value={asstVlmApiKey}
+                    onChange={(e) => setAsstVlmApiKey(e.target.value)}
+                    placeholder={
+                      asstVlmKeyOptional
+                        ? "本地回环接口可免填"
+                        : asstCfg?.has_vlm_api_key
+                          ? "已配置独立密钥；留空保持不变"
+                          : "输入独立 VLM API Key（留空则尝试复用主 Key）"
+                    }
+                    className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-subtle)] px-2.5 py-1.5 font-mono text-xs text-[var(--ink-primary)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-50"
+                  />
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Global Automation Policy */}

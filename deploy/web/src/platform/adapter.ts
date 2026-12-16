@@ -371,18 +371,20 @@ export interface SaveExportedFileResult {
   path?: string;
 }
 
+export type ExportArtifactFormat = "md" | "docx" | "xlsx" | "pptx";
+
 export async function saveExportedFile(
   blob: Blob,
   filename: string,
-  format: "md" | "docx",
+  format: ExportArtifactFormat,
 ): Promise<SaveExportedFileResult> {
+  if (blob.size <= 0) {
+    throw new Error("导出内容为空，无法保存");
+  }
+  if (blob.size > MAX_EXPORT_REPORT_BYTES) {
+    throw new Error("导出文件超过 16 MiB 上限，无法保存");
+  }
   if (isTauriRuntime()) {
-    if (blob.size <= 0) {
-      throw new Error("导出内容为空，无法保存");
-    }
-    if (blob.size > MAX_EXPORT_REPORT_BYTES) {
-      throw new Error("导出文件超过 16 MiB 上限，无法保存");
-    }
     const bytes = new Uint8Array(await blob.arrayBuffer());
     const { invoke } = await import("@tauri-apps/api/core");
     const savedPath = await invoke<string | null>("save_exported_report", bytes, {

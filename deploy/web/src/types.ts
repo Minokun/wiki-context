@@ -570,6 +570,16 @@ export interface AssistantConfigResponse {
   is_local_llm: boolean;
   tool_support_degraded?: boolean;
   remote_probe_skipped?: boolean;
+  supports_vision?: boolean;
+  vlm_mode?: "inherit_compiler" | "reuse_main" | "custom" | "disabled" | string;
+  vlm_ready?: boolean;
+  visual_ready_for_session?: boolean;
+  vlm_protocol?: string;
+  vlm_base_url?: string;
+  vlm_model?: string;
+  has_vlm_api_key?: boolean;
+  vlm_api_key_masked?: string;
+  vlm_key_optional?: boolean;
   vaults: Record<string, AssistantVaultAuth>;
 }
 
@@ -646,6 +656,181 @@ export interface ResearchPlanResponse extends ResearchPlan {
   incognito: boolean;
 }
 
+export interface VisualCandidate {
+  vault_id: string;
+  vault_name?: string;
+  source: string;
+  asset?: string;
+  page_num?: number | null;
+  citation_n?: number | null;
+  heading?: string;
+}
+
+export interface WorkspaceBlock {
+  block_id: string;
+  type: string;
+  text: string;
+  level?: number;
+  title?: string;
+  rows?: (string | number | boolean | null)[][];
+  meta?: Record<string, unknown>;
+}
+
+export interface WorkspaceDiffHunk {
+  hunk_id: string;
+  op: "replace" | "delete" | "insert" | string;
+  block_id: string;
+  anchor_block_id?: string | null;
+  index?: number;
+  before?: WorkspaceBlock | null;
+  after?: WorkspaceBlock | null;
+  status: "pending" | "accepted" | "rejected" | string;
+}
+
+export interface WorkspaceArtifactInfo {
+  aid: string;
+  ext: "docx" | "xlsx" | "pptx" | "md" | "pdf" | string;
+  rev?: number;
+  bytes?: number;
+  updated_at?: string;
+  title?: string;
+  filename?: string;
+}
+
+export interface WorkspaceSnapshotInfo {
+  rev: number;
+  title?: string;
+  updated_at?: string;
+  restored_from_rev?: number;
+}
+
+export interface WorkspaceState {
+  status?: string;
+  ws_id: string;
+  conv_id?: string | null;
+  ephemeral: boolean;
+  rev: number;
+  title: string;
+  doc_type?: string;
+  blocks: WorkspaceBlock[];
+  pending_hunks: WorkspaceDiffHunk[];
+  artifacts: WorkspaceArtifactInfo[];
+  snapshots: (WorkspaceSnapshotInfo | number)[];
+  updated_at?: string;
+}
+
+export interface OfficeDocxRun {
+  run_idx: number;
+  text: string;
+  bold?: boolean;
+  italic?: boolean;
+  color?: string | null;
+}
+
+export interface OfficeDocxOutlineItem {
+  level: number;
+  text: string;
+  para_idx: number;
+  para_id?: string;
+  style?: string;
+}
+
+export interface OfficeDocxParagraph {
+  para_idx: number;
+  para_id?: string;
+  style?: string;
+  is_heading?: boolean;
+  level?: number;
+  text: string;
+  runs?: OfficeDocxRun[];
+}
+
+export interface OfficeXlsxSheet {
+  name: string;
+  sheet_index: number;
+  headers: string[];
+  rows: (string | number | boolean | null)[][];
+  row_count: number;
+  total_row_count?: number;
+  truncated?: boolean;
+  merges?: string[];
+  formulas?: {
+    cell: string;
+    row: number;
+    col: number;
+    formula: string;
+    cached_value?: unknown;
+  }[];
+  formula_cells?: Record<string, string>;
+  has_formulas?: boolean;
+}
+
+export interface OfficePptxSlide {
+  slide_idx: number;
+  slide_number: number;
+  title: string;
+  text_boxes: {
+    shape_idx: number;
+    is_title?: boolean;
+    paragraphs: {
+      para_idx: number;
+      para_id?: string;
+      text: string;
+      runs?: OfficeDocxRun[];
+    }[];
+  }[];
+  tables?: string[][][];
+  notes?: string;
+}
+
+export interface OfficeInspectResult {
+  format: "docx" | "xlsx" | "pptx" | string;
+  file_name?: string;
+  outline?: OfficeDocxOutlineItem[];
+  paragraphs?: OfficeDocxParagraph[];
+  paragraph_count?: number;
+  tables?: { table_idx: number; rows: string[][] }[];
+  table_count?: number;
+  media?: unknown[];
+  sheet_count?: number;
+  sheets?: OfficeXlsxSheet[];
+  slide_count?: number;
+  slides?: OfficePptxSlide[];
+}
+
+export interface OfficePreviewResponse {
+  status: string;
+  kind?: "docx" | "xlsx" | "pptx" | string;
+  aid?: string;
+  rev?: number;
+  inspect?: OfficeInspectResult | null;
+  preview_urls?: string[];
+  page_count?: number;
+  fallback_reason?: string;
+  message?: string;
+  degraded?: boolean;
+}
+
+export interface AgentArtifactEvent {
+  kind?: string;
+  ws_id?: string;
+  rev?: number;
+  title?: string;
+  content?: string;
+  blocks?: WorkspaceBlock[];
+  aid?: string;
+  artifact_id?: string;
+  ext?: string;
+  status?: string;
+  forced_reason?: string;
+}
+
+export interface SelectionRewriteRequest {
+  block_id: string;
+  quote: string;
+  instruction: string;
+}
+
 export interface AgentTurn {
   id: string;
   turn_id?: string;
@@ -654,6 +839,7 @@ export interface AgentTurn {
   answer: string;
   citations: AgentCitation[];
   toolSteps: AgentToolStep[];
+  visual_candidates?: VisualCandidate[];
   retrieval_mode?: string;
   degraded_reason?: string;
   thinking?: boolean;
@@ -669,6 +855,11 @@ export interface AgentTurn {
     conv_id?: string;
     turn_id?: string;
     incognito?: boolean;
+    ephemeral_ws_id?: string;
+    workspace_id?: string;
+    workspace_rev?: number;
+    visual_candidates?: VisualCandidate[];
+    artifact?: AgentArtifactEvent;
     excluded_vaults?: { id: string; name: string; error: string }[];
     evidence_truncated?: boolean;
     evidence_kept_count?: number;
