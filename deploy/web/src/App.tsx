@@ -12,6 +12,17 @@ import {
 } from "./platform/adapter";
 import { ThemeProvider } from "./theme";
 import { resolveBootOrCalibrationTab } from "./utils/assistantPoolRules";
+import {
+  UPDATE_CHECK_INITIAL_DELAY_MS,
+  UPDATE_CHECK_INTERVAL_MS,
+  applySkipVersionAction,
+  applySnoozeAction,
+  loadUpdatePromptState,
+  markCheckedAt,
+  saveUpdatePromptState,
+  shouldAutoPromptUpdate,
+  shouldRunScheduledCheck,
+} from "./utils/updatePolicy";
 import type {
   AssistantConfigResponse,
   AsyncJobRecord,
@@ -115,6 +126,22 @@ const AppInner: React.FC = () => {
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
   const [updateError, setUpdateError] = useState("");
+  const availableUpdateRef = useRef<AppUpdateHandle | null>(null);
+  availableUpdateRef.current = availableUpdate;
+  const inFlightUpdateCheckRef = useRef<Promise<AppUpdateHandle | null> | null>(null);
+  const checkingUpdateRef = useRef(false);
+  checkingUpdateRef.current = checkingUpdate;
+  const installingUpdateRef = useRef(false);
+  installingUpdateRef.current = installingUpdate;
+  const updateModalOpenRef = useRef(false);
+  updateModalOpenRef.current = updateModalOpen;
+  const agentModalOpenRef = useRef(false);
+  agentModalOpenRef.current = agentModalOpen;
+  const updateErrorRef = useRef("");
+  updateErrorRef.current = updateError;
+  const overviewVersionRef = useRef<string | undefined>(undefined);
+  overviewVersionRef.current = overview?.version;
+  const sessionDismissedVersionRef = useRef<string | null>(null);
   const compilePollErrorsRef = useRef<Record<string, number>>({});
   const vaultsRef = useRef(overview?.vaults || []);
   vaultsRef.current = overview?.vaults || [];
@@ -593,53 +620,164 @@ const AppInner: React.FC = () => {
     }
   };
 
-  // Silent startup check in desktop mode (after initial load settles)
+  useEffect(() => {
+    return () => {
+      void availableUpdateRef.current?.close();
+    };
+  }, []);
+
+  const runUpdateCheck = useCallback(
+    async (trigger: "startup" | "interval" | "visibility" | "manual") => {
+      if (mode !== "desktop" || installingUpdateRef.current) return;
+      if (trigger === "manual" && checkingUpdateRef.current) return;
+      if (trigger === "visibility") {
+        const st = loadUpdatePromptState(overviewVersionRef.current);
+        if (!shouldRunScheduledCheck(Date.now(), st.lastCheckedAt)) return;
+      }
+
+      let checkPromise = inFlightUpdateCheckRef.current;
+      if (!checkPromise) {
+        checkPromise = checkForAppUpdate().finally(() => {
+          if (inFlightUpdateCheckRef.current === checkPromise) {
+            inFlightUpdateCheckRef.current = null;
+          }
+        });
+        inFlightUpdateCheckRef.current = checkPromise;
+      } else if (trigger !== "manual") {
+        return;
+      }
+
+      if (trigger === "manual") {
+        setCheckingUpdate(true);
+        setUpdateError("");
+      }
+
+      try {
+        const upd = await checkPromise;
+        const nowMs = Date.now();
+        saveUpdatePromptState(
+          markCheckedAt(loadUpdatePromptState(overviewVersionRef.current, nowMs), nowMs),
+        );
+
+        if (!upd) {
+          if (trigger === "manual") {
+            pushToast(
+              "info",
+              `当前已是最新版本${overviewVersionRef.current ? ` (v${overviewVersionRef.current})` : ""}`,
+            );
+          }
+          return;
+        }
+
+        if (installingUpdateRef.current) {
+          void upd.close();
+          return;
+        }
+
+        const existing = availableUpdateRef.current;
+        if (existing && existing.version === upd.version) {
+          void upd.close();
+        } else {
+          if (existing) void existing.close();
+          setAvailableUpdate(upd);
+        }
+
+        if (trigger === "manual") {
+          setUpdateError("");
+          setUpdateModalOpen(true);
+          return;
+        }
+
+        const promptState = loadUpdatePromptState(
+          overviewVersionRef.current || upd.currentVersion,
+          nowMs,
+        );
+        const hasActiveOverlay =
+          agentModalOpenRef.current ||
+          updateModalOpenRef.current ||
+          (typeof document !== "undefined" && Boolean(document.querySelector("dialog[open]")));
+        const decision = shouldAutoPromptUpdate({
+          version: upd.version,
+          currentVersion: overviewVersionRef.current || upd.currentVersion,
+          nowMs,
+          state: promptState,
+          sessionDismissedVersion: sessionDismissedVersionRef.current,
+          hasActiveOverlay,
+        });
+        if (decision.prompt) {
+          setUpdateError("");
+          setUpdateModalOpen(true);
+        }
+      } catch {
+        if (trigger === "manual") {
+          pushToast("info", "暂未检测到线上新版本（请确认网络或已发布 GitHub Release）");
+        }
+      } finally {
+        if (trigger === "manual") {
+          setCheckingUpdate(false);
+        }
+      }
+    },
+    [mode, pushToast],
+  );
+
+  // Scheduled background update checks in desktop mode (startup + 4h interval + wake catch-up)
   useEffect(() => {
     if (mode !== "desktop") return;
-    let cancelled = false;
-    const t = setTimeout(() => {
-      void checkForAppUpdate()
-        .then((upd) => {
-          if (cancelled || !upd) {
-            void upd?.close();
-            return;
-          }
-          setAvailableUpdate((prev) => {
-            if (prev && prev.version !== upd.version) void prev.close();
-            return upd;
-          });
-        })
-        .catch(() => {
-          // Offline or no published release yet — stay quiet on background check
-        });
-    }, 3000);
-    return () => {
-      cancelled = true;
-      clearTimeout(t);
-    };
-  }, [mode]);
-
-  const handleManualCheckUpdate = async () => {
-    if (mode !== "desktop" || checkingUpdate) return;
-    setCheckingUpdate(true);
-    setUpdateError("");
-    try {
-      const upd = await checkForAppUpdate();
-      if (upd) {
-        setAvailableUpdate((prev) => {
-          if (prev && prev.version !== upd.version) void prev.close();
-          return upd;
-        });
-        setUpdateModalOpen(true);
-      } else {
-        pushToast("info", `当前已是最新版本${overview?.version ? ` (v${overview.version})` : ""}`);
+    const startupTimer = setTimeout(() => {
+      void runUpdateCheck("startup");
+    }, UPDATE_CHECK_INITIAL_DELAY_MS);
+    const intervalTimer = setInterval(() => {
+      void runUpdateCheck("interval");
+    }, UPDATE_CHECK_INTERVAL_MS);
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        void runUpdateCheck("visibility");
       }
-    } catch {
-      pushToast("info", "暂未检测到线上新版本（请确认网络或已发布 GitHub Release）");
-    } finally {
-      setCheckingUpdate(false);
-    }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      clearTimeout(startupTimer);
+      clearInterval(intervalTimer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [mode, runUpdateCheck]);
+
+  const handleManualCheckUpdate = () => {
+    void runUpdateCheck("manual");
   };
+
+  const handleSnoozeUpdate = useCallback(() => {
+    if (installingUpdateRef.current) return;
+    const ver = availableUpdateRef.current?.version;
+    if (ver && !updateErrorRef.current) {
+      const nowMs = Date.now();
+      sessionDismissedVersionRef.current = ver;
+      const next = applySnoozeAction(
+        loadUpdatePromptState(overviewVersionRef.current, nowMs),
+        ver,
+        nowMs,
+      );
+      saveUpdatePromptState(next);
+    }
+    setUpdateModalOpen(false);
+  }, []);
+
+  const handleSkipUpdateVersion = useCallback(() => {
+    if (installingUpdateRef.current) return;
+    const ver = availableUpdateRef.current?.version;
+    if (ver) {
+      const nowMs = Date.now();
+      sessionDismissedVersionRef.current = ver;
+      const next = applySkipVersionAction(
+        loadUpdatePromptState(overviewVersionRef.current, nowMs),
+        ver,
+      );
+      saveUpdatePromptState(next);
+      pushToast("info", `已跳过 v${ver} 自动弹窗，如需升级可点击顶栏徽标`);
+    }
+    setUpdateModalOpen(false);
+  }, [pushToast]);
 
   const handleInstallUpdate = async () => {
     if (!availableUpdate || installingUpdate) return;
@@ -838,7 +976,8 @@ const AppInner: React.FC = () => {
         progress={updateProgress}
         error={updateError}
         onInstall={() => void handleInstallUpdate()}
-        onClose={() => setUpdateModalOpen(false)}
+        onSnooze={handleSnoozeUpdate}
+        onSkipVersion={handleSkipUpdateVersion}
       />
 
       <ToastHost

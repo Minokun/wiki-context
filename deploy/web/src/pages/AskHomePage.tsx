@@ -17,6 +17,8 @@ import {
   Globe,
   History,
   Lock,
+  PanelLeftClose,
+  PanelLeftOpen,
   PanelRightClose,
   PanelRightOpen,
   Plus,
@@ -382,7 +384,36 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
   });
 
   const [input, setInput] = useState("");
-  const [rightOpen, setRightOpen] = useState(true);
+  const [leftOpen, setLeftOpen] = useState<boolean>(() => {
+    try {
+      const raw = typeof window !== "undefined" ? window.localStorage.getItem("wctx.ask.leftOpen") : null;
+      return raw === null ? true : raw !== "false";
+    } catch {
+      return true;
+    }
+  });
+  const [rightOpen, setRightOpen] = useState<boolean>(() => {
+    try {
+      const raw = typeof window !== "undefined" ? window.localStorage.getItem("wctx.ask.rightOpen") : null;
+      return raw === null ? true : raw !== "false";
+    } catch {
+      return true;
+    }
+  });
+  useEffect(() => {
+    try {
+      if (typeof window !== "undefined") window.localStorage.setItem("wctx.ask.leftOpen", String(leftOpen));
+    } catch {
+      // ignore storage errors
+    }
+  }, [leftOpen]);
+  useEffect(() => {
+    try {
+      if (typeof window !== "undefined") window.localStorage.setItem("wctx.ask.rightOpen", String(rightOpen));
+    } catch {
+      // ignore storage errors
+    }
+  }, [rightOpen]);
   const [rightDockTab, setRightDockTab] = useState<"studio" | "citations">("citations");
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [viewportWidth, setViewportWidth] = useState<number>(() =>
@@ -1063,6 +1094,7 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
   return (
     <div className="relative flex min-h-0 flex-1 overflow-hidden bg-[var(--bg-surface)]">
       {/* Left Rail: Conversation History (240px full, or 48px collapsed strip at 1024-1367px when studio is open) */}
+      {leftOpen && (
       <aside
         className={`hidden shrink-0 flex-col border-r border-[var(--border-default)] bg-[var(--bg-sidebar)] transition-[width] duration-150 md:flex ${
           layoutSpec.collapseLeftRail ? "w-[48px]" : "w-[240px]"
@@ -1086,6 +1118,15 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
             >
               <History className="h-4 w-4" />
             </button>
+            <button
+              type="button"
+              title="收起对话栏"
+              aria-label="收起对话栏"
+              onClick={() => setLeftOpen(false)}
+              className="flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+            >
+              <PanelLeftClose className="h-4 w-4" />
+            </button>
             {isIncognito && (
               <span
                 title="当前为无痕会话"
@@ -1102,14 +1143,25 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
                 <History className="h-3.5 w-3.5 text-[var(--accent)]" />
                 <span>对话历史</span>
               </div>
-              <button
-                type="button"
-                onClick={() => startNewChat()}
-                className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 py-1 text-[11px] font-semibold text-white shadow-2xs hover:bg-[var(--accent-hover)]"
-              >
-                <Plus className="h-3 w-3" />
-                新对话
-              </button>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => startNewChat()}
+                  className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 py-1 text-[11px] font-semibold text-white shadow-2xs hover:bg-[var(--accent-hover)]"
+                >
+                  <Plus className="h-3 w-3" />
+                  新对话
+                </button>
+                <button
+                  type="button"
+                  title="收起对话列表"
+                  aria-label="收起对话列表"
+                  onClick={() => setLeftOpen(false)}
+                  className="rounded-lg p-1 text-[var(--ink-muted)] hover:bg-[var(--bg-muted)] hover:text-[var(--ink-primary)]"
+                >
+                  <PanelLeftClose className="h-3.5 w-3.5" />
+                </button>
+              </div>
             </div>
 
             {isIncognito && (
@@ -1282,12 +1334,29 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
           </>
         )}
       </aside>
+      )}
 
       {/* Center Stage: Chat Thread + Scope Bar + Composer */}
       <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
         {/* Top Strip */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]/70 px-4 py-2">
           <div className="flex flex-wrap items-center gap-2 text-xs">
+            <button
+              type="button"
+              title={leftOpen ? "收起左侧对话栏" : "展开左侧对话栏"}
+              aria-label={leftOpen ? "收起左侧对话栏" : "展开左侧对话栏"}
+              onClick={() => {
+                if (!leftOpen) {
+                  setLeftOpen(true);
+                  if (layoutSpec.collapseLeftRail) closeStudio();
+                } else {
+                  setLeftOpen(false);
+                }
+              }}
+              className="hidden items-center justify-center rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] p-1 text-[var(--ink-secondary)] hover:border-[var(--accent)] hover:text-[var(--ink-primary)] md:inline-flex"
+            >
+              {leftOpen ? <PanelLeftClose className="h-3.5 w-3.5" /> : <PanelLeftOpen className="h-3.5 w-3.5" />}
+            </button>
             <span className="inline-flex items-center gap-1.5 font-bold text-[var(--ink-primary)]">
               <Bot className="h-4 w-4 text-[var(--accent)]" />
               跨库智能问答
@@ -1349,7 +1418,9 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
             <button
               type="button"
               onClick={() => startNewChat()}
-              className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] md:hidden"
+              className={`inline-flex items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] ${
+                leftOpen ? "md:hidden" : ""
+              }`}
             >
               <Plus className="h-3.5 w-3.5" />
               新对话
@@ -1394,16 +1465,37 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
                     setDrawerOpen(true);
                   }
                 } else if (layoutSpec.useRightTabs && workbenchActive) {
-                  setRightOpen(true);
-                  setRightDockTab((prev) => (prev === "citations" ? "studio" : "citations"));
+                  if (rightDockTab === "citations") {
+                    closeStudio();
+                    setRightOpen(false);
+                  } else {
+                    setRightOpen(true);
+                    setRightDockTab("citations");
+                  }
                 } else {
                   setRightOpen((v) => !v);
                 }
               }}
-              title={rightOpen ? "收起出处面板" : "展开出处面板"}
+              title={
+                (layoutSpec.useDrawer
+                  ? drawerOpen && rightDockTab === "citations"
+                  : layoutSpec.useRightTabs && workbenchActive
+                    ? rightDockTab === "citations"
+                    : rightOpen)
+                  ? "收起出处面板"
+                  : "展开出处面板"
+              }
               className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
             >
-              {rightOpen ? <PanelRightClose className="h-3.5 w-3.5" /> : <PanelRightOpen className="h-3.5 w-3.5" />}
+              {(layoutSpec.useDrawer
+                ? drawerOpen && rightDockTab === "citations"
+                : layoutSpec.useRightTabs && workbenchActive
+                  ? rightDockTab === "citations"
+                  : rightOpen) ? (
+                <PanelRightClose className="h-3.5 w-3.5" />
+              ) : (
+                <PanelRightOpen className="h-3.5 w-3.5" />
+              )}
               <span>出处 ({citationsCount})</span>
             </button>
           </div>
@@ -2251,6 +2343,18 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
                     出处核验 ({citationsCount})
                   </button>
                 </div>
+                <button
+                  type="button"
+                  title="收起右侧面板"
+                  aria-label="收起右侧面板"
+                  onClick={() => {
+                    closeStudio();
+                    setRightOpen(false);
+                  }}
+                  className="rounded-lg p-1 text-[var(--ink-muted)] hover:bg-[var(--bg-muted)] hover:text-[var(--ink-primary)]"
+                >
+                  <PanelRightClose className="h-3.5 w-3.5" />
+                </button>
               </div>
               <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
                 {rightDockTab === "studio" ? renderStudioPane() : renderCitationsPanelBody()}
@@ -2263,9 +2367,20 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
                   <BookOpen className="h-3.5 w-3.5 text-[var(--accent)]" />
                   <span>出处与原文核验</span>
                 </div>
-                <span className="rounded bg-[var(--bg-muted)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--ink-secondary)]">
-                  {citationsCount} 条
-                </span>
+                <div className="flex items-center gap-1.5">
+                  <span className="rounded bg-[var(--bg-muted)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--ink-secondary)]">
+                    {citationsCount} 条
+                  </span>
+                  <button
+                    type="button"
+                    title="收起出处面板"
+                    aria-label="收起出处面板"
+                    onClick={() => setRightOpen(false)}
+                    className="rounded-lg p-1 text-[var(--ink-muted)] hover:bg-[var(--bg-muted)] hover:text-[var(--ink-primary)]"
+                  >
+                    <PanelRightClose className="h-3.5 w-3.5" />
+                  </button>
+                </div>
               </div>
               {renderCitationsPanelBody()}
             </>
@@ -2286,9 +2401,20 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
               <BookOpen className="h-3.5 w-3.5 text-[var(--accent)]" />
               <span>出处与原文核验</span>
             </div>
-            <span className="rounded bg-[var(--bg-muted)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--ink-secondary)]">
-              {citationsCount} 条
-            </span>
+            <div className="flex items-center gap-1.5">
+              <span className="rounded bg-[var(--bg-muted)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--ink-secondary)]">
+                {citationsCount} 条
+              </span>
+              <button
+                type="button"
+                title="收起出处面板"
+                aria-label="收起出处面板"
+                onClick={() => setRightOpen(false)}
+                className="rounded-lg p-1 text-[var(--ink-muted)] hover:bg-[var(--bg-muted)] hover:text-[var(--ink-primary)]"
+              >
+                <PanelRightClose className="h-3.5 w-3.5" />
+              </button>
+            </div>
           </div>
           {renderCitationsPanelBody()}
         </aside>
