@@ -672,24 +672,37 @@ class SessionWorkspaceManager:
         lock = self.get_lock(clean)
         with lock:
             ws_dir, _ = self._require_ws_dir_unlocked(clean)
+            next_n: int | None = None
             if hasattr(pool_or_items, "to_snapshot") and callable(pool_or_items.to_snapshot):
-                items = pool_or_items.to_snapshot()
+                snap = pool_or_items.to_snapshot()
+                if isinstance(snap, dict) and isinstance(snap.get("items"), list):
+                    items = [dict(x) for x in snap["items"] if isinstance(x, dict)]
+                    raw_next_n = snap.get("next_n")
+                    next_n = int(raw_next_n) if isinstance(raw_next_n, int) else None
+                elif isinstance(snap, list):
+                    items = [dict(x) for x in snap if isinstance(x, dict)]
+                else:
+                    items = []
             elif hasattr(pool_or_items, "snapshot") and callable(pool_or_items.snapshot):
                 snap_res = pool_or_items.snapshot()
                 items = snap_res[0] if isinstance(snap_res, tuple) else snap_res
-            elif isinstance(pool_or_items, dict) and "items" in pool_or_items:
-                items = list(pool_or_items["items"])
+            elif isinstance(pool_or_items, dict) and isinstance(pool_or_items.get("items"), list):
+                items = [dict(x) for x in pool_or_items["items"] if isinstance(x, dict)]
+                raw_next_n = pool_or_items.get("next_n")
+                next_n = int(raw_next_n) if isinstance(raw_next_n, int) else None
             elif isinstance(pool_or_items, list):
                 items = list(pool_or_items)
             else:
                 raise TypeError("Unsupported evidence pool object for serialization")
 
-            payload = {
+            payload: dict[str, Any] = {
                 "version": 1,
                 "ws_id": clean,
                 "items": items,
                 "updated_at": iso_shanghai(),
             }
+            if next_n is not None:
+                payload["next_n"] = next_n
             ep_path = ws_dir / "evidence_pool.json"
             atomic_write_json(ep_path, payload, private_mode=True)
             return ep_path
@@ -700,17 +713,32 @@ class SessionWorkspaceManager:
         with lock:
             ws_dir, _ = self._require_ws_dir_unlocked(clean)
             ep_path = ws_dir / "evidence_pool.json"
+            raw_obj: dict[str, Any] | None = None
             items: list[dict[str, Any]] = []
             if ep_path.is_file():
                 raw = json.loads(ep_path.read_text(encoding="utf-8"))
-                if isinstance(raw, dict) and isinstance(raw.get("items"), list):
-                    items = [dict(x) for x in raw["items"] if isinstance(x, dict)]
+                if isinstance(raw, dict):
+                    raw_obj = raw
+                    raw_items = raw.get("items")
+                    if isinstance(raw_items, dict) and isinstance(raw_items.get("items"), list):
+                        raw_items = raw_items["items"]
+                    if isinstance(raw_items, list):
+                        items = [dict(x) for x in raw_items if isinstance(x, dict)]
                 elif isinstance(raw, list):
                     items = [dict(x) for x in raw if isinstance(x, dict)]
 
             if pool_cls is not None:
                 if hasattr(pool_cls, "from_snapshot") and callable(pool_cls.from_snapshot):
-                    return pool_cls.from_snapshot(items)
+                    snap_arg = (
+                        {
+                            "version": 1,
+                            "next_n": raw_obj.get("next_n"),
+                            "items": items,
+                        }
+                        if isinstance(raw_obj, dict) and raw_obj.get("next_n") is not None
+                        else items
+                    )
+                    return pool_cls.from_snapshot(snap_arg)
                 pool = pool_cls()
                 if hasattr(pool, "_items") and isinstance(pool._items, list):
                     pool._items.extend(copy.deepcopy(items))
