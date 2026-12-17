@@ -3,6 +3,7 @@ import { BrandGlyph } from "./BrandIcons";
 
 const CLIENT_LABELS: Record<string, string> = {
   dsh: "DSH",
+  hermes: "Hermes Agent",
   cursor: "Cursor",
   claude: "Claude Code",
   "claude-desktop": "Claude Desktop",

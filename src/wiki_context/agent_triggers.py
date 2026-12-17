@@ -1,12 +1,13 @@
 """Automatic AI client trigger layer: SessionStart hooks, Skills, and managed Rules.
 
 Bridges MCP lazy-loading gaps across AI clients (Antigravity / Gemini, Claude Code, Codex CLI,
-Cursor, DeepSeek Harness) by installing:
+Cursor, DeepSeek Harness, Hermes Agent) by installing:
 - Dynamic `SessionStart` hooks (`wctx hook agy` / `wctx hook claude`) that inject
   active Core + project memories and the vault routing table on every new session;
-- Always-visible Skills (`SKILL.md`) for Antigravity and Cursor;
+- Always-visible Skills (`SKILL.md`) for Antigravity, Cursor, and Hermes Agent;
 - Marker-delimited managed rule blocks in `GEMINI.md`, `CLAUDE.md`, `AGENTS.md` (Codex),
-  and `~/.dsh/AGENTS.md` (DeepSeek Harness, which injects it into every session).
+  `~/.dsh/AGENTS.md` (DeepSeek Harness, which injects it into every session), and
+  `~/.hermes/SOUL.md` (Hermes Agent).
 """
 
 from __future__ import annotations
@@ -916,7 +917,7 @@ def _sync_skill_file(skill_path: Path, skill_md: str) -> bool:
 
 # -- Public Sync & Inspect API ---------------------------------------------- #
 
-SUPPORTED_TRIGGER_CLIENTS = frozenset({"agy", "claude", "codex", "cursor", "dsh"})
+SUPPORTED_TRIGGER_CLIENTS = frozenset({"agy", "claude", "codex", "cursor", "dsh", "hermes"})
 
 _MEMORY_ROUTING_RULE = (
     "**会话记忆引导（必须执行 / Mandatory session-start memory bootstrap）**：每次新会话开始、在做任何文件探索或回答之前，"
@@ -991,6 +992,12 @@ def sync_client_triggers(
         mem_on = active and is_memory_enabled(catalog_arg, config_dir=config_dir)
         _record("AGENTS.md", _patch_markdown_managed_block(h / ".dsh" / "AGENTS.md", rule_block), active)
         _record("dsh-plugin", _sync_dsh_memory_plugin(dsh_plugin_path(config_dir), mem_on), mem_on)
+    elif client_id == "hermes":
+        from .clients import hermes_home_dir
+
+        hh = hermes_home_dir(home)
+        _record("skill", _sync_skill_file(hh / "skills" / "wiki-context" / "SKILL.md", skill_md), active)
+        _record("SOUL.md", _patch_markdown_managed_block(hh / "SOUL.md", rule_block), active)
 
     return {"supported": True, "updated": updated, "removed": removed}
 
@@ -1053,5 +1060,13 @@ def inspect_client_triggers(
             items.append("rule")
         if dsh_plugin_path(config_dir).is_file():
             items.append("dsh-plugin")
+    elif client_id == "hermes":
+        from .clients import hermes_home_dir
+
+        hh = hermes_home_dir(home)
+        if (hh / "skills" / "wiki-context" / "SKILL.md").is_file():
+            items.append("skill")
+        if _has_managed_rule(hh / "SOUL.md"):
+            items.append("rule")
 
     return {"supported": True, "configured": len(items) > 0, "items": items}

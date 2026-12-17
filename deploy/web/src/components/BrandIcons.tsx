@@ -191,6 +191,16 @@ export const BrandGlyph: React.FC<{
     );
   }
 
+  if (key.includes("hermes")) {
+    return (
+      <svg viewBox="0 0 24 24" className={`shrink-0 ${className}`} fill="none" aria-hidden="true">
+        <rect x="2" y="2" width="20" height="20" rx="5" fill="#D97706" />
+        <path d="M8 7v10M16 7v10M8 12h8" stroke="#FFFFFF" strokeWidth="2.2" strokeLinecap="round" />
+        <path d="M5.5 7.5L8 9M18.5 7.5L16 9" stroke="#FEF3C7" strokeWidth="1.8" strokeLinecap="round" />
+      </svg>
+    );
+  }
+
   return (
     <svg viewBox="0 0 24 24" className={`shrink-0 ${className}`} fill="none" aria-hidden="true">
       <circle cx="12" cy="12" r="9" stroke={surface === "dark" ? "#22D3EE" : "#1A56DB"} strokeWidth="2.1" />

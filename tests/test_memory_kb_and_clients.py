@@ -115,6 +115,8 @@ class TestMemoryKBAndClients(unittest.TestCase):
         (home / ".cursor").mkdir(parents=True)
         (home / ".codex").mkdir(parents=True)
         (home / ".dsh" / "profiles" / "desktop").mkdir(parents=True)
+        (home / ".hermes").mkdir(parents=True)
+        (home / ".hermes" / "config.yaml").write_text("model: test\n", encoding="utf-8")
         (home / ".gemini" / "config").mkdir(parents=True)
         (home / ".config" / "magpie").mkdir(parents=True)
         (home / ".config" / "magpie" / "library.json").write_text('{"mcp": [], "applied": {}}\n', encoding="utf-8")
@@ -145,19 +147,19 @@ class TestMemoryKBAndClients(unittest.TestCase):
             desired = st.build_desired_client_servers()
             self.assertEqual([s["server_name"] for s in desired], ["v1", "wiki-memory"])
 
-            for cid in ("claude", "cursor", "agy", "codex", "dsh", "opencode", "vscode"):
+            for cid in ("claude", "cursor", "agy", "codex", "dsh", "hermes", "opencode", "vscode"):
                 snip = render_client_snippet(cid, desired)
                 self.assertIn("wiki-memory", snip)
                 self.assertIn("memory", snip)
 
-            for cid in ("claude", "cursor", "agy", "codex", "dsh"):
+            for cid in ("claude", "cursor", "agy", "codex", "dsh", "hermes"):
                 sync_client_mcp_config(cid, desired, remove_unlisted_wctx=True, home=home)
 
             # Verify DSH preserves wiki-memory even with remove_unlisted_wctx=False
             sync_client_mcp_config("dsh", [{"server_name": "v1", "mode": "stdio", "vault_path": str(vault)}], remove_unlisted_wctx=False, home=home)
 
             inspected = {c["id"]: c for c in inspect_all_clients(home=home)}
-            for cid in ("claude", "cursor", "agy", "codex", "dsh"):
+            for cid in ("claude", "cursor", "agy", "codex", "dsh", "hermes"):
                 srvs = inspected[cid]["configured_servers"]
                 self.assertIn("wiki-memory", srvs)
                 self.assertEqual(srvs["wiki-memory"]["mode"], "memory")

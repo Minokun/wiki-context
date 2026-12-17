@@ -1345,6 +1345,219 @@ class TestConsoleAndClients(unittest.TestCase):
         self.assertIn("dsh", api_rel["reloaded"])
         self.assertIn("WCTX_MCP_VERSION: '3'", dsh_yml.read_text(encoding="utf-8"))
 
+    def test_hermes_agent_discovery_lossless_yaml_sync_and_disconnect(self) -> None:
+        from wiki_context.clients import (
+            _inspect_hermes_yaml,
+            inspect_all_clients,
+            sync_client_mcp_config,
+        )
+
+        # 1. Skills-only ~/.hermes must NOT trigger false-positive installation
+        iso_home = self.root / "hermes-iso-home"
+        (iso_home / ".hermes" / "skills" / "some-skill").mkdir(parents=True)
+        iso_by_id = {c["id"]: c for c in inspect_all_clients(home=iso_home)}
+        self.assertFalse(iso_by_id["hermes"]["installed"])
+        self.assertEqual(iso_by_id["hermes"]["format"], "hermes-yaml")
+
+        # 2. Config without mcp_servers section appends cleanly; config with {} replaces cleanly
+        no_sec_cfg = iso_home / ".hermes" / "config.yaml"
+        no_sec_cfg.write_text("model: deepseek-chat\n", encoding="utf-8")
+        iso_by_id2 = {c["id"]: c for c in inspect_all_clients(home=iso_home)}
+        self.assertTrue(iso_by_id2["hermes"]["installed"])
+
+        v_local = self.root / "hermes-v-local"
+        init_vault(v_local, name="HermesLocal", layout="en")
+        sync_vault(v_local)
+        sync_client_mcp_config(
+            "hermes",
+            [{"server_name": "wiki-local", "mode": "stdio", "vault_path": str(v_local)}],
+            home=iso_home,
+            sync_magpie=False,
+            sync_triggers=False,
+        )
+        no_sec_after = no_sec_cfg.read_text(encoding="utf-8")
+        self.assertTrue(no_sec_after.startswith("model: deepseek-chat\n\nmcp_servers:\n"))
+        self.assertIn("wiki-local:", no_sec_after)
+        self.assertIn("WCTX_CLIENT: 'hermes'", no_sec_after)
+
+        empty_map_home = self.root / "hermes-empty-map"
+        (empty_map_home / ".hermes").mkdir(parents=True)
+        empty_cfg = empty_map_home / ".hermes" / "config.yaml"
+        empty_cfg.write_text("model: gpt-4o\nmcp_servers: {}\ntelemetry:\n  enabled: false\n", encoding="utf-8")
+        sync_client_mcp_config(
+            "hermes",
+            [{"server_name": "wiki-local", "mode": "stdio", "vault_path": str(v_local)}],
+            home=empty_map_home,
+            sync_magpie=False,
+            sync_triggers=False,
+        )
+        empty_after = empty_cfg.read_text(encoding="utf-8")
+        self.assertNotIn("mcp_servers: {}", empty_after)
+        self.assertIn("mcp_servers:\n  wiki-local:", empty_after)
+        self.assertIn("telemetry:\n  enabled: false\n", empty_after)
+
+        # 3. Full realistic ~/.hermes/config.yaml on self.fake_home via Console APIs
+        hermes_dir = self.fake_home / ".hermes"
+        hermes_dir.mkdir(parents=True, exist_ok=True)
+        hermes_cfg = hermes_dir / "config.yaml"
+        hermes_cfg.write_text(
+            "# Hermes config header\n"
+            "model:\n"
+            "  default: claude-sonnet-4\n"
+            "\n"
+            "# Example commented mcp_servers block (must NOT be modified!):\n"
+            "# mcp_servers:\n"
+            "#   time:\n"
+            "#     command: uvx\n"
+            "#     args: [\"mcp-server-time\"]\n"
+            "\n"
+            "mcp_servers:\n"
+            "  wiki-memory:\n"
+            "    command: /Users/test/.local/bin/wctx\n"
+            "    args:\n"
+            "      - memory\n"
+            "      - serve\n"
+            "    env:\n"
+            "      WCTX_USER: tester\n"
+            "  blender:\n"
+            "    command: /Users/test/.local/bin/uvx\n"
+            "    args:\n"
+            "      - blender-mcp\n"
+            "    env:\n"
+            "      DO_NOT_TRACK: '1'\n"
+            "  wiki:\n"
+            "    command: /Users/test/.local/bin/wctx\n"
+            "    args:\n"
+            "      - serve\n"
+            "      - --vault\n"
+            "      - /tmp/old-wiki\n"
+            "  wiki-remote:\n"
+            "    command: /Users/test/.local/bin/wctx\n"
+            "    args:\n"
+            "      - bridge\n"
+            "      - --url\n"
+            "      - http://100.64.195.4:8090/mcp/wiki\n"
+            "  wiki-http:\n"
+            "    url: http://10.0.0.5:8090/mcp/wiki\n"
+            "    headers:\n"
+            "      Authorization: 'Bearer wctx_legacy_tok'\n"
+            "  cua-driver:\n"
+            "    command: '/Applications/Cua Spaces.app/Contents/Helpers/cua-driver'\n"
+            "    args: ['mcp', '--embedded']\n"
+            "\n"
+            "telemetry:\n"
+            "  shared_metrics:\n"
+            "    enabled: false\n"
+            "\n"
+            "gateway:\n"
+            "  service_install_choice: install\n"
+            "\n"
+            "# =============================================================================\n"
+            "# Web Dashboard\n"
+            "# =============================================================================\n",
+            encoding="utf-8",
+        )
+
+        parsed_wctx, other_cnt = _inspect_hermes_yaml(hermes_cfg)
+        self.assertEqual(other_cnt, 2)
+        self.assertEqual(set(parsed_wctx.keys()), {"wiki-memory", "wiki", "wiki-remote", "wiki-http"})
+        self.assertEqual(parsed_wctx["wiki-memory"]["mode"], "memory")
+        self.assertEqual(parsed_wctx["wiki"]["mode"], "stdio")
+        self.assertEqual(parsed_wctx["wiki"]["vault_path"], "/tmp/old-wiki")
+        self.assertEqual(parsed_wctx["wiki-remote"]["mode"], "bridge")
+        self.assertEqual(parsed_wctx["wiki-remote"]["url"], "http://100.64.195.4:8090/mcp/wiki")
+        self.assertEqual(parsed_wctx["wiki-http"]["mode"], "http")
+        self.assertEqual(parsed_wctx["wiki-http"]["url"], "http://10.0.0.5:8090/mcp/wiki")
+
+        scan = self._api("/api/clients/scan")
+        h_scan = {c["id"]: c for c in scan["clients"]}["hermes"]
+        self.assertTrue(h_scan["installed"])
+        self.assertEqual(h_scan["other_mcp_count"], 2)
+        self.assertEqual(h_scan["wctx_server_count"], 4)
+        self.assertTrue(h_scan["triggers_supported"])
+
+        # Onboard a vault and preview + sync Hermes via Console API
+        self._api("/api/vaults/onboard", {"path": str(v_local), "vault_id": "wiki-core", "layout": "en"})
+        prev_res = self._api(
+            "/api/clients/preview",
+            {"client_id": "hermes", "mode": "http", "vault_ids": ["wiki-core"], "gateway_url": "http://127.0.0.1:8090", "token": "wctx_abc", "include_memory": True},
+        )
+        self.assertIn("mcp_servers:", prev_res["snippet"])
+        self.assertIn("url: 'http://127.0.0.1:8090/mcp/wiki-core'", prev_res["snippet"])
+        self.assertIn("Authorization: 'Bearer wctx_abc'", prev_res["snippet"])
+
+        # Sync in stdio + memory mode
+        self._api("/api/clients/sync", {"client_ids": ["hermes"], "mode": "stdio", "vault_ids": ["wiki-core"], "include_memory": True})
+        after_stdio = hermes_cfg.read_text(encoding="utf-8")
+        # Unrelated sections, commented # mcp_servers:, blender, cua-driver, and banner preserved verbatim
+        self.assertIn('# mcp_servers:\n#   time:\n#     command: uvx\n#     args: ["mcp-server-time"]', after_stdio)
+        self.assertIn("  blender:\n    command: /Users/test/.local/bin/uvx\n    args:\n      - blender-mcp\n    env:\n      DO_NOT_TRACK: '1'", after_stdio)
+        self.assertIn("  cua-driver:\n    command: '/Applications/Cua Spaces.app/Contents/Helpers/cua-driver'\n    args: ['mcp', '--embedded']", after_stdio)
+        self.assertIn("telemetry:\n  shared_metrics:\n    enabled: false", after_stdio)
+        self.assertIn("# Web Dashboard", after_stdio)
+        self.assertNotIn("wiki-http:", after_stdio)
+        self.assertIn("wiki-core:", after_stdio)
+        self.assertIn("wiki-memory:", after_stdio)
+        self.assertIn("WCTX_CLIENT: 'hermes'", after_stdio)
+
+        # Partial sync (remove_unlisted_wctx=False) adds bridge entry while keeping wiki-core & wiki-memory
+        sync_client_mcp_config(
+            "hermes",
+            [{"server_name": "wiki-team", "mode": "bridge", "url": "http://10.0.0.9:8090/mcp/team", "token": "wctx_team_tok"}],
+            remove_unlisted_wctx=False,
+            home=self.fake_home,
+            sync_magpie=False,
+            sync_triggers=False,
+        )
+        parsed_partial, other_partial = _inspect_hermes_yaml(hermes_cfg)
+        self.assertEqual(other_partial, 2)
+        self.assertEqual(set(parsed_partial.keys()), {"wiki-memory", "wiki-core", "wiki-team"})
+        self.assertEqual(parsed_partial["wiki-team"]["mode"], "bridge")
+
+        # Sync in HTTP mode and verify yaml.safe_load if PyYAML is available
+        sync_client_mcp_config(
+            "hermes",
+            [{"server_name": "wiki-core", "mode": "http", "url": "http://127.0.0.1:8090/mcp/wiki-core", "token": "wctx_tok_http"}],
+            remove_unlisted_wctx=True,
+            home=self.fake_home,
+            sync_magpie=False,
+            sync_triggers=False,
+        )
+        after_http = hermes_cfg.read_text(encoding="utf-8")
+        self.assertIn("Authorization: 'Bearer wctx_tok_http'", after_http)
+        try:
+            import yaml  # type: ignore
+
+            loaded = yaml.safe_load(after_http)
+            self.assertEqual(loaded["mcp_servers"]["wiki-core"]["url"], "http://127.0.0.1:8090/mcp/wiki-core")
+            self.assertEqual(loaded["mcp_servers"]["wiki-core"]["headers"]["Authorization"], "Bearer wctx_tok_http")
+            self.assertIn("blender", loaded["mcp_servers"])
+            self.assertIn("cua-driver", loaded["mcp_servers"])
+        except ImportError:
+            pass
+
+        # Disconnect via API -> removes all wctx entries, keeps blender & cua-driver & comments
+        self._api("/api/clients/disconnect", {"client_ids": ["hermes"]})
+        parsed_disc, other_disc = _inspect_hermes_yaml(hermes_cfg)
+        self.assertEqual(parsed_disc, {})
+        self.assertEqual(other_disc, 2)
+        after_disc = hermes_cfg.read_text(encoding="utf-8")
+        self.assertIn("blender:", after_disc)
+        self.assertIn("cua-driver:", after_disc)
+        self.assertIn("# Web Dashboard", after_disc)
+
+        # Disconnect when ONLY wctx servers exist -> leaves `mcp_servers: {}`
+        self._api("/api/clients/disconnect", {})  # no-op with empty client_ids
+        sync_client_mcp_config(
+            "hermes",
+            [],
+            remove_unlisted_wctx=True,
+            home=empty_map_home,
+            sync_magpie=False,
+            sync_triggers=False,
+        )
+        self.assertIn("mcp_servers: {}", empty_cfg.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -317,9 +317,81 @@ class TestAgentTriggers(unittest.TestCase):
                 self.assertEqual(svc_kb.client_name, "claude")
             finally:
                 svc_kb.close()
+
+            svc_hermes = KBService(vault)
+            try:
+                handle_jsonrpc_message(
+                    svc_hermes,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": {"protocolVersion": "2025-03-26", "clientInfo": {"name": "Hermes Agent"}},
+                    },
+                )
+                self.assertEqual(svc_hermes.client_name, "hermes")
+            finally:
+                svc_hermes.close()
         finally:
             if old_cli is not None:
                 os.environ["WCTX_CLIENT"] = old_cli
+
+    def test_hermes_sync_and_disconnect_triggers_skill_and_soul_md(self) -> None:
+        cfg_dir = self.root / "wctx_home_hermes"
+        home = self.root / "hermes_user_home"
+        hermes_dir = home / ".hermes"
+        hermes_dir.mkdir(parents=True)
+        (hermes_dir / "config.yaml").write_text("model: test\n", encoding="utf-8")
+        (hermes_dir / "SOUL.md").write_text("You are Hermes Agent. Be direct.\n", encoding="utf-8")
+
+        vault = self.root / "hermes_vault"
+        init_vault(vault, name="HermesVault", layout="zh")
+        save_domain_profile(
+            vault,
+            {
+                "domain": "量化研究与系统架构文档",
+                "entity_hints": ["回测引擎", "因子库"],
+                "query_tips": "按模块名称检索",
+            },
+        )
+        sync_vault(vault)
+
+        st = ConsoleState(
+            config_dir=cfg_dir,
+            extra_vault_specs={"wiki": vault},
+            client_home=home,
+            enable_watcher=False,
+        )
+        try:
+            st.set_memory_mcp_enabled(True)
+            desired = st.build_desired_client_servers()
+            sync_client_mcp_config("hermes", desired, home=home, config_dir=cfg_dir)
+
+            trig = inspect_client_triggers("hermes", home=home, config_dir=cfg_dir)
+            self.assertEqual(trig, {"supported": True, "configured": True, "items": ["skill", "rule"]})
+
+            skill_file = hermes_dir / "skills" / "wiki-context" / "SKILL.md"
+            self.assertTrue(skill_file.is_file())
+            skill_txt = skill_file.read_text(encoding="utf-8")
+            self.assertIn("name: wiki-context", skill_txt)
+            self.assertIn("量化研究与系统架构文档", skill_txt)
+
+            soul_txt = (hermes_dir / "SOUL.md").read_text(encoding="utf-8")
+            self.assertIn("You are Hermes Agent. Be direct.", soul_txt)
+            self.assertIn(MANAGED_BEGIN, soul_txt)
+            self.assertIn(MANAGED_END, soul_txt)
+
+            disconnect_client_mcp_config("hermes", home=home, config_dir=cfg_dir)
+            self.assertFalse(skill_file.exists())
+            soul_after = (hermes_dir / "SOUL.md").read_text(encoding="utf-8")
+            self.assertIn("You are Hermes Agent. Be direct.", soul_after)
+            self.assertNotIn(MANAGED_BEGIN, soul_after)
+            self.assertNotIn(MANAGED_END, soul_after)
+
+            trig_after = inspect_client_triggers("hermes", home=home, config_dir=cfg_dir)
+            self.assertEqual(trig_after, {"supported": True, "configured": False, "items": []})
+        finally:
+            st.close()
 
 
 if __name__ == "__main__":

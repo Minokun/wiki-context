@@ -1,4 +1,4 @@
-"""AI Client MCP Configuration Manager for 18+ mainstream AI Agents, IDEs, CLIs, and Desktop Apps.
+"""AI Client MCP Configuration Manager for 19+ mainstream AI Agents, IDEs, CLIs, and Desktop Apps.
 
 Supports:
 - Auto-detecting installed AI clients (IDE editors, coding CLIs, and desktop assistants) and
@@ -40,6 +40,26 @@ def _platform_app_support_dir(h: Path, *, allow_env: bool) -> Path:
         if xdg:
             return Path(xdg).expanduser()
     return h / ".config"
+
+
+def hermes_home_dir(home: Path | None = None) -> Path:
+    """Resolve the Hermes Agent home directory (`~/.hermes` on POSIX, `%LOCALAPPDATA%\\hermes` on Windows)."""
+    h = (home or Path.home()).expanduser().resolve()
+    if home is None:
+        env_home = (os.environ.get("HERMES_HOME") or "").strip()
+        if env_home:
+            return Path(env_home).expanduser().resolve()
+    if os.name == "nt":
+        local_base = (
+            Path(os.environ["LOCALAPPDATA"]).expanduser()
+            if home is None and (os.environ.get("LOCALAPPDATA") or "").strip()
+            else h / "AppData" / "Local"
+        )
+        win_dir = local_base / "hermes"
+        if not win_dir.is_dir() and (h / ".hermes").is_dir():
+            return h / ".hermes"
+        return win_dir
+    return h / ".hermes"
 
 
 def _dir_has_real_footprint(path: Path) -> bool:
@@ -174,6 +194,8 @@ class ClientSpec:
             if not desktop.is_file() and web.is_file():
                 return web
             return desktop
+        if self.id == "hermes":
+            return hermes_home_dir(home) / "config.yaml"
         if self.id == "codex":
             return h / ".codex" / "config.toml"
         if self.id == "claude":
@@ -241,6 +263,9 @@ class ClientSpec:
         app_sup = _platform_app_support_dir(h, allow_env=(home is None))
         if self.id == "dsh":
             return (h / ".dsh").is_dir()
+        if self.id == "hermes":
+            hh = hermes_home_dir(home)
+            return (hh / "config.yaml").is_file() or _dir_has_real_footprint(hh)
         if self.id == "codex":
             return (h / ".codex").is_dir()
         if self.id == "claude":
@@ -366,6 +391,15 @@ CLIENT_SPECS: tuple[ClientSpec, ...] = (
         category="desktop",
         format="dsh-yaml",
         description="写入 ~/.dsh/profiles/desktop/cordis.patch.yml 并递增版本号触发热重载",
+    ),
+    ClientSpec(
+        id="hermes",
+        name="Hermes Agent",
+        vendor="Nous Research",
+        category="cli",
+        format="hermes-yaml",
+        description="无损合并写入 ~/.hermes/config.yaml 的 mcp_servers 字段",
+        cli_binaries=("hermes",),
     ),
     ClientSpec(
         id="claude-desktop",
@@ -1411,6 +1445,579 @@ def _patch_dsh_yaml(
     return {"path": str(path), "written": written, "removed": removed}
 
 
+# -- Hermes Agent (`~/.hermes/config.yaml`) --------------------------------- #
+
+
+def _parse_yaml_scalar(raw: str) -> str:
+    """Parse a single-line YAML scalar (single-quoted, double-quoted, or bare with inline comment)."""
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    if s.startswith("'"):
+        buf: list[str] = []
+        i = 1
+        n = len(s)
+        while i < n:
+            ch = s[i]
+            if ch == "'":
+                if i + 1 < n and s[i + 1] == "'":
+                    buf.append("'")
+                    i += 2
+                    continue
+                return "".join(buf)
+            buf.append(ch)
+            i += 1
+        return "".join(buf)
+    if s.startswith('"'):
+        i = 1
+        n = len(s)
+        while i < n:
+            ch = s[i]
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                quoted = s[: i + 1]
+                try:
+                    return str(json.loads(quoted))
+                except ValueError:
+                    return s[1:i].replace('\\"', '"').replace("\\\\", "\\")
+            i += 1
+        return s[1:]
+    return re.split(r"\s+#", s, maxsplit=1)[0].strip()
+
+
+def _yaml_key(name: str) -> str:
+    if re.match(r"^[A-Za-z0-9_-]+$", name):
+        return name
+    return _yaml_single_quote(name)
+
+
+def _split_yaml_inline_items(inner: str) -> list[str]:
+    """Split comma-separated items inside inline YAML `[...]` or `{...}` respecting quotes."""
+    items: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    i = 0
+    n = len(inner)
+    while i < n:
+        ch = inner[i]
+        if quote == "'":
+            buf.append(ch)
+            if ch == "'":
+                if i + 1 < n and inner[i + 1] == "'":
+                    buf.append("'")
+                    i += 2
+                    continue
+                quote = None
+            i += 1
+            continue
+        if quote == '"':
+            buf.append(ch)
+            if ch == "\\" and i + 1 < n:
+                buf.append(inner[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+        elif ch == ",":
+            tok = "".join(buf).strip()
+            if tok:
+                items.append(tok)
+            buf = []
+        else:
+            buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        items.append(tail)
+    return items
+
+
+def _extract_yaml_bracket_inner(raw: str, open_ch: str, close_ch: str) -> str | None:
+    s = (raw or "").strip()
+    if not s.startswith(open_ch):
+        return None
+    quote: str | None = None
+    depth = 0
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if quote == "'":
+            if ch == "'":
+                if i + 1 < n and s[i + 1] == "'":
+                    i += 2
+                    continue
+                quote = None
+            i += 1
+            continue
+        if quote == '"':
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+        elif ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return s[1:i]
+        i += 1
+    return None
+
+
+def _parse_yaml_inline_list(raw: str) -> list[str]:
+    inner = _extract_yaml_bracket_inner(raw, "[", "]")
+    if inner is None:
+        return []
+    return [_parse_yaml_scalar(item) for item in _split_yaml_inline_items(inner)]
+
+
+def _parse_yaml_mapping_line(stripped: str) -> tuple[str, str] | None:
+    """Parse `key: value` from a stripped YAML mapping line (rejecting `- list` items)."""
+    s = stripped.strip()
+    if not s or s.startswith("#") or s == "-" or s.startswith("- "):
+        return None
+    if s.startswith("'"):
+        buf: list[str] = []
+        i = 1
+        n = len(s)
+        while i < n:
+            ch = s[i]
+            if ch == "'":
+                if i + 1 < n and s[i + 1] == "'":
+                    buf.append("'")
+                    i += 2
+                    continue
+                rest = s[i + 1 :].lstrip()
+                if rest.startswith(":") and (len(rest) == 1 or rest[1].isspace()):
+                    return "".join(buf), rest[1:].strip()
+                return None
+            buf.append(ch)
+            i += 1
+        return None
+    if s.startswith('"'):
+        i = 1
+        n = len(s)
+        while i < n:
+            ch = s[i]
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                key = _parse_yaml_scalar(s[: i + 1])
+                rest = s[i + 1 :].lstrip()
+                if rest.startswith(":") and (len(rest) == 1 or rest[1].isspace()):
+                    return key, rest[1:].strip()
+                return None
+            i += 1
+        return None
+    m = re.match(r"^([^:\s][^:]*?)\s*:(?:\s+(.*)|)$", s)
+    if not m:
+        return None
+    return m.group(1).strip(), (m.group(2) or "").strip()
+
+
+def _parse_yaml_inline_map(raw: str) -> dict[str, str]:
+    inner = _extract_yaml_bracket_inner(raw, "{", "}")
+    if inner is None:
+        return {}
+    out: dict[str, str] = {}
+    for item in _split_yaml_inline_items(inner):
+        parsed = _parse_yaml_mapping_line(item)
+        if parsed:
+            k, v = parsed
+            out[k] = _parse_yaml_scalar(v)
+    return out
+
+
+def _locate_hermes_mcp_section(lines: list[str]) -> tuple[int, int, int, str] | None:
+    """Locate the top-level `mcp_servers:` section in Hermes `config.yaml`.
+
+    Returns `(header_idx, section_end, entry_indent, inline_rest)` or `None`.
+    Trailing blank lines and column-0 comment banners after `mcp_servers:` are left outside `section_end`.
+    """
+    header_idx: int | None = None
+    inline_rest = ""
+    for idx, ln in enumerate(lines):
+        if ln.startswith((" ", "\t", "#")) or not ln.strip():
+            continue
+        m = re.match(r"^mcp_servers\s*:(?:\s+(.*)|)$", ln)
+        if m:
+            header_idx = idx
+            inline_rest = (m.group(1) or "").strip()
+            break
+    if header_idx is None:
+        return None
+
+    last_content_idx = header_idx
+    entry_indent: int | None = None
+    n = len(lines)
+    for j in range(header_idx + 1, n):
+        ln = lines[j]
+        st = ln.strip()
+        ind = len(ln) - len(ln.lstrip(" "))
+        if not st:
+            continue
+        if st.startswith("#"):
+            if ind > 0:
+                last_content_idx = j
+            continue
+        if ind == 0:
+            break
+        if entry_indent is None:
+            entry_indent = ind
+        last_content_idx = j
+
+    return header_idx, last_content_idx + 1, (entry_indent or 2), inline_rest
+
+
+def _split_hermes_server_entries(
+    body_lines: list[str],
+    entry_indent: int,
+) -> tuple[list[str], list[tuple[str, list[str]]]]:
+    """Split `mcp_servers:` body lines into `(leading_lines, [(server_name, entry_lines), ...])`."""
+    leading_lines: list[str] = []
+    entries: list[tuple[str, list[str]]] = []
+    cur_name: str | None = None
+    cur_lines: list[str] = []
+
+    for ln in body_lines:
+        st = ln.strip()
+        ind = len(ln) - len(ln.lstrip(" "))
+        if st and not st.startswith("#") and ind == entry_indent:
+            parsed = _parse_yaml_mapping_line(st)
+            if parsed is not None:
+                if cur_name is not None:
+                    entries.append((cur_name, cur_lines))
+                cur_name = parsed[0]
+                cur_lines = [ln]
+                continue
+        if cur_name is None:
+            leading_lines.append(ln)
+        else:
+            cur_lines.append(ln)
+
+    if cur_name is not None:
+        entries.append((cur_name, cur_lines))
+    return leading_lines, entries
+
+
+def _parse_hermes_server_entry(
+    srv_name: str,
+    entry_lines: list[str],
+    entry_indent: int,
+) -> dict[str, Any]:
+    cmd = ""
+    url = ""
+    args: list[str] = []
+    headers: dict[str, str] = {}
+    env_map: dict[str, str] = {}
+
+    field_indent: int | None = None
+    for ln in entry_lines[1:]:
+        st = ln.strip()
+        if not st or st.startswith("#"):
+            continue
+        ind = len(ln) - len(ln.lstrip(" "))
+        if ind > entry_indent:
+            field_indent = ind
+            break
+
+    in_list = False
+    in_map: dict[str, str] | None = None
+    sub_indent = 0
+    if field_indent is not None:
+        for ln in entry_lines[1:]:
+            st = ln.strip()
+            if not st or st.startswith("#"):
+                continue
+            cind = len(ln) - len(ln.lstrip(" "))
+            if in_list:
+                if cind >= sub_indent and st.startswith("- "):
+                    args.append(_parse_yaml_scalar(st[2:]))
+                    continue
+                if cind > sub_indent:
+                    continue
+                in_list = False
+            if in_map is not None:
+                if cind > sub_indent:
+                    kv = _parse_yaml_mapping_line(st)
+                    if kv:
+                        in_map[kv[0]] = _parse_yaml_scalar(kv[1])
+                    continue
+                in_map = None
+
+            if cind == field_indent:
+                kv = _parse_yaml_mapping_line(st)
+                if kv is None:
+                    continue
+                key, rest = kv
+                rest_clean = re.split(r"(?:^|\s)#", rest, maxsplit=1)[0].strip() if rest else ""
+                if key == "command":
+                    cmd = _parse_yaml_scalar(rest)
+                elif key == "url":
+                    url = _parse_yaml_scalar(rest)
+                elif key == "args":
+                    if rest.lstrip().startswith("["):
+                        args = _parse_yaml_inline_list(rest)
+                    elif not rest_clean:
+                        in_list = True
+                        sub_indent = cind
+                elif key == "headers":
+                    if rest.lstrip().startswith("{"):
+                        headers.update(_parse_yaml_inline_map(rest))
+                    elif not rest_clean:
+                        in_map = headers
+                        sub_indent = cind
+                elif key == "env":
+                    if rest.lstrip().startswith("{"):
+                        env_map.update(_parse_yaml_inline_map(rest))
+                    elif not rest_clean:
+                        in_map = env_map
+                        sub_indent = cind
+
+    eff_url = url or _extract_url_from_args(args)
+    is_wctx = _is_wctx_entry(cmd, args, eff_url, headers or None)
+    if url:
+        h_mode = "http"
+    elif "bridge" in args:
+        h_mode = "bridge"
+    elif _is_memory_serve_args(args):
+        h_mode = "memory"
+    else:
+        h_mode = "stdio"
+
+    return {
+        "server_name": srv_name,
+        "mode": h_mode,
+        "command": cmd,
+        "args": args,
+        "url": eff_url,
+        "vault_path": _extract_vault_from_args(args),
+        "is_wctx": is_wctx,
+    }
+
+
+def _inspect_hermes_yaml(path: Path) -> tuple[dict[str, dict[str, Any]], int]:
+    if not path.is_file():
+        return {}, 0
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return {}, 0
+
+    located = _locate_hermes_mcp_section(lines)
+    if located is None:
+        return {}, 0
+    header_idx, section_end, entry_indent, inline_rest = located
+    inline_clean = re.split(r"(?:^|\s)#", inline_rest, maxsplit=1)[0].strip() if inline_rest else ""
+    if inline_clean in {"{}", "null", "~"} and section_end <= header_idx + 1:
+        return {}, 0
+
+    _, entries = _split_hermes_server_entries(lines[header_idx + 1 : section_end], entry_indent)
+    out: dict[str, dict[str, Any]] = {}
+    other_count = 0
+    for srv_name, entry_lines in entries:
+        info = _parse_hermes_server_entry(srv_name, entry_lines, entry_indent)
+        if info.pop("is_wctx", False):
+            out[srv_name] = info
+        else:
+            other_count += 1
+    return out, other_count
+
+
+def _format_hermes_server_entry(
+    server_spec: dict[str, Any],
+    *,
+    cmd: str,
+    base_args: list[str],
+    kb_user: str,
+    entry_indent: int = 2,
+) -> list[str]:
+    sname = str(server_spec["server_name"]).strip()
+    ind = " " * entry_indent
+    ind2 = ind + "  "
+    ind3 = ind + "    "
+    lines: list[str] = [f"{ind}{_yaml_key(sname)}:"]
+
+    mode = str(server_spec.get("mode") or "stdio")
+    if mode == "http":
+        url = str(server_spec["url"])
+        token = str(server_spec.get("token") or "")
+        lines.append(f"{ind2}url: {_yaml_single_quote(url)}")
+        if token:
+            lines.append(f"{ind2}headers:")
+            lines.append(f"{ind3}Authorization: {_yaml_single_quote(f'Bearer {token}')}")
+        return lines
+
+    if mode == "bridge":
+        url = str(server_spec["url"])
+        token = str(server_spec.get("token") or "")
+        s_args = [*base_args, "bridge", "--url", url]
+        env_pairs: list[tuple[str, str]] = [
+            ("WCTX_CLIENT", "hermes"),
+            ("PYTHONUTF8", "1"),
+        ]
+        if token:
+            env_pairs.append(("WCTX_TOKEN", token))
+    elif mode == "memory":
+        s_args = [*base_args, "memory", "serve"]
+        cfg_dir = str(server_spec.get("config_dir") or "").strip()
+        if cfg_dir:
+            s_args.extend(["--config-dir", cfg_dir])
+        env_pairs = [
+            ("WCTX_USER", kb_user),
+            ("WCTX_CLIENT", "hermes"),
+            ("PYTHONUTF8", "1"),
+        ]
+    else:
+        vault_path = str(Path(server_spec["vault_path"]).expanduser().resolve())
+        s_args = [*base_args, "serve", "--vault", vault_path]
+        env_pairs = [
+            ("WCTX_USER", kb_user),
+            ("WCTX_CLIENT", "hermes"),
+            ("PYTHONUTF8", "1"),
+        ]
+
+    lines.append(f"{ind2}command: {_yaml_single_quote(cmd)}")
+    lines.append(f"{ind2}args:")
+    for arg in s_args:
+        lines.append(f"{ind3}- {_yaml_single_quote(arg)}")
+    lines.append(f"{ind2}env:")
+    for ek, ev in env_pairs:
+        lines.append(f"{ind3}{ek}: {_yaml_single_quote(ev)}")
+    return lines
+
+
+def _render_hermes_snippet(
+    desired_servers: list[dict[str, Any]],
+    *,
+    cmd: str,
+    base_args: list[str],
+    kb_user: str,
+) -> str:
+    lines: list[str] = []
+    for s in desired_servers:
+        sname = str(s.get("server_name") or "").strip()
+        if not sname:
+            continue
+        lines.extend(
+            _format_hermes_server_entry(
+                s,
+                cmd=cmd,
+                base_args=base_args,
+                kb_user=kb_user,
+                entry_indent=2,
+            )
+        )
+    if not lines:
+        return "mcp_servers: {}"
+    return "mcp_servers:\n" + "\n".join(lines)
+
+
+def _patch_hermes_yaml(
+    path: Path,
+    desired_servers: list[dict[str, Any]],
+    *,
+    remove_unlisted_wctx: bool = True,
+) -> dict[str, Any]:
+    raw_text = path.read_text(encoding="utf-8") if path.is_file() else ""
+    lines = raw_text.splitlines() if raw_text else []
+
+    desired_by_name: dict[str, dict[str, Any]] = {}
+    for s in desired_servers:
+        sname = str(s.get("server_name") or "").strip()
+        if sname:
+            desired_by_name[sname] = s
+
+    cmd, base_args = resolve_wctx_command()
+    kb_user = default_kb_user()
+    located = _locate_hermes_mcp_section(lines)
+
+    written: list[str] = []
+    removed: list[str] = []
+
+    if located is not None:
+        header_idx, section_end, entry_indent, _ = located
+        prefix_lines = lines[:header_idx]
+        suffix_lines = lines[section_end:]
+        leading_lines, existing_entries = _split_hermes_server_entries(
+            lines[header_idx + 1 : section_end],
+            entry_indent,
+        )
+
+        emitted: set[str] = set()
+        rebuilt_entry_lines: list[str] = []
+        for srv_name, entry_lines in existing_entries:
+            info = _parse_hermes_server_entry(srv_name, entry_lines, entry_indent)
+            is_wctx = bool(info.get("is_wctx"))
+            if srv_name in desired_by_name:
+                rebuilt_entry_lines.extend(
+                    _format_hermes_server_entry(
+                        desired_by_name[srv_name],
+                        cmd=cmd,
+                        base_args=base_args,
+                        kb_user=kb_user,
+                        entry_indent=entry_indent,
+                    )
+                )
+                emitted.add(srv_name)
+                written.append(srv_name)
+            elif is_wctx and remove_unlisted_wctx:
+                removed.append(srv_name)
+            else:
+                rebuilt_entry_lines.extend(entry_lines)
+
+        for sname, spec_item in desired_by_name.items():
+            if sname in emitted:
+                continue
+            rebuilt_entry_lines.extend(
+                _format_hermes_server_entry(
+                    spec_item,
+                    cmd=cmd,
+                    base_args=base_args,
+                    kb_user=kb_user,
+                    entry_indent=entry_indent,
+                )
+            )
+            written.append(sname)
+
+        if not rebuilt_entry_lines and not any(ln.strip() for ln in leading_lines):
+            section_lines = ["mcp_servers: {}"]
+        else:
+            section_lines = ["mcp_servers:", *leading_lines, *rebuilt_entry_lines]
+
+        all_lines = [*prefix_lines, *section_lines, *suffix_lines]
+        new_text = "\n".join(all_lines).rstrip("\n") + "\n"
+    else:
+        if not desired_by_name:
+            return {"path": str(path), "written": [], "removed": []}
+        snippet = _render_hermes_snippet(
+            list(desired_by_name.values()),
+            cmd=cmd,
+            base_args=base_args,
+            kb_user=kb_user,
+        )
+        written = list(desired_by_name.keys())
+        base = raw_text.rstrip("\n")
+        new_text = (base + "\n\n" + snippet + "\n") if base else (snippet + "\n")
+
+    _atomic_write_with_backup(path, new_text)
+    return {"path": str(path), "written": written, "removed": removed}
+
+
 # -- Public Inspection, Sync & Snippet Generation API ----------------------- #
 
 
@@ -1424,6 +2031,8 @@ def inspect_all_clients(*, home: Path | None = None) -> list[dict[str, Any]]:
         installed, detected_via = spec.detect_installation(home)
         if spec.format == "dsh-yaml":
             servers, other_count = _inspect_dsh_yaml(cpath)
+        elif spec.format == "hermes-yaml":
+            servers, other_count = _inspect_hermes_yaml(cpath)
         elif spec.format == "codex-toml":
             servers, other_count = _inspect_codex_toml(cpath)
         else:
@@ -1658,6 +2267,8 @@ def sync_client_mcp_config(
                 dsh_plugin_file=plugin_file,
             )
             res["mirrored_web_path"] = str(web_cpath)
+    elif spec.format == "hermes-yaml":
+        res = _patch_hermes_yaml(cpath, desired_servers, remove_unlisted_wctx=remove_unlisted_wctx)
     elif spec.format == "codex-toml":
         res = _patch_codex_toml(cpath, desired_servers, remove_unlisted_wctx=remove_unlisted_wctx)
     else:
@@ -1740,6 +2351,13 @@ def render_client_snippet(
             base_args=base_args,
             kb_user=kb_user,
             dsh_plugin_file=dsh_plugin_path(),
+        )
+    if spec.format == "hermes-yaml":
+        return _render_hermes_snippet(
+            desired_servers,
+            cmd=cmd,
+            base_args=base_args,
+            kb_user=kb_user,
         )
     if spec.format == "codex-toml":
         return "\n\n".join(

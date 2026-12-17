@@ -315,6 +315,7 @@ _CLIENT_ALIASES: tuple[tuple[str, str], ...] = (
     ("zed", "zed"),
     ("deepseek harness", "dsh"),
     ("dsh", "dsh"),
+    ("hermes", "hermes"),
 )
 
 

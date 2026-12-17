@@ -946,6 +946,7 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = ({
                     <option value="codex">Codex CLI</option>
                     <option value="workbuddy">WorkBuddy</option>
                     <option value="agy">Antigravity / Gemini</option>
+                    <option value="hermes">Hermes Agent</option>
                     <option value="playground">检索测试</option>
                     <option value="assistant">内置问答</option>
                   </select>

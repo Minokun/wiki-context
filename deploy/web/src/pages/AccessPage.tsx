@@ -45,7 +45,7 @@ import type {
   VaultInfo,
 } from "../types";
 
-type McpClientFormat = "cursor" | "claude" | "vscode" | "workbuddy" | "codex" | "raw";
+type McpClientFormat = "cursor" | "claude" | "vscode" | "workbuddy" | "codex" | "hermes" | "raw";
 
 interface ShareConfigState {
   token: string;
@@ -65,6 +65,11 @@ const CLIENT_FORMAT_OPTIONS: { id: McpClientFormat; label: string; targetHint: s
   { id: "vscode", label: "VS Code", targetHint: "项目 .vscode/mcp.json 或 VS Code 用户 mcp.json" },
   { id: "workbuddy", label: "WorkBuddy", targetHint: "~/.workbuddy/mcp.json" },
   { id: "codex", label: "Codex CLI", targetHint: "~/.codex/config.toml" },
+  {
+    id: "hermes",
+    label: "Hermes Agent",
+    targetHint: "~/.hermes/config.yaml（合并进 mcp_servers 段，保存后可执行 /reload-mcp 热重载）",
+  },
   { id: "raw", label: "URL + 密钥", targetHint: "在支持 Streamable HTTP 的工具中分别填入地址与请求头" },
 ];
 
@@ -190,6 +195,16 @@ function buildTeammateMcpSnippet(
       return `${hdr}\nurl = "${effBase}/mcp/${v.id}"\nhttp_headers = { Authorization = "Bearer ${effToken}" }`;
     });
     return { snippet: blocks.join("\n\n"), cliCmd: "" };
+  }
+
+  if (format === "hermes") {
+    const blocks = vaults.map((v) => {
+      const key = /^[A-Za-z0-9_-]+$/.test(v.id)
+        ? v.id
+        : `'${v.id.replace(/'/g, "''")}'`;
+      return `  ${key}:\n    url: "${effBase}/mcp/${v.id}"\n    headers:\n      Authorization: "Bearer ${effToken}"`;
+    });
+    return { snippet: `mcp_servers:\n${blocks.join("\n")}`, cliCmd: "" };
   }
 
   const lines = vaults.map((v) => `知识库「${v.name}」地址：${effBase}/mcp/${v.id}`);
