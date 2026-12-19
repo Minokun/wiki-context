@@ -59,6 +59,23 @@ from .search import (
 if TYPE_CHECKING:
     from .telemetry import TelemetryStore
 
+
+def _is_catalog_ref(raw_src: str, cfg: VaultConfig) -> bool:
+    """Match root catalog file names and accidental wiki-prefixed catalog aliases."""
+    norm = str(raw_src or "").strip().replace("\\", "/")
+    if not norm:
+        return False
+    return norm in {
+        cfg.catalog_file,
+        "index.md",
+        "目录.md",
+        f"{cfg.wiki_prefix}{cfg.catalog_file}",
+        "wiki/index.md",
+        "知识库/目录.md",
+        "wiki/目录.md",
+        "知识库/index.md",
+    }
+
 from .telemetry import apply_secret_scrub, is_telemetry_enabled
 
 MAX_READ_LINES = 400
@@ -824,6 +841,7 @@ class KBService:
         telemetry_mode: str = "stdio",
         owns_telemetry: bool = False,
         local_memory: bool = False,
+        enforce_sensitive_env: bool = True,
     ):
         self.cfg = VaultConfig.load(vault)
         self.vault = self.cfg.root
@@ -844,7 +862,7 @@ class KBService:
             self.vault, allow_local=local_memory, client_name=self.client_name
         )
 
-        if self.cfg.sensitive:
+        if self.cfg.sensitive and enforce_sensitive_env:
             if self.identity in {"", "anonymous", "local"} or os.environ.get("WCTX_INTERNAL_MODEL") != "1":
                 raise PermissionError(
                     f"Vault '{self.cfg.name}' is marked sensitive=true; explicit WCTX_USER and WCTX_INTERNAL_MODEL=1 are required"
@@ -1320,6 +1338,52 @@ class KBService:
         scored.sort(key=lambda item: (-item[0], item[1]))
         return [cand for _sc, cand in scored[:limit]]
 
+    def _build_catalog_inventory_text(self, snap: KBSnapshot, user: Principal, *, max_sources: int = 60) -> str:
+        """Build a compact, ACL-filtered live list of accessible wiki pages and indexed source documents."""
+        parts: list[str] = []
+        w_root = self.cfg.wiki_root.resolve()
+        wiki_entries: list[str] = []
+        if w_root.is_dir():
+            for wp in sorted(w_root.rglob("*.md"), key=lambda p: p.as_posix()):
+                if wp.is_symlink() or any(seg.startswith(".") for seg in wp.relative_to(w_root).parts):
+                    continue
+                rel = wp.relative_to(w_root).as_posix()
+                w_norm = f"{self.cfg.wiki_prefix}{rel}"
+                w_refs = snap.index.get_wiki_sources(w_norm)
+                if not self.policy.can_access_wiki(user, w_norm, w_refs):
+                    continue
+                wiki_entries.append(f"- `{w_norm}`")
+        if wiki_entries:
+            parts.append("## 可访问专题综述页面（实时清单）\n" + "\n".join(wiki_entries))
+
+        accessible_sources: list[str] = []
+        for d in snap.docs:
+            if d.get("duplicate_of"):
+                continue
+            cand = str(d.get("source") or "").strip()
+            if not cand or not self.policy.can_access_source(user, cand):
+                continue
+            accessible_sources.append(cand)
+        accessible_sources.sort()
+        total_src = len(accessible_sources)
+        if total_src > 0:
+            shown = accessible_sources[:max_sources]
+            metas = snap.index.get_doc_metas(shown)
+            src_lines: list[str] = []
+            for src in shown:
+                meta = metas.get(src) or {}
+                title = str(meta.get("title") or "").strip()
+                stem = Path(src).stem
+                if title and title != stem and title not in stem:
+                    src_lines.append(f"- `{src}`（{title}）")
+                else:
+                    src_lines.append(f"- `{src}`")
+            hdr = f"## 可访问已索引文档清单（共 {total_src} 篇"
+            hdr += f"，展示前 {len(shown)} 篇）" if total_src > len(shown) else "）"
+            parts.append(hdr + "\n" + "\n".join(src_lines))
+
+        return scrub_secrets("\n\n".join(parts)) if parts else ""
+
     def tool_read(self, args: dict, *, principal: Principal | None = None) -> dict:
         snap = self._get_snapshot()
         user = principal or Principal(uid=self.identity)
@@ -1337,8 +1401,8 @@ class KBService:
                 (1, 120, []) if mode == "outline" else _normalize_line_range(args)
             )
 
-            # Branch 1: Vault catalog (`index.md` / `目录.md`)
-            if raw_src in {self.cfg.catalog_file, "index.md", "目录.md"}:
+            # Branch 1: Vault catalog (`index.md` / `目录.md`, including accidental wiki-prefixed aliases)
+            if _is_catalog_ref(raw_src, self.cfg):
                 cpath = self.cfg.catalog_path.resolve()
                 if self.vault.resolve() not in cpath.parents and cpath.parent != self.vault.resolve():
                     return {"error": "Catalog path outside vault"}
@@ -1353,7 +1417,7 @@ class KBService:
                         total_lines=len(all_lines),
                         total_sections=total_sec,
                     )
-                return self._read_lines_payload(
+                payload = self._read_lines_payload(
                     source=self.cfg.catalog_file,
                     path=cpath,
                     start=start,
@@ -1361,6 +1425,12 @@ class KBService:
                     max_bytes=max_b,
                     adjustments=adjustments,
                 )
+                if start == 1:
+                    inv = self._build_catalog_inventory_text(snap, user)
+                    if inv:
+                        base_txt = str(payload.get("text") or "").rstrip()
+                        payload["text"] = f"{base_txt}\n\n{inv}" if base_txt else inv
+                return payload
 
             # Branch 2: Compiled Wiki page (`wiki/*.md` or `知识库/*.md`)
             if raw_src.startswith((self.cfg.wiki_prefix, "wiki/", "知识库/")):

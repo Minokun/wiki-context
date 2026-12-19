@@ -15,7 +15,11 @@ import {
 import { BrandGlyph, WctxMark } from "../components/BrandIcons";
 import { useTheme, type ThemeMode } from "../theme";
 import type { AsyncJobRecord, LogStatsResponse, OverviewResponse, RuntimeMode } from "../types";
-import { getVaultSidebarStatus } from "../utils/vaultStatus";
+import {
+  formatSyncPhase,
+  formatSyncProgressLabel,
+  getVaultSidebarStatus,
+} from "../utils/vaultStatus";
 
 export type WorkspaceTab = "ask" | "vaults" | "memory" | "network" | "access" | "workbench";
 
@@ -28,6 +32,7 @@ interface AppShellProps {
   loading: boolean;
   activeVaultId: string;
   compileJobs?: Record<string, AsyncJobRecord>;
+  syncJobs?: Record<string, AsyncJobRecord>;
   onSelectVault: (vaultId: string) => void;
   onQuickGapQuery: (vaultId: string, term: string) => void;
   onQuickOnboard: () => void;
@@ -66,6 +71,7 @@ export const AppShell: React.FC<AppShellProps> = ({
   loading,
   activeVaultId,
   compileJobs,
+  syncJobs,
   onSelectVault,
   onQuickGapQuery,
   onQuickOnboard,
@@ -98,6 +104,11 @@ export const AppShell: React.FC<AppShellProps> = ({
   );
   const missingTerms = (stats?.top_missing_concepts || []).slice(0, 5);
   const selectedVault = vaults.find((v) => v.id === activeVaultId) || vaults[0];
+  const selectedSyncJob = selectedVault
+    ? syncJobs?.[selectedVault.id] ||
+      (selectedVault.sync_job?.status === "running" ? selectedVault.sync_job : undefined)
+    : undefined;
+  const isSelectedSyncing = selectedSyncJob?.status === "running";
 
   useEffect(() => {
     const onKey = (ev: KeyboardEvent) => {
@@ -300,13 +311,15 @@ export const AppShell: React.FC<AppShellProps> = ({
             <div className="flex items-center gap-2">
               <span
                 className={`h-2 w-2 rounded-full ${
-                  selectedVault?.kind === "remote" && !selectedVault.ready
-                    ? "bg-rose-500"
-                    : selectedVault?.ready
-                      ? "bg-emerald-500"
-                      : selectedVault?.hydrating
-                        ? "bg-amber-500"
-                        : "bg-slate-400"
+                  isSelectedSyncing
+                    ? "animate-pulse bg-cyan-500"
+                    : selectedVault?.kind === "remote" && !selectedVault.ready
+                      ? "bg-rose-500"
+                      : selectedVault?.ready
+                        ? "bg-emerald-500"
+                        : selectedVault?.hydrating
+                          ? "bg-amber-500"
+                          : "bg-slate-400"
                 }`}
               />
               <span className="truncate text-[13px] font-bold text-[var(--ink-primary)]">
@@ -315,22 +328,30 @@ export const AppShell: React.FC<AppShellProps> = ({
             </div>
             <div
               className={`mt-0.5 truncate text-xs ${
-                selectedVault &&
-                selectedVault.kind !== "remote" &&
-                (selectedVault.unsynced_count || 0) > 0
-                  ? "font-medium text-amber-700 dark:text-amber-400"
-                  : "text-[var(--ink-muted)]"
+                isSelectedSyncing
+                  ? "font-medium text-cyan-700 dark:text-cyan-300"
+                  : selectedVault &&
+                      selectedVault.kind !== "remote" &&
+                      (selectedVault.unsynced_count || 0) > 0
+                    ? "font-medium text-amber-700 dark:text-amber-400"
+                    : "text-[var(--ink-muted)]"
               }`}
             >
-              {selectedVault
-                ? selectedVault.kind === "remote"
-                  ? selectedVault.ready
-                    ? `${selectedVault.remote_uid ? `共享 · ${selectedVault.remote_uid} · ` : "共享 · "}${selectedVault.docs} 篇文档`
-                    : "远程连接异常（点击检查或更新密钥）"
-                  : (selectedVault.unsynced_count || 0) > 0
-                    ? `${selectedVault.docs} 篇文档 · 待同步 ${selectedVault.unsynced_count} 项`
-                    : `${selectedVault.docs} 篇文档 · ${selectedVault.wiki_docs} 篇已整理`
-                : "点击下方按钮添加本地文件夹"}
+              {isSelectedSyncing
+                ? `${formatSyncPhase(selectedSyncJob?.progress?.phase)}${
+                    (selectedSyncJob?.progress?.total ?? 0) > 0
+                      ? ` · ${selectedSyncJob?.progress?.done ?? 0}/${selectedSyncJob?.progress?.total}`
+                      : ""
+                  }`
+                : selectedVault
+                  ? selectedVault.kind === "remote"
+                    ? selectedVault.ready
+                      ? `${selectedVault.remote_uid ? `共享 · ${selectedVault.remote_uid} · ` : "共享 · "}${selectedVault.docs} 篇文档`
+                      : "远程连接异常（点击检查或更新密钥）"
+                    : (selectedVault.unsynced_count || 0) > 0
+                      ? `${selectedVault.docs} 篇文档 · 待同步 ${selectedVault.unsynced_count} 项`
+                      : `${selectedVault.docs} 篇文档 · ${selectedVault.wiki_docs} 篇已整理`
+                  : "点击下方按钮添加本地文件夹"}
             </div>
           </div>
 
@@ -347,17 +368,25 @@ export const AppShell: React.FC<AppShellProps> = ({
                   const isRemote = v.kind === "remote";
                   const activeJob = compileJobs?.[v.id] || v.compile_job;
                   const isCompiling = activeJob?.status === "running";
-                  const status = getVaultSidebarStatus(v);
+                  const activeSyncJob =
+                    syncJobs?.[v.id] ||
+                    (v.sync_job?.status === "running" ? v.sync_job : undefined);
+                  const isSyncing = activeSyncJob?.status === "running";
+                  const status = getVaultSidebarStatus(v, activeSyncJob);
                   return (
                     <button
                       key={v.id}
                       type="button"
                       title={status.title}
                       onClick={() => onSelectVault(v.id)}
-                      className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left ${
-                        selected
-                          ? "border border-[var(--accent)]/45 bg-[var(--bg-surface)] shadow-2xs"
-                          : "border border-transparent bg-transparent hover:bg-[var(--bg-surface)]/65"
+                      className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition-colors ${
+                        isSyncing
+                          ? selected
+                            ? "border border-cyan-500 bg-cyan-50/90 shadow-2xs dark:border-cyan-400 dark:bg-cyan-950/45"
+                            : "border border-cyan-400/65 bg-cyan-50/75 hover:bg-cyan-50 dark:border-cyan-500/55 dark:bg-cyan-950/35 dark:hover:bg-cyan-950/50"
+                          : selected
+                            ? "border border-[var(--accent)]/45 bg-[var(--bg-surface)] shadow-2xs"
+                            : "border border-transparent bg-transparent hover:bg-[var(--bg-surface)]/65"
                       }`}
                     >
                       <div className="flex min-w-0 items-center gap-2">
@@ -368,25 +397,36 @@ export const AppShell: React.FC<AppShellProps> = ({
                         <div className="min-w-0">
                           <div
                             className={`truncate text-[13px] font-semibold ${
-                              selected ? "text-[var(--accent)]" : "text-[var(--ink-primary)]"
+                              isSyncing
+                                ? "text-cyan-800 dark:text-cyan-200"
+                                : selected
+                                  ? "text-[var(--accent)]"
+                                  : "text-[var(--ink-primary)]"
                             }`}
                           >
                             {v.name || v.id}
                           </div>
                           <div
                             className={`truncate text-xs ${
-                              isRemote && !v.ready
-                                ? "text-rose-600 dark:text-rose-400"
-                                : status.hasUnsynced
-                                  ? "font-medium text-amber-700 dark:text-amber-400"
-                                  : "text-[var(--ink-muted)]"
+                              isSyncing
+                                ? "font-medium text-cyan-700 dark:text-cyan-300"
+                                : isRemote && !v.ready
+                                  ? "text-rose-600 dark:text-rose-400"
+                                  : status.hasUnsynced
+                                    ? "font-medium text-amber-700 dark:text-amber-400"
+                                    : "text-[var(--ink-muted)]"
                             }`}
                           >
                             {status.subtitle}
                           </div>
                         </div>
                       </div>
-                      {isCompiling ? (
+                      {isSyncing ? (
+                        <span className="inline-flex shrink-0 items-center gap-1 rounded bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-cyan-700 ring-1 ring-cyan-400/50 dark:bg-cyan-500/20 dark:text-cyan-300 dark:ring-cyan-500/40">
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                          {formatSyncProgressLabel(activeSyncJob)}
+                        </span>
+                      ) : isCompiling ? (
                         <span className="inline-flex shrink-0 items-center gap-1 rounded bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-xs font-medium text-[var(--accent)]">
                           <Loader2 className="h-3 w-3 animate-spin" />
                           {activeJob?.progress?.total

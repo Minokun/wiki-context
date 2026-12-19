@@ -1137,6 +1137,168 @@ class AgentLoopTests(unittest.TestCase):
             self.assertIn("四层架构", prompt)
             self.assertIn("FTS5", prompt)
 
+    def test_cross_vault_rescue_on_normal_and_forced_no_hit(self) -> None:
+        from wiki_context.assistant import FIXED_NO_HIT_TEXT
+
+        # 1. Verify status note lists unqueried vaults
+        note = assistant_mod._build_runtime_status_note(
+            round_idx=1,
+            max_rounds=5,
+            total_tool_calls=1,
+            max_tool_calls=8,
+            collected_evidence_tokens=200,
+            evidence_token_cap=12_000,
+            valid_cites=[1],
+            queried_vaults=["vault_a"],
+            unqueried_vaults=["vault_b"],
+        )
+        self.assertIn("已查:vault_a;", note)
+        self.assertIn("未查:vault_b;", note)
+
+        # 2. Normal no-tool-call FIXED_NO_HIT_TEXT triggers rescue on unqueried vault_b
+        call_log: list[str] = []
+
+        def handler_normal(idx: int, _path: str, body: dict[str, Any]) -> dict[str, Any]:
+            if idx == 0:
+                return {
+                    "kind": "sse",
+                    "chunks": [
+                        {
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "delta": {
+                                        "tool_calls": [
+                                            {
+                                                "index": 0,
+                                                "id": "c_a",
+                                                "type": "function",
+                                                "function": {"name": "kb_context", "arguments": '{"vault":"vault_a","question":"4C优化流程"}'},
+                                            }
+                                        ]
+                                    },
+                                    "finish_reason": "tool_calls",
+                                }
+                            ]
+                        }
+                    ],
+                }
+            if idx == 1:
+                return {"kind": "sse", "chunks": _sse_text_chunks(FIXED_NO_HIT_TEXT)}
+            # Rescued forced answer must see vault_b evidence!
+            joined_msgs = json.dumps(body.get("messages") or [], ensure_ascii=False)
+            self.assertIn("不应只看模型检测结果", joined_msgs)
+            return {"kind": "sse", "chunks": _sse_text_chunks("《4C优化流程》核心要求是不应只依赖模型结果，需配置逻辑算法 [2]。")}
+
+        self.server.handler_fn = handler_normal
+        pool_cits: list[dict[str, Any]] = []
+        pool_entries: list[str] = []
+
+        def exec_tool(_name: str, args: dict[str, Any], _tok: CancelToken) -> dict[str, Any]:
+            vid = args["vault"]
+            call_log.append(vid)
+            if vid == "vault_a":
+                c = {"n": 1, "vault_id": "vault_a", "vault_name": "库A", "source": "入职指南.md", "line_start": 1, "line_end": 5}
+                txt = "[1] 仅提到文件名 4C优化流程.docx，无正文。"
+                pool_cits.append(c)
+                pool_entries.append(txt)
+                return {"hits_count": 1, "citations": [c], "tool_text": txt, "entry_text": txt, "folded_summary": "[1]"}
+            c = {"n": 2, "vault_id": "vault_b", "vault_name": "库B", "source": "4C优化流程.docx", "line_start": 1, "line_end": 20}
+            txt = "[2] 4C优化流程.docx 正文：不应只看模型检测结果，需配置逻辑算法。"
+            pool_cits.append(c)
+            pool_entries.append(txt)
+            return {"hits_count": 1, "citations": [c], "tool_text": txt, "entry_text": txt, "folded_summary": "[2]"}
+
+        ev_norm = list(
+            agent_answer(
+                question="4C优化流程.docx写的什么",
+                vault_catalog=_sample_catalog(),
+                execute_tool=exec_tool,
+                fallback_retrieve_all=lambda _q, _t: {},
+                get_evidence_snapshot=lambda: (list(pool_cits), "\n\n".join(pool_entries)),
+                llm_runtime=self.runtime,
+                tool_support_cache=ToolSupportCache(),
+            )
+        )
+        self.assertEqual(call_log, ["vault_a", "vault_b"])
+        reset_idx = [i for i, (ev, _) in enumerate(ev_norm) if ev == "reset_delta"]
+        self.assertEqual(len(reset_idx), 1)
+        final_deltas = "".join(p for ev, p in ev_norm[reset_idx[0] + 1 :] if ev == "delta")
+        self.assertIn("不应只依赖模型结果", final_deltas)
+        done_norm = [p for ev, p in ev_norm if ev == "done"][0]
+        self.assertEqual(done_norm["degraded_reason"], "cross_vault_rescue")
+
+        # 3. Forced budget_cap FIXED_NO_HIT_TEXT also triggers rescue
+        self.server.requests.clear()
+        call_log.clear()
+        pool_cits.clear()
+        pool_entries.clear()
+
+        def handler_forced(idx: int, _path: str, body: dict[str, Any]) -> dict[str, Any]:
+            if idx == 0:
+                return {
+                    "kind": "sse",
+                    "chunks": [
+                        {
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "delta": {
+                                        "tool_calls": [
+                                            {
+                                                "index": 0,
+                                                "id": "c_a2",
+                                                "type": "function",
+                                                "function": {"name": "kb_context", "arguments": '{"vault":"vault_a","question":"4C优化流程"}'},
+                                            }
+                                        ]
+                                    },
+                                    "finish_reason": "tool_calls",
+                                }
+                            ]
+                        }
+                    ],
+                }
+            if idx == 1:
+                return {"kind": "sse", "chunks": _sse_text_chunks(FIXED_NO_HIT_TEXT)}
+            return {"kind": "sse", "chunks": _sse_text_chunks("强制收尾后从库B补查命中 [2]。")}
+
+        self.server.handler_fn = handler_forced
+        ev_forced = list(
+            agent_answer(
+                question="4C优化流程.docx写的什么",
+                vault_catalog=_sample_catalog(),
+                execute_tool=exec_tool,
+                fallback_retrieve_all=lambda _q, _t: {},
+                get_evidence_snapshot=lambda: (list(pool_cits), "\n\n".join(pool_entries)),
+                llm_runtime=self.runtime,
+                tool_support_cache=ToolSupportCache(),
+                max_tool_calls=1,
+            )
+        )
+        self.assertEqual(call_log, ["vault_a", "vault_b"])
+        done_f = [p for ev, p in ev_forced if ev == "done"][0]
+        self.assertEqual(done_f["degraded_reason"], "cross_vault_rescue")
+        r_idx_f = [i for i, (ev, _) in enumerate(ev_forced) if ev == "reset_delta"][-1]
+        self.assertIn("补查命中 [2]", "".join(p for ev, p in ev_forced[r_idx_f + 1 :] if ev == "delta"))
+
+        # 4. When ALL vaults return 0 hits, stops cleanly with FIXED_NO_HIT_TEXT (no loop)
+        self.server.handler_fn = lambda _i, _p, _b: {"kind": "sse", "chunks": _sse_text_chunks(FIXED_NO_HIT_TEXT)}
+        ev_none = list(
+            agent_answer(
+                question="不存在的主题",
+                vault_catalog=_sample_catalog(),
+                execute_tool=lambda _n, _a, _t: {"hits_count": 0, "citations": [], "tool_text": "0 hits"},
+                fallback_retrieve_all=lambda _q, _t: {},
+                llm_runtime=self.runtime,
+                tool_support_cache=ToolSupportCache(),
+            )
+        )
+        self.assertEqual(
+            "".join(p for ev, p in ev_none[max([i for i, (ev, _) in enumerate(ev_none) if ev == "reset_delta"]) + 1 :] if ev == "delta"),
+            FIXED_NO_HIT_TEXT,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

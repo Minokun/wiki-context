@@ -31,9 +31,15 @@ import {
 } from "lucide-react";
 import { api } from "../api/client";
 import { formatShanghaiDateTime } from "../utils/time";
-import { formatUnsyncedTooltip, getVaultSummaryStatusText } from "../utils/vaultStatus";
+import {
+  formatSyncPhase,
+  formatSyncProgressLabel,
+  formatUnsyncedTooltip,
+  getVaultSummaryStatusText,
+} from "../utils/vaultStatus";
 import { BrandGlyph } from "../components/BrandIcons";
 import { FolderPickerModal } from "../components/FolderPickerModal";
+import { DingTalkConnectModal } from "../components/DingTalkConnectModal";
 import { ImaConnectModal } from "../components/ImaConnectModal";
 import {
   copyToClipboard,
@@ -44,7 +50,8 @@ import {
 } from "../platform/adapter";
 import type {
   AsyncJobRecord,
-  ImaStubItem,
+  DingTalkStatusResponse,
+  ImaStatusResponse,
   ImportContentResponse,
   LlmCompilerStatus,
   LogStatsResponse,
@@ -63,6 +70,8 @@ interface VaultsPageProps {
   stats: LogStatsResponse | null;
   compileJobs: Record<string, AsyncJobRecord>;
   onTrackCompileJob: (vaultId: string, job: AsyncJobRecord) => void;
+  syncJobs: Record<string, AsyncJobRecord>;
+  onTrackSyncJob: (vaultId: string, job: AsyncJobRecord) => void;
   openOnboardSignal?: number;
   onOpenAgentConfig: () => void;
   onRefresh: () => void | Promise<void>;
@@ -163,6 +172,8 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
   stats,
   compileJobs,
   onTrackCompileJob,
+  syncJobs,
+  onTrackSyncJob,
   openOnboardSignal = 0,
   onOpenAgentConfig,
   onRefresh,
@@ -192,9 +203,37 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
   const [importContentOverwrite, setImportContentOverwrite] = useState(false);
   const [importContentSubmitting, setImportContentSubmitting] = useState(false);
   const [importContentResult, setImportContentResult] = useState<ImportContentResponse | null>(null);
-  const [imaStubState, setImaStubState] = useState<Record<string, { count: number; items: ImaStubItem[] }>>({});
   const [imaStubsExpanded, setImaStubsExpanded] = useState(false);
   const [imaModalOpen, setImaModalOpen] = useState(false);
+  const [dingtalkModalOpen, setDingtalkModalOpen] = useState(false);
+  const [imaStatus, setImaStatus] = useState<ImaStatusResponse | null>(null);
+  const [dingtalkStatus, setDingtalkStatus] = useState<DingTalkStatusResponse | null>(null);
+
+  const refreshIntegrationsStatus = () => {
+    void Promise.all([
+      api.getImaStatus().then((st) => setImaStatus(st)).catch(() => setImaStatus(null)),
+      api.getDingTalkStatus().then((st) => setDingtalkStatus(st)).catch(() => setDingtalkStatus(null)),
+    ]);
+  };
+
+  const integrationVaultSig = useMemo(
+    () =>
+      vaults
+        .filter(
+          (v) =>
+            v.source_type === "ima" ||
+            v.source_type === "dingtalk_wiki" ||
+            v.source_type === "dingtalk_minutes",
+        )
+        .map((v) => v.id)
+        .sort()
+        .join(","),
+    [vaults],
+  );
+
+  useEffect(() => {
+    refreshIntegrationsStatus();
+  }, [integrationVaultSig]);
 
   // Onboarding state
   const [selectedPath, setSelectedPath] = useState("");
@@ -233,8 +272,7 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
     }
   }, [removeTarget]);
 
-  // Sync, Plan Preview, Lint & Rename state
-  const [syncingJobs, setSyncingJobs] = useState<Record<string, string>>({});
+  // Plan Preview, Lint & Rename state
   const [compilePlan, setCompilePlan] = useState<{
     vaultId: string;
     uncompiled_sources: string[];
@@ -617,6 +655,7 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
         onToast("info", `已移除「${v.name}」（本地原始文档不会被删除）`);
       }
       onRefresh();
+      refreshIntegrationsStatus();
     } catch (e) {
       onToast("error", e instanceof Error ? e.message : String(e));
     }
@@ -713,66 +752,11 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
   const handleAsyncSync = async (vid: string, force = false) => {
     try {
       const job = await api.syncVaultAsync(vid, force);
-      if (!job.job_id) {
+      if (job.job_id && job.status === "running") {
+        onTrackSyncJob(vid, job);
+      } else {
         onRefresh();
-        return;
       }
-      setSyncingJobs((prev) => ({ ...prev, [vid]: job.job_id }));
-      const poll = async () => {
-        try {
-          const st = await api.getJob(job.job_id);
-          if (st.status === "running") {
-            setTimeout(() => void poll(), 400);
-            return;
-          }
-          setSyncingJobs((prev) => {
-            const nxt = { ...prev };
-            delete nxt[vid];
-            return nxt;
-          });
-          if (st.status === "done") {
-            const resObj = st.result as
-              | {
-                  compile_job?: AsyncJobRecord;
-                  ima_sync?: { stub_count?: number; stub_items?: ImaStubItem[] };
-                }
-              | undefined;
-            const cjob = resObj?.compile_job;
-            const imaSync = resObj?.ima_sync;
-            if (imaSync && typeof imaSync.stub_count === "number") {
-              setImaStubState((prev) => ({
-                ...prev,
-                [vid]: {
-                  count: imaSync.stub_count || 0,
-                  items: Array.isArray(imaSync.stub_items) ? imaSync.stub_items : [],
-                },
-              }));
-            }
-            if (cjob?.job_id && cjob.status === "running") {
-              onTrackCompileJob(vid, cjob);
-              onToast("info", "已扫描到文档更新，正在后台整理并刷新索引");
-            } else if ((imaSync?.stub_count || 0) > 0) {
-              onToast(
-                "info",
-                `同步完成（其中 ${imaSync?.stub_count} 篇条目在 ima 仅开放摘要，已存为元数据存根）`,
-              );
-            } else {
-              onToast("success", "文档与搜索索引更新完成");
-            }
-            onRefresh();
-          } else {
-            onToast("error", st.error || "更新失败");
-          }
-        } catch (err) {
-          setSyncingJobs((prev) => {
-            const nxt = { ...prev };
-            delete nxt[vid];
-            return nxt;
-          });
-          onToast("error", err instanceof Error ? err.message : String(err));
-        }
-      };
-      setTimeout(() => void poll(), 350);
     } catch (e) {
       onToast("error", e instanceof Error ? e.message : String(e));
     }
@@ -820,6 +804,7 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
       onToast("success", `已更新标识为 '${res.new_id}'，并同步更新了已连接的 AI 工具`);
       setRenameTarget(null);
       onRefresh();
+      refreshIntegrationsStatus();
       onSelectVault(res.new_id);
     } catch (e) {
       onToast("error", e instanceof Error ? e.message : String(e));
@@ -1073,6 +1058,11 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
   const activeCompileJob = activeVault
     ? compileJobs[activeVault.id] || activeVault.compile_job || null
     : null;
+  const activeSyncJob = activeVault
+    ? syncJobs[activeVault.id] ||
+      (activeVault.sync_job?.status === "running" ? activeVault.sync_job : null)
+    : null;
+  const isActiveSyncing = activeSyncJob?.status === "running";
 
   return (
     <div className="flex min-w-0 flex-1 flex-col overflow-hidden lg:flex-row">
@@ -1092,27 +1082,32 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                 </h1>
                 {activeVault && (
                   <span
-                    className={`rounded-md px-2 py-0.5 text-xs font-semibold ${
-                      activeVault.kind === "remote"
-                        ? activeVault.ready
-                          ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300"
-                          : "bg-rose-50 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300"
-                        : activeVault.source_available === false
-                          ? "bg-rose-50 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300"
-                          : activeVault.ready
+                    className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-xs font-semibold ${
+                      isActiveSyncing
+                        ? "bg-cyan-500/15 text-cyan-700 ring-1 ring-cyan-400/50 dark:bg-cyan-500/20 dark:text-cyan-300 dark:ring-cyan-500/40"
+                        : activeVault.kind === "remote"
+                          ? activeVault.ready
                             ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300"
-                            : "bg-amber-50 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300"
+                            : "bg-rose-50 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300"
+                          : activeVault.source_available === false
+                            ? "bg-rose-50 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300"
+                            : activeVault.ready
+                              ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300"
+                              : "bg-amber-50 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300"
                     }`}
                   >
-                    {activeVault.kind === "remote"
-                      ? activeVault.ready
-                        ? "共享知识库 · 已连接"
-                        : "共享知识库 · 连接异常"
-                      : activeVault.source_available === false
-                        ? "源目录离线"
-                        : activeVault.ready
-                          ? "就绪"
-                          : "正在建立索引"}
+                    {isActiveSyncing && <Loader2 className="h-3 w-3 animate-spin" />}
+                    {isActiveSyncing
+                      ? formatSyncProgressLabel(activeSyncJob)
+                      : activeVault.kind === "remote"
+                        ? activeVault.ready
+                          ? "共享知识库 · 已连接"
+                          : "共享知识库 · 连接异常"
+                        : activeVault.source_available === false
+                          ? "源目录离线"
+                          : activeVault.ready
+                            ? "就绪"
+                            : "正在建立索引"}
                   </span>
                 )}
                 {activeVault && activeVault.kind === "local" && (
@@ -1120,18 +1115,37 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                     className={`rounded-md px-2 py-0.5 text-xs font-medium ${
                       activeVault.source_type === "ima"
                         ? "bg-sky-500/15 text-sky-700 dark:text-sky-300"
-                        : activeVault.storage_mode === "managed"
-                          ? "bg-[var(--accent-soft)] text-[var(--accent)]"
-                          : "bg-[var(--bg-muted)] text-[var(--ink-secondary)]"
+                        : activeVault.source_type === "dingtalk_wiki" || activeVault.source_type === "dingtalk_minutes"
+                          ? "bg-cyan-500/15 text-cyan-700 dark:text-cyan-300"
+                          : activeVault.storage_mode === "managed"
+                            ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                            : "bg-[var(--bg-muted)] text-[var(--ink-secondary)]"
                     }`}
                   >
                     {activeVault.source_type === "ima"
                       ? "腾讯 ima 只读同步"
-                      : activeVault.storage_mode === "managed"
-                        ? "原目录只读"
-                        : "原地自包含"}
+                      : activeVault.source_type === "dingtalk_wiki"
+                        ? activeVault.sensitive
+                          ? "钉钉知识库 · 敏感只读"
+                          : "钉钉知识库 · 只读同步"
+                        : activeVault.source_type === "dingtalk_minutes"
+                          ? activeVault.sensitive
+                            ? "钉钉 AI 听记 · 敏感只读"
+                            : "钉钉 AI 听记 · 只读同步"
+                          : activeVault.storage_mode === "managed"
+                            ? "原目录只读"
+                            : "原地自包含"}
                   </span>
                 )}
+                {activeVault &&
+                  (activeVault.source_type === "dingtalk_wiki" || activeVault.source_type === "dingtalk_minutes") &&
+                  ((activeVault.dingtalk_stub_count ?? 0) > 0 || (activeVault.dingtalk_pending_count ?? 0) > 0) && (
+                    <span className="rounded-md bg-amber-500/15 px-2 py-0.5 text-xs font-medium text-amber-700 dark:text-amber-300">
+                      {(activeVault.dingtalk_stub_count ?? 0) > 0 ? `占位 ${activeVault.dingtalk_stub_count}` : ""}
+                      {(activeVault.dingtalk_stub_count ?? 0) > 0 && (activeVault.dingtalk_pending_count ?? 0) > 0 ? " · " : ""}
+                      {(activeVault.dingtalk_pending_count ?? 0) > 0 ? `待转写 ${activeVault.dingtalk_pending_count}` : ""}
+                    </span>
+                  )}
               </div>
               <div className="mt-0.5 flex flex-wrap items-center gap-2 font-mono text-xs text-[var(--ink-muted)]">
                 <span className="truncate">
@@ -1194,7 +1208,7 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                       资料总大小 {formatBytes(activeVault.source_bytes)}
                     </span>
                   )}
-                  {activeVault.kind === "local" && activeUnsyncedCount > 0 && (
+                  {activeVault.kind === "local" && activeUnsyncedCount > 0 && !isActiveSyncing && (
                     <span
                       title={activeUnsyncedTooltip}
                       className="inline-flex items-center gap-1 rounded-md border border-amber-300/80 bg-amber-100 px-2 py-0.5 font-semibold text-amber-900 dark:border-amber-700/70 dark:bg-amber-950/60 dark:text-amber-300"
@@ -1203,25 +1217,22 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                       发现 {activeUnsyncedCount} 项未同步变更
                     </span>
                   )}
-                  {activeVault.kind === "local" && activePendingCount > 0 && !activeCompileJob && (
+                  {activeVault.kind === "local" && activePendingCount > 0 && !activeCompileJob && !isActiveSyncing && (
                     <span className="rounded-md bg-amber-100 px-2 py-0.5 font-semibold text-amber-900 dark:bg-amber-950/60 dark:text-amber-300">
                       {activePendingCount} 篇待整理
                     </span>
                   )}
                 </div>
                 <div className="flex items-center gap-2">
-                  {activeVault.capabilities.can_sync && activeUnsyncedCount > 0 && (
+                  {activeVault.capabilities.can_sync && activeUnsyncedCount > 0 && !isActiveSyncing && (
                     <button
                       type="button"
-                      disabled={Boolean(syncingJobs[activeVault.id])}
                       title={activeUnsyncedTooltip}
                       onClick={() => void handleAsyncSync(activeVault.id, false)}
                       className="inline-flex items-center gap-1 rounded-md border border-amber-400 bg-amber-500 px-2.5 py-0.5 text-[11px] font-semibold text-white shadow-xs hover:bg-amber-600 disabled:opacity-50 dark:border-amber-500 dark:bg-amber-600 dark:hover:bg-amber-500"
                     >
-                      <RefreshCw
-                        className={`h-3 w-3 ${syncingJobs[activeVault.id] ? "animate-spin" : ""}`}
-                      />
-                      {syncingJobs[activeVault.id] ? "同步中" : `同步 (${activeUnsyncedCount})`}
+                      <RefreshCw className="h-3 w-3" />
+                      {`同步 (${activeUnsyncedCount})`}
                     </button>
                   )}
                   <span className="text-[var(--ink-secondary)]">
@@ -1229,6 +1240,52 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                   </span>
                 </div>
               </div>
+
+              {/* Live Sync Progress Banner */}
+              {isActiveSyncing && activeSyncJob && (
+                <div className="border-b border-cyan-300/60 bg-cyan-50/85 px-4 py-2.5 text-xs dark:border-cyan-700/50 dark:bg-cyan-950/40">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="flex min-w-0 items-center gap-2 font-semibold text-cyan-800 dark:text-cyan-200">
+                      <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-cyan-600 dark:text-cyan-400" />
+                      <span className="shrink-0">{formatSyncPhase(activeSyncJob.progress?.phase)}</span>
+                      {activeSyncJob.progress?.current && (
+                        <span className="truncate font-normal text-cyan-700 dark:text-cyan-300">
+                          ({activeSyncJob.progress.current})
+                        </span>
+                      )}
+                    </span>
+                    <span className="shrink-0 font-mono font-semibold text-cyan-800 dark:text-cyan-200">
+                      {(activeSyncJob.progress?.total ?? 0) > 0
+                        ? `${activeSyncJob.progress?.done ?? 0} / ${activeSyncJob.progress?.total}`
+                        : (activeSyncJob.progress?.done ?? 0) > 0
+                          ? `已发现 ${activeSyncJob.progress?.done} 项`
+                          : "后台处理中..."}
+                    </span>
+                  </div>
+                  <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-cyan-200/70 dark:bg-cyan-900/60">
+                    {(activeSyncJob.progress?.total ?? 0) > 0 ? (
+                      <div
+                        className="h-full rounded-full bg-cyan-500 transition-all duration-300"
+                        style={{
+                          width: `${Math.min(
+                            100,
+                            Math.max(
+                              8,
+                              Math.round(
+                                ((activeSyncJob.progress?.done ?? 0) /
+                                  Math.max(1, activeSyncJob.progress?.total ?? 1)) *
+                                  100,
+                              ),
+                            ),
+                          )}%`,
+                        }}
+                      />
+                    ) : (
+                      <div className="h-full w-2/5 animate-pulse rounded-full bg-cyan-500" />
+                    )}
+                  </div>
+                </div>
+              )}
 
               {/* Live AI Compiler Progress Banner */}
               {activeCompileJob && activeCompileJob.status === "running" && (
@@ -1314,7 +1371,7 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                     {activeVault.sources_dir || "原文档"} 文件夹
                     {(activeVault.source_bytes ?? 0) > 0 ? ` · 共 ${formatBytes(activeVault.source_bytes)}` : ""}
                   </div>
-                  {activeVault.kind === "local" && activeUnsyncedCount > 0 && (
+                  {activeVault.kind === "local" && activeUnsyncedCount > 0 && !isActiveSyncing && (
                     <div
                       title={activeUnsyncedTooltip}
                       className="mt-1.5 inline-flex max-w-full items-center gap-1 truncate rounded-md border border-amber-300/80 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-900 dark:border-amber-700/70 dark:bg-amber-950/60 dark:text-amber-300"
@@ -1361,9 +1418,8 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
 
               {/* Q1: Collapsible IMA stub-only items list */}
               {activeVault.source_type === "ima" && (() => {
-                const liveStub = imaStubState[activeVault.id];
-                const stubCount = liveStub ? liveStub.count : (activeVault.ima_stub_count ?? 0);
-                const stubItems = liveStub ? liveStub.items : (activeVault.ima_stub_items ?? []);
+                const stubCount = activeVault.ima_stub_count ?? 0;
+                const stubItems = activeVault.ima_stub_items ?? [];
                 if (stubCount <= 0) return null;
                 return (
                   <div className="border-t border-[var(--border-subtle)] bg-amber-50/60 px-4 py-2.5 text-xs dark:bg-amber-950/25">
@@ -1511,13 +1567,67 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                   </button>
                 </>
               )}
-              <button
-                type="button"
-                onClick={() => setImaModalOpen(true)}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-semibold text-[var(--ink-primary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
-              >
-                <CloudDownload className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" /> 连接腾讯 ima
-              </button>
+              {(() => {
+                const imaConnected = Boolean(imaStatus?.has_credentials);
+                const imaCount = imaStatus?.vaults?.length ?? 0;
+                return (
+                  <button
+                    type="button"
+                    onClick={() => setImaModalOpen(true)}
+                    title={imaConnected ? "腾讯 ima 已连接，点击管理知识库与同步" : "连接腾讯 ima 知识库"}
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
+                      imaConnected
+                        ? "border-emerald-500/45 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300"
+                        : "border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--ink-primary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                    }`}
+                  >
+                    {imaConnected ? (
+                      <span className="h-2 w-2 rounded-full bg-emerald-500" />
+                    ) : (
+                      <CloudDownload className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
+                    )}
+                    {imaConnected ? `腾讯 ima · 已连接${imaCount > 0 ? ` (${imaCount})` : ""}` : "连接腾讯 ima"}
+                  </button>
+                );
+              })()}
+              {(() => {
+                const dtAuth = Boolean(dingtalkStatus?.authenticated);
+                const dtPick = Boolean(dtAuth && dingtalkStatus?.needs_profile_pick);
+                const dtConnected = Boolean(dtAuth && !dtPick);
+                const dtCount = dingtalkStatus?.connected_vaults?.length ?? 0;
+                const dtTitle = dtConnected
+                  ? `已连接：${dingtalkStatus?.active_corp_name || ""}${dingtalkStatus?.active_user_name ? ` (${dingtalkStatus.active_user_name})` : ""}，点击管理或同步`
+                  : dtPick
+                    ? "已扫码登录钉钉，请选定默认组织账号"
+                    : "连接钉钉（只读扫码）";
+                return (
+                  <button
+                    type="button"
+                    onClick={() => setDingtalkModalOpen(true)}
+                    title={dtTitle}
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
+                      dtConnected
+                        ? "border-emerald-500/45 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300"
+                        : dtPick
+                          ? "border-amber-500/45 bg-amber-500/10 text-amber-700 hover:bg-amber-500/15 dark:text-amber-300"
+                          : "border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--ink-primary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                    }`}
+                  >
+                    {dtConnected ? (
+                      <span className="h-2 w-2 rounded-full bg-emerald-500" />
+                    ) : dtPick ? (
+                      <span className="h-2 w-2 rounded-full bg-amber-500" />
+                    ) : (
+                      <CloudDownload className="h-3.5 w-3.5 text-cyan-600 dark:text-cyan-400" />
+                    )}
+                    {dtConnected
+                      ? `钉钉 · 已连接${dtCount > 0 ? ` (${dtCount})` : ""}`
+                      : dtPick
+                        ? "钉钉 · 待选组织"
+                        : "连接钉钉"}
+                  </button>
+                );
+              })()}
               <button
                 type="button"
                 onClick={() => void chooseFolder("onboard")}
@@ -1718,7 +1828,10 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                 </div>
                 <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
                   {vaults.map((v) => {
-                    const isSyncing = Boolean(syncingJobs[v.id]);
+                    const vSyncJob =
+                      syncJobs[v.id] ||
+                      (v.sync_job?.status === "running" ? v.sync_job : undefined);
+                    const isSyncing = vSyncJob?.status === "running";
                     const vCompileJob = compileJobs[v.id] || v.compile_job;
                     const isCompiling = vCompileJob?.status === "running";
                     const pendingCnt = (v.uncompiled_count || 0) + (v.stale_count || 0);
@@ -1732,10 +1845,14 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                       <div
                         key={v.id}
                         onClick={() => onSelectVault(v.id)}
-                        className={`cursor-pointer rounded-xl border p-4 ${
-                          selected
-                            ? "border-[var(--accent)] bg-[var(--accent-soft)]/45"
-                            : "border-[var(--border-default)] bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-surface)]"
+                        className={`cursor-pointer rounded-xl border p-4 transition-colors ${
+                          isSyncing
+                            ? selected
+                              ? "border-cyan-500 bg-cyan-50/85 ring-1 ring-cyan-400/50 dark:border-cyan-400 dark:bg-cyan-950/45 dark:ring-cyan-500/40"
+                              : "border-cyan-400/85 bg-cyan-50/55 hover:border-cyan-500 hover:bg-cyan-50/80 dark:border-cyan-500/60 dark:bg-cyan-950/30 dark:hover:bg-cyan-950/45"
+                            : selected
+                              ? "border-[var(--accent)] bg-[var(--accent-soft)]/45"
+                              : "border-[var(--border-default)] bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-surface)]"
                         }`}
                       >
                         <div className="flex items-start justify-between gap-2">
@@ -1749,7 +1866,16 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                                   ima 只读同步
                                 </span>
                               )}
-                              {v.kind === "local" && v.storage_mode === "managed" && v.source_type !== "ima" && (
+                              {v.kind === "local" && (v.source_type === "dingtalk_wiki" || v.source_type === "dingtalk_minutes") && (
+                                <span className="shrink-0 whitespace-nowrap rounded bg-cyan-500/15 px-1.5 py-0.5 text-[11px] font-semibold text-cyan-700 dark:text-cyan-300">
+                                  {v.source_type === "dingtalk_wiki" ? "钉钉知识库" : "钉钉听记"}
+                                </span>
+                              )}
+                              {v.kind === "local" &&
+                                v.storage_mode === "managed" &&
+                                v.source_type !== "ima" &&
+                                v.source_type !== "dingtalk_wiki" &&
+                                v.source_type !== "dingtalk_minutes" && (
                                 <span className="shrink-0 whitespace-nowrap rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--accent)]">
                                   原目录只读
                                 </span>
@@ -1759,14 +1885,21 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                                   源目录离线
                                 </span>
                               )}
-                              {unsyncedCnt > 0 && (
-                                <span
-                                  title={unsyncedTip}
-                                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded bg-amber-100 px-1.5 py-0.5 font-mono text-xs font-semibold text-amber-800 ring-1 ring-amber-300/70 dark:bg-amber-950/60 dark:text-amber-300 dark:ring-amber-700/60"
-                                >
-                                  <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
-                                  待同步 {unsyncedCnt} 项
+                              {isSyncing ? (
+                                <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded bg-cyan-600 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-white shadow-xs dark:bg-cyan-500 dark:text-slate-950">
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                  {formatSyncProgressLabel(vSyncJob)}
                                 </span>
+                              ) : (
+                                unsyncedCnt > 0 && (
+                                  <span
+                                    title={unsyncedTip}
+                                    className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded bg-amber-100 px-1.5 py-0.5 font-mono text-xs font-semibold text-amber-800 ring-1 ring-amber-300/70 dark:bg-amber-950/60 dark:text-amber-300 dark:ring-amber-700/60"
+                                  >
+                                    <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+                                    待同步 {unsyncedCnt} 项
+                                  </span>
+                                )
                               )}
                               {isCompiling ? (
                                 <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-xs font-semibold text-[var(--accent)]">
@@ -1775,7 +1908,8 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                                 </span>
                               ) : (
                                 v.kind === "local" &&
-                                pendingCnt > 0 && (
+                                pendingCnt > 0 &&
+                                !isSyncing && (
                                   <span className="shrink-0 whitespace-nowrap rounded bg-amber-100 px-1.5 py-0.5 font-mono text-xs font-semibold text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
                                     待整理 {pendingCnt}
                                   </span>
@@ -1794,22 +1928,66 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                           <span
                             title={v.kind === "remote" && !v.ready ? v.online_error || "连接异常" : undefined}
                             className={`shrink-0 rounded-md px-2 py-0.5 text-xs font-medium ${
-                              v.kind === "remote"
-                                ? v.ready
-                                  ? "bg-[var(--accent-soft)] text-[var(--accent)]"
-                                  : "bg-rose-50 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300"
-                                : v.ready
-                                  ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300"
-                                  : "bg-amber-50 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300"
+                              isSyncing
+                                ? "bg-cyan-500/15 text-cyan-800 dark:bg-cyan-500/20 dark:text-cyan-200"
+                                : v.kind === "remote"
+                                  ? v.ready
+                                    ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                                    : "bg-rose-50 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300"
+                                  : v.ready
+                                    ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300"
+                                    : "bg-amber-50 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300"
                             }`}
                           >
-                            {v.kind === "remote"
-                              ? v.ready
-                                ? `共享库 · ${v.docs} 篇`
-                                : "连接异常"
-                              : `${v.docs} 篇文档 · ${v.wiki_docs} 篇整理`}
+                            {isSyncing
+                              ? v.docs > 0
+                                ? `${v.docs} 篇 · 同步更新中`
+                                : "正在同步中"
+                              : v.kind === "remote"
+                                ? v.ready
+                                  ? `共享库 · ${v.docs} 篇`
+                                  : "连接异常"
+                                : `${v.docs} 篇文档 · ${v.wiki_docs} 篇整理`}
                           </span>
                         </div>
+
+                        {isSyncing && vSyncJob && (
+                          <div className="mt-2.5 space-y-1">
+                            <div className="flex items-center justify-between gap-2 text-[11px] text-cyan-800 dark:text-cyan-200">
+                              <span className="min-w-0 truncate">
+                                {formatSyncPhase(vSyncJob.progress?.phase)}
+                                {vSyncJob.progress?.current ? `：${vSyncJob.progress.current}` : ""}
+                              </span>
+                              {(vSyncJob.progress?.total ?? 0) > 0 && (
+                                <span className="shrink-0 font-mono font-semibold">
+                                  {vSyncJob.progress?.done ?? 0}/{vSyncJob.progress?.total}
+                                </span>
+                              )}
+                            </div>
+                            <div className="h-1.5 w-full overflow-hidden rounded-full bg-cyan-200/70 dark:bg-cyan-900/60">
+                              {(vSyncJob.progress?.total ?? 0) > 0 ? (
+                                <div
+                                  className="h-full rounded-full bg-cyan-500 transition-all duration-300"
+                                  style={{
+                                    width: `${Math.min(
+                                      100,
+                                      Math.max(
+                                        8,
+                                        Math.round(
+                                          ((vSyncJob.progress?.done ?? 0) /
+                                            Math.max(1, vSyncJob.progress?.total ?? 1)) *
+                                            100,
+                                        ),
+                                      ),
+                                    )}%`,
+                                  }}
+                                />
+                              ) : (
+                                <div className="h-full w-2/5 animate-pulse rounded-full bg-cyan-500" />
+                              )}
+                            </div>
+                          </div>
+                        )}
 
                         <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2.5 text-xs">
                           <div
@@ -1822,19 +2000,17 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                                 disabled={isSyncing}
                                 title={unsyncedTip}
                                 onClick={() => void handleAsyncSync(v.id, false)}
-                                className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 disabled:opacity-50 ${
-                                  unsyncedCnt > 0
-                                    ? "border-amber-400 bg-amber-500 font-semibold text-white shadow-xs hover:bg-amber-600 dark:border-amber-500 dark:bg-amber-600 dark:hover:bg-amber-500"
-                                    : "border-[var(--border-default)] bg-[var(--bg-surface)] font-medium text-[var(--ink-secondary)] hover:bg-[var(--bg-muted)]"
+                                className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 disabled:opacity-70 ${
+                                  isSyncing
+                                    ? "border-cyan-400/70 bg-cyan-500/15 font-semibold text-cyan-800 dark:border-cyan-500/60 dark:text-cyan-200"
+                                    : unsyncedCnt > 0
+                                      ? "border-amber-400 bg-amber-500 font-semibold text-white shadow-xs hover:bg-amber-600 dark:border-amber-500 dark:bg-amber-600 dark:hover:bg-amber-500"
+                                      : "border-[var(--border-default)] bg-[var(--bg-surface)] font-medium text-[var(--ink-secondary)] hover:bg-[var(--bg-muted)]"
                                 }`}
                               >
                                 <RefreshCw
                                   className={`h-3 w-3 ${
-                                    isSyncing
-                                      ? unsyncedCnt > 0
-                                        ? "animate-spin text-white"
-                                        : "animate-spin text-[var(--accent)]"
-                                      : ""
+                                    isSyncing ? "animate-spin text-cyan-600 dark:text-cyan-300" : ""
                                   }`}
                                 />
                                 {isSyncing ? "同步中" : unsyncedCnt > 0 ? `同步 (${unsyncedCnt})` : "更新索引"}
@@ -2609,19 +2785,23 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                     </button>
                   </div>
 
-                  {activeUnsyncedCount > 0 && (
+                  {(isActiveSyncing || activeUnsyncedCount > 0) && (
                     <button
                       type="button"
-                      disabled={Boolean(syncingJobs[activeVault.id])}
-                      title={activeUnsyncedTooltip}
+                      disabled={isActiveSyncing}
+                      title={isActiveSyncing ? formatSyncPhase(activeSyncJob?.progress?.phase) : activeUnsyncedTooltip}
                       onClick={() => void handleAsyncSync(activeVault.id, false)}
-                      className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-amber-400 bg-amber-500 py-2 font-semibold text-white shadow-xs hover:bg-amber-600 disabled:opacity-50 dark:border-amber-500 dark:bg-amber-600 dark:hover:bg-amber-500"
+                      className={`inline-flex w-full items-center justify-center gap-1.5 rounded-lg border py-2 font-semibold shadow-xs disabled:opacity-75 ${
+                        isActiveSyncing
+                          ? "border-cyan-400/70 bg-cyan-500/15 text-cyan-800 dark:border-cyan-500/60 dark:text-cyan-200"
+                          : "border-amber-400 bg-amber-500 text-white hover:bg-amber-600 dark:border-amber-500 dark:bg-amber-600 dark:hover:bg-amber-500"
+                      }`}
                     >
                       <RefreshCw
-                        className={`h-3.5 w-3.5 ${syncingJobs[activeVault.id] ? "animate-spin" : ""}`}
+                        className={`h-3.5 w-3.5 ${isActiveSyncing ? "animate-spin" : ""}`}
                       />
-                      {syncingJobs[activeVault.id]
-                        ? "正在同步变更..."
+                      {isActiveSyncing
+                        ? `正在同步...`
                         : `同步 ${activeUnsyncedCount} 项未同步变更`}
                     </button>
                   )}
@@ -3231,10 +3411,37 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
 
       <ImaConnectModal
         open={imaModalOpen}
-        onClose={() => setImaModalOpen(false)}
-        onConnected={(vid) => {
+        onClose={() => {
+          setImaModalOpen(false);
+          refreshIntegrationsStatus();
+        }}
+        onConnected={(vid, job) => {
+          if (vid && job?.job_id && job.status === "running") {
+            onTrackSyncJob(vid, job);
+          }
           void onRefresh();
+          refreshIntegrationsStatus();
           if (vid) onSelectVault(vid);
+        }}
+        onToast={onToast}
+      />
+
+      <DingTalkConnectModal
+        open={dingtalkModalOpen}
+        onClose={() => {
+          setDingtalkModalOpen(false);
+          refreshIntegrationsStatus();
+        }}
+        onConnected={(vid, job) => {
+          if (vid && job?.job_id && job.status === "running") {
+            onTrackSyncJob(vid, job);
+          }
+          void onRefresh();
+          refreshIntegrationsStatus();
+          if (vid) onSelectVault(vid);
+        }}
+        onAuthChanged={() => {
+          refreshIntegrationsStatus();
         }}
         onToast={onToast}
       />

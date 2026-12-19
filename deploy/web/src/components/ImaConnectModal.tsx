@@ -12,13 +12,13 @@ import {
 } from "lucide-react";
 import { api } from "../api/client";
 import { isTauriRuntime, openImaAuthWindow } from "../platform/adapter";
-import type { ImaKbItem, ImaStatusResponse } from "../types";
+import type { AsyncJobRecord, ImaKbItem, ImaStatusResponse } from "../types";
 import { parseImaClipboardCredentials } from "../utils/imaCredentials";
 
 interface ImaConnectModalProps {
   open: boolean;
   onClose: () => void;
-  onConnected: (vaultId: string) => void;
+  onConnected: (vaultId: string, syncJob?: AsyncJobRecord | null) => void;
   onToast: (kind: "success" | "error" | "info", msg: string) => void;
 }
 
@@ -189,7 +189,7 @@ export const ImaConnectModal: React.FC<ImaConnectModalProps> = ({
       });
       onToast("success", `已接入 ima 知识库「${res.name}」（只读镜像），正在后台同步文档与索引`);
       await loadStatusAndKbs();
-      onConnected(res.vault_id);
+      onConnected(res.vault_id, res.job || null);
     } catch (err) {
       onToast("error", `接入失败：${(err as Error).message}`);
     } finally {
@@ -200,9 +200,9 @@ export const ImaConnectModal: React.FC<ImaConnectModalProps> = ({
   const handleSyncConnectedVault = async (vaultId: string, kbName: string) => {
     setSyncingVaultId(vaultId);
     try {
-      await api.syncImaVault(vaultId, false);
+      const job = await api.syncImaVault(vaultId, false);
       onToast("info", `已触发 ima 知识库「${kbName}」增量同步`);
-      onConnected(vaultId);
+      onConnected(vaultId, job || null);
     } catch (err) {
       onToast("error", `触发同步失败：${(err as Error).message}`);
     } finally {

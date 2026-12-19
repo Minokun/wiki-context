@@ -596,13 +596,15 @@ export function useAgentChat(options: {
       askOptions?: {
         explicitVisualFocus?: boolean;
         workbenchActive?: boolean;
+        useDingTalkLive?: boolean;
         selectionRewrite?: SelectionRewriteRequest;
       },
     ) => {
       const q = rawQuestion.trim();
       const vids = poolSelection.validSelectedIds;
       const effMode = modeOverride || askMode;
-      if (!q || vids.length === 0) return;
+      const effDingTalkLive = Boolean(askOptions?.useDingTalkLive);
+      if (!q || (vids.length === 0 && !effDingTalkLive)) return;
       if (isReadOnlyModelMismatch) {
         onToast("error", "当前模型与历史对话不一致，请新建对话或切回原模型");
         return;
@@ -704,6 +706,7 @@ export function useAgentChat(options: {
             workbench_active: effWorkbenchActive,
             ...(resolvedEphWsId ? { ephemeral_ws_id: resolvedEphWsId } : {}),
             ...(askOptions?.explicitVisualFocus ? { explicit_visual_focus: true } : {}),
+            ...(effDingTalkLive ? { use_dingtalk_live: true } : {}),
             ...(effMode === "deep_research" && researchPlanOverride
               ? { research_plan: researchPlanOverride }
               : {}),

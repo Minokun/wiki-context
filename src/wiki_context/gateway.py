@@ -509,6 +509,7 @@ class MultiVaultGateway:
         ask_manager: Any = None,
         pair_request_manager: Any = None,
         memory_engine: Any = None,
+        enforce_sensitive_env: bool = True,
     ):
         if not vault_map and not allow_empty_vaults:
             raise ValueError("At least one vault must be configured for MultiVaultGateway")
@@ -520,6 +521,7 @@ class MultiVaultGateway:
         self.ask_manager = ask_manager
         self.pair_request_manager = pair_request_manager
         self.memory_engine = memory_engine
+        self._enforce_sensitive_env = bool(enforce_sensitive_env)
         self._lock = threading.RLock()
         self.services: dict[str, KBService] = {}
         self.default_vault_id: str = ""
@@ -548,6 +550,7 @@ class MultiVaultGateway:
             telemetry=self.telemetry,
             telemetry_vault_id=clean_id,
             telemetry_mode="http",
+            enforce_sensitive_env=self._enforce_sensitive_env,
         )
         with self._lock:
             old = self.services.get(clean_id)

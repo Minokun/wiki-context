@@ -96,10 +96,12 @@ export interface CompileJobProgress {
   total: number;
   pending_total?: number;
   batch_limit?: number;
-  current: string;
-  compiled_count: number;
-  refreshed_count: number;
+  current?: string;
+  compiled_count?: number;
+  refreshed_count?: number;
   failed_count?: number;
+  synced?: number;
+  processed?: number;
 }
 
 export interface AsyncJobRecord {
@@ -141,6 +143,7 @@ export interface VaultInfo {
   unsynced_sample?: string[];
   cluster_count?: number;
   compile_job?: AsyncJobRecord;
+  sync_job?: AsyncJobRecord;
   active_memory_notes: number;
   generation_id: string;
   generated_at?: string;
@@ -165,11 +168,15 @@ export interface VaultInfo {
   sensitive?: boolean;
   llm_egress?: LlmEgressPolicy | "undeclared";
   manual_description?: string;
-  source_type?: "local" | "ima" | string;
+  source_type?: "local" | "ima" | "dingtalk_wiki" | "dingtalk_minutes" | string;
   ima_kb_id?: string;
   ima_last_synced_at?: string;
   ima_stub_count?: number;
   ima_stub_items?: ImaStubItem[];
+  dingtalk_target_id?: string;
+  dingtalk_last_synced_at?: string;
+  dingtalk_stub_count?: number;
+  dingtalk_pending_count?: number;
 }
 
 export type LlmEgressPolicy = "" | "allow" | "only_local" | "forbid";
@@ -1009,4 +1016,77 @@ export interface ImaStatusResponse {
     last_synced_at?: string;
   }[];
   kbs?: ImaKbItem[];
+}
+
+export interface DingTalkProfile {
+  profile: string;
+  corp_id: string;
+  corp_name: string;
+  user_id: string;
+  user_name: string;
+  is_current: boolean;
+  is_org_current: boolean;
+  token_valid: boolean;
+  region: string;
+}
+
+export interface DingTalkConnectedVault {
+  vault_id: string;
+  name: string;
+  source_type: string;
+  target_id: string;
+  last_synced_at?: string;
+}
+
+export interface DingTalkStatusResponse {
+  bin_installed: boolean;
+  bin_version: string;
+  bin_path: string;
+  authenticated: boolean;
+  profiles: DingTalkProfile[];
+  active_profile: string;
+  active_corp_name?: string;
+  active_user_name?: string;
+  needs_profile_pick: boolean;
+  connected_vaults: DingTalkConnectedVault[];
+  is_remote_client: boolean;
+  login_state: string;
+}
+
+export interface DingTalkLoginStatusResponse {
+  session_id: string;
+  mode_used: "device" | "loopback" | string;
+  mode_forced?: boolean;
+  intl?: boolean;
+  state: "IDLE" | "STARTING" | "WAITING_SCAN" | "PAT_PENDING" | "AUTHENTICATED" | "EXPIRED" | "CANCELLED" | "FAILED" | string;
+  verification_uri: string;
+  user_code: string;
+  qr_svg_data_uri: string;
+  pat_auth_uri?: string;
+  pat_user_code?: string;
+  pat_message?: string;
+  pat_qr_svg_data_uri?: string;
+  expires_at: number;
+  profiles: DingTalkProfile[];
+  needs_profile_pick: boolean;
+  error?: string;
+}
+
+export interface DingTalkWikiSpace {
+  workspace_id: string;
+  name: string;
+  space_type: string;
+  description?: string;
+}
+
+export interface DingTalkMinutesPreviewResponse {
+  count: number;
+  complete: boolean;
+  sample_items: {
+    task_uuid: string;
+    title: string;
+    recorded_at: string;
+    status: string;
+  }[];
+  tags: { tag_id: string; name: string }[];
 }

@@ -27,6 +27,7 @@ from typing import Any
 from .assistant import (
     AGENT_ALL_ALLOWED_TOOLS,
     AGENT_ALLOWED_TOOLS,
+    AGENT_DINGTALK_TOOL_NAMES,
     AGENT_WRITE_TOOLS,
     AssistantCancelled,
     CancelToken,
@@ -969,6 +970,41 @@ class EvidencePool:
                 added.append((entry, merged))
         return added
 
+    def add_dingtalk_result(
+        self,
+        *,
+        vault_id: str,
+        vault_name: str,
+        source: str,
+        heading: str,
+        snippet: str,
+        external_url: str = "",
+    ) -> tuple[dict[str, Any], bool]:
+        clipped = apply_secret_scrub(str(snippet or "").strip())
+        if len(clipped) > KB_READ_LINES_MAX_CHARS:
+            clipped = clipped[:KB_READ_LINES_MAX_CHARS]
+        with self._lock:
+            entry, merged = self._add_or_merge_unlocked(
+                vault_id=vault_id or "__dingtalk_live__",
+                vault_name=vault_name or "钉钉实时",
+                layer="primary",
+                source=source or "dingtalk://live",
+                line_start=None,
+                line_end=None,
+                page_num=None,
+                note_id="",
+                heading=heading,
+                snippet=clipped,
+            )
+            ext = str(external_url or "").strip()
+            if ext:
+                entry["external_url"] = ext
+                for item in self._items:
+                    if item["n"] == entry["n"]:
+                        item["external_url"] = ext
+                        break
+            return entry, merged
+
     def get_errata_for_source(self, vault_id: str, source: str) -> list[dict[str, str]]:
         vid = str(vault_id or "").strip()
         src = str(source or "").strip()
@@ -1078,6 +1114,8 @@ class AgentToolExecutor:
         doc_patch_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         office_build_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         office_patch_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        dingtalk_live_fn: Callable[[str, dict[str, Any], CancelToken], dict[str, Any]] | None = None,
+        dingtalk_profile_label: str = "",
         on_tool_telemetry: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.pool = pool
@@ -1105,6 +1143,8 @@ class AgentToolExecutor:
         self._local_errata_fn = local_errata_fn
         self._local_visual_fn = local_visual_fn
         self._office_inspect_fn = office_inspect_fn
+        self._dingtalk_live_fn = dingtalk_live_fn
+        self._dingtalk_profile_label = str(dingtalk_profile_label or "").strip()
         self._write_handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]] | None] = {
             "doc_draft": doc_draft_fn,
             "doc_patch": doc_patch_fn,
@@ -1127,6 +1167,10 @@ class AgentToolExecutor:
             "doc_patch": lambda a, c: self._prepare_write_tool("doc_patch", a, c),
             "office_build": lambda a, c: self._prepare_write_tool("office_build", a, c),
             "office_patch": lambda a, c: self._prepare_write_tool("office_patch", a, c),
+            "dt_chat_search": lambda a, c: self._prepare_dingtalk_tool("dt_chat_search", a, c),
+            "dt_aisearch": lambda a, c: self._prepare_dingtalk_tool("dt_aisearch", a, c),
+            "dt_doc_read": lambda a, c: self._prepare_dingtalk_tool("dt_doc_read", a, c),
+            "dt_minutes_read": lambda a, c: self._prepare_dingtalk_tool("dt_minutes_read", a, c),
         }
         self._commit_dispatch: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
             "kb_context": self._commit_kb_context,
@@ -1138,6 +1182,10 @@ class AgentToolExecutor:
             "doc_patch": self._commit_write_tool,
             "office_build": self._commit_write_tool,
             "office_patch": self._commit_write_tool,
+            "dt_chat_search": self._commit_dingtalk_tool,
+            "dt_aisearch": self._commit_dingtalk_tool,
+            "dt_doc_read": self._commit_dingtalk_tool,
+            "dt_minutes_read": self._commit_dingtalk_tool,
         }
 
     def _resolve_effective_vlm_base_url(self) -> str:
@@ -1201,6 +1249,8 @@ class AgentToolExecutor:
         requires_vault = name in (AGENT_ALLOWED_TOOLS | {"kb_inspect_visual"}) or (
             name in {"office_inspect", "office_build"} and bool(source_val)
         )
+        if name in AGENT_DINGTALK_TOOL_NAMES:
+            requires_vault = False
         if requires_vault:
             if not vault_id or vault_id not in self.vault_meta:
                 return {
@@ -1211,7 +1261,7 @@ class AgentToolExecutor:
                     },
                     "record_telemetry": False,
                 }
-        elif vault_id and vault_id not in self.vault_meta:
+        elif vault_id and name not in AGENT_DINGTALK_TOOL_NAMES and vault_id not in self.vault_meta:
             return {
                 "direct_result": {
                     "tool_text": f"Error: vault '{vault_id}' is not authorized or unavailable for this session.",
@@ -1676,11 +1726,11 @@ class AgentToolExecutor:
         vault_id = str(prepared["vault_id"])
         vault_name = str(prepared["vault_name"])
         is_remote = bool(prepared["is_remote"])
-        source = str(prepared["source"])
         mode = str(prepared["mode"])
         start_i = prepared["start_i"]
         page_i = prepared["page_i"]
         raw = prepared["raw"]
+        source = (str(raw.get("source") or "").strip() if isinstance(raw, dict) else "") or str(prepared["source"])
         local_pins = prepared["local_pins"]
 
         if mode == "outline":
@@ -2107,6 +2157,98 @@ class AgentToolExecutor:
         out.setdefault("citations", [])
         out.setdefault("added_tokens", estimate_tokens(tool_txt))
         return out
+
+    def _prepare_dingtalk_tool(self, tool_name: str, args: dict[str, Any], cancel_token: CancelToken) -> dict[str, Any]:
+        if cancel_token.is_cancelled:
+            raise AssistantCancelled("请求已取消")
+        if self._dingtalk_live_fn is None:
+            return {
+                "direct_result": {
+                    "tool_text": "Error: DingTalk live query is not enabled or not logged in.",
+                    "error": "钉钉实时查询未启用或尚未登录",
+                    "hits_count": 0,
+                }
+            }
+        try:
+            raw = self._dingtalk_live_fn(tool_name, args, cancel_token)
+        except AssistantCancelled:
+            raise
+        except Exception as exc:
+            err_msg = apply_secret_scrub(str(exc) or "钉钉查询失败")
+            return {
+                "direct_result": {
+                    "tool_text": f"Error calling {tool_name}: {err_msg}",
+                    "error": err_msg,
+                    "hits_count": 0,
+                }
+            }
+        items = raw.get("items") if isinstance(raw, dict) and isinstance(raw.get("items"), list) else []
+        summary_text = apply_secret_scrub(str((raw or {}).get("text") or "").strip())
+        if len(summary_text) > KB_READ_LINES_MAX_CHARS:
+            summary_text = summary_text[:KB_READ_LINES_MAX_CHARS]
+        return {
+            "dt_tool": tool_name,
+            "dt_items": items[:12],
+            "dt_text": summary_text,
+            "dt_label": self._dingtalk_profile_label or "钉钉实时",
+        }
+
+    def _commit_dingtalk_tool(self, prepared: dict[str, Any]) -> dict[str, Any]:
+        label = str(prepared.get("dt_label") or "钉钉实时")
+        dt_tool = str(prepared.get("dt_tool") or "dingtalk")
+        items = prepared.get("dt_items") or []
+        summary_text = str(prepared.get("dt_text") or "").strip()
+
+        rendered_parts: list[str] = []
+        used_chars = 0
+        hits_count = 0
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            src = apply_secret_scrub(str(item.get("source") or f"dingtalk://{dt_tool}").strip())
+            hd = apply_secret_scrub(str(item.get("heading") or dt_tool).strip())
+            snip = apply_secret_scrub(str(item.get("snippet") or item.get("text") or "").strip())
+            ext_url = str(item.get("external_url") or "").strip()
+            if not snip:
+                continue
+            remain = KB_READ_LINES_MAX_CHARS - used_chars
+            if remain <= 80:
+                break
+            snip_clipped = snip[: max(80, remain - 80)]
+            entry, _ = self.pool.add_dingtalk_result(
+                vault_id="__dingtalk_live__",
+                vault_name=label,
+                source=src,
+                heading=hd,
+                snippet=snip_clipped,
+                external_url=ext_url,
+            )
+            block = format_evidence_entry(entry, snip_clipped)
+            if used_chars + len(block) > KB_READ_LINES_MAX_CHARS and rendered_parts:
+                break
+            rendered_parts.append(block)
+            used_chars += len(block) + 2
+            hits_count += 1
+
+        if not rendered_parts and summary_text:
+            clipped = summary_text[:KB_READ_LINES_MAX_CHARS]
+            entry, _ = self.pool.add_dingtalk_result(
+                vault_id="__dingtalk_live__",
+                vault_name=label,
+                source=f"dingtalk://{dt_tool}",
+                heading=f"{label} / {dt_tool}",
+                snippet=clipped,
+            )
+            rendered_parts.append(format_evidence_entry(entry, clipped))
+            hits_count = 1
+
+        tool_text = "\n\n".join(rendered_parts)[:KB_READ_LINES_MAX_CHARS]
+        if not tool_text:
+            tool_text = f"（{label} 未检索到匹配结果）"
+        return {
+            "tool_text": tool_text,
+            "hits_count": hits_count,
+        }
 
     def fallback_retrieve_all(self, question: str, cancel_token: CancelToken) -> dict[str, Any]:
         """Degraded retrieval across all authorized vaults (isolated per-vault, round-robin pooled)."""

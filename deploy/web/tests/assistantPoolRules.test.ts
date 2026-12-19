@@ -15,7 +15,9 @@ import {
   getRetrievalModeNotice,
   groupCitationsByVault,
   isVaultPoolSelectable,
+  partitionCitationsForDisplay,
   pickDefaultSelectedVaults,
+  extractCitedNumbersInOrder,
   reconcileVaultSelection,
   resolveBootOrCalibrationTab,
   shouldDefaultToAskTab,
@@ -126,6 +128,31 @@ describe("assistantPoolRules state machine", () => {
     assert.equal(grouped.length, 2);
     assert.deepEqual(grouped.map((g) => g.vaultId), ["a", "b"]);
     assert.equal(grouped[0]?.citations.length, 2);
+
+    const nums = extractCitedNumbersInOrder(
+      "结论见 [28] 与 [58][28]，再见 [44]。忽略 `代码 [99]`、```md\n[88]\n```、[1](https://example.com) 和 ![2](a.png)。",
+    );
+    assert.deepEqual(nums, [28, 58, 44]);
+
+    const part = partitionCitationsForDisplay(
+      [
+        { n: 1, vault_id: "alg", vault_name: "算法部", layer: "primary", source: "目录.md", line_start: 1, line_end: 5 },
+        { n: 28, vault_id: "wiki", vault_name: "弓网科技", layer: "primary", source: "附：4C优化流程.docx", line_start: 8, line_end: 12 },
+        { n: 44, vault_id: "rem", vault_name: "公司知识库", layer: "primary", source: "4C优化流程.md", line_start: 8, line_end: 20 },
+        { n: 58, vault_id: "ima", vault_name: "全世界的知识库", layer: "primary", source: "附：4C优化流程.docx", line_start: 8, line_end: 15 },
+      ],
+      "摘要 [28]，对比 [58]，参考 [44]。",
+    );
+    assert.deepEqual(part.cited.map((c) => c.n), [28, 58, 44]);
+    assert.deepEqual(part.uncited.map((c) => c.n), [1]);
+    assert.equal(part.uncitedGroups[0]?.vaultId, "alg");
+
+    const partEmpty = partitionCitationsForDisplay(
+      [{ n: 1, vault_id: "alg", vault_name: "算法部", layer: "primary", source: "目录.md" }],
+      "还没有引用编号。",
+    );
+    assert.equal(partEmpty.citedCount, 0);
+    assert.equal(partEmpty.uncitedCount, 1);
 
     assert.equal(getRetrievalModeNotice("no_retrieval_first_turn")?.suppressCitations, true);
     assert.equal(getRetrievalModeNotice("no_retrieval_followup")?.suppressCitations, false);

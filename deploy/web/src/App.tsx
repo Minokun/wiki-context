@@ -120,6 +120,7 @@ const AppInner: React.FC = () => {
   const assistantConfigRef = useRef<AssistantConfigResponse | null>(assistantConfig);
   assistantConfigRef.current = assistantConfig;
   const [compileJobs, setCompileJobs] = useState<Record<string, AsyncJobRecord>>({});
+  const [syncJobs, setSyncJobs] = useState<Record<string, AsyncJobRecord>>({});
   const [availableUpdate, setAvailableUpdate] = useState<AppUpdateHandle | null>(null);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
@@ -143,6 +144,7 @@ const AppInner: React.FC = () => {
   overviewVersionRef.current = overview?.version;
   const sessionDismissedVersionRef = useRef<string | null>(null);
   const compilePollErrorsRef = useRef<Record<string, number>>({});
+  const syncPollErrorsRef = useRef<Record<string, number>>({});
   const vaultsRef = useRef(overview?.vaults || []);
   vaultsRef.current = overview?.vaults || [];
 
@@ -150,6 +152,12 @@ const AppInner: React.FC = () => {
     if (!vid || !job?.job_id || job.status !== "running") return;
     compilePollErrorsRef.current[vid] = 0;
     setCompileJobs((prev) => ({ ...prev, [vid]: job }));
+  }, []);
+
+  const handleTrackSyncJob = useCallback((vid: string, job: AsyncJobRecord) => {
+    if (!vid || !job?.job_id || job.status !== "running") return;
+    syncPollErrorsRef.current[vid] = 0;
+    setSyncJobs((prev) => ({ ...prev, [vid]: job }));
   }, []);
 
   const pushToast = useCallback((kind: "success" | "error" | "info", message: string) => {
@@ -284,6 +292,29 @@ const AppInner: React.FC = () => {
           if (!cur || cur.job_id !== v.compile_job.job_id || incomingDone >= curDone) {
             next[v.id] = v.compile_job;
             changed = true;
+          }
+        }
+      }
+      return changed ? next : prev;
+    });
+    setSyncJobs((prev) => {
+      const next = { ...prev };
+      let changed = false;
+      for (const v of ov.vaults) {
+        if (v.sync_job?.status === "running") {
+          const cur = next[v.id];
+          if (!cur || cur.job_id !== v.sync_job.job_id) {
+            next[v.id] = v.sync_job;
+            changed = true;
+          } else {
+            const incomingDone = v.sync_job.progress?.done ?? 0;
+            const curDone = cur.progress?.done ?? -1;
+            const incomingPhase = v.sync_job.progress?.phase ?? "";
+            const curPhase = cur.progress?.phase ?? "";
+            if (incomingPhase !== curPhase || incomingDone >= curDone) {
+              next[v.id] = v.sync_job;
+              changed = true;
+            }
           }
         }
       }
@@ -581,6 +612,115 @@ const AppInner: React.FC = () => {
     };
   }, [runningCompileKey, pushToast, refresh]);
 
+  // Root-level sync job polling so syncing state & progress persist across modals/tabs/refresh
+  const runningSyncKey = Object.entries(syncJobs)
+    .filter(([, job]) => job?.status === "running" && job.job_id)
+    .map(([vid, job]) => `${vid}:${job.job_id}`)
+    .sort()
+    .join(",");
+
+  useEffect(() => {
+    if (!runningSyncKey) return;
+    let cancelled = false;
+    const entries = runningSyncKey.split(",").map((pair) => {
+      const idx = pair.indexOf(":");
+      return [pair.slice(0, idx), pair.slice(idx + 1)] as const;
+    });
+
+    const pollOnce = async () => {
+      for (const [vid, jobId] of entries) {
+        if (cancelled) return;
+        try {
+          const st = await api.getJob(jobId);
+          if (cancelled) return;
+          syncPollErrorsRef.current[vid] = 0;
+
+          if (st.status === "running") {
+            setSyncJobs((prev) => {
+              const cur = prev[vid];
+              if (cur && cur.job_id !== st.job_id) return prev;
+              return { ...prev, [vid]: st };
+            });
+            continue;
+          }
+
+          setSyncJobs((prev) => {
+            if (!prev[vid] || prev[vid].job_id !== jobId) return prev;
+            const nxt = { ...prev };
+            delete nxt[vid];
+            return nxt;
+          });
+
+          const vaultName = vaultsRef.current.find((v) => v.id === vid)?.name || vid;
+          if (st.status === "done") {
+            const resObj = (st.result || {}) as {
+              compile_job?: AsyncJobRecord;
+              ima_sync?: { stub_count?: number };
+              dingtalk_sync?: { synced_count?: number; skipped_count?: number; stub_count?: number; pending_count?: number };
+            };
+            const cjob = resObj.compile_job;
+            const imaSync = resObj.ima_sync;
+            const dtSync = resObj.dingtalk_sync;
+            if (cjob?.job_id && cjob.status === "running") {
+              handleTrackCompileJob(vid, cjob);
+              pushToast("info", `「${vaultName}」同步完成，正在后台整理并刷新索引`);
+            } else if (dtSync) {
+              const syncedCnt = dtSync.synced_count ?? 0;
+              const stubCnt = dtSync.stub_count ?? 0;
+              const pendingCnt = dtSync.pending_count ?? 0;
+              const extras: string[] = [];
+              if (stubCnt > 0) extras.push(`占位 ${stubCnt} 篇`);
+              if (pendingCnt > 0) extras.push(`待转写 ${pendingCnt} 条`);
+              pushToast(
+                extras.length > 0 ? "info" : "success",
+                `「${vaultName}」同步完成（更新 ${syncedCnt} 篇${extras.length > 0 ? `，${extras.join("、")}` : ""}）`,
+              );
+            } else if ((imaSync?.stub_count || 0) > 0) {
+              pushToast(
+                "info",
+                `「${vaultName}」同步完成（其中 ${imaSync?.stub_count} 篇条目在 ima 仅开放摘要，已存为元数据存根）`,
+              );
+            } else {
+              pushToast("success", `「${vaultName}」文档与搜索索引同步完成`);
+            }
+            void refresh();
+          } else if (st.status === "failed") {
+            pushToast("error", `「${vaultName}」同步失败：${st.error || "未知错误"}`);
+            void refresh();
+          } else if (st.status === "cancelled" || st.status === "skipped") {
+            void refresh();
+          }
+        } catch (err) {
+          if (cancelled) return;
+          const msg = err instanceof Error ? err.message : String(err);
+          const cnt = (syncPollErrorsRef.current[vid] || 0) + 1;
+          syncPollErrorsRef.current[vid] = cnt;
+          if (cnt >= 4 || msg.includes("Unknown job_id")) {
+            setSyncJobs((prev) => {
+              if (!prev[vid] || prev[vid].job_id !== jobId) return prev;
+              const nxt = { ...prev };
+              delete nxt[vid];
+              return nxt;
+            });
+            void refresh();
+          }
+        }
+      }
+    };
+
+    const firstTimer = setTimeout(() => {
+      void pollOnce();
+    }, 400);
+    const iv = setInterval(() => {
+      void pollOnce();
+    }, 1000);
+    return () => {
+      cancelled = true;
+      clearTimeout(firstTimer);
+      clearInterval(iv);
+    };
+  }, [runningSyncKey, handleTrackCompileJob, pushToast, refresh]);
+
   const handleTabChange = useCallback((next: WorkspaceTab) => {
     userNavigatedRef.current = true;
     setTab(next);
@@ -849,6 +989,7 @@ const AppInner: React.FC = () => {
           setFocusPairSignal((n) => n + 1);
         }}
         compileJobs={compileJobs}
+        syncJobs={syncJobs}
         onRefresh={() => void refresh()}
         availableUpdateVersion={availableUpdate?.version}
         checkingUpdate={checkingUpdate}
@@ -909,6 +1050,8 @@ const AppInner: React.FC = () => {
               stats={stats}
               compileJobs={compileJobs}
               onTrackCompileJob={handleTrackCompileJob}
+              syncJobs={syncJobs}
+              onTrackSyncJob={handleTrackSyncJob}
               openOnboardSignal={openOnboardSignal}
               onOpenAgentConfig={() => setAgentModalOpen(true)}
               onRefresh={() => refresh()}

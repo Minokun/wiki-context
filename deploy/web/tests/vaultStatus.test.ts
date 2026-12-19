@@ -1,6 +1,8 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
+  formatSyncPhase,
+  formatSyncProgressLabel,
   formatUnsyncedTooltip,
   getVaultSidebarStatus,
   getVaultSummaryStatusText,
@@ -143,5 +145,54 @@ describe("vaultStatus helpers", () => {
       getVaultSummaryStatusText({ uncompiled_count: 5, cluster_count: 2, unsynced_count: 1 }),
       { text: "5 份待整理 → 归并 2 篇", tone: "muted" },
     );
+  });
+
+  it("formats sync phases, labels, and sidebar syncing status", () => {
+    assert.equal(formatSyncPhase("starting"), "准备同步");
+    assert.equal(formatSyncPhase("listing"), "正在扫描远端目录");
+    assert.equal(formatSyncPhase("fetching"), "正在拉取远端文档");
+    assert.equal(formatSyncPhase("syncing"), "正在拉取远端文档");
+    assert.equal(formatSyncPhase("extracting"), "正在提取文档内容");
+    assert.equal(formatSyncPhase("extracting_visual"), "正在解析图片与图表");
+    assert.equal(formatSyncPhase("rebuilding_index"), "正在建立搜索索引");
+    assert.equal(formatSyncPhase(undefined), "正在同步");
+
+    assert.equal(
+      formatSyncProgressLabel({ status: "running", progress: { phase: "listing", done: 12, total: 0 } }),
+      "扫描中 (12)",
+    );
+    assert.equal(
+      formatSyncProgressLabel({ status: "running", progress: { phase: "listing", done: 0, total: 0 } }),
+      "扫描目录中",
+    );
+    assert.equal(
+      formatSyncProgressLabel({ status: "running", progress: { phase: "fetching", done: 3, total: 10 } }),
+      "拉取 3/10",
+    );
+    assert.equal(
+      formatSyncProgressLabel({ status: "running", progress: { phase: "extracting", done: 2, total: 5 } }),
+      "提取 2/5",
+    );
+    assert.equal(
+      formatSyncProgressLabel({ status: "running", progress: { phase: "extracting_visual", done: 1, total: 4 } }),
+      "解析图表 1/4",
+    );
+    assert.equal(
+      formatSyncProgressLabel({ status: "running", progress: { phase: "rebuilding_index", done: 4, total: 4 } }),
+      "建索引中",
+    );
+
+    const syncingStatus = getVaultSidebarStatus(
+      makeLocalVault({ unsynced_count: 15, uncompiled_count: 3 }),
+      {
+        status: "running",
+        progress: { phase: "fetching", done: 5, total: 20, current: "算法周会.md" },
+      },
+    );
+    assert.equal(syncingStatus.subtitle, "正在拉取远端文档");
+    assert.equal(syncingStatus.title, "正在拉取远端文档：算法周会.md");
+    assert.equal(syncingStatus.hasUnsynced, false);
+    assert.equal(syncingStatus.unsyncedCount, 0);
+    assert.equal(syncingStatus.isError, false);
   });
 });

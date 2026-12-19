@@ -117,12 +117,30 @@ from .gateway import (
     normalize_token_scopes,
     resolve_effective_llm_egress,
 )
+from .dingtalk_sync import (
+    SYNC_STATE_FILENAME as DINGTALK_SYNC_STATE_FILENAME,
+    _strip_inline_html_wrappers,
+    sync_dingtalk_minutes_to_vault,
+    sync_dingtalk_wiki_to_vault,
+)
+from .dws_client import (
+    DingTalkLoginManager,
+    DwsBinaryManager,
+    DwsError,
+    DwsReadOnlyRunner,
+    DwsWriteBlockedError,
+    _parse_profiles_payload,
+    compute_needs_profile_pick,
+    is_remote_client as _is_remote_dws_client,
+)
 from .gateway_ask import GatewayAskManager
 from .freshness import snapshot_wiki_hashes
 from .ima_sync import ImaClient, ImaOpenApiError, _mask_secret, sync_ima_kb_to_vault
+
+READONLY_SYNC_SOURCE_TYPES = frozenset({"ima", "dingtalk_wiki", "dingtalk_minutes"})
 from .lint import lint_vault
 from .indexer import compute_vault_storage_bytes, rebuild_index
-from .mcp_server import scrub_secrets
+from .mcp_server import _is_catalog_ref, scrub_secrets
 from .net import describe_trust_store, resolve_llm_api_key, validate_llm_base_url
 from .memory import MemoryEngine, MemoryNote, MemoryStore, resolve_project_key, resolve_project_local_path
 from .memory_dream import draft_memory_fields, dream_memory, enrich_memory_note
@@ -1279,6 +1297,9 @@ class ConsoleState:
         self._tool_support_cache = ToolSupportCache()
         self.conversations = ConversationStore(self.config_dir / "conversations")
         self.workspaces = SessionWorkspaceManager(workspaces_root=self.config_dir / "workspaces")
+        self.dws_bin = DwsBinaryManager(self.config_dir)
+        self.dws_runner = DwsReadOnlyRunner(self.dws_bin)
+        self.dingtalk_login = DingTalkLoginManager(self.dws_bin, self.dws_runner)
         self._assistant_stream_timeout = DEFAULT_STREAM_READ_TIMEOUT
         self._assistant_plain_timeout = DEFAULT_PLAIN_READ_TIMEOUT
         self._assistant_total_timeout = DEFAULT_TOTAL_TIMEOUT
@@ -1334,6 +1355,7 @@ class ConsoleState:
             on_redeem_pairing=self.redeem_pairing_ticket,
             pair_request_manager=self.pair_requests,
             memory_engine=self._global_memory_engine(),
+            enforce_sensitive_env=False,
         )
         self.gateway.ask_manager = GatewayAskManager(
             self.gateway,
@@ -1349,18 +1371,26 @@ class ConsoleState:
             def _hydrate_worker() -> None:
                 for vid, raw_p in local_specs:
                     try:
-                        vpath = Path(raw_p).expanduser().resolve()
-                        if vpath.is_dir():
-                            cfg = VaultConfig.load(vpath)
-                            if (cfg.index_root / "current.json").is_file() or (cfg.index_root / "bm25.sqlite").is_file():
+                        has_index = False
+                        vpath: Path | None = None
+                        try:
+                            vpath = Path(raw_p).expanduser().resolve()
+                            if vpath.is_dir():
+                                cfg = VaultConfig.load(vpath)
+                                has_index = (cfg.index_root / "current.json").is_file() or (cfg.index_root / "bm25.sqlite").is_file()
+                            self._vault_access_errors.pop(vid, None)
+                        except PermissionError:
+                            self._vault_access_errors[vid] = (
+                                "无文件夹访问权限（请在 系统设置 -> 隐私与安全性 -> 文件与文件夹 中允许 wiki-context）"
+                            )
+                            continue
+                        except Exception:
+                            continue
+                        if vpath is not None and has_index:
+                            try:
                                 self.gateway.upsert_vault(vid, vpath)
-                        self._vault_access_errors.pop(vid, None)
-                    except PermissionError:
-                        self._vault_access_errors[vid] = (
-                            "无文件夹访问权限（请在 系统设置 -> 隐私与安全性 -> 文件与文件夹 中允许 wiki-context）"
-                        )
-                    except Exception:
-                        pass
+                            except Exception:
+                                pass
                     finally:
                         with self._lock:
                             self._hydrating_vaults.discard(vid)
@@ -1405,6 +1435,10 @@ class ConsoleState:
         self._shutdown_lan_server()
         try:
             self.workspaces.cleanup_all_ephemeral()
+        except Exception:
+            pass
+        try:
+            self.dingtalk_login.shutdown()
         except Exception:
             pass
         self.gateway.close()
@@ -2759,6 +2793,7 @@ class ConsoleState:
                 continue
 
             raw_p = str(item.get("path") or "").strip()
+            fallback_name = str(item.get("name") or "").strip() or (Path(raw_p).name if raw_p else vid)
             with self._lock:
                 is_hydrating = vid in self._hydrating_vaults
                 access_err = self._vault_access_errors.get(vid, "")
@@ -2774,7 +2809,7 @@ class ConsoleState:
                     "exists": True,
                     "hydrating": True,
                     "ready": False,
-                    "name": Path(raw_p).name if raw_p else vid,
+                    "name": fallback_name,
                     "layout": "zh",
                     "online_error": "正在加载知识库目录（若系统弹出文件夹访问授权提示，请点击“允许”）...",
                     "generation_id": "",
@@ -2797,7 +2832,7 @@ class ConsoleState:
                     "added_at": item.get("added_at") or "",
                     "exists": True,
                     "ready": False,
-                    "name": Path(raw_p).name if raw_p else vid,
+                    "name": fallback_name,
                     "layout": "zh",
                     "online_error": access_err,
                     "generation_id": "",
@@ -2825,7 +2860,7 @@ class ConsoleState:
                     "added_at": item.get("added_at") or "",
                     "exists": True,
                     "ready": False,
-                    "name": Path(raw_p).name if raw_p else vid,
+                    "name": fallback_name,
                     "layout": "zh",
                     "online_error": err_txt,
                     "generation_id": "",
@@ -2848,7 +2883,7 @@ class ConsoleState:
                 "exists": dir_exists,
             }
             if not dir_exists:
-                entry.update({"name": vpath.name, "layout": "en", "ready": False, "docs": 0, "sections": 0, "wiki_docs": 0, "active_memory_notes": 0})
+                entry.update({"name": fallback_name, "layout": "en", "ready": False, "docs": 0, "sections": 0, "wiki_docs": 0, "active_memory_notes": 0})
                 out.append(entry)
                 continue
 
@@ -2856,7 +2891,7 @@ class ConsoleState:
                 cfg = VaultConfig.load(vpath)
             except PermissionError:
                 entry.update({
-                    "name": vpath.name,
+                    "name": fallback_name,
                     "layout": "zh",
                     "ready": False,
                     "online_error": "无文件夹访问权限（请在 系统设置 -> 隐私与安全性 -> 文件与文件夹 中允许 wiki-context）",
@@ -2870,6 +2905,7 @@ class ConsoleState:
             entry["name"] = cfg.name
             entry["layout"] = cfg.layout
             entry["storage_mode"] = cfg.storage_mode
+            entry["sensitive"] = bool(cfg.sensitive)
             entry["workspace_path"] = str(vpath)
             entry["sources_path"] = str(cfg.sources_root)
             entry["source_available"] = cfg.sources_root.is_dir()
@@ -2968,6 +3004,24 @@ class ConsoleState:
                             entry["ima_stub_items"] = stubs[:20]
                     except Exception:
                         pass
+            if item.get("dingtalk_target_id"):
+                entry["dingtalk_target_id"] = str(item.get("dingtalk_target_id"))
+            if item.get("dingtalk_last_synced_at"):
+                entry["dingtalk_last_synced_at"] = str(item.get("dingtalk_last_synced_at"))
+            if item.get("source_type") in {"dingtalk_wiki", "dingtalk_minutes"}:
+                dt_state_file = vpath / DINGTALK_SYNC_STATE_FILENAME
+                if dt_state_file.is_file():
+                    try:
+                        dst = json.loads(dt_state_file.read_text(encoding="utf-8"))
+                        if isinstance(dst, dict):
+                            stubs_dt = dst.get("stub_items") if isinstance(dst.get("stub_items"), list) else []
+                            pend_dt = dst.get("pending_tasks") if isinstance(dst.get("pending_tasks"), list) else []
+                            entry["dingtalk_stub_count"] = len(stubs_dt)
+                            entry["dingtalk_stub_items"] = stubs_dt[:20]
+                            entry["dingtalk_pending_count"] = len(pend_dt)
+                            entry["dingtalk_pending_items"] = pend_dt[:20]
+                    except Exception:
+                        pass
 
             svc = self.gateway.services.get(vid)
             if svc is None and ((cfg.index_root / "current.json").is_file() or (cfg.index_root / "bm25.sqlite").is_file()):
@@ -3047,7 +3101,16 @@ class ConsoleState:
             with self._job_lock:
                 c_jid = self._active_compile_jobs.get(vid)
                 if c_jid and c_jid in self._jobs:
-                    entry["compile_job"] = dict(self._jobs[c_jid])
+                    c_copy = dict(self._jobs[c_jid])
+                    if isinstance(c_copy.get("progress"), dict):
+                        c_copy["progress"] = dict(c_copy["progress"])
+                    entry["compile_job"] = c_copy
+                s_jid = self._active_sync_jobs.get(vid)
+                if s_jid and s_jid in self._jobs:
+                    s_copy = dict(self._jobs[s_jid])
+                    if isinstance(s_copy.get("progress"), dict):
+                        s_copy["progress"] = dict(s_copy["progress"])
+                    entry["sync_job"] = s_copy
 
             if entry.get("source_available") is not False:
                 try:
@@ -3341,12 +3404,22 @@ class ConsoleState:
         self._refresh_watcher_targets()
         return {"vault_id": vault_id, **rep}
 
-    def sync_registered_vault(self, vault_id: str, *, force: bool = False, trigger: str | None = None) -> dict[str, Any]:
+    def sync_registered_vault(
+        self,
+        vault_id: str,
+        *,
+        force: bool = False,
+        trigger: str | None = None,
+        on_progress: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
         eff_trigger = trigger if trigger is not None else getattr(self._sync_trigger_tls, "trigger", "manual")
+        eff_on_progress = on_progress if on_progress is not None else getattr(self._sync_trigger_tls, "on_progress", None)
         rec = self.get_vault_record(vault_id)
         vpath = self.get_vault_path(vault_id)
         ima_report: dict[str, Any] | None = None
-        if rec.get("source_type") == "ima" and rec.get("ima_kb_id") and eff_trigger != "watcher":
+        dingtalk_report: dict[str, Any] | None = None
+        src_type = str(rec.get("source_type") or "")
+        if src_type == "ima" and rec.get("ima_kb_id") and eff_trigger != "watcher":
             creds = self._load_ima_credentials()
             cid = str(creds.get("client_id") or "").strip()
             akey = str(creds.get("api_key") or "").strip()
@@ -3360,11 +3433,49 @@ class ConsoleState:
                 vault_dir=vpath,
                 force=force,
                 config_dir=self.config_dir,
+                progress_cb=eff_on_progress,
             )
             self._update_ima_vault_sync_ts(vault_id, str(ima_report.get("synced_at") or ""))
             rep = dict(ima_report.get("vault_sync") or {})
+        elif src_type == "dingtalk_wiki" and rec.get("dingtalk_target_id") and eff_trigger != "watcher":
+            dt_cfg = self._get_dingtalk_config()
+            prof = str(rec.get("dingtalk_profile") or dt_cfg.get("active_profile") or "").strip()
+            if not prof:
+                raise ValueError("尚未登录或选定钉钉组织账号，请先扫码连接钉钉")
+            dingtalk_report = sync_dingtalk_wiki_to_vault(
+                self.dws_runner,
+                profile=prof,
+                workspace_id=str(rec["dingtalk_target_id"]),
+                workspace_name=str(rec.get("name") or vault_id),
+                vault_dir=vpath,
+                config_dir=self.config_dir,
+                force=force,
+                on_progress=eff_on_progress,
+            )
+            self._update_dingtalk_vault_sync_ts(vault_id, str(dingtalk_report.get("synced_at") or ""))
+            rep = dict(dingtalk_report.get("index_report") or {})
+        elif src_type == "dingtalk_minutes" and eff_trigger != "watcher":
+            dt_cfg = self._get_dingtalk_config()
+            prof = str(rec.get("dingtalk_profile") or dt_cfg.get("active_profile") or "").strip()
+            if not prof:
+                raise ValueError("尚未登录或选定钉钉组织账号，请先扫码连接钉钉")
+            dt_filter = rec.get("dingtalk_filter") if isinstance(rec.get("dingtalk_filter"), dict) else {}
+            dingtalk_report = sync_dingtalk_minutes_to_vault(
+                self.dws_runner,
+                profile=prof,
+                scope=str(dt_filter.get("scope") or "all"),
+                days=int(dt_filter.get("days") if dt_filter.get("days") is not None else 90),
+                tag_id=str(dt_filter.get("tag_id") or ""),
+                vault_name=str(rec.get("name") or vault_id),
+                vault_dir=vpath,
+                config_dir=self.config_dir,
+                force=force,
+                on_progress=eff_on_progress,
+            )
+            self._update_dingtalk_vault_sync_ts(vault_id, str(dingtalk_report.get("synced_at") or ""))
+            rep = dict(dingtalk_report.get("index_report") or {})
         else:
-            rep = sync_vault(vpath, force=force, config_dir=self.config_dir, rebuild=True)
+            rep = sync_vault(vpath, force=force, config_dir=self.config_dir, rebuild=True, on_progress=eff_on_progress)
         self.gateway.upsert_vault(vault_id, vpath)
         with self._lock:
             self._compile_plan_cache.pop(vault_id, None)
@@ -3372,6 +3483,8 @@ class ConsoleState:
         out = {"vault_id": vault_id, **rep}
         if ima_report is not None:
             out["ima_sync"] = ima_report
+        if dingtalk_report is not None:
+            out["dingtalk_sync"] = dingtalk_report
         return out
 
     # ---- Tencent ima Read-Only Integration (v0.6.0 M2) ----
@@ -3543,14 +3656,55 @@ class ConsoleState:
                     vid_ex = str(existing["id"])
                     return vid_ex, Path(str(existing["path"])).expanduser().resolve(), False
             existing_ids = {str(v.get("id") or "") for v in vaults if isinstance(v, dict)}
+            reused_vid = ""
+            reused_dir: Path | None = None
+            disk_taken: set[str] = set()
+            if self.vaults_dir.is_dir():
+                for cand in sorted(self.vaults_dir.iterdir(), key=lambda p: p.name):
+                    if not cand.is_dir():
+                        continue
+                    try:
+                        if not any(cand.iterdir()):
+                            continue
+                    except OSError:
+                        continue
+                    disk_taken.add(cand.name)
+                    if cand.name in existing_ids:
+                        continue
+                    st_file = cand / ".ima_sync_state.json"
+                    if not (cand / "vault.json").is_file() or not st_file.is_file():
+                        continue
+                    try:
+                        st_raw = json.loads(st_file.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        continue
+                    if isinstance(st_raw, dict) and str(st_raw.get("kb_id") or "") == kid:
+                        reused_vid = cand.name
+                        reused_dir = cand.resolve()
+                        break
             req_vid = str(vault_id or "").strip()
-            if req_vid and req_vid not in existing_ids:
+            taken_ids = existing_ids | disk_taken
+            if reused_vid and reused_dir is not None and (not req_vid or req_vid == reused_vid):
+                new_vid = reused_vid
+                vdir = reused_dir
+                vcfg_path = vdir / "vault.json"
+                try:
+                    vc_raw = json.loads(vcfg_path.read_text(encoding="utf-8"))
+                    if isinstance(vc_raw, dict):
+                        vc_raw["name"] = display_name
+                        _atomic_write_json(vcfg_path, vc_raw)
+                except (OSError, ValueError):
+                    pass
+            elif req_vid and req_vid not in taken_ids:
                 new_vid = req_vid
+                vdir = (self.vaults_dir / new_vid).resolve()
+                vdir.mkdir(parents=True, exist_ok=True)
+                init_vault(vdir, layout="zh", name=display_name)
             else:
-                new_vid = _slugify_vault_id(f"ima-{display_name}", existing_ids)
-            vdir = (self.vaults_dir / new_vid).resolve()
-            vdir.mkdir(parents=True, exist_ok=True)
-            init_vault(vdir, layout="zh", name=display_name)
+                new_vid = _slugify_vault_id(f"ima-{display_name}", taken_ids)
+                vdir = (self.vaults_dir / new_vid).resolve()
+                vdir.mkdir(parents=True, exist_ok=True)
+                init_vault(vdir, layout="zh", name=display_name)
             vaults.append({
                 "id": new_vid,
                 "kind": "local",
@@ -3616,6 +3770,664 @@ class ConsoleState:
             "vault_id": vid,
             "status": self.get_ima_status(),
         }
+
+    # ---- DingTalk (dws-cli) Read-Only Integration ----
+
+    def _get_dingtalk_config(self) -> dict[str, Any]:
+        with self._lock:
+            data = self._load_console_data()
+        raw = data.get("dingtalk")
+        return dict(raw) if isinstance(raw, dict) else {}
+
+    def _update_dingtalk_config(self, updates: dict[str, Any]) -> dict[str, Any]:
+        def _mut(tx: _StateTx) -> dict[str, Any]:
+            cur = dict(tx.console.get("dingtalk") or {}) if isinstance(tx.console.get("dingtalk"), dict) else {}
+            for k in ("active_profile", "corp_id", "corp_name", "user_name", "region", "installed_bin_path"):
+                if k in updates:
+                    cur[k] = str(updates[k] or "").strip()
+            tx.console["dingtalk"] = cur
+            return cur
+
+        return self._mutate_state(_mut)
+
+    def _update_dingtalk_vault_sync_ts(self, vault_id: str, synced_at: str) -> None:
+        if not synced_at:
+            return
+
+        def _mut(tx: _StateTx) -> None:
+            changed = False
+            for v in tx.console.get("vaults") or []:
+                if isinstance(v, dict) and str(v.get("id") or "") == vault_id:
+                    v["dingtalk_last_synced_at"] = synced_at
+                    changed = True
+                    break
+            if not changed:
+                tx.save_console = False
+
+        self._mutate_state(_mut)
+
+    def _list_dingtalk_profiles_safe(self) -> list[dict[str, Any]]:
+        bin_info = self.dws_bin.detect()
+        if not bin_info["installed"]:
+            return []
+        try:
+            payload = self.dws_runner.run_json("profile", "list", [], timeout_sec=15)
+            return _parse_profiles_payload(payload)
+        except Exception:
+            return []
+
+    def get_dingtalk_status(self, *, is_remote_client: bool = False) -> dict[str, Any]:
+        bin_info = self.dws_bin.detect()
+        dt_cfg = self._get_dingtalk_config()
+        active_profile = str(dt_cfg.get("active_profile") or "").strip()
+        profiles = self._list_dingtalk_profiles_safe() if bin_info["installed"] else []
+        authenticated = False
+        if bin_info["installed"] and profiles:
+            if active_profile and any(p.get("profile") == active_profile for p in profiles):
+                authenticated = True
+            elif len(profiles) == 1:
+                only = profiles[0]
+                active_profile = str(only.get("profile") or "")
+                authenticated = bool(only.get("token_valid", True))
+                dt_cfg = self._update_dingtalk_config(
+                    {
+                        "active_profile": active_profile,
+                        "corp_id": str(only.get("corp_id") or ""),
+                        "corp_name": str(only.get("corp_name") or ""),
+                        "user_name": str(only.get("user_name") or ""),
+                        "region": str(only.get("region") or "cn"),
+                        "installed_bin_path": str(bin_info.get("bin_path") or ""),
+                    }
+                )
+            else:
+                authenticated = any(bool(p.get("token_valid", True)) for p in profiles)
+
+        matched_active = next((p for p in profiles if p.get("profile") == active_profile), None) if active_profile else None
+        active_corp_name = str(dt_cfg.get("corp_name") or (matched_active.get("corp_name") if matched_active else "") or "")
+        active_user_name = str(dt_cfg.get("user_name") or (matched_active.get("user_name") if matched_active else "") or "")
+
+        with self._lock:
+            cdata = self._load_console_data()
+        connected_vaults = [
+            {
+                "vault_id": str(v.get("id") or ""),
+                "name": str(v.get("name") or ""),
+                "source_type": str(v.get("source_type") or ""),
+                "target_id": str(v.get("dingtalk_target_id") or ""),
+                "last_synced_at": str(v.get("dingtalk_last_synced_at") or ""),
+            }
+            for v in (cdata.get("vaults") or [])
+            if isinstance(v, dict) and v.get("source_type") in {"dingtalk_wiki", "dingtalk_minutes"}
+        ]
+        return {
+            "bin_installed": bool(bin_info["installed"]),
+            "bin_version": str(bin_info["version"] or ""),
+            "bin_path": str(bin_info["bin_path"] or ""),
+            "authenticated": authenticated,
+            "profiles": profiles,
+            "active_profile": active_profile,
+            "active_corp_name": active_corp_name,
+            "active_user_name": active_user_name,
+            "needs_profile_pick": compute_needs_profile_pick(profiles, active_profile),
+            "connected_vaults": connected_vaults,
+            "is_remote_client": bool(is_remote_client),
+            "login_state": self.dingtalk_login.current_state(),
+        }
+
+    def install_dingtalk_cli(self, *, force: bool = False) -> dict[str, Any]:
+        res = self.dws_bin.install_managed(force=force)
+        if res.get("bin_path"):
+            self._update_dingtalk_config({"installed_bin_path": str(res["bin_path"])})
+        return res
+
+    def start_dingtalk_login(
+        self,
+        *,
+        mode: str = "device",
+        intl: bool = False,
+        lang: str = "zh",
+        remote_client: bool = False,
+    ) -> dict[str, Any]:
+        dt_cfg = self._get_dingtalk_config()
+        return self.dingtalk_login.start_login(
+            mode=mode,
+            intl=intl,
+            lang=lang,
+            remote_client=remote_client,
+            active_profile_hint=str(dt_cfg.get("active_profile") or ""),
+        )
+
+    def get_dingtalk_login_status(self, session_id: str) -> dict[str, Any]:
+        st = self.dingtalk_login.get_status(session_id)
+        if st.get("state") in {"AUTHENTICATED", "PAT_PENDING"} and st.get("profiles") and not st.get("needs_profile_pick"):
+            profiles = st["profiles"]
+            dt_cfg = self._get_dingtalk_config()
+            active = str(dt_cfg.get("active_profile") or "")
+            picked = next((p for p in profiles if p.get("profile") == active), None)
+            if picked is None and len(profiles) == 1:
+                picked = profiles[0]
+            if picked is None:
+                org_curs = [p for p in profiles if p.get("is_org_current")]
+                if len(org_curs) == 1:
+                    picked = org_curs[0]
+            if picked is not None:
+                self._update_dingtalk_config(
+                    {
+                        "active_profile": str(picked.get("profile") or ""),
+                        "corp_id": str(picked.get("corp_id") or ""),
+                        "corp_name": str(picked.get("corp_name") or ""),
+                        "user_name": str(picked.get("user_name") or ""),
+                        "region": str(picked.get("region") or "cn"),
+                    }
+                )
+        return st
+
+    def cancel_dingtalk_login(self, session_id: str) -> dict[str, Any]:
+        return self.dingtalk_login.cancel_login(session_id)
+
+    def set_dingtalk_profile(self, profile: str) -> dict[str, Any]:
+        sel = str(profile or "").strip()
+        if not sel:
+            raise ValueError("请指定要切换的钉钉组织账号")
+        profiles = self._list_dingtalk_profiles_safe()
+        matched = next((p for p in profiles if p.get("profile") == sel), None)
+        if matched is None:
+            raise ValueError(f"账号 '{sel}' 不在当前已登录列表中")
+        updated = self._update_dingtalk_config(
+            {
+                "active_profile": str(matched["profile"]),
+                "corp_id": str(matched.get("corp_id") or ""),
+                "corp_name": str(matched.get("corp_name") or ""),
+                "user_name": str(matched.get("user_name") or ""),
+                "region": str(matched.get("region") or "cn"),
+            }
+        )
+        return {
+            "ok": True,
+            "active_profile": updated["active_profile"],
+            "corp_name": updated.get("corp_name", ""),
+            "user_name": updated.get("user_name", ""),
+        }
+
+    def logout_dingtalk(self, *, profile: str = "", all_accounts: bool = False) -> dict[str, Any]:
+        res = self.dingtalk_login.logout(profile=profile, all_accounts=all_accounts)
+        rem_profiles = res.get("profiles") or []
+        dt_cfg = self._get_dingtalk_config()
+        cur_active = str(dt_cfg.get("active_profile") or "")
+        if all_accounts or not profile or cur_active == profile or not any(
+            p.get("profile") == cur_active for p in rem_profiles
+        ):
+            self._update_dingtalk_config(
+                {"active_profile": "", "corp_id": "", "corp_name": "", "user_name": ""}
+            )
+        return {"ok": True, "status": self.get_dingtalk_status()}
+
+    def _require_dingtalk_profile(self) -> tuple[str, dict[str, Any]]:
+        dt_cfg = self._get_dingtalk_config()
+        prof = str(dt_cfg.get("active_profile") or "").strip()
+        if not prof:
+            profiles = self._list_dingtalk_profiles_safe()
+            if len(profiles) == 1:
+                prof = str(profiles[0]["profile"])
+                dt_cfg = self._update_dingtalk_config(
+                    {
+                        "active_profile": prof,
+                        "corp_id": str(profiles[0].get("corp_id") or ""),
+                        "corp_name": str(profiles[0].get("corp_name") or ""),
+                        "user_name": str(profiles[0].get("user_name") or ""),
+                        "region": str(profiles[0].get("region") or "cn"),
+                    }
+                )
+        if not prof:
+            raise DwsError("尚未登录或选定钉钉组织账号", category="auth", reason="auth_required")
+        return prof, dt_cfg
+
+    @staticmethod
+    def _unwrap_dws_list(payload: Any, keys: tuple[str, ...]) -> tuple[list[dict[str, Any]], bool]:
+        if isinstance(payload, list):
+            return [x for x in payload if isinstance(x, dict)], True
+        if not isinstance(payload, dict):
+            return [], False
+        holders: list[dict[str, Any]] = [payload]
+        for container_key in ("data", "result"):
+            sub = payload.get(container_key)
+            if isinstance(sub, dict):
+                holders.append(sub)
+        items: list[dict[str, Any]] = []
+        found = False
+        for holder in holders:
+            for key in keys:
+                cand = holder.get(key)
+                if isinstance(cand, list):
+                    items = [x for x in cand if isinstance(x, dict)]
+                    found = True
+                    break
+            if found:
+                break
+        if not found:
+            for container_key in ("data", "result"):
+                sub = payload.get(container_key)
+                if isinstance(sub, list):
+                    items = [x for x in sub if isinstance(x, dict)]
+                    break
+        complete = True
+        for holder in holders:
+            if "autoPageComplete" in holder:
+                complete = complete and bool(holder["autoPageComplete"])
+            if "complete" in holder:
+                complete = complete and bool(holder["complete"])
+            if holder.get("hasMore") is True:
+                complete = False
+        return items, complete
+
+    @staticmethod
+    def _format_dws_ts(raw: Any) -> str:
+        if raw is None or raw == "":
+            return ""
+        if isinstance(raw, (int, float)) or (isinstance(raw, str) and raw.strip().isdigit()):
+            try:
+                num = float(raw)
+                if num > 1e11:
+                    num /= 1000.0
+                from datetime import datetime, timedelta, timezone
+
+                tz_sh = timezone(timedelta(hours=8))
+                return datetime.fromtimestamp(num, tz=tz_sh).strftime("%Y-%m-%d %H:%M")
+            except (ValueError, OSError, OverflowError):
+                return str(raw)
+        return str(raw).strip()
+
+    def list_dingtalk_wikis(self, *, scope: str = "all") -> dict[str, Any]:
+        prof, _ = self._require_dingtalk_profile()
+        eff_scope = (scope or "all").strip().lower()
+        types_to_query = (
+            ["orgWikiSpace"]
+            if eff_scope == "org"
+            else (["myWikiSpace"] if eff_scope == "my" else ["orgWikiSpace", "myWikiSpace"])
+        )
+        spaces: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        complete = True
+        for stype in types_to_query:
+            payload = self.dws_runner.run_json(
+                "wiki",
+                "+space-list",
+                ["--type", stype, "--limit", "50", "--page-all"],
+                profile=prof,
+                timeout_sec=30,
+            )
+            raw_list, page_complete = self._unwrap_dws_list(payload, ("spaces", "wikiSpaces", "items", "workspaces"))
+            if not page_complete:
+                complete = False
+            for item in raw_list:
+                wid = str(item.get("workspaceId") or item.get("spaceId") or item.get("id") or "").strip()
+                if not wid or wid in seen:
+                    continue
+                seen.add(wid)
+                spaces.append(
+                    {
+                        "workspace_id": wid,
+                        "name": str(item.get("name") or item.get("title") or wid).strip(),
+                        "space_type": str(item.get("spaceType") or stype).strip(),
+                        "description": str(item.get("description") or "").strip(),
+                    }
+                )
+        with self._lock:
+            cdata = self._load_console_data()
+        connected_map = {
+            str(v.get("dingtalk_target_id") or ""): str(v.get("id") or "")
+            for v in (cdata.get("vaults") or [])
+            if isinstance(v, dict) and v.get("source_type") == "dingtalk_wiki" and v.get("dingtalk_target_id")
+        }
+        return {"spaces": spaces, "complete": complete, "connected_map": connected_map}
+
+    def preview_dingtalk_minutes(
+        self,
+        *,
+        scope: str = "all",
+        days: int = 30,
+        tag_id: str = "",
+    ) -> dict[str, Any]:
+        prof, _ = self._require_dingtalk_profile()
+        eff_scope = scope if scope in {"mine", "shared", "all"} else "all"
+        if tag_id:
+            payload = self.dws_runner.run_json(
+                "minutes", "tag", ["query", "--tag-id", tag_id], profile=prof, timeout_sec=30
+            )
+        elif days and int(days) > 0:
+            from datetime import datetime, timedelta, timezone
+
+            start_dt = (datetime.now(timezone.utc) - timedelta(days=int(days))).astimezone(
+                timezone(timedelta(hours=8))
+            )
+            payload = self.dws_runner.run_json(
+                "minutes",
+                "+search",
+                ["--scope", eff_scope, "--start", start_dt.replace(microsecond=0).isoformat(), "--limit", "20"],
+                profile=prof,
+                timeout_sec=30,
+            )
+        else:
+            payload = self.dws_runner.run_json(
+                "minutes",
+                f"+list-{eff_scope}",
+                ["--limit", "20"],
+                profile=prof,
+                timeout_sec=30,
+            )
+        raw_items, complete = self._unwrap_dws_list(payload, ("minutes", "items", "list", "tasks"))
+        tags: list[dict[str, Any]] = []
+        try:
+            tag_payload = self.dws_runner.run_json("minutes", "tag", ["list"], profile=prof, timeout_sec=15)
+            t_raw, _ = self._unwrap_dws_list(tag_payload, ("tags", "items", "list"))
+            for t in t_raw:
+                if t.get("tagId") or t.get("id"):
+                    tags.append(
+                        {
+                            "tag_id": str(t.get("tagId") or t.get("id")),
+                            "name": str(t.get("name") or t.get("title") or ""),
+                        }
+                    )
+        except Exception:
+            tags = []
+        samples = [
+            {
+                "task_uuid": str(it.get("taskUuid") or it.get("task_uuid") or it.get("id") or ""),
+                "title": str(it.get("title") or it.get("name") or ""),
+                "recorded_at": self._format_dws_ts(
+                    it.get("startTime") or it.get("recordedAt") or it.get("createTime") or ""
+                ),
+                "status": str(it.get("status") or it.get("state") or "ready"),
+            }
+            for it in raw_items[:10]
+        ]
+        return {"count": len(raw_items), "complete": complete, "sample_items": samples, "tags": tags}
+
+    def connect_dingtalk_source(
+        self,
+        *,
+        source_type: str,
+        target_id: str,
+        name: str = "",
+        dt_filter: dict[str, Any] | None = None,
+        sync_now: bool = True,
+        async_sync: bool = True,
+        sensitive: bool = False,
+    ) -> dict[str, Any]:
+        stype = str(source_type or "").strip()
+        if stype not in {"dingtalk_wiki", "dingtalk_minutes"}:
+            raise ValueError("不支持的钉钉同步源类型")
+        prof, dt_cfg = self._require_dingtalk_profile()
+        eff_filter = dict(dt_filter or {})
+        tid = str(target_id or "").strip()
+        if stype == "dingtalk_wiki" and not tid:
+            raise ValueError("请选择要同步的钉钉知识库空间")
+        if stype == "dingtalk_minutes" and not tid:
+            scope = str(eff_filter.get("scope") or "all")
+            days = int(eff_filter.get("days") if eff_filter.get("days") is not None else 90)
+            tag_id = str(eff_filter.get("tag_id") or "")
+            tid = f"{scope}:{tag_id or f'days-{days}'}"
+
+        default_label = (
+            f"钉钉知识库-{tid[:8]}"
+            if stype == "dingtalk_wiki"
+            else f"钉钉听记-{dt_cfg.get('corp_name') or '全部'}"
+        )
+        display_name = str(name or "").strip() or default_label
+        rt_asst = self._resolve_assistant_llm_runtime()
+        cur_base = str(rt_asst.get("base_url") or "").strip().rstrip("/")
+        cur_model = str(rt_asst.get("model") or "").strip()
+
+        def _mut_register(tx: _StateTx) -> tuple[str, Path, bool]:
+            vaults = list(tx.console.get("vaults") or [])
+            for existing in vaults:
+                if (
+                    isinstance(existing, dict)
+                    and existing.get("source_type") == stype
+                    and str(existing.get("dingtalk_target_id") or "") == tid
+                    and str(existing.get("dingtalk_profile") or "") == prof
+                ):
+                    return str(existing["id"]), Path(str(existing["path"])).expanduser().resolve(), False
+            existing_ids = {str(v.get("id") or "") for v in vaults if isinstance(v, dict)}
+            reused_vid = ""
+            reused_dir: Path | None = None
+            disk_taken: set[str] = set()
+            if self.vaults_dir.is_dir():
+                for cand in sorted(self.vaults_dir.iterdir(), key=lambda p: p.name):
+                    if not cand.is_dir():
+                        continue
+                    try:
+                        if not any(cand.iterdir()):
+                            continue
+                    except OSError:
+                        continue
+                    disk_taken.add(cand.name)
+                    if cand.name in existing_ids:
+                        continue
+                    st_file = cand / DINGTALK_SYNC_STATE_FILENAME
+                    if not (cand / "vault.json").is_file() or not st_file.is_file():
+                        continue
+                    try:
+                        st_raw = json.loads(st_file.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        continue
+                    if (
+                        isinstance(st_raw, dict)
+                        and str(st_raw.get("source_type") or "") == stype
+                        and str(st_raw.get("target_id") or "") == tid
+                        and str(st_raw.get("profile") or "") == prof
+                    ):
+                        reused_vid = cand.name
+                        reused_dir = cand.resolve()
+                        break
+            if reused_vid and reused_dir is not None:
+                new_vid = reused_vid
+                vdir = reused_dir
+            else:
+                prefix = "dt-wiki" if stype == "dingtalk_wiki" else "dt-min"
+                new_vid = _slugify_vault_id(f"{prefix}-{display_name}", existing_ids | disk_taken)
+                vdir = (self.vaults_dir / new_vid).resolve()
+                vdir.mkdir(parents=True, exist_ok=True)
+                init_vault(vdir, layout="zh", name=display_name)
+            is_sens = bool(sensitive)
+            # Persist sensitivity flag (default False to match ima/local vaults; opt-in True for local-only mode)
+            vcfg_path = vdir / "vault.json"
+            if vcfg_path.is_file():
+                try:
+                    vc_raw = json.loads(vcfg_path.read_text(encoding="utf-8"))
+                    if isinstance(vc_raw, dict):
+                        vc_raw["sensitive"] = is_sens
+                        if reused_vid:
+                            vc_raw["name"] = display_name
+                        _atomic_write_json(vcfg_path, vc_raw)
+                except (OSError, ValueError):
+                    pass
+            vaults.append(
+                {
+                    "id": new_vid,
+                    "kind": "local",
+                    "source_type": stype,
+                    "sensitive": is_sens,
+                    "dingtalk_profile": prof,
+                    "dingtalk_target_id": tid,
+                    "dingtalk_filter": eff_filter,
+                    "dingtalk_last_synced_at": "",
+                    "storage_mode": "managed",
+                    "name": display_name,
+                    "layout": "zh",
+                    "path": str(vdir),
+                }
+            )
+            tx.console["vaults"] = vaults
+            if (not is_sens) or bool(cur_base and is_local_llm_url(cur_base)):
+                _enable_vault_in_tx(tx, new_vid, base_url=cur_base, model=cur_model)
+            return new_vid, vdir, True
+
+        vid, vpath, created = self._mutate_state(_mut_register)
+        cfg_check = VaultConfig.load(vpath)
+        if (cfg_check.index_root / "current.json").is_file() or (cfg_check.index_root / "bm25.sqlite").is_file():
+            self.gateway.upsert_vault(vid, vpath)
+        job_rec: dict[str, Any] | None = None
+        if sync_now and async_sync:
+            job_rec = self.start_sync_job(vid, force=False, trigger="manual")
+        return {
+            "ok": True,
+            "created": created,
+            "vault_id": vid,
+            "source_type": stype,
+            "target_id": tid,
+            "name": display_name,
+            "path": str(vpath),
+            "job": job_rec,
+        }
+
+    def disconnect_dingtalk_source(self, *, vault_id: str = "", logout: bool = False) -> dict[str, Any]:
+        vid = str(vault_id or "").strip()
+        removed_vault = False
+        if vid:
+            self.remove_vault_detailed(vid, cleanup_workspace=False)
+            removed_vault = True
+        if logout:
+            self.logout_dingtalk(all_accounts=True)
+        return {
+            "ok": True,
+            "removed_vault": removed_vault,
+            "vault_id": vid,
+            "status": self.get_dingtalk_status(),
+        }
+
+    def execute_dingtalk_live_tool(self, tool_name: str, args: dict[str, Any], cancel_token: CancelToken) -> dict[str, Any]:
+        if cancel_token.is_cancelled:
+            raise AssistantCancelled("请求已取消")
+        prof, dt_cfg = self._require_dingtalk_profile()
+        corp_label = str(dt_cfg.get("corp_name") or prof)
+
+        if tool_name == "dt_chat_search":
+            action = str(args.get("action") or "search").strip().lower()
+            days = max(1, min(30, int(args.get("days") or 7)))
+            limit = max(1, min(50, int(args.get("limit") or 20)))
+            if action == "at_me":
+                raw = self.dws_runner.run_json("chat", "+at-me", ["--days", str(days), "--limit", str(limit)], profile=prof)
+            elif action == "unread":
+                raw = self.dws_runner.run_json("chat", "+unread-chats", ["--count", str(limit)], profile=prof)
+            elif action == "groups":
+                raw = self.dws_runner.run_json("chat", "+my-groups", ["--limit", str(limit)], profile=prof)
+            else:
+                q_args = ["--days", str(days), "--limit", str(limit)]
+                q_val = str(args.get("query") or "").strip()
+                g_val = str(args.get("group") or "").strip()
+                s_val = str(args.get("sender") or "").strip()
+                if q_val:
+                    q_args.extend(["--query", q_val])
+                if g_val:
+                    q_args.extend(["--group", g_val])
+                if s_val:
+                    q_args.extend(["--sender", s_val])
+                raw = self.dws_runner.run_json("chat", "+search-msg", q_args, profile=prof)
+        elif tool_name == "dt_aisearch":
+            q_val = str(args.get("query") or "").strip()
+            if not q_val:
+                raise ValueError("dt_aisearch 缺少 query 参数")
+            target = str(args.get("target") or "enterprise").strip().lower()
+            if target == "person":
+                raw = self.dws_runner.run_json("aisearch", "+search-person", ["--query", q_val], profile=prof)
+            else:
+                raw = self.dws_runner.run_json("aisearch", "enterprise", ["--queries", q_val], profile=prof)
+        elif tool_name == "dt_doc_read":
+            node = str(args.get("node") or "").strip()
+            q_val = str(args.get("query") or "").strip()
+            kw = str(args.get("keyword") or "").strip()
+            if node:
+                d_args = ["--node", node]
+                if kw:
+                    d_args.extend(["--scope", "keyword", "--keyword", kw])
+                else:
+                    d_args.extend(["--scope", "full"])
+                raw = self.dws_runner.run_json("doc", "+fetch", d_args, profile=prof)
+            elif q_val:
+                raw = self.dws_runner.run_json("doc", "+search", ["--query", q_val], profile=prof)
+            else:
+                raise ValueError("dt_doc_read 需要提供 node 或 query")
+        elif tool_name == "dt_minutes_read":
+            action = str(args.get("action") or "search").strip().lower()
+            tid = str(args.get("task_uuid") or "").strip()
+            if action == "detail" and tid:
+                raw = self.dws_runner.run_json(
+                    "minutes",
+                    "+detail",
+                    ["--id", tid, "--artifacts", "basic,summary,keywords,todos"],
+                    profile=prof,
+                )
+            else:
+                q_val = str(args.get("query") or "").strip()
+                m_args = ["--scope", "all", "--limit", "10"]
+                if q_val:
+                    m_args.extend(["--query", q_val])
+                raw = self.dws_runner.run_json("minutes", "+search", m_args, profile=prof)
+        else:
+            raise DwsWriteBlockedError(f"Unknown DingTalk live tool: {tool_name}")
+
+        items: list[dict[str, Any]] = []
+        raw_list, _ = self._unwrap_dws_list(
+            raw, ("items", "messages", "chats", "groups", "docs", "results", "minutes", "spaces", "list")
+        )
+
+        for row in raw_list[:10]:
+            title = str(
+                row.get("title")
+                or row.get("groupName")
+                or row.get("conversationName")
+                or row.get("name")
+                or row.get("senderName")
+                or tool_name
+            ).strip()
+            ts = self._format_dws_ts(
+                row.get("timestamp")
+                or row.get("createTime")
+                or row.get("sendTime")
+                or row.get("startTime")
+                or ""
+            )
+            snippet = str(
+                row.get("content")
+                or row.get("text")
+                or row.get("summary")
+                or row.get("snippet")
+                or json.dumps(row, ensure_ascii=False)
+            ).strip()
+            if ts:
+                snippet = f"[{corp_label} | {ts}] {snippet}"
+            else:
+                snippet = f"[{corp_label}] {snippet}"
+            items.append(
+                {
+                    "source": f"dingtalk://{tool_name}/{title[:40]}",
+                    "heading": title,
+                    "snippet": snippet,
+                    "external_url": str(row.get("url") or row.get("documentUrl") or "").strip(),
+                }
+            )
+
+        if not items and isinstance(raw, dict) and isinstance(raw.get("content"), dict):
+            c_obj = raw["content"]
+            md_txt = _strip_inline_html_wrappers(str(c_obj.get("markdown") or c_obj.get("text") or "")).strip()
+            if md_txt:
+                c_title = str(c_obj.get("title") or tool_name).strip()
+                items.append(
+                    {
+                        "source": f"dingtalk://{tool_name}/{c_title[:40]}",
+                        "heading": c_title,
+                        "snippet": f"[{corp_label}] {md_txt}",
+                        "external_url": str(c_obj.get("docUrl") or c_obj.get("url") or "").strip(),
+                    }
+                )
+
+        fallback_text = ""
+        if not items and raw:
+            fallback_text = f"[{corp_label}] " + (
+                raw if isinstance(raw, str) else json.dumps(raw, ensure_ascii=False)
+            )
+        return {"items": items, "text": fallback_text}
 
     def lint_registered_vault(self, vault_id: str) -> dict[str, Any]:
         vpath = self.get_vault_path(vault_id)
@@ -4128,7 +4940,7 @@ class ConsoleState:
                 # that point to an external sources_path — NEVER touch user's original source folder!
                 if vdir_root in vpath.parents and vpath.is_dir():
                     cfg = VaultConfig.load(vpath)
-                    if cfg.sources_path is not None:
+                    if cfg.sources_path is not None or str(removed_rec.get("source_type") or "") in READONLY_SYNC_SOURCE_TYPES:
                         if cfg.mirrors_root.is_dir() and vpath in cfg.mirrors_root.resolve().parents:
                             shutil.rmtree(cfg.mirrors_root, ignore_errors=True)
                         template_pages = {"知识库总览.md", "Overview.md"}
@@ -4511,6 +5323,7 @@ class ConsoleState:
                 "vault_id": vault_id,
                 "trigger": trigger,
                 "status": "running",
+                "progress": {"phase": "starting", "done": 0, "total": 0, "current": ""},
                 "started_at": _now_iso(),
                 "finished_at": "",
                 "result": None,
@@ -4524,13 +5337,28 @@ class ConsoleState:
             self._jobs[job_id] = job_rec
             self._active_sync_jobs[vault_id] = job_id
 
+        def _on_sync_progress(prog: dict[str, Any]) -> None:
+            if not isinstance(prog, dict):
+                return
+            with self._job_lock:
+                cur = job_rec.get("progress")
+                merged: dict[str, Any] = dict(cur) if isinstance(cur, dict) else {}
+                for key in ("phase", "done", "total", "processed", "synced", "current"):
+                    if key in prog:
+                        merged[key] = prog[key]
+                if "done" not in prog and "processed" in prog:
+                    merged["done"] = prog["processed"]
+                job_rec["progress"] = merged
+
         def _worker() -> None:
             try:
                 self._sync_trigger_tls.trigger = trigger
+                self._sync_trigger_tls.on_progress = _on_sync_progress
                 try:
                     res = self.sync_registered_vault(vault_id, force=force)
                 finally:
                     self._sync_trigger_tls.trigger = "manual"
+                    self._sync_trigger_tls.on_progress = None
                 rt = self._resolve_llm_runtime()
                 cjob: dict[str, Any] | None = None
                 if rt["ready"] and rt["auto_compile_on_sync"]:
@@ -4604,7 +5432,10 @@ class ConsoleState:
             rec = self._jobs.get(job_id)
             if rec is None:
                 raise KeyError(f"Unknown job_id '{job_id}'")
-            return dict(rec)
+            copy = dict(rec)
+            if isinstance(copy.get("progress"), dict):
+                copy["progress"] = dict(copy["progress"])
+            return copy
 
     def cancel_job(self, job_id: str) -> dict[str, Any]:
         with self._job_lock:
@@ -5202,7 +6033,7 @@ class ConsoleState:
         admin = Principal(uid="console-admin", groups=("admin",))
         snap = svc._get_snapshot()
 
-        if src in {cfg.catalog_file, "index.md", "目录.md"}:
+        if _is_catalog_ref(src, cfg):
             cpath = cfg.catalog_path
             if cpath.is_symlink():
                 return 403, {"status": "blocked", "error": "禁止访问符号链接文件"}
@@ -5308,7 +6139,7 @@ class ConsoleState:
     ) -> dict[str, Any] | None:
         target_path: Path | None = None
         norm_src = src
-        if src in {cfg.catalog_file, "index.md", "目录.md"}:
+        if _is_catalog_ref(src, cfg):
             cpath = cfg.catalog_path.resolve()
             if (cfg.root.resolve() in cpath.parents or cpath.parent == cfg.root.resolve()) and cpath.is_file():
                 target_path = cpath
@@ -6354,8 +7185,8 @@ class ConsoleState:
         rec = self.get_vault_record(vid)
         if rec.get("kind") == "remote":
             raise ValueError("远端只读库不支持直接导入网页链接，请选择本地知识库")
-        if rec.get("source_type") == "ima":
-            raise ValueError("ima 只读同步库不支持直接导入网页链接，请选择本地知识库")
+        if rec.get("source_type") in READONLY_SYNC_SOURCE_TYPES:
+            raise ValueError("只读同步库不支持直接导入网页链接，请选择本地知识库")
         vpath = self.get_vault_path(vid)
         res = import_urls_to_vault(
             vpath,
@@ -6387,8 +7218,8 @@ class ConsoleState:
         rec = self.get_vault_record(vid)
         if rec.get("kind") == "remote":
             raise ValueError("远端只读库不支持直接导入剪藏内容，请选择本地知识库")
-        if rec.get("source_type") == "ima":
-            raise ValueError("ima 只读同步库不支持直接导入剪藏内容，请选择本地知识库")
+        if rec.get("source_type") in READONLY_SYNC_SOURCE_TYPES:
+            raise ValueError("只读同步库不支持直接导入剪藏内容，请选择本地知识库")
         vpath = self.get_vault_path(vid)
         res = import_raw_content_to_vault(
             vpath,
@@ -8058,8 +8889,19 @@ def create_console_server(
             if not q_str:
                 self._send_json(400, {"error": "请提供问题"})
                 return None
+            use_dingtalk_live = bool(body.get("use_dingtalk_live", False))
+            dingtalk_profile_label = ""
+            if use_dingtalk_live:
+                try:
+                    dt_prof, dt_cfg = state._require_dingtalk_profile()
+                    dingtalk_profile_label = str(dt_cfg.get("corp_name") or dt_prof)
+                except DwsError as exc:
+                    self._send_json(401, {"error": str(exc)})
+                    return None
             raw_vids = body.get("vault_ids")
-            if not isinstance(raw_vids, list) or not raw_vids:
+            if raw_vids is None and use_dingtalk_live:
+                raw_vids = []
+            if not isinstance(raw_vids, list) or (not raw_vids and not use_dingtalk_live):
                 self._send_json(400, {"error": "请至少选择一个知识库"})
                 return None
             req_vids: list[str] = []
@@ -8067,7 +8909,7 @@ def create_console_server(
                 vs = str(rv or "").strip()
                 if vs and vs not in req_vids:
                     req_vids.append(vs)
-            if not req_vids:
+            if not req_vids and not use_dingtalk_live:
                 self._send_json(400, {"error": "请至少选择一个知识库"})
                 return None
 
@@ -8229,9 +9071,9 @@ def create_console_server(
                     tok = str((creds.get(vid) or {}).get("token") or "").strip()
                     remote_specs.append((vid, vrec, gw, rvid, tok))
 
-            # Reject local-sensitive + any remote mixing up front without touching remote gateways
-            if any(bool(vcfg.sensitive) for _, _, _, vcfg in local_specs) and remote_specs:
-                self._send_json(403, {"error": "本地敏感库严禁与任何远端知识库混合提问"})
+            # Reject local-sensitive / DingTalk live + any remote mixing up front without touching remote gateways
+            if (use_dingtalk_live or any(bool(vcfg.sensitive) for _, _, _, vcfg in local_specs)) and remote_specs:
+                self._send_json(403, {"error": "敏感库或钉钉实时查询严禁与任何远端知识库混合提问"})
                 return None
 
             cancel_token = state._assistant_sessions.begin()
@@ -8447,6 +9289,17 @@ def create_console_server(
 
                 state._mutate_state(_prune_stale_ask)
 
+            if use_dingtalk_live:
+                effective_metas.append(
+                    {
+                        "id": "__dingtalk_live__",
+                        "name": f"钉钉实时（{dingtalk_profile_label}）",
+                        "kind": "local",
+                        "sensitive": True,
+                        "llm_egress": "only_local",
+                        "supports_search": False,
+                    }
+                )
             if not effective_metas:
                 _cleanup_early()
                 err_detail = "; ".join(f"{e['name']}: {e['error']}" for e in excluded_vaults) or "没有可用的知识库"
@@ -8540,6 +9393,8 @@ def create_console_server(
                 "eff_conv_id": eff_conv_id,
                 "turn_id": turn_id,
                 "hist_payload": hist_payload,
+                "use_dingtalk_live": use_dingtalk_live,
+                "dingtalk_profile_label": dingtalk_profile_label,
             }
 
         def _handle_assistant_agent_ask(self, *, body: dict[str, Any]) -> None:
@@ -8564,6 +9419,8 @@ def create_console_server(
             eff_conv_id = ctx["eff_conv_id"]
             turn_id = ctx["turn_id"]
             hist_payload = ctx["hist_payload"]
+            use_dingtalk_live = bool(ctx.get("use_dingtalk_live", False))
+            dingtalk_profile_label = str(ctx.get("dingtalk_profile_label") or "")
 
             workbench_active = bool(body.get("workbench_active", False))
             req_ephemeral_ws_id = str(body.get("ephemeral_ws_id") or "").strip()
@@ -9144,6 +10001,8 @@ def create_console_server(
                 doc_patch_fn=_doc_patch_cb,
                 office_build_fn=_office_build_cb,
                 office_patch_fn=_office_patch_cb,
+                dingtalk_live_fn=state.execute_dingtalk_live_tool if use_dingtalk_live else None,
+                dingtalk_profile_label=f"钉钉实时（{dingtalk_profile_label}）" if dingtalk_profile_label else "钉钉实时",
                 on_tool_telemetry=_on_tool_tel,
             )
 
@@ -9217,6 +10076,7 @@ def create_console_server(
                         visual_ready=turn_visual_ready,
                         has_local_vault=bool(local_services),
                         explicit_visual_focus=explicit_visual_focus,
+                        dingtalk_live_ready=use_dingtalk_live,
                     )
                 )
                 for ev_name, payload in stream_iter:
@@ -9428,6 +10288,17 @@ def create_console_server(
                 self._send_json(404, {"error": "Assistant feature is disabled"})
                 return False
             return True
+
+        def _is_remote_http_client(self) -> bool:
+            client_ip = ""
+            if isinstance(self.client_address, tuple) and self.client_address:
+                client_ip = str(self.client_address[0] or "")
+            return _is_remote_dws_client(
+                client_ip=client_ip,
+                host=str(self.headers.get("Host") or ""),
+                forwarded_for=str(self.headers.get("X-Forwarded-For") or ""),
+                forwarded_proto=str(self.headers.get("X-Forwarded-Proto") or ""),
+            )
 
         def _inspect_clients_enriched(
             self,
@@ -9734,6 +10605,35 @@ def create_console_server(
                         return
                     if path == "/api/integrations/ima/kbs":
                         self._send_json(200, state.list_ima_kbs())
+                        return
+                    if path == "/api/integrations/dingtalk/status":
+                        self._send_json(200, state.get_dingtalk_status(is_remote_client=self._is_remote_http_client()))
+                        return
+                    if path == "/api/integrations/dingtalk/login/status":
+                        sid_dt = (qs.get("session_id") or [""])[0].strip()
+                        try:
+                            self._send_json(200, state.get_dingtalk_login_status(sid_dt))
+                        except KeyError as exc:
+                            self._send_json(404, {"error": str(exc)})
+                        return
+                    if path == "/api/integrations/dingtalk/wikis":
+                        scope_dt = (qs.get("scope") or ["all"])[0].strip()
+                        try:
+                            self._send_json(200, state.list_dingtalk_wikis(scope=scope_dt))
+                        except DwsError as exc:
+                            code = 401 if exc.category == "auth" else 502
+                            self._send_json(code, {"error": str(exc)})
+                        return
+                    if path == "/api/integrations/dingtalk/minutes/preview":
+                        sc_m = (qs.get("scope") or ["all"])[0].strip()
+                        days_raw = (qs.get("days") or ["30"])[0].strip()
+                        days_m = int(days_raw) if days_raw.isdigit() else 30
+                        tag_m = (qs.get("tag_id") or [""])[0].strip()
+                        try:
+                            self._send_json(200, state.preview_dingtalk_minutes(scope=sc_m, days=days_m, tag_id=tag_m))
+                        except DwsError as exc:
+                            code = 401 if exc.category == "auth" else 502
+                            self._send_json(code, {"error": str(exc)})
                         return
                     if path == "/api/logs/list":
                         lim = int((qs.get("limit") or ["100"])[0])
@@ -10345,8 +11245,8 @@ def create_console_server(
                     if rec.get("kind") == "remote":
                         self._send_json(403, {"error": "远端只读库禁止写入，请选择本地知识库"})
                         return
-                    if rec.get("source_type") == "ima":
-                        self._send_json(403, {"error": "ima 只读同步库禁止写入，请选择本地知识库"})
+                    if rec.get("source_type") in READONLY_SYNC_SOURCE_TYPES:
+                        self._send_json(403, {"error": "只读同步库禁止写入，请选择本地知识库"})
                         return
                     try:
                         ws_id, _ = state._resolve_workspace_id(
@@ -10760,6 +11660,100 @@ def create_console_server(
                         clear_credentials=bool(body.get("clear_credentials", False)),
                     )
                     self._send_json(200, res_disc)
+                    return
+
+                if path == "/api/integrations/dingtalk/install":
+                    try:
+                        self._send_json(200, state.install_dingtalk_cli(force=bool(body.get("force", False))))
+                    except DwsError as exc:
+                        self._send_json(502, {"error": str(exc)})
+                    return
+
+                if path == "/api/integrations/dingtalk/login/start":
+                    try:
+                        self._send_json(
+                            200,
+                            state.start_dingtalk_login(
+                                mode=str(body.get("mode") or "device"),
+                                intl=bool(body.get("intl", False)),
+                                lang=str(body.get("lang") or "zh"),
+                                remote_client=self._is_remote_http_client(),
+                            ),
+                        )
+                    except DwsError as exc:
+                        code = 409 if exc.reason == "dws_missing" else 502
+                        self._send_json(code, {"error": str(exc)})
+                    return
+
+                if path == "/api/integrations/dingtalk/login/cancel":
+                    sid_c = str(body.get("session_id") or "").strip()
+                    try:
+                        self._send_json(200, state.cancel_dingtalk_login(sid_c))
+                    except KeyError as exc:
+                        self._send_json(404, {"error": str(exc)})
+                    return
+
+                if path == "/api/integrations/dingtalk/profile":
+                    try:
+                        self._send_json(200, state.set_dingtalk_profile(str(body.get("profile") or "")))
+                    except ValueError as exc:
+                        self._send_json(400, {"error": str(exc)})
+                    return
+
+                if path == "/api/integrations/dingtalk/logout":
+                    try:
+                        self._send_json(
+                            200,
+                            state.logout_dingtalk(
+                                profile=str(body.get("profile") or ""),
+                                all_accounts=bool(body.get("all", False)),
+                            ),
+                        )
+                    except DwsError as exc:
+                        self._send_json(502, {"error": str(exc)})
+                    return
+
+                if path == "/api/integrations/dingtalk/connect":
+                    try:
+                        self._send_json(
+                            200,
+                            state.connect_dingtalk_source(
+                                source_type=str(body.get("source_type") or ""),
+                                target_id=str(body.get("target_id") or ""),
+                                name=str(body.get("name") or ""),
+                                dt_filter=body.get("filter") if isinstance(body.get("filter"), dict) else None,
+                                sync_now=bool(body.get("sync_now", True)),
+                                async_sync=bool(body.get("async", True)),
+                                sensitive=bool(body.get("sensitive", False)),
+                            ),
+                        )
+                    except DwsError as exc:
+                        code = 401 if exc.category == "auth" else 502
+                        self._send_json(code, {"error": str(exc)})
+                    except ValueError as exc:
+                        self._send_json(400, {"error": str(exc)})
+                    return
+
+                if path == "/api/integrations/dingtalk/sync":
+                    vid_dt = str(body.get("vault_id") or "").strip()
+                    if not vid_dt:
+                        self._send_json(400, {"error": "缺少 vault_id"})
+                        return
+                    job_dt = state.start_sync_job(vid_dt, force=bool(body.get("force", False)), trigger="manual")
+                    self._send_json(200, job_dt)
+                    return
+
+                if path == "/api/integrations/dingtalk/disconnect":
+                    try:
+                        self._send_json(
+                            200,
+                            state.disconnect_dingtalk_source(
+                                vault_id=str(body.get("vault_id") or ""),
+                                logout=bool(body.get("logout", False)),
+                            ),
+                        )
+                    except KeyError as exc:
+                        self._send_json(404, {"error": str(exc)})
                     return
 
                 if path in {"/api/assistant/agent-ask", "/api/assistant/agent/ask"}:

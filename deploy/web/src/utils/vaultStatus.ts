@@ -1,4 +1,4 @@
-import type { VaultInfo } from "../types";
+import type { AsyncJobRecord, VaultInfo } from "../types";
 
 export type VaultSidebarInput = Pick<
   VaultInfo,
@@ -50,10 +50,57 @@ export function formatUnsyncedTooltip(
   return lines.join("\n");
 }
 
+export function formatSyncPhase(phase?: string): string {
+  switch (phase) {
+    case "starting":
+      return "准备同步";
+    case "listing":
+      return "正在扫描远端目录";
+    case "fetching":
+    case "syncing":
+      return "正在拉取远端文档";
+    case "extracting":
+      return "正在提取文档内容";
+    case "extracting_visual":
+      return "正在解析图片与图表";
+    case "rebuilding_index":
+      return "正在建立搜索索引";
+    default:
+      return "正在同步";
+  }
+}
+
+export function formatSyncProgressLabel(
+  job?: Pick<AsyncJobRecord, "status" | "progress"> | null,
+): string {
+  const prog = job?.progress;
+  const phase = prog?.phase;
+  const done = Math.max(0, prog?.done ?? prog?.processed ?? 0);
+  const total = Math.max(0, prog?.total ?? 0);
+  switch (phase) {
+    case "listing":
+      return done > 0 ? `扫描中 (${done})` : "扫描目录中";
+    case "fetching":
+    case "syncing":
+      return total > 0 ? `拉取 ${done}/${total}` : "拉取中";
+    case "extracting":
+      return total > 0 ? `提取 ${done}/${total}` : "提取中";
+    case "extracting_visual":
+      return total > 0 ? `解析图表 ${done}/${total}` : "解析图表中";
+    case "rebuilding_index":
+      return "建索引中";
+    default:
+      return "正在同步";
+  }
+}
+
 /**
  * Compute sidebar subtitle, visual tone, and hover tooltip for a vault item.
  */
-export function getVaultSidebarStatus(v: VaultSidebarInput): VaultSidebarStatus {
+export function getVaultSidebarStatus(
+  v: VaultSidebarInput,
+  syncJob?: Pick<AsyncJobRecord, "status" | "progress"> | null,
+): VaultSidebarStatus {
   const isRemote = v.kind === "remote";
   const unsyncedCount = Math.max(0, v.unsynced_count || 0);
   const pendingCount = Math.max(0, (v.uncompiled_count || 0) + (v.stale_count || 0));
@@ -81,6 +128,18 @@ export function getVaultSidebarStatus(v: VaultSidebarInput): VaultSidebarStatus 
   }
 
   const baseTitle = v.sources_path || v.path || v.id;
+  if (syncJob?.status === "running") {
+    const phaseText = formatSyncPhase(syncJob.progress?.phase);
+    const current = (syncJob.progress?.current || "").trim();
+    return {
+      subtitle: phaseText,
+      title: current ? `${phaseText}：${current}` : baseTitle,
+      hasUnsynced: false,
+      isError: false,
+      unsyncedCount: 0,
+      pendingCount,
+    };
+  }
   if (v.source_available === false) {
     return {
       subtitle: "源目录离线",

@@ -315,6 +315,89 @@ export function groupCitationsByVault<T extends CitationLocatable>(citations: T[
   return groups;
 }
 
+export interface CitationDisplayPartition<T extends CitationLocatable & { n: number }> {
+  cited: T[];
+  uncited: T[];
+  uncitedGroups: CitationVaultGroup<T>[];
+  citedCount: number;
+  uncitedCount: number;
+}
+
+/** Extract unique positive citation numbers `[n]` in first-appearance order, ignoring code and links/images. */
+export function extractCitedNumbersInOrder(answerText: string): number[] {
+  const raw = String(answerText || "");
+  if (!raw) return [];
+  const stripped = raw
+    .replace(/```[\s\S]*?```/g, "")
+    .replace(/~~~[\s\S]*?~~~/g, "")
+    .replace(/`[^`\n]*`/g, "");
+  const out: number[] = [];
+  const seen = new Set<number>();
+  const re = /\[(\d+)\]/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(stripped)) !== null) {
+    const idx = m.index;
+    const prev = idx > 0 ? stripped[idx - 1] : "";
+    const next = stripped[idx + m[0].length] || "";
+    if (prev === "!" || next === "(") continue;
+    const n = Number(m[1]);
+    if (Number.isInteger(n) && n > 0 && !seen.has(n)) {
+      seen.add(n);
+      out.push(n);
+    }
+  }
+  return out;
+}
+
+/** Pin citations actually referenced in `answerText` (in first-appearance order) above unreferenced pool items. */
+export function partitionCitationsForDisplay<T extends CitationLocatable & { n: number }>(
+  citations: T[],
+  answerText: string,
+): CitationDisplayPartition<T> {
+  if (!citations.length) {
+    return { cited: [], uncited: [], uncitedGroups: [], citedCount: 0, uncitedCount: 0 };
+  }
+  const citedNums = extractCitedNumbersInOrder(answerText);
+  if (citedNums.length === 0) {
+    return {
+      cited: [],
+      uncited: [...citations],
+      uncitedGroups: groupCitationsByVault(citations),
+      citedCount: 0,
+      uncitedCount: citations.length,
+    };
+  }
+  const byNum = new Map<number, T[]>();
+  for (const cit of citations) {
+    const arr = byNum.get(cit.n);
+    if (arr) {
+      arr.push(cit);
+    } else {
+      byNum.set(cit.n, [cit]);
+    }
+  }
+  const cited: T[] = [];
+  const used = new Set<T>();
+  for (const n of citedNums) {
+    const matches = byNum.get(n);
+    if (!matches) continue;
+    for (const cit of matches) {
+      if (!used.has(cit)) {
+        used.add(cit);
+        cited.push(cit);
+      }
+    }
+  }
+  const uncited = citations.filter((cit) => !used.has(cit));
+  return {
+    cited,
+    uncited,
+    uncitedGroups: groupCitationsByVault(uncited),
+    citedCount: cited.length,
+    uncitedCount: uncited.length,
+  };
+}
+
 /** Map backend done.retrieval_mode into explicit zero-call / degradation UI notices. */
 export function getRetrievalModeNotice(retrievalMode?: string): RetrievalNotice | null {
   if (retrievalMode === "no_retrieval_first_turn") {

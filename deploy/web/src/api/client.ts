@@ -10,6 +10,10 @@ import type {
   AssistantDoneMeta,
   AsyncJobRecord,
   CitationReadResponse,
+  DingTalkLoginStatusResponse,
+  DingTalkMinutesPreviewResponse,
+  DingTalkStatusResponse,
+  DingTalkWikiSpace,
   DoctorResponse,
   ImaKbItem,
   ImaStatusResponse,
@@ -887,6 +891,66 @@ export const api = {
       payload,
     ),
 
+  // DingTalk (dws-cli) Read-Only Integration
+  getDingTalkStatus: () => requestJson<DingTalkStatusResponse>("/api/integrations/dingtalk/status"),
+  installDingTalkCli: (force = false) =>
+    requestJson<{ ok: boolean; bin_version: string; bin_path: string; sha256_verified: boolean }>(
+      "/api/integrations/dingtalk/install",
+      { force },
+    ),
+  startDingTalkLogin: (payload?: { mode?: "device" | "loopback"; intl?: boolean; lang?: "zh" | "en" }) =>
+    requestJson<DingTalkLoginStatusResponse>("/api/integrations/dingtalk/login/start", payload || {}),
+  getDingTalkLoginStatus: (session_id: string) =>
+    requestJson<DingTalkLoginStatusResponse>(
+      `/api/integrations/dingtalk/login/status?session_id=${encodeURIComponent(session_id)}`,
+    ),
+  cancelDingTalkLogin: (session_id: string) =>
+    requestJson<{ ok: boolean; state: string }>("/api/integrations/dingtalk/login/cancel", { session_id }),
+  setDingTalkProfile: (profile: string) =>
+    requestJson<{ ok: boolean; active_profile: string; corp_name: string; user_name: string }>(
+      "/api/integrations/dingtalk/profile",
+      { profile },
+    ),
+  logoutDingTalk: (payload?: { profile?: string; all?: boolean }) =>
+    requestJson<{ ok: boolean; status: DingTalkStatusResponse }>("/api/integrations/dingtalk/logout", payload || {}),
+  listDingTalkWikis: (scope: "org" | "my" | "all" = "all") =>
+    requestJson<{ spaces: DingTalkWikiSpace[]; complete: boolean; connected_map: Record<string, string> }>(
+      `/api/integrations/dingtalk/wikis?scope=${encodeURIComponent(scope)}`,
+    ),
+  previewDingTalkMinutes: (params: { scope?: "mine" | "shared" | "all"; days?: number; tag_id?: string }) => {
+    const qs = new URLSearchParams();
+    if (params.scope) qs.set("scope", params.scope);
+    if (params.days !== undefined) qs.set("days", String(params.days));
+    if (params.tag_id) qs.set("tag_id", params.tag_id);
+    return requestJson<DingTalkMinutesPreviewResponse>(
+      `/api/integrations/dingtalk/minutes/preview?${qs.toString()}`,
+    );
+  },
+  connectDingTalkSource: (payload: {
+    source_type: "dingtalk_wiki" | "dingtalk_minutes";
+    target_id: string;
+    name?: string;
+    filter?: { scope?: string; days?: number; tag_id?: string };
+    sync_now?: boolean;
+    async?: boolean;
+  }) =>
+    requestJson<{
+      ok: boolean;
+      created: boolean;
+      vault_id: string;
+      source_type: string;
+      target_id: string;
+      name: string;
+      job?: AsyncJobRecord | null;
+    }>("/api/integrations/dingtalk/connect", payload),
+  syncDingTalkVault: (vault_id: string, force = false) =>
+    requestJson<AsyncJobRecord>("/api/integrations/dingtalk/sync", { vault_id, force }),
+  disconnectDingTalk: (payload: { vault_id?: string; logout?: boolean }) =>
+    requestJson<{ ok: boolean; removed_vault: boolean; status: DingTalkStatusResponse }>(
+      "/api/integrations/dingtalk/disconnect",
+      payload,
+    ),
+
   // Logs & Telemetry
   logsList: (params: {
     limit?: number;
@@ -1387,6 +1451,7 @@ export async function streamAgentAsk(
     workbench_active?: boolean;
     ephemeral_ws_id?: string;
     explicit_visual_focus?: boolean;
+    use_dingtalk_live?: boolean;
     history?: { q: string; a: string; status?: string; error?: string; citations?: AgentCitation[] }[];
   },
   handlers: {

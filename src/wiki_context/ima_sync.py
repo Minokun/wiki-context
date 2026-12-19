@@ -891,9 +891,9 @@ def sync_ima_kb_to_vault(
     os.replace(tmp_state, state_file)
 
     if progress_cb:
-        progress_cb({"phase": "rebuilding_index", "done": total, "total": max(1, total), "current": "正在提取文本并重建搜索索引..."})
+        progress_cb({"phase": "extracting", "done": total, "total": max(1, total), "current": "正在提取文本并重建搜索索引..."})
 
-    vault_sync = sync_vault(vpath, force=force, config_dir=config_dir, rebuild=True)
+    vault_sync = sync_vault(vpath, force=force, config_dir=config_dir, rebuild=True, on_progress=progress_cb)
 
     return {
         "kb_id": kb_id,

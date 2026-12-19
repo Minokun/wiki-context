@@ -1238,6 +1238,26 @@ def _extract_catalog_summary(md: str, *, fallback: str, max_chars: int = 68) -> 
     return summary
 
 
+def _is_stub_mirror(m_path: Path) -> bool:
+    """Return True when a mirror's YAML frontmatter marks it as a sync placeholder stub."""
+    try:
+        with m_path.open("r", encoding="utf-8", errors="ignore") as fh:
+            head = fh.read(1024)
+    except OSError:
+        return False
+    if not head.startswith("---"):
+        return False
+    end = head.find("\n---", 3)
+    fm = head[3:end] if end != -1 else head[3:]
+    for ln in fm.splitlines():
+        s = ln.strip().lower()
+        if s in {"stub: true", 'stub: "true"', "stub: 'true'"}:
+            return True
+        if s.startswith("source_type:") and "dingtalk_wiki_stub" in s:
+            return True
+    return False
+
+
 def plan_compilation(
     vault: Path | str,
     *,
@@ -1291,6 +1311,23 @@ def plan_compilation(
         except Exception:
             pass
 
+    dingtalk_stub_rels: set[str] = set()
+    dt_state_p = cfg.root / ".dingtalk_sync_state.json"
+    if dt_state_p.is_file():
+        try:
+            dt_state = json.loads(dt_state_p.read_text(encoding="utf-8"))
+            dt_items = dt_state.get("items") if isinstance(dt_state, dict) else None
+            if isinstance(dt_items, dict):
+                for meta in dt_items.values():
+                    if (
+                        isinstance(meta, dict)
+                        and (meta.get("status") == "stub" or meta.get("kind") == "stub")
+                        and meta.get("rel_path")
+                    ):
+                        dingtalk_stub_rels.add(str(meta["rel_path"]).replace("\\", "/").lstrip("/"))
+        except Exception:
+            pass
+
     has_non_csv_doc = any(
         PurePosixPath(s).suffix.lower() not in {".csv", ".tsv"}
         for s in covered_sources
@@ -1300,11 +1337,13 @@ def plan_compilation(
         if not isinstance(entry, dict):
             continue
         norm_rel = src_rel.replace("\\", "/").lstrip("/")
-        if norm_rel in ima_stub_rels:
+        if norm_rel in ima_stub_rels or norm_rel in dingtalk_stub_rels:
             continue
         m_rel = str(entry.get("mirror") or f"{src_rel}.md").lstrip("/")
         m_path = cfg.mirrors_root / m_rel
         if not m_path.is_file() or mirror_skip_reason(m_path, m_rel, cfg=cfg, manifest_entry=entry) is not None:
+            continue
+        if _is_stub_mirror(m_path):
             continue
         if _compile_skip_reason(src_rel, cfg, include_images=include_images, skip_csv=False) is not None:
             continue

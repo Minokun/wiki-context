@@ -21,7 +21,7 @@ import subprocess
 import tempfile
 import urllib.request
 from pathlib import Path, PurePosixPath
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 
 from .compiler import LLM_PROVIDER_PRESETS, is_local_llm_url
 from .config import VaultConfig
@@ -529,8 +529,17 @@ def sync_vault(
     vlm_provider: HttpVLMProvider | None = None,
     config_dir: Path | str | None = None,
     rebuild: bool = True,
+    on_progress: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict:
     """Incrementally convert new/modified sources into ``mirrors/`` + ``mirrors/.assets/`` and rebuild index."""
+    def _emit(phase: str, done: int, total: int, current: str = "") -> None:
+        if on_progress is None:
+            return
+        try:
+            on_progress({"phase": phase, "done": done, "total": total, "current": current})
+        except Exception:
+            pass
+
     cfg = VaultConfig.load(vault)
     cfg.mirrors_root.mkdir(parents=True, exist_ok=True)
     if cfg.sources_path is None:
@@ -672,7 +681,11 @@ def sync_vault(
         preserved = 0
         failed_now = 0
 
-        for p, rel, pre_hash, is_explicit in pending:
+        if pending:
+            _emit("extracting", 0, len(pending), Path(pending[0][1]).name)
+
+        for idx, (p, rel, pre_hash, is_explicit) in enumerate(pending, start=1):
+            _emit("extracting", idx - 1, len(pending), Path(rel).name)
             ext = p.suffix.lower()
             doc: ExtractedDocument | None = None
             asset_dir = cfg.mirrors_root / ".assets" / rel
@@ -744,7 +757,14 @@ def sync_vault(
                 # Selective VLM captioning on extracted diagrams / sparse visual pages
                 if saved_assets and vlm is not None:
                     fig_captions: list[str] = []
-                    for a_item in saved_assets[:12]:
+                    fig_total = min(12, len(saved_assets))
+                    for a_idx, a_item in enumerate(saved_assets[:12], start=1):
+                        _emit(
+                            "extracting_visual",
+                            idx - 1,
+                            len(pending),
+                            f"{Path(rel).name}（视觉解析 {a_idx}/{fig_total}）",
+                        )
                         aid = a_item.get("asset_id") or ""
                         a_file = asset_dir / aid
                         if a_file.is_file():
@@ -883,6 +903,9 @@ def sync_vault(
             manifest[rel] = entry
             failed_map.pop(rel, None)
             converted += 1
+
+        if pending:
+            _emit("extracting", len(pending), len(pending), "")
 
         pruned = 0
         if source is None:
@@ -1026,6 +1049,7 @@ def sync_vault(
 
         index_summary = None
         if rebuild:
+            _emit("rebuilding_index", len(pending), max(1, len(pending)), "正在重建搜索索引...")
             from .indexer import rebuild_index
             index_summary = rebuild_index(cfg.root)
 

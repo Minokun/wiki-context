@@ -289,10 +289,26 @@ def clear_daemon_info(config_dir: Path) -> None:
 
 
 def resolve_external_tool(name: str) -> str | None:
-    """Locate CLI binaries (`pdftotext`, `pdftoppm`, `tailscale`, `soffice`) across GUI & shell environments."""
+    """Locate CLI binaries (`pdftotext`, `pdftoppm`, `tailscale`, `soffice`, `dws`) across GUI & shell environments."""
     clean = (name or "").strip()
     if not clean:
         return None
+
+    if clean == "dws":
+        env_bin = (os.environ.get("WCTX_DWS_BIN") or "").strip()
+        if env_bin:
+            ep = Path(env_bin).expanduser()
+            try:
+                if ep.is_file() and (os.name == "nt" or os.access(ep, os.X_OK)):
+                    return str(ep)
+            except OSError:
+                pass
+        wctx_managed = Path.home() / ".wiki-context" / "bin" / ("dws.exe" if os.name == "nt" else "dws")
+        try:
+            if wctx_managed.is_file() and (os.name == "nt" or os.access(wctx_managed, os.X_OK)):
+                return str(wctx_managed)
+        except OSError:
+            pass
 
     direct = shutil.which(clean)
     if direct:
@@ -341,6 +357,10 @@ def resolve_external_tool(name: str) -> str | None:
                 Path(r"C:\poppler\Library\bin") / exe,
                 Path(r"C:\ProgramData\chocolatey\bin") / exe,
                 Path.home() / "scoop" / "shims" / exe,
+            ])
+        elif clean == "dws":
+            candidates.extend([
+                local_app / "Programs" / "dws" / exe,
             ])
         candidates.append(local_app / "Programs" / "WikiContext" / "bin" / exe)
     else:
