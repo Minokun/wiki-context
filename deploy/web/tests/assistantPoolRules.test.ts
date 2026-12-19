@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   applyVaultMentionSelection,
   buildWorkbenchJumpPayload,
+  canSelectSingleVault,
   classifyCitationBadge,
   computeVaultSelectionState,
   extractAtMentionQuery,
@@ -12,14 +13,17 @@ import {
   formatJumpPayloadLocation,
   formatToolStepSummary,
   formatVaultRoutingTooltip,
+  formatVaultScopeSummary,
   getRetrievalModeNotice,
   groupCitationsByVault,
   isVaultPoolSelectable,
   partitionCitationsForDisplay,
+  pickCompatibleSelectAllVaults,
   pickDefaultSelectedVaults,
   extractCitedNumbersInOrder,
   reconcileVaultSelection,
   resolveBootOrCalibrationTab,
+  shouldCollapseVaultScope,
   shouldDefaultToAskTab,
   shouldOfferDeepResearchEscalation,
   splitDocumentForHighlight,
@@ -655,5 +659,116 @@ describe("reconcileVaultSelection auto-selection for newly authorized vaults", (
       isPersistedConversation: false,
     });
     assert.deepEqual(res.selectedIds, [LOCAL_SENS.id]);
+  });
+});
+
+describe("vault scope picker collapse and summary helpers", () => {
+  it("keeps <= 4 short vaults inline and collapses > 4 or long-named sets", () => {
+    assert.equal(
+      shouldCollapseVaultScope([
+        { name: "研发库" },
+        { name: "财务资料" },
+        { name: "算法部" },
+        { name: "我的文档" },
+      ]),
+      false,
+    );
+    assert.equal(
+      shouldCollapseVaultScope([
+        { name: "a" },
+        { name: "b" },
+        { name: "c" },
+        { name: "d" },
+        { name: "e" },
+      ]),
+      true,
+    );
+    assert.equal(
+      shouldCollapseVaultScope([
+        { name: "JC24-14上海21号线接触网作业车网检项目" },
+        { name: "JC25-02宁波至象山市域动车组项目弓网在线监测系统" },
+      ]),
+      true,
+    );
+    assert.equal(
+      shouldCollapseVaultScope([
+        { name: "a".repeat(21) },
+        { name: "b".repeat(21) },
+      ]),
+      false,
+    );
+    assert.equal(
+      shouldCollapseVaultScope([
+        { name: "a".repeat(21) },
+        { name: "b".repeat(22) },
+      ]),
+      true,
+    );
+  });
+
+  it("formats compact summaries across setup, empty, single, pair, partial, and all states", () => {
+    const auth = [
+      { id: "v1", name: "算法部" },
+      { id: "v2", name: "研发管理" },
+      { id: "v3", name: "我的文档" },
+      { id: "v4", name: "财务类资料" },
+    ];
+    assert.deepEqual(
+      formatVaultScopeSummary({ authorized: [], selectedIds: [], setupNeededCount: 3 }),
+      { label: "暂未开启知识库", countBadge: "3 待配置", tone: "setup" },
+    );
+    assert.deepEqual(
+      formatVaultScopeSummary({ authorized: [], selectedIds: [], setupNeededCount: 0 }),
+      { label: "暂未开启知识库", countBadge: "", tone: "setup" },
+    );
+    assert.deepEqual(
+      formatVaultScopeSummary({ authorized: auth, selectedIds: [], setupNeededCount: 0 }),
+      { label: "未选知识库", countBadge: "0/4", tone: "empty" },
+    );
+    assert.deepEqual(
+      formatVaultScopeSummary({ authorized: [auth[0]], selectedIds: ["v1"], setupNeededCount: 0 }),
+      { label: "算法部", countBadge: "", tone: "default" },
+    );
+    assert.deepEqual(
+      formatVaultScopeSummary({ authorized: auth, selectedIds: ["v1"], setupNeededCount: 0 }),
+      { label: "算法部", countBadge: "1/4", tone: "default" },
+    );
+    assert.deepEqual(
+      formatVaultScopeSummary({ authorized: auth, selectedIds: ["v1", "v2"], setupNeededCount: 0 }),
+      { label: "算法部、研发管理", countBadge: "2/4", tone: "default" },
+    );
+    assert.deepEqual(
+      formatVaultScopeSummary({ authorized: auth, selectedIds: ["v1", "v2", "v3"], setupNeededCount: 0 }),
+      { label: "已选知识库", countBadge: "3/4", tone: "default" },
+    );
+    assert.deepEqual(
+      formatVaultScopeSummary({ authorized: auth, selectedIds: ["v1", "v2", "v3", "v4"], setupNeededCount: 0 }),
+      { label: "全部知识库", countBadge: "4", tone: "default" },
+    );
+  });
+
+  it("picks compatible select-all vaults respecting persistence and sensitive pools", () => {
+    const vaults = [LOCAL_NORM, LOCAL_SENS, REM_ALLOW, REM_ONLY_LOCAL];
+    assert.deepEqual(pickCompatibleSelectAllVaults(vaults), [LOCAL_NORM.id, REM_ALLOW.id]);
+    assert.deepEqual(pickCompatibleSelectAllVaults(vaults, { isPersistedConversation: true }), [
+      LOCAL_NORM.id,
+      REM_ALLOW.id,
+    ]);
+    assert.deepEqual(pickCompatibleSelectAllVaults([LOCAL_SENS, REM_ONLY_LOCAL]), [LOCAL_SENS.id]);
+    assert.deepEqual(
+      pickCompatibleSelectAllVaults([LOCAL_SENS, REM_ONLY_LOCAL], { isPersistedConversation: true }),
+      [],
+    );
+    assert.deepEqual(pickCompatibleSelectAllVaults([REM_ONLY_LOCAL]), [REM_ONLY_LOCAL.id]);
+  });
+
+  it("checks single-vault selection validity under persistence and authorization rules", () => {
+    const unauth: VaultPoolEntry = { ...LOCAL_NORM, id: "v-unauth", authorized: false };
+    const vaults = [LOCAL_NORM, LOCAL_SENS, REM_ALLOW, REM_ONLY_LOCAL, unauth];
+    assert.equal(canSelectSingleVault(vaults, LOCAL_NORM.id), true);
+    assert.equal(canSelectSingleVault(vaults, LOCAL_SENS.id), true);
+    assert.equal(canSelectSingleVault(vaults, LOCAL_SENS.id, { isPersistedConversation: true }), false);
+    assert.equal(canSelectSingleVault(vaults, REM_ONLY_LOCAL.id, { isPersistedConversation: true }), false);
+    assert.equal(canSelectSingleVault(vaults, unauth.id), false);
   });
 });

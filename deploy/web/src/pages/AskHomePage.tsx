@@ -39,6 +39,7 @@ import { DingTalkConnectModal } from "../components/DingTalkConnectModal";
 import { DocumentStudioPane } from "../components/DocumentStudioPane";
 import { RemoteConfirmModal } from "../components/RemoteConfirmModal";
 import { SafeMarkdownView } from "../components/SafeMarkdownView";
+import { VaultScopePicker } from "../components/VaultScopePicker";
 import { VisualAssetStrip } from "../components/VisualAssetStrip";
 import { extractInlineVaultAssetKeys } from "../utils/assistantMarkdown";
 import { makeCitationKey, useAgentChat } from "../hooks/useAgentChat";
@@ -61,7 +62,6 @@ import {
   filterMentionVaults,
   formatCitationLocation,
   formatToolStepSummary,
-  formatVaultRoutingTooltip,
   getRetrievalModeNotice,
   groupCitationsByVault,
   isVaultSensitivePool,
@@ -2060,122 +2060,28 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
                       <span>先规划再检索</span>
                     </label>
                   )}
-                  <span className="text-[11px] font-semibold text-[var(--ink-muted)]">检索范围：</span>
-                  {authorizedVaultItems.map(({ id, info }) => {
-                    const selected = selectedVaultIds.includes(id);
-                    const pState = poolSelection.perVault[id];
-                    const disabled = Boolean(pState?.disabled);
-                    const entry = poolEntries.find((e) => e.id === id);
-                    const isSensPool = entry ? isVaultSensitivePool(entry) : Boolean(info.sensitive);
-                    return (
-                      <button
-                        key={id}
-                        type="button"
-                        disabled={disabled}
-                        title={disabled ? pState?.disabledReason : formatVaultRoutingTooltip({ id, ...info })}
-                        onClick={() => toggleVault(id)}
-                        className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors ${
-                          selected
-                            ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
-                            : disabled
-                              ? "cursor-not-allowed border-[var(--border-subtle)] bg-[var(--bg-muted)]/60 text-[var(--ink-muted)] opacity-60"
-                              : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--ink-secondary)] hover:border-[var(--border-strong)]"
-                        }`}
-                      >
-                        {info.kind === "remote" && <Globe className="h-3 w-3 shrink-0" />}
-                        {isSensPool && <Lock className="h-3 w-3 shrink-0 text-amber-600" />}
-                        <span>{info.name || id}</span>
-                        {info.probe_pending && info.boot_eligible && (
-                          <span className="rounded bg-amber-500/15 px-1 text-[10px] text-amber-700 dark:text-amber-300">
-                            正在探测远端网关…
-                          </span>
-                        )}
-                        {info.kind === "remote" && (
-                          <span
-                            role="button"
-                            tabIndex={0}
-                            title="查看远端画像 / 编辑补充描述"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setModalState({
-                                open: true,
-                                mode: "description",
-                                vaultId: id,
-                                vaultName: info.name || id,
-                                initialDesc: info.manual_description || "",
-                              });
-                            }}
-                            onKeyDown={(e) => {
-                              if (e.key === "Enter" || e.key === " ") {
-                                e.stopPropagation();
-                                e.preventDefault();
-                                setModalState({
-                                  open: true,
-                                  mode: "description",
-                                  vaultId: id,
-                                  vaultName: info.name || id,
-                                  initialDesc: info.manual_description || "",
-                                });
-                              }
-                            }}
-                            className="ml-0.5 rounded p-0.5 text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
-                          >
-                            <Edit3 className="h-2.5 w-2.5" />
-                          </span>
-                        )}
-                      </button>
-                    );
-                  })}
-
-                  {/* Quick chips for un-enabled / undeclared vaults */}
-                  {setupNeededVaultItems.map(({ id, info }) => {
-                    const isForbid = info.llm_egress === "forbid";
-                    const canConfirm = Boolean(info.needs_undeclared_confirm && !info.blocked_reason?.includes("回环"));
-                    const canEnable = Boolean(!isForbid && (!info.blocked_reason || info.needs_reconfirm));
-                    return (
-                      <div
-                        key={id}
-                        className="inline-flex items-center gap-1 rounded-full border border-dashed border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--ink-muted)]"
-                      >
-                        <span>{info.name || id}</span>
-                        {isForbid ? (
-                          <span className="text-[10px] text-rose-500">禁止外发</span>
-                        ) : canConfirm ? (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setModalState({
-                                open: true,
-                                mode: "confirm",
-                                vaultId: id,
-                                vaultName: info.name || id,
-                                initialDesc: info.manual_description || "",
-                              })
-                            }
-                            className="font-semibold text-[var(--accent)] hover:underline"
-                          >
-                            确认启用
-                          </button>
-                        ) : canEnable ? (
-                          <button
-                            type="button"
-                            disabled={togglingVid === id}
-                            onClick={() => void handleToggleEnableVault(id, true)}
-                            className="font-semibold text-[var(--accent)] hover:underline disabled:opacity-50"
-                          >
-                            {togglingVid === id ? "..." : "开启"}
-                          </button>
-                        ) : (
-                          <span
-                            className={`text-[10px] ${info.kind === "remote" && info.online === false ? "font-semibold text-rose-500" : ""}`}
-                            title={info.online_error || info.blocked_reason}
-                          >
-                            {info.kind === "remote" && info.online === false ? "离线" : "受限"}
-                          </span>
-                        )}
-                      </div>
-                    );
-                  })}
+                  <VaultScopePicker
+                    authorizedVaultItems={authorizedVaultItems}
+                    setupNeededVaultItems={setupNeededVaultItems}
+                    poolEntries={poolEntries}
+                    poolSelection={poolSelection}
+                    selectedVaultIds={selectedVaultIds}
+                    isPersistedConv={isPersistedConv}
+                    isIncognito={isIncognito}
+                    togglingVid={togglingVid}
+                    onToggleVault={toggleVault}
+                    onSelectVaultIdsDirectly={selectVaultIdsDirectly}
+                    onToggleEnableVault={(id, enable) => void handleToggleEnableVault(id, enable)}
+                    onOpenRemoteModal={(p) =>
+                      setModalState({
+                        open: true,
+                        mode: p.mode,
+                        vaultId: p.vaultId,
+                        vaultName: p.vaultName,
+                        initialDesc: p.initialDesc,
+                      })
+                    }
+                  />
                 </div>
 
                 {llmReady && authorizedVaultItems.length === 0 && offlineOrBlockedRemoteItem && (

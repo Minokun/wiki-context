@@ -1,6 +1,8 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
+  buildVaultCallDistribution,
+  computeGlobalVaultTotals,
   formatSyncPhase,
   formatSyncProgressLabel,
   formatUnsyncedTooltip,
@@ -194,5 +196,121 @@ describe("vaultStatus helpers", () => {
     assert.equal(syncingStatus.hasUnsynced, false);
     assert.equal(syncingStatus.unsyncedCount, 0);
     assert.equal(syncingStatus.isError, false);
+  });
+
+  it("aggregates global vault totals across local and remote vaults", () => {
+    const totals = computeGlobalVaultTotals(
+      [
+        {
+          id: "v1",
+          kind: "local",
+          docs: 16,
+          wiki_docs: 1,
+          active_memory_notes: 2,
+          sections: 231,
+          source_bytes: 1600,
+          workspace_bytes: 500,
+          unsynced_count: 3,
+          uncompiled_count: 4,
+          stale_count: 1,
+        },
+        {
+          id: "v2",
+          kind: "local",
+          docs: 63,
+          wiki_docs: 26,
+          active_memory_notes: 0,
+          sections: 1000,
+          source_bytes: 4000,
+          workspace_bytes: 1200,
+          unsynced_count: 0,
+          uncompiled_count: 0,
+          stale_count: 0,
+          compile_job: { job_id: "j2", kind: "compile", status: "running" },
+        },
+        {
+          id: "v3",
+          kind: "remote",
+          docs: 100,
+          wiki_docs: 40,
+          active_memory_notes: 5,
+          sections: 800,
+          source_bytes: 0,
+          workspace_bytes: 0,
+          unsynced_count: 9,
+          uncompiled_count: 7,
+          stale_count: 2,
+        },
+      ],
+      { v1: { status: "running" } },
+      {},
+    );
+
+    assert.deepEqual(totals, {
+      vaultCount: 3,
+      localCount: 2,
+      remoteCount: 1,
+      docs: 179,
+      wikiDocs: 67,
+      activeMemoryNotes: 7,
+      sections: 2031,
+      sourceBytes: 5600,
+      workspaceBytes: 1700,
+      unsyncedCount: 3,
+      pendingCompileCount: 5,
+      syncingCount: 1,
+      compilingCount: 1,
+    });
+  });
+
+  it("builds 24h call distribution hiding zero vaults and surfacing unmatched calls", () => {
+    const vaults = [
+      { id: "algo", name: "算法部" },
+      { id: "rd", name: "研发 & 技术" },
+      { id: "fin", name: "财务类资料" },
+      { id: "qianji", name: "千机大模型" },
+      { id: "gw", name: "成都弓网" },
+    ];
+
+    const withOther = buildVaultCallDistribution(
+      vaults,
+      [
+        { vault_id: "algo", count: 1 },
+        { vault_id: "fin", count: 10 },
+        { vault_id: "qianji", count: 1 },
+        { vault_id: "gw", count: 3 },
+        { vault_id: "deleted-vault", count: 6 },
+      ],
+      21,
+    );
+    assert.equal(withOther.total, 21);
+    assert.equal(withOther.matchedCalls, 15);
+    assert.equal(withOther.otherCalls, 6);
+    assert.equal(withOther.zeroCount, 1);
+    assert.deepEqual(
+      withOther.activeItems.map((x) => ({ id: x.id, count: x.count, isOther: x.isOther })),
+      [
+        { id: "fin", count: 10, isOther: false },
+        { id: "gw", count: 3, isOther: false },
+        { id: "algo", count: 1, isOther: false },
+        { id: "qianji", count: 1, isOther: false },
+        { id: "__other__", count: 6, isOther: true },
+      ],
+    );
+    const pctSum = withOther.activeItems.reduce((acc, x) => acc + x.pct, 0);
+    assert.ok(Math.abs(pctSum - 100) < 1e-6);
+
+    const exact = buildVaultCallDistribution(
+      vaults.slice(0, 2),
+      [
+        { vault_id: "algo", count: 4 },
+        { vault_id: "rd", count: 6 },
+      ],
+      10,
+    );
+    assert.equal(exact.otherCalls, 0);
+    assert.equal(exact.zeroCount, 0);
+    assert.equal(exact.activeItems.some((x) => x.isOther), false);
+    assert.equal(exact.activeItems[0].id, "rd");
   });
 });

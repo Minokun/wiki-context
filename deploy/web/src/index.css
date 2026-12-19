@@ -166,6 +166,16 @@ dialog::backdrop {
   display: none;
 }
 
+/* Vault scope upward popover anchored to its trigger when CSS Anchor Positioning is available */
+@supports (position-area: block-start span-inline-end) {
+  [popover].vault-scope-popover {
+    inset: auto;
+    margin: 0 0 0.5rem 0;
+    position-area: block-start span-inline-end;
+    position-try-fallbacks: flip-inline, flip-block, flip-block flip-inline;
+  }
+}
+
 /* KaTeX dark mode & overflow polish */
 .katex-display {
   overflow-x: auto;

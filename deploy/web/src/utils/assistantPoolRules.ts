@@ -820,3 +820,96 @@ export function splitDocumentForHighlight(
     hasHighlight: true,
   };
 }
+
+/** True when vault pills should collapse into a compact single-row trigger + popover picker. */
+export function shouldCollapseVaultScope(items: { name: string }[]): boolean {
+  if (items.length > 4) return true;
+  const totalChars = items.reduce((sum, item) => sum + String(item.name || "").trim().length, 0);
+  return totalChars > 42;
+}
+
+export interface VaultScopeSummary {
+  label: string;
+  countBadge: string;
+  tone: "default" | "empty" | "setup";
+}
+
+/** Format compact summary label and counter badge for the collapsed vault scope trigger. */
+export function formatVaultScopeSummary(params: {
+  authorized: { id: string; name: string }[];
+  selectedIds: string[];
+  setupNeededCount: number;
+}): VaultScopeSummary {
+  const { authorized, selectedIds, setupNeededCount } = params;
+  if (authorized.length === 0) {
+    return {
+      label: "暂未开启知识库",
+      countBadge: setupNeededCount > 0 ? `${setupNeededCount} 待配置` : "",
+      tone: "setup",
+    };
+  }
+  const nameById = new Map<string, string>();
+  for (const item of authorized) {
+    nameById.set(item.id, (item.name || item.id).trim() || item.id);
+  }
+  const count = selectedIds.length;
+  if (count === 0) {
+    return {
+      label: "未选知识库",
+      countBadge: `0/${authorized.length}`,
+      tone: "empty",
+    };
+  }
+  if (count === authorized.length && authorized.length > 1) {
+    return {
+      label: "全部知识库",
+      countBadge: `${count}`,
+      tone: "default",
+    };
+  }
+  if (count === 1) {
+    const id = selectedIds[0];
+    return {
+      label: nameById.get(id) || id,
+      countBadge: authorized.length > 1 ? `1/${authorized.length}` : "",
+      tone: "default",
+    };
+  }
+  if (count === 2) {
+    const first = nameById.get(selectedIds[0]) || selectedIds[0];
+    const second = nameById.get(selectedIds[1]) || selectedIds[1];
+    return {
+      label: `${first}、${second}`,
+      countBadge: `${count}/${authorized.length}`,
+      tone: "default",
+    };
+  }
+  return {
+    label: "已选知识库",
+    countBadge: `${count}/${authorized.length}`,
+    tone: "default",
+  };
+}
+
+/** Pick compatible vault IDs for "select all" respecting cross-pool and persistence isolation. */
+export function pickCompatibleSelectAllVaults(
+  vaults: VaultPoolEntry[],
+  options?: { isPersistedConversation?: boolean },
+): string[] {
+  const isPersisted = Boolean(options?.isPersistedConversation);
+  const selectable = vaults.filter(
+    (v) => isVaultPoolSelectable(v) && !(isPersisted && isVaultSensitivePool(v)),
+  );
+  if (selectable.length === 0) return [];
+  const candidateIds = pickDefaultSelectedVaults(selectable);
+  return computeVaultSelectionState(vaults, candidateIds, options).validSelectedIds;
+}
+
+/** True when selecting the given vault alone is valid under current pool/persistence rules. */
+export function canSelectSingleVault(
+  vaults: VaultPoolEntry[],
+  vaultId: string,
+  options?: { isPersistedConversation?: boolean },
+): boolean {
+  return computeVaultSelectionState(vaults, [vaultId], options).validSelectedIds.includes(vaultId);
+}

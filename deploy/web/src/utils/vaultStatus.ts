@@ -202,3 +202,169 @@ export function getVaultSummaryStatusText(
 
   return { text: "已全部同步", tone: "muted" };
 }
+
+export interface GlobalVaultTotals {
+  vaultCount: number;
+  localCount: number;
+  remoteCount: number;
+  docs: number;
+  wikiDocs: number;
+  activeMemoryNotes: number;
+  sections: number;
+  sourceBytes: number;
+  workspaceBytes: number;
+  unsyncedCount: number;
+  pendingCompileCount: number;
+  syncingCount: number;
+  compilingCount: number;
+}
+
+/** Aggregate document, summary, memory, index, byte, and active job counts across all vaults. */
+export function computeGlobalVaultTotals(
+  vaults: Pick<
+    VaultInfo,
+    | "id"
+    | "kind"
+    | "docs"
+    | "wiki_docs"
+    | "active_memory_notes"
+    | "sections"
+    | "source_bytes"
+    | "workspace_bytes"
+    | "unsynced_count"
+    | "uncompiled_count"
+    | "stale_count"
+    | "sync_job"
+    | "compile_job"
+  >[],
+  syncJobs?: Record<string, Pick<AsyncJobRecord, "status">>,
+  compileJobs?: Record<string, Pick<AsyncJobRecord, "status">>,
+): GlobalVaultTotals {
+  let localCount = 0;
+  let remoteCount = 0;
+  let docs = 0;
+  let wikiDocs = 0;
+  let activeMemoryNotes = 0;
+  let sections = 0;
+  let sourceBytes = 0;
+  let workspaceBytes = 0;
+  let unsyncedCount = 0;
+  let pendingCompileCount = 0;
+  let syncingCount = 0;
+  let compilingCount = 0;
+
+  for (const v of vaults) {
+    const isLocal = v.kind !== "remote";
+    if (isLocal) localCount += 1;
+    else remoteCount += 1;
+
+    docs += Math.max(0, v.docs || 0);
+    wikiDocs += Math.max(0, v.wiki_docs || 0);
+    activeMemoryNotes += Math.max(0, v.active_memory_notes || 0);
+    sections += Math.max(0, v.sections || 0);
+    sourceBytes += Math.max(0, v.source_bytes || 0);
+    workspaceBytes += Math.max(0, v.workspace_bytes || 0);
+
+    if (isLocal) {
+      unsyncedCount += Math.max(0, v.unsynced_count || 0);
+      pendingCompileCount += Math.max(0, (v.uncompiled_count || 0) + (v.stale_count || 0));
+    }
+
+    const syncRunning = (syncJobs?.[v.id]?.status || v.sync_job?.status) === "running";
+    if (syncRunning) syncingCount += 1;
+
+    const compileRunning = (compileJobs?.[v.id]?.status || v.compile_job?.status) === "running";
+    if (compileRunning) compilingCount += 1;
+  }
+
+  return {
+    vaultCount: vaults.length,
+    localCount,
+    remoteCount,
+    docs,
+    wikiDocs,
+    activeMemoryNotes,
+    sections,
+    sourceBytes,
+    workspaceBytes,
+    unsyncedCount,
+    pendingCompileCount,
+    syncingCount,
+    compilingCount,
+  };
+}
+
+export interface VaultCallShareItem {
+  id: string;
+  name: string;
+  count: number;
+  pct: number;
+  isOther: boolean;
+}
+
+export interface VaultCallDistribution {
+  total: number;
+  matchedCalls: number;
+  otherCalls: number;
+  zeroCount: number;
+  activeItems: VaultCallShareItem[];
+}
+
+/** Build sorted 24h query distribution hiding zero-query vaults and accounting for unmatched calls. */
+export function buildVaultCallDistribution(
+  vaults: Pick<VaultInfo, "id" | "name">[],
+  byVault: { vault_id: string; count: number }[] | undefined,
+  totalCalls: number,
+): VaultCallDistribution {
+  const countMap: Record<string, number> = {};
+  for (const row of byVault || []) {
+    if (!row?.vault_id) continue;
+    countMap[row.vault_id] = (countMap[row.vault_id] || 0) + Math.max(0, row.count || 0);
+  }
+
+  const activeRows: { id: string; name: string; count: number; order: number }[] = [];
+  let zeroCount = 0;
+  let matchedCalls = 0;
+
+  vaults.forEach((v, idx) => {
+    const cnt = countMap[v.id] || 0;
+    if (cnt > 0) {
+      matchedCalls += cnt;
+      activeRows.push({ id: v.id, name: v.name || v.id, count: cnt, order: idx });
+    } else {
+      zeroCount += 1;
+    }
+  });
+
+  activeRows.sort((a, b) => b.count - a.count || a.order - b.order);
+
+  const total = Math.max(0, totalCalls || 0);
+  const otherCalls = Math.max(0, total - matchedCalls);
+  const denominator = Math.max(1, total, matchedCalls);
+
+  const activeItems: VaultCallShareItem[] = activeRows.map((r) => ({
+    id: r.id,
+    name: r.name,
+    count: r.count,
+    pct: (r.count / denominator) * 100,
+    isOther: false,
+  }));
+
+  if (otherCalls > 0) {
+    activeItems.push({
+      id: "__other__",
+      name: "其他 / 跨库",
+      count: otherCalls,
+      pct: (otherCalls / denominator) * 100,
+      isOther: true,
+    });
+  }
+
+  return {
+    total,
+    matchedCalls,
+    otherCalls,
+    zeroCount,
+    activeItems,
+  };
+}

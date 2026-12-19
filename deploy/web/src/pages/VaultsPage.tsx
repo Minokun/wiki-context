@@ -17,6 +17,7 @@ import {
   Globe,
   HardDrive,
   KeyRound,
+  Layers,
   Link2,
   Loader2,
   Lock,
@@ -32,6 +33,8 @@ import {
 import { api } from "../api/client";
 import { formatShanghaiDateTime } from "../utils/time";
 import {
+  buildVaultCallDistribution,
+  computeGlobalVaultTotals,
   formatSyncPhase,
   formatSyncProgressLabel,
   formatUnsyncedTooltip,
@@ -1052,8 +1055,15 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
     return m;
   }, [stats]);
 
-  const totalVaultCalls = Math.max(1, stats?.total_calls || 0);
   const activeVaultCalls = activeVault ? vaultCallMap[activeVault.id] || 0 : 0;
+  const globalTotals = useMemo(
+    () => computeGlobalVaultTotals(vaults, syncJobs, compileJobs),
+    [vaults, syncJobs, compileJobs],
+  );
+  const callDistribution = useMemo(
+    () => buildVaultCallDistribution(vaults, stats?.by_vault, stats?.total_calls ?? 0),
+    [vaults, stats],
+  );
 
   const activeCompileJob = activeVault
     ? compileJobs[activeVault.id] || activeVault.compile_job || null
@@ -1068,316 +1078,93 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
     <div className="flex min-w-0 flex-1 flex-col overflow-hidden lg:flex-row">
       {/* Center Stage */}
       <main className="flex min-w-0 flex-1 flex-col overflow-y-auto bg-[var(--bg-surface)]">
-        {/* Stage Header */}
+        {/* Stage Header — Global Overview */}
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-default)] px-5 py-3.5">
           <div className="flex items-center gap-2.5">
-            <BrandGlyph
-              brand={activeVault?.kind === "remote" ? "tailscale" : "obsidian"}
-              className="h-5 w-5"
-            />
+            <Layers className="h-5 w-5 shrink-0 text-[var(--accent)]" />
             <div>
               <div className="flex flex-wrap items-center gap-2">
                 <h1 className="text-[15px] font-bold text-[var(--ink-primary)]">
-                  {activeVault ? activeVault.name : "我的知识库"}
+                  {vaults.length > 0 ? "知识库总览" : "我的知识库"}
                 </h1>
-                {activeVault && (
-                  <span
-                    className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-xs font-semibold ${
-                      isActiveSyncing
-                        ? "bg-cyan-500/15 text-cyan-700 ring-1 ring-cyan-400/50 dark:bg-cyan-500/20 dark:text-cyan-300 dark:ring-cyan-500/40"
-                        : activeVault.kind === "remote"
-                          ? activeVault.ready
-                            ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300"
-                            : "bg-rose-50 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300"
-                          : activeVault.source_available === false
-                            ? "bg-rose-50 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300"
-                            : activeVault.ready
-                              ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300"
-                              : "bg-amber-50 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300"
-                    }`}
-                  >
-                    {isActiveSyncing && <Loader2 className="h-3 w-3 animate-spin" />}
-                    {isActiveSyncing
-                      ? formatSyncProgressLabel(activeSyncJob)
-                      : activeVault.kind === "remote"
-                        ? activeVault.ready
-                          ? "共享知识库 · 已连接"
-                          : "共享知识库 · 连接异常"
-                        : activeVault.source_available === false
-                          ? "源目录离线"
-                          : activeVault.ready
-                            ? "就绪"
-                            : "正在建立索引"}
+                {vaults.length > 0 && (
+                  <span className="rounded-md bg-[var(--bg-muted)] px-2 py-0.5 text-xs font-medium text-[var(--ink-secondary)]">
+                    共 {globalTotals.vaultCount} 个库
+                    {globalTotals.remoteCount > 0
+                      ? `（本地 ${globalTotals.localCount} · 共享 ${globalTotals.remoteCount}）`
+                      : ""}
                   </span>
                 )}
-                {activeVault && activeVault.kind === "local" && (
-                  <span
-                    className={`rounded-md px-2 py-0.5 text-xs font-medium ${
-                      activeVault.source_type === "ima"
-                        ? "bg-sky-500/15 text-sky-700 dark:text-sky-300"
-                        : activeVault.source_type === "dingtalk_wiki" || activeVault.source_type === "dingtalk_minutes"
-                          ? "bg-cyan-500/15 text-cyan-700 dark:text-cyan-300"
-                          : activeVault.storage_mode === "managed"
-                            ? "bg-[var(--accent-soft)] text-[var(--accent)]"
-                            : "bg-[var(--bg-muted)] text-[var(--ink-secondary)]"
-                    }`}
-                  >
-                    {activeVault.source_type === "ima"
-                      ? "腾讯 ima 只读同步"
-                      : activeVault.source_type === "dingtalk_wiki"
-                        ? activeVault.sensitive
-                          ? "钉钉知识库 · 敏感只读"
-                          : "钉钉知识库 · 只读同步"
-                        : activeVault.source_type === "dingtalk_minutes"
-                          ? activeVault.sensitive
-                            ? "钉钉 AI 听记 · 敏感只读"
-                            : "钉钉 AI 听记 · 只读同步"
-                          : activeVault.storage_mode === "managed"
-                            ? "原目录只读"
-                            : "原地自包含"}
+                {globalTotals.syncingCount > 0 && (
+                  <span className="inline-flex items-center gap-1 rounded-md bg-cyan-500/15 px-2 py-0.5 text-xs font-semibold text-cyan-700 ring-1 ring-cyan-400/50 dark:bg-cyan-500/20 dark:text-cyan-300 dark:ring-cyan-500/40">
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                    {globalTotals.syncingCount} 个同步中
                   </span>
                 )}
-                {activeVault &&
-                  (activeVault.source_type === "dingtalk_wiki" || activeVault.source_type === "dingtalk_minutes") &&
-                  ((activeVault.dingtalk_stub_count ?? 0) > 0 || (activeVault.dingtalk_pending_count ?? 0) > 0) && (
-                    <span className="rounded-md bg-amber-500/15 px-2 py-0.5 text-xs font-medium text-amber-700 dark:text-amber-300">
-                      {(activeVault.dingtalk_stub_count ?? 0) > 0 ? `占位 ${activeVault.dingtalk_stub_count}` : ""}
-                      {(activeVault.dingtalk_stub_count ?? 0) > 0 && (activeVault.dingtalk_pending_count ?? 0) > 0 ? " · " : ""}
-                      {(activeVault.dingtalk_pending_count ?? 0) > 0 ? `待转写 ${activeVault.dingtalk_pending_count}` : ""}
-                    </span>
-                  )}
+                {globalTotals.compilingCount > 0 && (
+                  <span className="inline-flex items-center gap-1 rounded-md bg-[var(--accent-soft)] px-2 py-0.5 text-xs font-semibold text-[var(--accent)]">
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                    {globalTotals.compilingCount} 个整理中
+                  </span>
+                )}
+                {globalTotals.unsyncedCount > 0 && globalTotals.syncingCount === 0 && (
+                  <span className="rounded-md bg-amber-100 px-2 py-0.5 text-xs font-semibold text-amber-900 dark:bg-amber-950/60 dark:text-amber-300">
+                    待同步 {globalTotals.unsyncedCount} 项
+                  </span>
+                )}
+                {globalTotals.pendingCompileCount > 0 && globalTotals.compilingCount === 0 && (
+                  <span className="rounded-md bg-amber-100 px-2 py-0.5 text-xs font-semibold text-amber-900 dark:bg-amber-950/60 dark:text-amber-300">
+                    待整理 {globalTotals.pendingCompileCount} 篇
+                  </span>
+                )}
               </div>
-              <div className="mt-0.5 flex flex-wrap items-center gap-2 font-mono text-xs text-[var(--ink-muted)]">
-                <span className="truncate">
-                  {activeVault?.kind === "remote"
-                    ? activeVault.gateway_url || activeVault.mcp_url
-                    : activeVault?.sources_path ||
-                      activeVault?.path ||
-                      "点击「添加文件夹」即可接入本地 Markdown、PDF、Word、PPT 等文档"}
-                </span>
-                {activeVault && activeVault.kind === "local" && (activeVault.sources_path || activeVault.path) && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void handleOpenOrCopyPath(
-                        activeVault.sources_path || activeVault.path,
-                        "原始目录路径",
-                      )
-                    }
-                    className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 font-sans text-[11px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--accent)]"
-                    title={isTauriRuntime() ? "在访达/资源管理器中打开" : "复制路径"}
-                  >
-                    {isTauriRuntime() ? (
-                      <ExternalLink className="h-3 w-3" />
-                    ) : (
-                      <Copy className="h-3 w-3" />
-                    )}
-                    {isTauriRuntime() ? "打开" : "复制"}
-                  </button>
-                )}
-                {activeVault &&
-                  activeVault.kind === "local" &&
-                  activeVault.storage_mode === "managed" &&
-                  activeVault.source_available === false && (
-                    <button
-                      type="button"
-                      onClick={() => void chooseFolder("relink")}
-                      className="inline-flex shrink-0 items-center gap-1 rounded bg-amber-100 px-2 py-0.5 font-sans text-[11px] font-semibold text-amber-900 hover:bg-amber-200 dark:bg-amber-950/70 dark:text-amber-200"
-                    >
-                      <Link2 className="h-3 w-3" /> 重定位源目录
-                    </button>
-                  )}
+              <div className="mt-0.5 text-xs text-[var(--ink-muted)]">
+                {vaults.length > 0
+                  ? "汇总全部知识库的文档规模、索引状态与检索活跃度；在左侧或下方选择知识库即可在右侧查看单库详情与维护"
+                  : "点击「添加文件夹」即可接入本地 Markdown、PDF、Word、PPT 等文档"}
               </div>
             </div>
           </div>
         </div>
 
         <div className="space-y-4 p-5">
-          {/* Vault Content Overview */}
-          {activeVault && (
+          {/* Global Vault Content Overview */}
+          {vaults.length > 0 && (
             <section className="overflow-hidden rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-2xs">
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-4 py-2.5 text-xs">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="h-2 w-2 rounded-full bg-[var(--chart-http)]" />
-                  <span className="font-semibold text-[var(--ink-primary)]">资料概览</span>
-                  {(activeVault.source_bytes ?? 0) > 0 && (
+                  <span className="font-semibold text-[var(--ink-primary)]">全部知识库总览</span>
+                  {globalTotals.sourceBytes > 0 && (
                     <span
-                      title={`原始资料 ${formatBytes(activeVault.source_bytes)}${(activeVault.workspace_bytes ?? 0) > 0 ? ` · 镜像与索引占用 ${formatBytes(activeVault.workspace_bytes)}` : ""}`}
+                      title={`全部原始资料 ${formatBytes(globalTotals.sourceBytes)}${globalTotals.workspaceBytes > 0 ? ` · 镜像与索引占用 ${formatBytes(globalTotals.workspaceBytes)}` : ""}`}
                       className="rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[11px] text-[var(--ink-secondary)]"
                     >
-                      资料总大小 {formatBytes(activeVault.source_bytes)}
-                    </span>
-                  )}
-                  {activeVault.kind === "local" && activeUnsyncedCount > 0 && !isActiveSyncing && (
-                    <span
-                      title={activeUnsyncedTooltip}
-                      className="inline-flex items-center gap-1 rounded-md border border-amber-300/80 bg-amber-100 px-2 py-0.5 font-semibold text-amber-900 dark:border-amber-700/70 dark:bg-amber-950/60 dark:text-amber-300"
-                    >
-                      <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
-                      发现 {activeUnsyncedCount} 项未同步变更
-                    </span>
-                  )}
-                  {activeVault.kind === "local" && activePendingCount > 0 && !activeCompileJob && !isActiveSyncing && (
-                    <span className="rounded-md bg-amber-100 px-2 py-0.5 font-semibold text-amber-900 dark:bg-amber-950/60 dark:text-amber-300">
-                      {activePendingCount} 篇待整理
+                      资料总大小 {formatBytes(globalTotals.sourceBytes)}
                     </span>
                   )}
                 </div>
                 <div className="flex items-center gap-2">
-                  {activeVault.capabilities.can_sync && activeUnsyncedCount > 0 && !isActiveSyncing && (
-                    <button
-                      type="button"
-                      title={activeUnsyncedTooltip}
-                      onClick={() => void handleAsyncSync(activeVault.id, false)}
-                      className="inline-flex items-center gap-1 rounded-md border border-amber-400 bg-amber-500 px-2.5 py-0.5 text-[11px] font-semibold text-white shadow-xs hover:bg-amber-600 disabled:opacity-50 dark:border-amber-500 dark:bg-amber-600 dark:hover:bg-amber-500"
-                    >
-                      <RefreshCw className="h-3 w-3" />
-                      {`同步 (${activeUnsyncedCount})`}
-                    </button>
-                  )}
                   <span className="text-[var(--ink-secondary)]">
-                    近 24 小时被 AI 查询 {activeVaultCalls} 次
+                    近 24 小时总查询 {callDistribution.total} 次
                   </span>
                 </div>
               </div>
 
-              {/* Live Sync Progress Banner */}
-              {isActiveSyncing && activeSyncJob && (
-                <div className="border-b border-cyan-300/60 bg-cyan-50/85 px-4 py-2.5 text-xs dark:border-cyan-700/50 dark:bg-cyan-950/40">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="flex min-w-0 items-center gap-2 font-semibold text-cyan-800 dark:text-cyan-200">
-                      <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-cyan-600 dark:text-cyan-400" />
-                      <span className="shrink-0">{formatSyncPhase(activeSyncJob.progress?.phase)}</span>
-                      {activeSyncJob.progress?.current && (
-                        <span className="truncate font-normal text-cyan-700 dark:text-cyan-300">
-                          ({activeSyncJob.progress.current})
-                        </span>
-                      )}
-                    </span>
-                    <span className="shrink-0 font-mono font-semibold text-cyan-800 dark:text-cyan-200">
-                      {(activeSyncJob.progress?.total ?? 0) > 0
-                        ? `${activeSyncJob.progress?.done ?? 0} / ${activeSyncJob.progress?.total}`
-                        : (activeSyncJob.progress?.done ?? 0) > 0
-                          ? `已发现 ${activeSyncJob.progress?.done} 项`
-                          : "后台处理中..."}
-                    </span>
-                  </div>
-                  <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-cyan-200/70 dark:bg-cyan-900/60">
-                    {(activeSyncJob.progress?.total ?? 0) > 0 ? (
-                      <div
-                        className="h-full rounded-full bg-cyan-500 transition-all duration-300"
-                        style={{
-                          width: `${Math.min(
-                            100,
-                            Math.max(
-                              8,
-                              Math.round(
-                                ((activeSyncJob.progress?.done ?? 0) /
-                                  Math.max(1, activeSyncJob.progress?.total ?? 1)) *
-                                  100,
-                              ),
-                            ),
-                          )}%`,
-                        }}
-                      />
-                    ) : (
-                      <div className="h-full w-2/5 animate-pulse rounded-full bg-cyan-500" />
-                    )}
-                  </div>
-                </div>
-              )}
-
-              {/* Live AI Compiler Progress Banner */}
-              {activeCompileJob && activeCompileJob.status === "running" && (
-                <div className="border-b border-[var(--border-subtle)] bg-[var(--accent-soft)]/70 px-4 py-2.5 text-xs">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="flex items-center gap-2 font-semibold text-[var(--accent)]">
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      {formatCompilePhase(activeCompileJob.progress?.phase)}
-                      {activeCompileJob.progress?.current
-                        ? ` (${activeCompileJob.progress.current})`
-                        : ""}
-                    </span>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-mono font-semibold text-[var(--ink-secondary)]">
-                        {activeCompileJob.progress?.done ?? 0} /{" "}
-                        {Math.max(1, activeCompileJob.progress?.total ?? 1)}
-                        {(activeCompileJob.progress?.failed_count ?? 0) > 0 && (
-                          <span className="ml-2 font-sans font-normal text-rose-600 dark:text-rose-400">
-                            失败 {activeCompileJob.progress?.failed_count}
-                          </span>
-                        )}
-                        {(activeCompileJob.progress?.batch_limit ?? 0) > 0 &&
-                          (activeCompileJob.progress?.pending_total ?? activePendingCount) >
-                            (activeCompileJob.progress?.total ?? 0) && (
-                            <span className="ml-2 font-sans font-normal text-[var(--ink-muted)]">
-                              本批上限 {activeCompileJob.progress?.batch_limit} 篇 · 共{" "}
-                              {activeCompileJob.progress?.pending_total ?? activePendingCount} 篇待整理
-                            </span>
-                          )}
-                        {(activeCompileJob.progress?.batch_limit ?? 0) === 0 &&
-                          (activeCompileJob.progress?.pending_total ?? 0) >
-                            (activeCompileJob.progress?.total ?? 0) && (
-                            <span className="ml-2 font-sans font-normal text-[var(--ink-muted)]">
-                              已归并覆盖 {activeCompileJob.progress?.pending_total} 篇待整理文档
-                            </span>
-                          )}
-                      </span>
-                      <button
-                        type="button"
-                        disabled={
-                          cancellingJobId === activeCompileJob.job_id ||
-                          activeCompileJob.progress?.phase === "cancelling"
-                        }
-                        onClick={() => void handleCancelCompile(activeCompileJob.job_id)}
-                        className="inline-flex items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)] hover:border-rose-400 hover:text-rose-600 disabled:opacity-50 dark:hover:text-rose-400"
-                      >
-                        <Square className="h-2.5 w-2.5 fill-current" />
-                        {activeCompileJob.progress?.phase === "cancelling" ? "正在停止" : "停止"}
-                      </button>
-                    </div>
-                  </div>
-                  <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-muted)]">
-                    <div
-                      className="h-full rounded-full bg-[var(--accent)] transition-all duration-300"
-                      style={{
-                        width: `${Math.min(
-                          100,
-                          Math.max(
-                            8,
-                            Math.round(
-                              ((activeCompileJob.progress?.done ?? 0) /
-                                Math.max(1, activeCompileJob.progress?.total ?? 1)) *
-                                100,
-                            ),
-                          ),
-                        )}%`,
-                      }}
-                    />
-                  </div>
-                </div>
-              )}
-
               <div className="grid grid-cols-2 divide-x divide-y divide-[var(--border-subtle)] sm:grid-cols-4 sm:divide-y-0">
                 <div className="p-3.5">
-                  <div className="text-xs text-[var(--ink-muted)]">原始文档</div>
+                  <div className="text-xs text-[var(--ink-muted)]">原始文档总计</div>
                   <div className="mt-1 font-disp text-2xl font-extrabold text-[var(--ink-primary)]">
-                    {activeVault.docs}
+                    {globalTotals.docs}
                   </div>
-                  <div
-                    className="mt-0.5 truncate text-xs text-[var(--ink-muted)]"
-                    title={(activeVault.source_bytes ?? 0) > 0 ? `原始资料 ${formatBytes(activeVault.source_bytes)}${(activeVault.workspace_bytes ?? 0) > 0 ? ` · 镜像与索引占用 ${formatBytes(activeVault.workspace_bytes)}` : ""}` : undefined}
-                  >
-                    {activeVault.sources_dir || "原文档"} 文件夹
-                    {(activeVault.source_bytes ?? 0) > 0 ? ` · 共 ${formatBytes(activeVault.source_bytes)}` : ""}
+                  <div className="mt-0.5 truncate text-xs text-[var(--ink-muted)]">
+                    共 {globalTotals.vaultCount} 个知识库
+                    {globalTotals.sourceBytes > 0 ? ` · ${formatBytes(globalTotals.sourceBytes)}` : ""}
                   </div>
-                  {activeVault.kind === "local" && activeUnsyncedCount > 0 && !isActiveSyncing && (
-                    <div
-                      title={activeUnsyncedTooltip}
-                      className="mt-1.5 inline-flex max-w-full items-center gap-1 truncate rounded-md border border-amber-300/80 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-900 dark:border-amber-700/70 dark:bg-amber-950/60 dark:text-amber-300"
-                    >
+                  {globalTotals.unsyncedCount > 0 && (
+                    <div className="mt-1.5 inline-flex max-w-full items-center gap-1 truncate rounded-md border border-amber-300/80 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-900 dark:border-amber-700/70 dark:bg-amber-950/60 dark:text-amber-300">
                       <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500" />
-                      <span className="truncate">发现 {activeUnsyncedCount} 项未同步变更</span>
+                      <span className="truncate">待同步 {globalTotals.unsyncedCount} 项</span>
                     </div>
                   )}
                 </div>
@@ -1385,24 +1172,32 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                 <div className="p-3.5">
                   <div className="text-xs text-[var(--ink-muted)]">AI 整理摘要</div>
                   <div className="mt-1 font-disp text-2xl font-extrabold text-[var(--ink-primary)]">
-                    {activeVault.wiki_docs}
+                    {globalTotals.wikiDocs}
                   </div>
                   <div
-                    title={activeSummaryStatus?.tone === "amber" ? activeUnsyncedTooltip : undefined}
+                    title={
+                      globalTotals.pendingCompileCount === 0 && globalTotals.unsyncedCount === 0
+                        ? "AI 会将同目录下多篇文档归并为综述摘要，并自动跳过图片、重复副本与无正文存根"
+                        : undefined
+                    }
                     className={`mt-0.5 truncate text-xs ${
-                      activeSummaryStatus?.tone === "amber"
+                      globalTotals.pendingCompileCount === 0 && globalTotals.unsyncedCount > 0
                         ? "font-medium text-amber-700 dark:text-amber-400"
                         : "text-[var(--ink-muted)]"
                     }`}
                   >
-                    {activeSummaryStatus?.text || "已全部同步"}
+                    {globalTotals.pendingCompileCount > 0
+                      ? `${globalTotals.pendingCompileCount} 篇待整理`
+                      : globalTotals.unsyncedCount > 0
+                        ? `另有 ${globalTotals.unsyncedCount} 项待同步`
+                        : "已全部覆盖（含目录归并）"}
                   </div>
                 </div>
 
                 <div className="p-3.5">
                   <div className="text-xs text-[var(--ink-muted)]">人工补充</div>
                   <div className="mt-1 font-disp text-2xl font-extrabold text-[var(--ink-primary)]">
-                    {activeVault.active_memory_notes}
+                    {globalTotals.activeMemoryNotes}
                   </div>
                   <div className="mt-0.5 text-xs text-[var(--ink-muted)]">纠错与经验备注</div>
                 </div>
@@ -1410,105 +1205,78 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                 <div className="p-3.5">
                   <div className="text-xs text-[var(--ink-muted)]">可检索段落</div>
                   <div className="mt-1 font-disp text-2xl font-extrabold text-[var(--chart-http)]">
-                    {activeVault.sections}
+                    {globalTotals.sections}
                   </div>
                   <div className="mt-0.5 text-xs text-[var(--ink-muted)]">已建索引，支持快速搜索</div>
                 </div>
               </div>
 
-              {/* Q1: Collapsible IMA stub-only items list */}
-              {activeVault.source_type === "ima" && (() => {
-                const stubCount = activeVault.ima_stub_count ?? 0;
-                const stubItems = activeVault.ima_stub_items ?? [];
-                if (stubCount <= 0) return null;
-                return (
-                  <div className="border-t border-[var(--border-subtle)] bg-amber-50/60 px-4 py-2.5 text-xs dark:bg-amber-950/25">
-                    <button
-                      type="button"
-                      onClick={() => setImaStubsExpanded((v) => !v)}
-                      className="flex w-full items-center justify-between gap-2 text-left font-semibold text-amber-900 dark:text-amber-200"
-                    >
-                      <span className="inline-flex items-center gap-1.5">
-                        <ShieldAlert className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
-                        <span>
-                          其中 {stubCount} 篇 ima 条目无法导出全文（仅保留元数据存根，不触发自动轮询）
-                        </span>
-                      </span>
-                      <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-300">
-                        {imaStubsExpanded ? "收起明细" : "查看明细"}
-                        {imaStubsExpanded ? (
-                          <ChevronDown className="h-3.5 w-3.5" />
-                        ) : (
-                          <ChevronRight className="h-3.5 w-3.5" />
-                        )}
-                      </span>
-                    </button>
-                    {imaStubsExpanded && (
-                      <div className="mt-2 max-h-44 space-y-1 overflow-y-auto rounded-lg border border-amber-200/80 bg-[var(--bg-surface)] p-2.5 dark:border-amber-800/60">
-                        {stubItems.map((stItem) => (
-                          <div
-                            key={stItem.media_id}
-                            className="flex items-center justify-between gap-3 rounded px-2 py-1 text-[11px] hover:bg-[var(--bg-subtle)]"
-                          >
-                            <span className="truncate font-medium text-[var(--ink-primary)]">
-                              {stItem.title || stItem.media_id}
-                            </span>
-                            <span className="shrink-0 truncate font-mono text-[10px] text-[var(--ink-muted)]">
-                              {stItem.rel_path || stItem.media_id}
-                            </span>
-                          </div>
-                        ))}
-                        {stubCount > stubItems.length && (
-                          <div className="px-2 pt-1 text-[10px] text-[var(--ink-muted)]">
-                            仅展示前 {stubItems.length} 条（共 {stubCount} 条存根）
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                );
-              })()}
-
-              {/* Cross-Vault Call Share Bar (only when multiple vaults have queries) */}
-              {vaults.length > 1 && (stats?.total_calls ?? 0) > 0 && (
+              {/* Cross-Vault Call Share Bar (hides zero-query vaults, accounts for unmatched calls) */}
+              {vaults.length > 1 && callDistribution.total > 0 && (
                 <div className="border-t border-[var(--border-subtle)] bg-[var(--chart-plot-bg)] px-4 py-2.5">
                   <div className="mb-1.5 flex items-center justify-between text-xs text-[var(--ink-muted)]">
                     <span>各知识库近 24 小时查询占比</span>
-                    <span className="font-mono">总计 {stats?.total_calls ?? 0} 次</span>
+                    <span className="font-mono">总计 {callDistribution.total} 次</span>
                   </div>
                   <div className="flex h-2 w-full overflow-hidden rounded-full bg-[var(--bg-muted)]">
-                    {vaults.map((v, idx) => {
-                      const cnt = vaultCallMap[v.id] || 0;
-                      const pct = (cnt / totalVaultCalls) * 100;
-                      const palette = ["#1A56DB", "#0891B2", "#D97706", "#10B981"];
+                    {callDistribution.activeItems.map((item, idx) => {
+                      const palette = ["#1A56DB", "#0891B2", "#D97706", "#10B981", "#6366F1", "#EC4899"];
+                      const bgColor = item.isOther ? "#64748B" : palette[idx % palette.length];
                       return (
                         <div
-                          key={v.id}
+                          key={item.id}
                           style={{
-                            width: `${Math.max(pct, cnt > 0 ? 4 : 0)}%`,
-                            backgroundColor: palette[idx % palette.length],
+                            width: `${Math.max(item.pct, 4)}%`,
+                            backgroundColor: bgColor,
                           }}
-                          title={`${v.name}: ${cnt} 次`}
+                          title={`${item.name}: ${item.count} 次`}
                         />
                       );
                     })}
                   </div>
-                  <div className="mt-1.5 flex flex-wrap gap-4 text-xs text-[var(--ink-secondary)]">
-                    {vaults.map((v, idx) => {
-                      const palette = ["#1A56DB", "#0891B2", "#D97706", "#10B981"];
+                  <div className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-[var(--ink-secondary)]">
+                    {callDistribution.activeItems.map((item, idx) => {
+                      const palette = ["#1A56DB", "#0891B2", "#D97706", "#10B981", "#6366F1", "#EC4899"];
+                      const dotColor = item.isOther ? "#64748B" : palette[idx % palette.length];
+                      if (item.isOther) {
+                        return (
+                          <span
+                            key={item.id}
+                            title="不归属单个现存知识库的调用（如跨库、记忆或已移除知识库）"
+                            className="inline-flex items-center gap-1.5"
+                          >
+                            <span
+                              className="h-2 w-2 rounded-full"
+                              style={{ backgroundColor: dotColor }}
+                            />
+                            <span className="font-medium text-[var(--ink-secondary)]">{item.name}</span>
+                            <span className="font-mono text-[var(--ink-muted)]">{item.count}</span>
+                          </span>
+                        );
+                      }
                       return (
-                        <span key={v.id} className="inline-flex items-center gap-1.5">
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => onSelectVault(item.id)}
+                          className={`inline-flex items-center gap-1.5 rounded px-1 py-0.5 transition-colors hover:bg-[var(--bg-muted)] ${
+                            activeVault?.id === item.id ? "bg-[var(--accent-soft)]/70" : ""
+                          }`}
+                        >
                           <span
                             className="h-2 w-2 rounded-full"
-                            style={{ backgroundColor: palette[idx % palette.length] }}
+                            style={{ backgroundColor: dotColor }}
                           />
-                          <span className="font-semibold text-[var(--ink-primary)]">{v.name}</span>
-                          <span className="font-mono text-[var(--ink-muted)]">
-                            {vaultCallMap[v.id] || 0}
-                          </span>
-                        </span>
+                          <span className="font-semibold text-[var(--ink-primary)]">{item.name}</span>
+                          <span className="font-mono text-[var(--ink-muted)]">{item.count}</span>
+                        </button>
                       );
                     })}
+                    {callDistribution.zeroCount > 0 && (
+                      <span className="rounded-full bg-[var(--bg-muted)] px-2 py-0.5 text-[11px] text-[var(--ink-muted)]">
+                        另有 {callDistribution.zeroCount} 个库暂无查询
+                      </span>
+                    )}
                   </div>
                 </div>
               )}
@@ -2759,18 +2527,395 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
         </div>
       </main>
 
-      {/* Right Inspector (356px) — Maintenance & Actions First, Tech Metadata Collapsed */}
-      <aside className="flex w-full shrink-0 flex-col border-t border-[var(--border-default)] bg-[var(--bg-sidebar)] lg:w-[356px] lg:border-t-0 lg:border-l">
-        <div className="border-b border-[var(--border-default)] px-4 py-3">
-          <div className="text-xs font-semibold text-[var(--ink-muted)]">整理与维护</div>
-          <div className="mt-1 truncate text-[14px] font-bold text-[var(--ink-primary)]">
-            {activeVault ? activeVault.name : "未选择知识库"}
+      {/* Right Inspector (368px) — Selected Vault Overview & Maintenance */}
+      <aside className="flex w-full shrink-0 flex-col border-t border-[var(--border-default)] bg-[var(--bg-sidebar)] lg:w-[368px] lg:border-t-0 lg:border-l">
+        <div className="space-y-2 border-b border-[var(--border-default)] px-4 py-3">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-[var(--ink-muted)]">当前知识库</span>
+            {activeVault && (
+              <span className="rounded-md bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-[var(--ink-secondary)] ring-1 ring-[var(--border-subtle)]">
+                近 24h 查询 {activeVaultCalls} 次
+              </span>
+            )}
           </div>
+          <div className="flex items-center gap-2">
+            <BrandGlyph
+              brand={activeVault?.kind === "remote" ? "tailscale" : "obsidian"}
+              className="h-4 w-4 shrink-0"
+            />
+            <div className="min-w-0 flex-1 truncate text-[14px] font-bold text-[var(--ink-primary)]">
+              {activeVault ? activeVault.name : "未选择知识库"}
+            </div>
+          </div>
+          {activeVault && (
+            <>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span
+                  className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-semibold ${
+                    isActiveSyncing
+                      ? "bg-cyan-500/15 text-cyan-700 ring-1 ring-cyan-400/50 dark:bg-cyan-500/20 dark:text-cyan-300 dark:ring-cyan-500/40"
+                      : activeVault.kind === "remote"
+                        ? activeVault.ready
+                          ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300"
+                          : "bg-rose-50 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300"
+                        : activeVault.source_available === false
+                          ? "bg-rose-50 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300"
+                          : activeVault.ready
+                            ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300"
+                            : "bg-amber-50 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300"
+                  }`}
+                >
+                  {isActiveSyncing && <Loader2 className="h-3 w-3 animate-spin" />}
+                  {isActiveSyncing
+                    ? formatSyncProgressLabel(activeSyncJob)
+                    : activeVault.kind === "remote"
+                      ? activeVault.ready
+                        ? "共享 · 已连接"
+                        : "共享 · 连接异常"
+                      : activeVault.source_available === false
+                        ? "源目录离线"
+                        : activeVault.ready
+                          ? "就绪"
+                          : "正在建立索引"}
+                </span>
+                {activeVault.kind === "local" && (
+                  <span
+                    className={`rounded-md px-1.5 py-0.5 text-[11px] font-medium ${
+                      activeVault.source_type === "ima"
+                        ? "bg-sky-500/15 text-sky-700 dark:text-sky-300"
+                        : activeVault.source_type === "dingtalk_wiki" || activeVault.source_type === "dingtalk_minutes"
+                          ? "bg-cyan-500/15 text-cyan-700 dark:text-cyan-300"
+                          : activeVault.storage_mode === "managed"
+                            ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                            : "bg-[var(--bg-muted)] text-[var(--ink-secondary)]"
+                    }`}
+                  >
+                    {activeVault.source_type === "ima"
+                      ? "腾讯 ima 只读同步"
+                      : activeVault.source_type === "dingtalk_wiki"
+                        ? activeVault.sensitive
+                          ? "钉钉知识库 · 敏感只读"
+                          : "钉钉知识库 · 只读同步"
+                        : activeVault.source_type === "dingtalk_minutes"
+                          ? activeVault.sensitive
+                            ? "钉钉 AI 听记 · 敏感只读"
+                            : "钉钉 AI 听记 · 只读同步"
+                          : activeVault.storage_mode === "managed"
+                            ? "原目录只读"
+                            : "原地自包含"}
+                  </span>
+                )}
+                {(activeVault.source_type === "dingtalk_wiki" || activeVault.source_type === "dingtalk_minutes") &&
+                  ((activeVault.dingtalk_stub_count ?? 0) > 0 || (activeVault.dingtalk_pending_count ?? 0) > 0) && (
+                    <span className="rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                      {(activeVault.dingtalk_stub_count ?? 0) > 0 ? `占位 ${activeVault.dingtalk_stub_count}` : ""}
+                      {(activeVault.dingtalk_stub_count ?? 0) > 0 && (activeVault.dingtalk_pending_count ?? 0) > 0 ? " · " : ""}
+                      {(activeVault.dingtalk_pending_count ?? 0) > 0 ? `待转写 ${activeVault.dingtalk_pending_count}` : ""}
+                    </span>
+                  )}
+              </div>
+              <div className="flex items-center gap-1.5 font-mono text-[11px] text-[var(--ink-muted)]">
+                <span className="min-w-0 flex-1 truncate" title={activeVault.kind === "remote" ? activeVault.gateway_url || activeVault.mcp_url : activeVault.sources_path || activeVault.path}>
+                  {activeVault.kind === "remote"
+                    ? activeVault.gateway_url || activeVault.mcp_url
+                    : activeVault.sources_path || activeVault.path}
+                </span>
+                {activeVault.kind === "local" && (activeVault.sources_path || activeVault.path) && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleOpenOrCopyPath(
+                        activeVault.sources_path || activeVault.path,
+                        "原始目录路径",
+                      )
+                    }
+                    className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 font-sans text-[11px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--accent)]"
+                    title={isTauriRuntime() ? "在访达/资源管理器中打开" : "复制路径"}
+                  >
+                    {isTauriRuntime() ? (
+                      <ExternalLink className="h-3 w-3" />
+                    ) : (
+                      <Copy className="h-3 w-3" />
+                    )}
+                    {isTauriRuntime() ? "打开" : "复制"}
+                  </button>
+                )}
+              </div>
+              {activeVault.kind === "local" &&
+                activeVault.storage_mode === "managed" &&
+                activeVault.source_available === false && (
+                  <button
+                    type="button"
+                    onClick={() => void chooseFolder("relink")}
+                    className="inline-flex shrink-0 items-center gap-1 rounded bg-amber-100 px-2 py-0.5 font-sans text-[11px] font-semibold text-amber-900 hover:bg-amber-200 dark:bg-amber-950/70 dark:text-amber-200"
+                  >
+                    <Link2 className="h-3 w-3" /> 重定位源目录
+                  </button>
+                )}
+            </>
+          )}
         </div>
 
         <div className="flex-1 space-y-4 overflow-y-auto p-4 text-xs">
           {activeVault ? (
             <>
+              {/* Single-Vault Compact Overview Card */}
+              <section className="overflow-hidden rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--ink-primary)]">
+                <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-[11px]">
+                  <div className="flex items-center gap-1.5">
+                    <span className="h-1.5 w-1.5 rounded-full bg-[var(--chart-http)]" />
+                    <span className="font-semibold text-[var(--ink-primary)]">单库统计</span>
+                    {(activeVault.source_bytes ?? 0) > 0 && (
+                      <span
+                        title={`原始资料 ${formatBytes(activeVault.source_bytes)}${(activeVault.workspace_bytes ?? 0) > 0 ? ` · 镜像与索引占用 ${formatBytes(activeVault.workspace_bytes)}` : ""}`}
+                        className="rounded border border-[var(--border-default)] bg-[var(--bg-surface)] px-1.5 py-px font-mono text-[10.5px] text-[var(--ink-secondary)]"
+                      >
+                        {formatBytes(activeVault.source_bytes)}
+                      </span>
+                    )}
+                  </div>
+                  {activeVault.kind === "local" && activeUnsyncedCount > 0 && !isActiveSyncing ? (
+                    <span
+                      title={activeUnsyncedTooltip}
+                      className="rounded bg-amber-100 px-1.5 py-px text-[10.5px] font-semibold text-amber-900 dark:bg-amber-950/60 dark:text-amber-300"
+                    >
+                      待同步 {activeUnsyncedCount}
+                    </span>
+                  ) : (
+                    activeVault.kind === "local" &&
+                    activePendingCount > 0 &&
+                    !activeCompileJob &&
+                    !isActiveSyncing && (
+                      <span className="rounded bg-amber-100 px-1.5 py-px text-[10.5px] font-semibold text-amber-900 dark:bg-amber-950/60 dark:text-amber-300">
+                        {activePendingCount} 篇待整理
+                      </span>
+                    )
+                  )}
+                </div>
+
+                {/* Live Sync Progress Banner */}
+                {isActiveSyncing && activeSyncJob && (
+                  <div className="border-b border-cyan-300/60 bg-cyan-50/85 px-3 py-2 text-[11px] dark:border-cyan-700/50 dark:bg-cyan-950/40">
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                      <span className="flex min-w-0 items-center gap-1.5 font-semibold text-cyan-800 dark:text-cyan-200">
+                        <Loader2 className="h-3 w-3 shrink-0 animate-spin text-cyan-600 dark:text-cyan-400" />
+                        <span className="shrink-0">{formatSyncPhase(activeSyncJob.progress?.phase)}</span>
+                      </span>
+                      <span className="shrink-0 font-mono font-semibold text-cyan-800 dark:text-cyan-200">
+                        {(activeSyncJob.progress?.total ?? 0) > 0
+                          ? `${activeSyncJob.progress?.done ?? 0} / ${activeSyncJob.progress?.total}`
+                          : (activeSyncJob.progress?.done ?? 0) > 0
+                            ? `已发现 ${activeSyncJob.progress?.done} 项`
+                            : "后台处理中..."}
+                      </span>
+                    </div>
+                    {activeSyncJob.progress?.current && (
+                      <div className="mt-0.5 truncate text-[10.5px] text-cyan-700 dark:text-cyan-300">
+                        {activeSyncJob.progress.current}
+                      </div>
+                    )}
+                    <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-cyan-200/70 dark:bg-cyan-900/60">
+                      {(activeSyncJob.progress?.total ?? 0) > 0 ? (
+                        <div
+                          className="h-full rounded-full bg-cyan-500 transition-all duration-300"
+                          style={{
+                            width: `${Math.min(
+                              100,
+                              Math.max(
+                                8,
+                                Math.round(
+                                  ((activeSyncJob.progress?.done ?? 0) /
+                                    Math.max(1, activeSyncJob.progress?.total ?? 1)) *
+                                    100,
+                                ),
+                              ),
+                            )}%`,
+                          }}
+                        />
+                      ) : (
+                        <div className="h-full w-2/5 animate-pulse rounded-full bg-cyan-500" />
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {/* Live AI Compiler Progress Banner */}
+                {activeCompileJob && activeCompileJob.status === "running" && (
+                  <div className="border-b border-[var(--border-subtle)] bg-[var(--accent-soft)]/70 px-3 py-2 text-[11px]">
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                      <span className="flex min-w-0 items-center gap-1.5 font-semibold text-[var(--accent)]">
+                        <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                        <span className="truncate">{formatCompilePhase(activeCompileJob.progress?.phase)}</span>
+                      </span>
+                      <button
+                        type="button"
+                        disabled={
+                          cancellingJobId === activeCompileJob.job_id ||
+                          activeCompileJob.progress?.phase === "cancelling"
+                        }
+                        onClick={() => void handleCancelCompile(activeCompileJob.job_id)}
+                        className="inline-flex shrink-0 items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--ink-secondary)] hover:border-rose-400 hover:text-rose-600 disabled:opacity-50 dark:hover:text-rose-400"
+                      >
+                        <Square className="h-2.5 w-2.5 fill-current" />
+                        {activeCompileJob.progress?.phase === "cancelling" ? "正在停止" : "停止"}
+                      </button>
+                    </div>
+                    <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[10.5px] font-semibold text-[var(--ink-secondary)]">
+                      <span>
+                        {activeCompileJob.progress?.done ?? 0} /{" "}
+                        {Math.max(1, activeCompileJob.progress?.total ?? 1)}
+                      </span>
+                      {(activeCompileJob.progress?.failed_count ?? 0) > 0 && (
+                        <span className="font-sans font-normal text-rose-600 dark:text-rose-400">
+                          失败 {activeCompileJob.progress?.failed_count}
+                        </span>
+                      )}
+                      {(activeCompileJob.progress?.batch_limit ?? 0) > 0 &&
+                        (activeCompileJob.progress?.pending_total ?? activePendingCount) >
+                          (activeCompileJob.progress?.total ?? 0) && (
+                          <span className="font-sans font-normal text-[var(--ink-muted)]">
+                            本批上限 {activeCompileJob.progress?.batch_limit} · 共{" "}
+                            {activeCompileJob.progress?.pending_total ?? activePendingCount} 篇
+                          </span>
+                        )}
+                      {(activeCompileJob.progress?.batch_limit ?? 0) === 0 &&
+                        (activeCompileJob.progress?.pending_total ?? 0) >
+                          (activeCompileJob.progress?.total ?? 0) && (
+                          <span className="font-sans font-normal text-[var(--ink-muted)]">
+                            归并覆盖 {activeCompileJob.progress?.pending_total} 篇
+                          </span>
+                        )}
+                    </div>
+                    {activeCompileJob.progress?.current && (
+                      <div className="mt-0.5 truncate text-[10.5px] text-[var(--ink-muted)]">
+                        {activeCompileJob.progress.current}
+                      </div>
+                    )}
+                    <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-muted)]">
+                      <div
+                        className="h-full rounded-full bg-[var(--accent)] transition-all duration-300"
+                        style={{
+                          width: `${Math.min(
+                            100,
+                            Math.max(
+                              8,
+                              Math.round(
+                                ((activeCompileJob.progress?.done ?? 0) /
+                                  Math.max(1, activeCompileJob.progress?.total ?? 1)) *
+                                  100,
+                              ),
+                            ),
+                          )}%`,
+                        }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-2 divide-x divide-y divide-[var(--border-subtle)]">
+                  <div className="p-3">
+                    <div className="text-[11px] text-[var(--ink-muted)]">原始文档</div>
+                    <div className="mt-0.5 font-disp text-xl font-extrabold text-[var(--ink-primary)]">
+                      {activeVault.docs}
+                    </div>
+                    <div className="mt-0.5 truncate text-[11px] text-[var(--ink-muted)]">
+                      {activeVault.sources_dir || "原文档"} 文件夹
+                    </div>
+                  </div>
+
+                  <div className="p-3">
+                    <div className="text-[11px] text-[var(--ink-muted)]">AI 整理摘要</div>
+                    <div className="mt-0.5 font-disp text-xl font-extrabold text-[var(--ink-primary)]">
+                      {activeVault.wiki_docs}
+                    </div>
+                    <div
+                      title={
+                        activeSummaryStatus?.tone === "amber"
+                          ? activeUnsyncedTooltip
+                          : activeVault.wiki_docs < activeVault.docs && activePendingCount === 0
+                            ? "同目录下多篇文档会自动归并为综述摘要，并跳过图片、重复副本与无正文存根"
+                            : undefined
+                      }
+                      className={`mt-0.5 truncate text-[11px] ${
+                        activeSummaryStatus?.tone === "amber"
+                          ? "font-medium text-amber-700 dark:text-amber-400"
+                          : "text-[var(--ink-muted)]"
+                      }`}
+                    >
+                      {activeSummaryStatus?.text || "已全部同步"}
+                    </div>
+                  </div>
+
+                  <div className="p-3">
+                    <div className="text-[11px] text-[var(--ink-muted)]">人工补充</div>
+                    <div className="mt-0.5 font-disp text-xl font-extrabold text-[var(--ink-primary)]">
+                      {activeVault.active_memory_notes}
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-[var(--ink-muted)]">纠错与经验备注</div>
+                  </div>
+
+                  <div className="p-3">
+                    <div className="text-[11px] text-[var(--ink-muted)]">可检索段落</div>
+                    <div className="mt-0.5 font-disp text-xl font-extrabold text-[var(--chart-http)]">
+                      {activeVault.sections}
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-[var(--ink-muted)]">已建索引</div>
+                  </div>
+                </div>
+
+                {/* Collapsible IMA stub-only items list */}
+                {activeVault.source_type === "ima" && (() => {
+                  const stubCount = activeVault.ima_stub_count ?? 0;
+                  const stubItems = activeVault.ima_stub_items ?? [];
+                  if (stubCount <= 0) return null;
+                  return (
+                    <div className="border-t border-[var(--border-subtle)] bg-amber-50/60 px-3 py-2 text-[11px] dark:bg-amber-950/25">
+                      <button
+                        type="button"
+                        onClick={() => setImaStubsExpanded((v) => !v)}
+                        className="flex w-full items-center justify-between gap-2 text-left font-semibold text-amber-900 dark:text-amber-200"
+                      >
+                        <span className="inline-flex min-w-0 items-center gap-1.5">
+                          <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                          <span className="truncate">
+                            {stubCount} 篇 ima 存根无法导出全文
+                          </span>
+                        </span>
+                        <span className="inline-flex shrink-0 items-center gap-0.5 text-[10.5px] font-medium text-amber-700 dark:text-amber-300">
+                          {imaStubsExpanded ? "收起" : "明细"}
+                          {imaStubsExpanded ? (
+                            <ChevronDown className="h-3 w-3" />
+                          ) : (
+                            <ChevronRight className="h-3 w-3" />
+                          )}
+                        </span>
+                      </button>
+                      {imaStubsExpanded && (
+                        <div className="mt-2 max-h-40 space-y-1 overflow-y-auto rounded-lg border border-amber-200/80 bg-[var(--bg-surface)] p-2 dark:border-amber-800/60">
+                          {stubItems.map((stItem) => (
+                            <div
+                              key={stItem.media_id}
+                              className="flex items-center justify-between gap-2 rounded px-1.5 py-1 text-[10.5px] hover:bg-[var(--bg-subtle)]"
+                            >
+                              <span className="truncate font-medium text-[var(--ink-primary)]">
+                                {stItem.title || stItem.media_id}
+                              </span>
+                              <span className="shrink-0 truncate font-mono text-[10px] text-[var(--ink-muted)]">
+                                {stItem.rel_path || stItem.media_id}
+                              </span>
+                            </div>
+                          ))}
+                          {stubCount > stubItems.length && (
+                            <div className="px-1.5 pt-1 text-[10px] text-[var(--ink-muted)]">
+                              仅展示前 {stubItems.length} 条（共 {stubCount} 条存根）
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
+              </section>
               {/* Primary Compile Action + Pending File Queue Preview */}
               {activeVault.capabilities.can_sync && (
                 <div className="space-y-2">
