@@ -75,6 +75,7 @@ from .clients import (
     disconnect_client_mcp_config,
     discover_vaults_from_clients,
     inspect_all_clients,
+    preview_client_mcp_diff,
     render_client_snippet,
     resolve_wctx_command,
     sync_client_mcp_config,
@@ -113,9 +114,11 @@ from .gateway import (
     normalize_expires_at,
     normalize_ip_policy,
     normalize_ip_rule,
+    RESTRICTED_EGRESS,
     normalize_llm_egress_policy,
     normalize_token_scopes,
     resolve_effective_llm_egress,
+    resolve_vault_llm_egress,
 )
 from .dingtalk_sync import (
     SYNC_STATE_FILENAME as DINGTALK_SYNC_STATE_FILENAME,
@@ -1230,10 +1233,11 @@ def build_standalone_gateway_context(
                 "docs": int(item.get("cached_docs") or 0),
                 "sections": int(item.get("cached_sections") or 0),
                 "sensitive": bool(item.get("cached_sensitive") is True),
+                "vault_llm_egress": str(item.get("cached_vault_llm_egress") or item.get("cached_llm_egress") or "undeclared"),
                 "llm_egress": str(item.get("cached_llm_egress") or "undeclared"),
                 "domain_profile": dict(item.get("cached_domain_profile") or {}),
                 "manual_description": str(item.get("manual_description") or ""),
-                "supports_search": bool(item.get("supports_search", True)),
+                "supports_search": bool(item.get("cached_supports_search", item.get("supports_search", True))),
             }
         return out
 
@@ -1680,10 +1684,11 @@ class ConsoleState:
                 "docs": int(item.get("cached_docs") or 0),
                 "sections": int(item.get("cached_sections") or 0),
                 "sensitive": bool(item.get("cached_sensitive") is True),
+                "vault_llm_egress": str(item.get("cached_vault_llm_egress") or item.get("cached_llm_egress") or "undeclared"),
                 "llm_egress": str(item.get("cached_llm_egress") or "undeclared"),
                 "domain_profile": dict(item.get("cached_domain_profile") or {}),
                 "manual_description": str(item.get("manual_description") or ""),
-                "supports_search": bool(item.get("supports_search", True)),
+                "supports_search": bool(item.get("cached_supports_search", item.get("supports_search", True))),
             }
         return out
 
@@ -4491,6 +4496,7 @@ class ConsoleState:
                         "cached_docs": rv["docs"],
                         "cached_sections": rv["sections"],
                         "cached_sensitive": bool(rv.get("sensitive") is True),
+                        "cached_vault_llm_egress": str(rv.get("vault_llm_egress") or rv.get("llm_egress") or "undeclared"),
                         "cached_llm_egress": str(rv.get("llm_egress") or "undeclared"),
                         "cached_domain_profile": dict(rv.get("domain_profile") or {}),
                         "cached_supports_search": bool(rv.get("supports_search") is True),
@@ -4513,6 +4519,7 @@ class ConsoleState:
                         "cached_docs": rv["docs"],
                         "cached_sections": rv["sections"],
                         "cached_sensitive": bool(rv.get("sensitive") is True),
+                        "cached_vault_llm_egress": str(rv.get("vault_llm_egress") or rv.get("llm_egress") or "undeclared"),
                         "cached_llm_egress": str(rv.get("llm_egress") or "undeclared"),
                         "cached_domain_profile": dict(rv.get("domain_profile") or {}),
                         "cached_supports_search": bool(rv.get("supports_search") is True),
@@ -4601,6 +4608,7 @@ class ConsoleState:
                         "cached_docs": matched["docs"],
                         "cached_sections": matched["sections"],
                         "cached_sensitive": bool(matched.get("sensitive") is True),
+                        "cached_vault_llm_egress": str(matched.get("vault_llm_egress") or matched.get("llm_egress") or "undeclared"),
                         "cached_llm_egress": str(matched.get("llm_egress") or "undeclared"),
                         "cached_domain_profile": dict(matched.get("domain_profile") or {}),
                         "cached_supports_search": bool(matched.get("supports_search") is True),
@@ -4705,6 +4713,7 @@ class ConsoleState:
                         "cached_docs": matched["docs"],
                         "cached_sections": matched["sections"],
                         "cached_sensitive": bool(matched.get("sensitive") is True),
+                        "cached_vault_llm_egress": str(matched.get("vault_llm_egress") or matched.get("llm_egress") or "undeclared"),
                         "cached_llm_egress": str(matched.get("llm_egress") or "undeclared"),
                         "cached_domain_profile": dict(matched.get("domain_profile") or {}),
                         "cached_supports_search": bool(matched.get("supports_search") is True),
@@ -4738,6 +4747,22 @@ class ConsoleState:
 
         self._mutate_state(_mut)
         return {"memory_mcp_enabled": bool(enabled)}
+
+    def get_client_mcp_topology(self) -> str:
+        data = self._load_console_data()
+        raw = str(data.get("client_mcp_topology") or "legacy").strip().lower()
+        return "hub" if raw == "hub" else "legacy"
+
+    def set_client_mcp_topology(self, topology: str) -> dict[str, Any]:
+        clean = str(topology or "").strip().lower()
+        if clean not in {"hub", "legacy"}:
+            raise ValueError(f"Unsupported client_mcp_topology '{topology}'; expected 'hub' or 'legacy'")
+
+        def _mut(tx: _StateTx) -> None:
+            tx.console["client_mcp_topology"] = clean
+
+        self._mutate_state(_mut)
+        return {"client_mcp_topology": clean}
 
     def record_clients_synced(self) -> None:
         def _mut(tx: _StateTx) -> None:
@@ -4819,12 +4844,31 @@ class ConsoleState:
         gateway_url: str = "",
         token: str = "",
         include_memory: bool | None = None,
+        topology: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Build client MCP server specs supporting local, remote, and hybrid setups cleanly."""
+        """Build client MCP server specs supporting local, remote, hybrid, and unified hub setups cleanly."""
         all_vaults = {v["id"]: v for v in self.list_vaults_detailed()}
         target_ids = vault_ids if vault_ids is not None else list(all_vaults.keys())
         gw_override = gateway_url.strip().rstrip("/")
         tok_override = token.strip()
+        raw_topo = str(topology or "").strip().lower()
+        eff_topo = raw_topo if raw_topo in {"hub", "legacy"} else self.get_client_mcp_topology()
+        add_mem = self.get_memory_mcp_enabled() if include_memory is None else bool(include_memory)
+        default_cfg = (Path.home() / ".wiki-context").expanduser().resolve()
+
+        if eff_topo == "hub" and mode in {"auto", "stdio"}:
+            desired_hub: list[dict[str, Any]] = []
+            if not (vault_ids is not None and len(vault_ids) == 0):
+                hub_spec: dict[str, Any] = {"server_name": "wiki-kb", "mode": "hub"}
+                if self.config_dir != default_cfg:
+                    hub_spec["config_dir"] = str(self.config_dir)
+                desired_hub.append(hub_spec)
+            if add_mem:
+                mem_spec: dict[str, Any] = {"server_name": "wiki-memory", "mode": "memory"}
+                if self.config_dir != default_cfg:
+                    mem_spec["config_dir"] = str(self.config_dir)
+                desired_hub.append(mem_spec)
+            return desired_hub
 
         desired: list[dict[str, Any]] = []
         for vid in target_ids:
@@ -4855,10 +4899,8 @@ class ConsoleState:
                     "vault_path": vinfo["path"],
                 })
 
-        add_mem = self.get_memory_mcp_enabled() if include_memory is None else bool(include_memory)
         if add_mem and mode not in {"http", "bridge"}:
-            default_cfg = (Path.home() / ".wiki-context").expanduser().resolve()
-            mem_spec: dict[str, Any] = {"server_name": "wiki-memory", "mode": "memory"}
+            mem_spec = {"server_name": "wiki-memory", "mode": "memory"}
             if self.config_dir != default_cfg:
                 mem_spec["config_dir"] = str(self.config_dir)
             desired.append(mem_spec)
@@ -5593,21 +5635,26 @@ class ConsoleState:
             if item.get("kind") != "remote":
                 raw_p = str(item.get("path") or "").strip()
                 sensitive = False
+                local_egress = "allow"
                 vname = vid
                 dp_local: dict[str, Any] = {}
                 if raw_p:
                     try:
                         cfg = VaultConfig.load(Path(raw_p).expanduser().resolve())
                         sensitive = bool(cfg.sensitive)
+                        local_egress = resolve_vault_llm_egress(cfg.llm_egress, vault_sensitive=sensitive)
                         vname = cfg.name or vid
                         dp_local = dict(cfg.domain_profile or {})
                     except Exception:
                         sensitive = False
+                        local_egress = "forbid"
                 blocked_reason = ""
-                if sensitive and cur_base and not cur_local:
-                    blocked_reason = "敏感库仅允许本机回环地址的模型（127.0.0.1 / localhost）"
-                elif sensitive and not cur_base:
-                    blocked_reason = "敏感库需配置本机回环地址模型后方可启用"
+                if local_egress == "forbid":
+                    blocked_reason = "该知识库策略禁止模型外发 (forbid)"
+                elif (sensitive or local_egress == "only_local") and cur_base and not cur_local:
+                    blocked_reason = "敏感/仅本机外发库仅允许本机回环地址的模型（127.0.0.1 / localhost）"
+                elif (sensitive or local_egress == "only_local") and not cur_base:
+                    blocked_reason = "敏感/仅本机外发库需配置本机回环地址模型后方可启用"
                 local_auth = bool(raw_enabled and not blocked_reason and llm_ready)
                 vaults_out[vid] = {
                     "kind": "local",
@@ -5616,7 +5663,8 @@ class ConsoleState:
                     "authorized": local_auth,
                     "needs_reconfirm": needs_reconfirm,
                     "sensitive": sensitive,
-                    "llm_egress": "only_local" if sensitive else "allow",
+                    "vault_llm_egress": local_egress,
+                    "llm_egress": local_egress,
                     "domain_profile": dp_local,
                     "manual_description": "",
                     "supports_search": True,
@@ -5750,7 +5798,7 @@ class ConsoleState:
         raw_visual_ready = bool((rt.get("supports_vision") and llm_ready) or rt.get("vlm_ready"))
         has_sensitive_enabled = any(
             (v.get("enabled") or v.get("authorized"))
-            and (bool(v.get("sensitive")) or str(v.get("llm_egress") or "").strip().lower() == "only_local")
+            and (bool(v.get("sensitive")) or str(v.get("llm_egress") or "").strip().lower() in RESTRICTED_EGRESS)
             for v in vaults_out.values()
         )
         visual_ready_for_session = bool(
@@ -8284,6 +8332,7 @@ class ConsoleState:
         active = eng.list_notes(status="active")
         return {
             "memory_mcp_enabled": self.get_memory_mcp_enabled(),
+            "client_mcp_topology": self.get_client_mcp_topology(),
             "memory_root": str(eng.root_dir),
             "active_count": len(active),
             "core_markdown": core_md,
@@ -9011,21 +9060,32 @@ def create_console_server(
                             crec = vault_rows[cvid]
                             if crec.get("kind") != "remote":
                                 lvcfg = loaded_local_cfgs.get(cvid, (None, None))[1]
+                                l_sens = bool(getattr(lvcfg, "sensitive", False)) if lvcfg is not None else False
+                                l_eg = (
+                                    resolve_vault_llm_egress(getattr(lvcfg, "llm_egress", ""), vault_sensitive=l_sens)
+                                    if lvcfg is not None
+                                    else "allow"
+                                )
                                 cand_metas.append({
                                     "id": cvid,
                                     "kind": "local",
-                                    "sensitive": bool(getattr(lvcfg, "sensitive", False)) if lvcfg is not None else False,
+                                    "sensitive": l_sens,
+                                    "vault_llm_egress": l_eg,
+                                    "llm_egress": l_eg,
                                 })
                             else:
                                 csens = bool(crec.get("cached_sensitive") is True)
+                                cv_eg = str(crec.get("cached_vault_llm_egress") or crec.get("cached_llm_egress") or "")
                                 cegress = resolve_effective_llm_egress(
                                     str(crec.get("cached_llm_egress") or ""),
                                     vault_sensitive=csens,
+                                    vault_llm_egress=cv_eg,
                                 )
                                 cand_metas.append({
                                     "id": cvid,
                                     "kind": "remote",
                                     "sensitive": csens,
+                                    "vault_llm_egress": cv_eg or ("only_local" if csens else "undeclared"),
                                     "llm_egress": cegress,
                                 })
                         cand_pool = validate_sensitive_pool_selection(cand_metas)
@@ -9178,12 +9238,14 @@ def create_console_server(
                     })
                     continue
                 local_services[vid] = svc
+                l_eg = resolve_vault_llm_egress(vcfg.llm_egress, vault_sensitive=bool(vcfg.sensitive))
                 meta = {
                     "id": vid,
                     "name": vcfg.name or vid,
                     "kind": "local",
                     "sensitive": bool(vcfg.sensitive),
-                    "llm_egress": "only_local" if vcfg.sensitive else "allow",
+                    "vault_llm_egress": l_eg,
+                    "llm_egress": l_eg,
                     "supports_search": True,
                 }
                 effective_metas.append(meta)
@@ -9211,7 +9273,12 @@ def create_console_server(
                     continue
 
                 is_sens = bool(matched.get("sensitive") is True)
-                eff_egress = resolve_effective_llm_egress(str(matched.get("llm_egress") or ""), vault_sensitive=is_sens)
+                rem_v_eg = str(matched.get("vault_llm_egress") or matched.get("llm_egress") or "")
+                eff_egress = resolve_effective_llm_egress(
+                    str(matched.get("llm_egress") or ""),
+                    vault_sensitive=is_sens,
+                    vault_llm_egress=rem_v_eg,
+                )
                 if eff_egress != "undeclared" and vid in conf_map:
                     stale_confirm_vids.append(vid)
 
@@ -9257,6 +9324,7 @@ def create_console_server(
                     "name": str(matched.get("name") or v_label),
                     "kind": "remote",
                     "sensitive": is_sens,
+                    "vault_llm_egress": rem_v_eg or ("only_local" if is_sens else "undeclared"),
                     "llm_egress": eff_egress,
                     "supports_search": rem_supports_search,
                 }
@@ -9266,6 +9334,7 @@ def create_console_server(
                     "remote_vault_id": rvid,
                     "token": tok,
                     "sensitive": is_sens,
+                    "vault_llm_egress": rem_v_eg or ("only_local" if is_sens else "undeclared"),
                     "llm_egress": eff_egress,
                     "supports_search": rem_supports_search,
                 }
@@ -10306,9 +10375,12 @@ def create_console_server(
         ) -> list[dict[str, Any]]:
             vault_list = vaults if vaults is not None else state.list_vaults_detailed()
             vault_by_id = {v["id"]: v for v in vault_list}
+            cur_topo = state.get_client_mcp_topology()
             clients = inspect_all_clients(home=state.client_home)
             for c in clients:
                 cfg_srvs = c["configured_servers"]
+                hub_configured = any(s.get("mode") == "hub" for s in cfg_srvs.values())
+                has_legacy_stdio = any(s.get("mode") == "stdio" for s in cfg_srvs.values())
                 matched = 0
                 for vid, vinfo in vault_by_id.items():
                     srv_cfg = cfg_srvs.get(vid)
@@ -10323,12 +10395,16 @@ def create_console_server(
                             matched += 1
                 if not vault_list:
                     c["sync_status"] = "idle"
+                elif hub_configured:
+                    matched = len(vault_list)
+                    c["sync_status"] = "synced" if (cur_topo == "hub" and not has_legacy_stdio) else "partial"
                 elif matched == len(vault_list):
-                    c["sync_status"] = "synced"
+                    c["sync_status"] = "partial" if cur_topo == "hub" else "synced"
                 elif matched > 0:
                     c["sync_status"] = "partial"
                 else:
                     c["sync_status"] = "unconfigured"
+                c["hub_configured"] = hub_configured
                 c["matched_count"] = matched
                 c["total_vaults"] = len(vault_list)
                 c["memory_configured"] = any(s.get("mode") == "memory" for s in cfg_srvs.values())
@@ -10348,6 +10424,7 @@ def create_console_server(
                 "lan_gateway": state.get_lan_gateway_status(),
                 "llm_compiler": state.get_llm_compiler_status(),
                 "memory_mcp_enabled": state.get_memory_mcp_enabled(),
+                "client_mcp_topology": state.get_client_mcp_topology(),
                 "mcp_engine_status": state.get_mcp_engine_status(),
                 "wctx_command": " ".join([cmd, *base_args]),
                 "vaults": vaults,
@@ -11999,6 +12076,8 @@ def create_console_server(
 
                 if path in {"/api/clients/preview", "/api/clients/sync"}:
                     mode = str(body.get("mode") or "auto")
+                    raw_topo = str(body.get("topology") or "").strip().lower()
+                    topo_opt = raw_topo if raw_topo in {"hub", "legacy"} else None
                     vault_ids = [str(x) for x in (body.get("vault_ids") or []) if str(x).strip()]
                     gw_base = str(body.get("gateway_url") or "").strip().rstrip("/")
                     if mode in {"http", "bridge"} and not gw_base:
@@ -12006,6 +12085,7 @@ def create_console_server(
                     raw_tok = str(body.get("token") or "").strip()
                     inc_mem = body.get("include_memory")
                     inc_mem_opt = bool(inc_mem) if isinstance(inc_mem, bool) else None
+                    remove_unlisted = bool(body.get("remove_unlisted_wctx", True))
 
                     desired = state.build_desired_client_servers(
                         vault_ids,
@@ -12013,6 +12093,7 @@ def create_console_server(
                         gateway_url=gw_base,
                         token=raw_tok,
                         include_memory=inc_mem_opt,
+                        topology=topo_opt,
                     )
 
                     if path == "/api/clients/preview":
@@ -12021,16 +12102,29 @@ def create_console_server(
                             raise ValueError(f"Unsupported client '{cid}'")
                         snippet = render_client_snippet(cid, desired)
                         cpath = str(CLIENT_BY_ID[cid].config_path(state.client_home))
-                        self._send_json(200, {"client_id": cid, "config_path": cpath, "snippet": snippet})
+                        diff = preview_client_mcp_diff(
+                            cid,
+                            desired,
+                            remove_unlisted_wctx=remove_unlisted,
+                            home=state.client_home,
+                        )
+                        self._send_json(200, {
+                            "client_id": cid,
+                            "config_path": cpath,
+                            "snippet": snippet,
+                            "topology": topo_opt or state.get_client_mcp_topology(),
+                            **diff,
+                        })
                         return
 
+                    if topo_opt is not None:
+                        state.set_client_mcp_topology(topo_opt)
                     if inc_mem_opt is not None:
                         state.set_memory_mcp_enabled(inc_mem_opt)
                     client_ids = [str(x) for x in (body.get("client_ids") or []) if str(x).strip()]
                     invalid_ids = [cid for cid in client_ids if cid not in CLIENT_BY_ID]
                     if invalid_ids:
                         raise ValueError(f"Unsupported client(s): {', '.join(invalid_ids)}")
-                    remove_unlisted = bool(body.get("remove_unlisted_wctx", True))
                     synced_results = [
                         sync_client_mcp_config(
                             cid,

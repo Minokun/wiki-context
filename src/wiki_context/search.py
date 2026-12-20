@@ -951,6 +951,126 @@ def build_fts_sqlite(
 # -- BM25Index (SQLite FTS5 + InMemory Fallback) ---------------------------- #
 
 
+def _lru_put(cache: OrderedDict, key: Any, val: Any, limit: int) -> None:
+    if key in cache:
+        cache.move_to_end(key)
+        cache[key] = val
+        return
+    cache[key] = val
+    while len(cache) > limit:
+        cache.popitem(last=False)
+
+
+class GlobalSQLiteBudget:
+    """Process-wide SQLite read-connection budget tiered by soft RLIMIT_NOFILE."""
+
+    def __init__(
+        self,
+        *,
+        soft_nofile: int | None = None,
+        on_pressure: Callable[[], int] | None = None,
+    ):
+        if soft_nofile is None:
+            try:
+                import resource
+
+                soft_nofile = int(resource.getrlimit(resource.RLIMIT_NOFILE)[0])
+            except Exception:
+                soft_nofile = 512
+        if soft_nofile < 0:
+            soft_nofile = 4096
+        self.soft_nofile = soft_nofile
+        if soft_nofile >= 512:
+            self.tier = "normal"
+            self.total_budget = 64
+            self.active_budget = 48
+            self.drain_budget = 16
+            self.max_loaded_vaults_cap = 48
+            self.remote_socket_cap = 8
+            self.errata_open_cap = 4
+        elif soft_nofile >= 128:
+            self.tier = "constrained"
+            self.total_budget = 32
+            self.active_budget = 24
+            self.drain_budget = 8
+            self.max_loaded_vaults_cap = 24
+            self.remote_socket_cap = 4
+            self.errata_open_cap = 2
+        else:
+            self.tier = "minimal"
+            self.total_budget = 8
+            self.active_budget = 6
+            self.drain_budget = 2
+            self.max_loaded_vaults_cap = 4
+            self.remote_socket_cap = 2
+            self.errata_open_cap = 1
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._in_use = 0
+        self._peak_in_use = 0
+        self._on_pressure = on_pressure
+
+    def set_pressure_callback(self, cb: Callable[[], int] | None) -> None:
+        with self._lock:
+            self._on_pressure = cb
+
+    def per_vault_pool_size(self, loaded_vaults_target: int) -> int:
+        n = max(1, int(loaded_vaults_target))
+        return max(1, min(4, self.active_budget // n))
+
+    def unit_cache_bytes_for(self, loaded_vaults_target: int) -> int:
+        n = max(1, int(loaded_vaults_target))
+        return max(2 * 1024 * 1024, (256 * 1024 * 1024) // n)
+
+    def acquire(self, timeout: float = 2.0) -> None:
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        reclaimed_once = False
+        while True:
+            cb: Callable[[], int] | None = None
+            with self._cond:
+                if self._in_use < self.total_budget:
+                    self._in_use += 1
+                    if self._in_use > self._peak_in_use:
+                        self._peak_in_use = self._in_use
+                    return
+                if not reclaimed_once and self._on_pressure is not None:
+                    cb = self._on_pressure
+                    reclaimed_once = True
+                else:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise IndexUnavailableError(
+                            f"Global SQLite FD budget exhausted ({self._in_use}/{self.total_budget}, tier={self.tier})"
+                        )
+                    self._cond.wait(timeout=remaining)
+            if cb is not None:
+                try:
+                    cb()
+                except Exception:
+                    pass
+
+    def release(self) -> None:
+        with self._cond:
+            if self._in_use > 0:
+                self._in_use -= 1
+            self._cond.notify_all()
+
+    def stats(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "tier": self.tier,
+                "soft_nofile": self.soft_nofile,
+                "total_budget": self.total_budget,
+                "active_budget": self.active_budget,
+                "drain_budget": self.drain_budget,
+                "in_use": self._in_use,
+                "peak_in_use": self._peak_in_use,
+                "max_loaded_vaults_cap": self.max_loaded_vaults_cap,
+                "remote_socket_cap": self.remote_socket_cap,
+                "errata_open_cap": self.errata_open_cap,
+            }
+
+
 class BM25Index:
     K1 = 1.2
     B = 0.75
@@ -968,11 +1088,15 @@ class BM25Index:
         self,
         vault: Path | str,
         *,
+        cfg: VaultConfig | None = None,
         backend: str = "auto",
         exclude_patterns: tuple[str, ...] | None = None,
         candidate_backend: SearchCandidateBackend | None = None,
+        sqlite_budget: GlobalSQLiteBudget | None = None,
+        pool_size: int | None = None,
+        unit_cache_max_bytes: int | None = None,
     ):
-        self.cfg = VaultConfig.load(vault)
+        self.cfg = cfg if cfg is not None else VaultConfig.load(vault)
         self.vault = self.cfg.root
         self.exclude_patterns = (
             exclude_patterns if exclude_patterns is not None else load_exclude_patterns(self.vault)
@@ -989,9 +1113,13 @@ class BM25Index:
         self._has_acl_pfx = False
         self._has_doc_meta = False
         self._has_doc_edges = False
-        self._con_pool: queue.LifoQueue[sqlite3.Connection] = queue.LifoQueue(maxsize=self.MAX_READ_POOL_SIZE)
+        self._sqlite_budget = sqlite_budget
+        eff_pool = max(1, min(self.MAX_READ_POOL_SIZE, int(pool_size))) if pool_size is not None else self.MAX_READ_POOL_SIZE
+        self._pool_size = eff_pool
+        self._con_pool: queue.LifoQueue[sqlite3.Connection] = queue.LifoQueue(maxsize=eff_pool)
         self._all_cons: set[sqlite3.Connection] = set()
         self._borrowed_cons: set[sqlite3.Connection] = set()
+        self._budgeted_cons: set[sqlite3.Connection] = set()
         self._con_lock = threading.Lock()
         self._con_cond = threading.Condition(self._con_lock)
         self._closed = False
@@ -1000,10 +1128,14 @@ class BM25Index:
         self._unit_cache_lock = threading.Lock()
         self._unit_cache: OrderedDict[int, tuple[tuple, dict[str, float], set[str], int]] = OrderedDict()
         self._unit_cache_bytes = 0
-        self._unit_cache_max_bytes = 48 * 1024 * 1024
-        self._vocab_df_cache: dict[str, int] = {}
-        self._doc_meta_cache: dict[str, dict | None] = {}
-        self._doc_edges_cache: dict[str, list[tuple[str, str]]] = {}
+        self._unit_cache_max_bytes = (
+            max(2 * 1024 * 1024, int(unit_cache_max_bytes))
+            if unit_cache_max_bytes is not None
+            else 48 * 1024 * 1024
+        )
+        self._vocab_df_cache: OrderedDict[str, int] = OrderedDict()
+        self._doc_meta_cache: OrderedDict[str, dict | None] = OrderedDict()
+        self._doc_edges_cache: OrderedDict[str, list[tuple[str, str]]] = OrderedDict()
         self._source_stems: list[tuple[str, str]] | None = None
         self._n_sources_cached = 0
 
@@ -1028,10 +1160,57 @@ class BM25Index:
     def _excluded(self, source: str) -> bool:
         return is_excluded_source(source, self.exclude_patterns)
 
-    def _open_sqlite_con(self) -> sqlite3.Connection:
+    def _open_sqlite_con(self) -> tuple[sqlite3.Connection, bool]:
         assert self._sqlite_path is not None
+        acquired = False
+        if self._sqlite_budget is not None:
+            self._sqlite_budget.acquire(timeout=2.0)
+            acquired = True
         uri = f"{self._sqlite_path.resolve().as_uri()}?mode=ro&immutable=1"
-        return sqlite3.connect(uri, uri=True, check_same_thread=False)
+        try:
+            con = sqlite3.connect(uri, uri=True, check_same_thread=False)
+        except Exception:
+            if acquired and self._sqlite_budget is not None:
+                self._sqlite_budget.release()
+            raise
+        return con, acquired
+
+    def _close_con_and_release(self, con: sqlite3.Connection, *, release_budget: bool | None = None) -> None:
+        should_release = False
+        if release_budget is None:
+            with self._con_lock:
+                should_release = con in self._budgeted_cons
+                self._budgeted_cons.discard(con)
+        else:
+            should_release = bool(release_budget)
+            if should_release:
+                with self._con_lock:
+                    self._budgeted_cons.discard(con)
+        try:
+            con.close()
+        except sqlite3.Error:
+            pass
+        finally:
+            if should_release and self._sqlite_budget is not None:
+                self._sqlite_budget.release()
+
+    def shrink_idle(self, max_keep: int = 0) -> int:
+        """Close idle pooled SQLite connections down to max_keep without marking index closed."""
+        keep = max(0, int(max_keep))
+        to_close: list[tuple[sqlite3.Connection, bool]] = []
+        with self._con_lock:
+            while self._con_pool.qsize() > keep:
+                try:
+                    con = self._con_pool.get_nowait()
+                except queue.Empty:
+                    break
+                self._all_cons.discard(con)
+                rel = con in self._budgeted_cons
+                self._budgeted_cons.discard(con)
+                to_close.append((con, rel))
+        for con, rel in to_close:
+            self._close_con_and_release(con, release_budget=rel)
+        return len(to_close)
 
     @contextmanager
     def _borrow_con(self) -> Iterator[sqlite3.Connection]:
@@ -1042,52 +1221,53 @@ class BM25Index:
             with self._con_lock:
                 if self._closed:
                     self._all_cons.discard(con)
+                    rel = con in self._budgeted_cons
+                    self._budgeted_cons.discard(con)
                     close_rejected = True
                 else:
                     self._borrowed_cons.add(con)
+                    rel = False
                     close_rejected = False
             if close_rejected:
-                try:
-                    con.close()
-                except sqlite3.Error:
-                    pass
+                self._close_con_and_release(con, release_budget=rel)
                 raise IndexUnavailableError("SQLite index has been closed")
         except queue.Empty:
-            con = self._open_sqlite_con()
+            con, acquired = self._open_sqlite_con()
             with self._con_lock:
                 if self._closed:
                     close_rejected = True
                 else:
                     self._all_cons.add(con)
                     self._borrowed_cons.add(con)
+                    if acquired:
+                        self._budgeted_cons.add(con)
                     close_rejected = False
             if close_rejected:
-                try:
-                    con.close()
-                except sqlite3.Error:
-                    pass
+                self._close_con_and_release(con, release_budget=acquired)
                 raise IndexUnavailableError("SQLite index has been closed")
         try:
             yield con
         finally:
             should_close = False
+            rel = False
             with self._con_lock:
                 self._borrowed_cons.discard(con)
                 if self._closed:
                     self._all_cons.discard(con)
+                    rel = con in self._budgeted_cons
+                    self._budgeted_cons.discard(con)
                     should_close = True
                 else:
                     try:
                         self._con_pool.put_nowait(con)
                     except queue.Full:
                         self._all_cons.discard(con)
+                        rel = con in self._budgeted_cons
+                        self._budgeted_cons.discard(con)
                         should_close = True
                 self._con_cond.notify_all()
             if should_close:
-                try:
-                    con.close()
-                except sqlite3.Error:
-                    pass
+                self._close_con_and_release(con, release_budget=rel)
 
     def wait_borrowed(self, timeout: float = 0.5) -> bool:
         """Wait for any currently borrowed SQLite read connections to be returned and closed."""
@@ -1101,7 +1281,7 @@ class BM25Index:
             return True
 
     def close(self) -> None:
-        idle_cons: list[sqlite3.Connection] = []
+        idle_cons: list[tuple[sqlite3.Connection, bool]] = []
         with self._con_lock:
             self._closed = True
             while True:
@@ -1110,7 +1290,9 @@ class BM25Index:
                 except queue.Empty:
                     break
                 self._all_cons.discard(con)
-                idle_cons.append(con)
+                rel = con in self._budgeted_cons
+                self._budgeted_cons.discard(con)
+                idle_cons.append((con, rel))
             self._con_cond.notify_all()
         with self._unit_cache_lock:
             self._unit_cache.clear()
@@ -1119,11 +1301,8 @@ class BM25Index:
             self._doc_meta_cache.clear()
             self._doc_edges_cache.clear()
             self._source_stems = None
-        for c in idle_cons:
-            try:
-                c.close()
-            except sqlite3.Error:
-                pass
+        for c, rel in idle_cons:
+            self._close_con_and_release(c, release_budget=rel)
 
     def __enter__(self) -> BM25Index:
         return self
@@ -1176,8 +1355,7 @@ class BM25Index:
             with self._unit_cache_lock:
                 for t in missing:
                     val = fetched.get(t, 0)
-                    if len(self._vocab_df_cache) < 128000:
-                        self._vocab_df_cache[t] = val
+                    _lru_put(self._vocab_df_cache, t, val, 4096)
                     out[t] = val
         return out
 
@@ -1221,8 +1399,7 @@ class BM25Index:
             with self._unit_cache_lock:
                 for src in missing:
                     val = fetched.get(src)
-                    if len(self._doc_meta_cache) < 16384:
-                        self._doc_meta_cache[src] = val
+                    _lru_put(self._doc_meta_cache, src, val, 2048)
                     if val is not None:
                         out[src] = val
         return out
@@ -1634,7 +1811,7 @@ class BM25Index:
             stems = self._source_stems
         if stems is None:
             loaded: list[tuple[str, str]] = []
-            for (src,) in con.execute("SELECT DISTINCT source FROM units"):
+            for (src,) in con.execute("SELECT DISTINCT source FROM units LIMIT 10000"):
                 if not src:
                     continue
                 stem_c, _ = _source_stem_info(src)
@@ -2367,8 +2544,7 @@ class BM25Index:
                         fetched.get(src) or (),
                         key=lambda item: (edge_prio.get(item[1], 9), item[0]),
                     )
-                    if len(self._doc_edges_cache) < 16384:
-                        self._doc_edges_cache[src] = edges
+                    _lru_put(self._doc_edges_cache, src, edges, 2048)
                     out[src] = edges
         return out
 

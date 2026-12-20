@@ -150,6 +150,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument("--vault", default=".", help="Vault root path")
     p_srv.add_argument("--test", action="store_true", help="Run protocol & security self-test and exit")
 
+    # hub (unified read-only multi-vault stdio MCP)
+    p_hub = sub.add_parser("hub", help="Unified read-only multi-vault Knowledge Hub MCP (`wiki-kb`)")
+    hub_sub = p_hub.add_subparsers(dest="hub_action", required=True)
+    p_h_serve = hub_sub.add_parser("serve", help="Run stdio MCP server (`wiki-kb`)")
+    p_h_serve.add_argument("--config-dir", help="Config directory containing console.json (default: ~/.wiki-context)")
+
     # gateway (multi-user Streamable HTTP MCP + REST)
     p_gw = sub.add_parser("gateway", help="Start multi-user, multi-vault HTTP MCP + REST context gateway")
     p_gw.add_argument(
@@ -612,6 +618,11 @@ def main(argv: list[str] | None = None) -> int:
             if args.test:
                 return selftest_mcp(args.vault)
             return run_stdio_server(args.vault)
+
+        if args.cmd == "hub":
+            if args.hub_action == "serve":
+                from .kb_hub import run_hub_stdio
+                return run_hub_stdio(config_dir=args.config_dir)
 
         if args.cmd == "gateway":
             console_vmap, default_tok_file = load_console_vault_map(args.config_dir)

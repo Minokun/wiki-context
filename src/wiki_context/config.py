@@ -7,6 +7,7 @@ out of the box, with optional overrides via ``vault.json`` or ``.vault.json``.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from dataclasses import dataclass, field
@@ -14,6 +15,8 @@ from pathlib import Path
 from typing import Any
 
 from .state_lock import file_lock, replace_with_retry
+
+VALID_LLM_EGRESS = frozenset({"", "allow", "only_local", "forbid"})
 
 LAYOUT_PRESETS: dict[str, dict[str, str]] = {
     "en": {
@@ -66,6 +69,7 @@ class VaultConfig:
     max_doc_bytes: int = DEFAULT_MAX_DOC_BYTES
     max_source_bytes: int = DEFAULT_MAX_SOURCE_BYTES
     sensitive: bool = False
+    llm_egress: str = ""
     exclude_patterns: tuple[str, ...] = ()
     compile_exclude_patterns: tuple[str, ...] = ()
     compile_include_patterns: tuple[str, ...] = ()
@@ -82,19 +86,35 @@ class VaultConfig:
     domain_profile: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
-    def load(cls, vault_path: Path | str) -> VaultConfig:
+    def load(cls, vault_path: Path | str, *, strict: bool = False) -> VaultConfig:
         root = Path(vault_path).expanduser().resolve()
         raw_cfg: dict = {}
         for cfg_name in ("vault.json", ".vault.json"):
             p = root / cfg_name
-            if p.is_file():
-                try:
-                    loaded = json.loads(p.read_text(encoding="utf-8"))
-                    if isinstance(loaded, dict):
-                        raw_cfg = loaded
-                        break
-                except (OSError, ValueError):
-                    pass
+            try:
+                st = os.lstat(p)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                if strict:
+                    raise
+                continue
+            # First existing config file wins; never fall back to .vault.json in strict mode.
+            if strict and not p.is_file():
+                raise ValueError(f"Vault config '{p}' is not a regular file")
+            try:
+                raw_text = p.read_text(encoding="utf-8")
+                loaded = json.loads(raw_text)
+            except (OSError, ValueError):
+                if strict:
+                    raise
+                continue
+            if not isinstance(loaded, dict):
+                if strict:
+                    raise ValueError(f"Vault config '{p}' must contain a JSON object")
+                continue
+            raw_cfg = loaded
+            break
 
         declared_layout = str(raw_cfg.get("layout") or "").strip().lower()
         if declared_layout in LAYOUT_PRESETS:
@@ -105,18 +125,48 @@ class VaultConfig:
             layout = "en"
 
         preset = LAYOUT_PRESETS[layout]
-        sources_dir = str(raw_cfg.get("sources_dir") or preset["sources_dir"]).strip("/")
-        mirrors_dir = str(raw_cfg.get("mirrors_dir") or preset["mirrors_dir"]).strip("/")
-        wiki_dir = str(raw_cfg.get("wiki_dir") or preset["wiki_dir"]).strip("/")
-        notes_dir = str(raw_cfg.get("notes_dir") or preset["notes_dir"]).strip("/")
-        catalog_file = str(raw_cfg.get("catalog_file") or preset["catalog_file"]).strip("/")
-        log_file = str(raw_cfg.get("log_file") or preset["log_file"]).strip("/")
+
+        def _parse_rel_dir(field_name: str, default_val: str) -> str:
+            raw_val = raw_cfg.get(field_name)
+            if strict and raw_val is not None:
+                if not isinstance(raw_val, str):
+                    raise ValueError(f"Vault config field '{field_name}' must be a string")
+                stripped = raw_val.strip()
+                if not stripped:
+                    raise ValueError(f"Vault config field '{field_name}' must not be empty")
+                norm = stripped.replace("\\", "/")
+                if norm.startswith("/") or ".." in norm.split("/") or (len(norm) >= 2 and norm[1] == ":"):
+                    raise ValueError(f"Vault config field '{field_name}' must be a safe relative path")
+                return norm.strip("/")
+            return str(raw_val or default_val).strip("/")
+
+        sources_dir = _parse_rel_dir("sources_dir", preset["sources_dir"])
+        mirrors_dir = _parse_rel_dir("mirrors_dir", preset["mirrors_dir"])
+        wiki_dir = _parse_rel_dir("wiki_dir", preset["wiki_dir"])
+        notes_dir = _parse_rel_dir("notes_dir", preset["notes_dir"])
+        catalog_file = _parse_rel_dir("catalog_file", preset["catalog_file"])
+        log_file = _parse_rel_dir("log_file", preset["log_file"])
 
         name = str(raw_cfg.get("name") or root.name or "vault").strip()
         max_bytes = int(raw_cfg.get("max_doc_bytes") or DEFAULT_MAX_DOC_BYTES)
         raw_max_src = raw_cfg.get("max_source_bytes")
         max_src_bytes = int(raw_max_src) if raw_max_src else max(DEFAULT_MAX_SOURCE_BYTES, max_bytes)
+        if strict and "sensitive" in raw_cfg and not isinstance(raw_cfg["sensitive"], bool):
+            raise ValueError("Vault config field 'sensitive' must be a boolean")
         sensitive = bool(raw_cfg.get("sensitive") is True)
+
+        raw_egress = raw_cfg.get("llm_egress")
+        if strict and raw_egress is not None:
+            if not isinstance(raw_egress, str):
+                raise ValueError("Vault config field 'llm_egress' must be a string")
+            llm_egress = raw_egress.strip().lower()
+            if llm_egress not in VALID_LLM_EGRESS:
+                raise ValueError(
+                    f"Vault config field 'llm_egress' must be one of {sorted(VALID_LLM_EGRESS)}, got '{llm_egress}'"
+                )
+        else:
+            cand_egress = str(raw_egress or "").strip().lower() if isinstance(raw_egress, str) else ""
+            llm_egress = cand_egress if cand_egress in VALID_LLM_EGRESS else ""
 
         excl_raw = raw_cfg.get("exclude_patterns") or ()
         exclude_patterns = tuple(
@@ -154,7 +204,26 @@ class VaultConfig:
         )
 
         acl_raw = raw_cfg.get("acl")
-        acl_rules = dict(acl_raw) if isinstance(acl_raw, dict) else {}
+        if strict and acl_raw is not None:
+            if not isinstance(acl_raw, dict):
+                raise ValueError("Vault config field 'acl' must be an object")
+            validated_acl: dict[str, dict[str, list[str]]] = {}
+            for grp, rule in acl_raw.items():
+                if not isinstance(grp, str) or not grp.strip():
+                    raise ValueError("Vault config 'acl' group keys must be non-empty strings")
+                if not isinstance(rule, dict):
+                    raise ValueError(f"Vault config 'acl.{grp}' must be an object")
+                clean_rule: dict[str, list[str]] = {}
+                for rkey in ("allow", "deny"):
+                    if rkey in rule and rule[rkey] is not None:
+                        rvals = rule[rkey]
+                        if not isinstance(rvals, list) or not all(isinstance(x, str) for x in rvals):
+                            raise ValueError(f"Vault config 'acl.{grp}.{rkey}' must be a list of strings")
+                        clean_rule[rkey] = list(rvals)
+                validated_acl[grp] = clean_rule
+            acl_rules = validated_acl
+        else:
+            acl_rules = dict(acl_raw) if isinstance(acl_raw, dict) else {}
 
         raw_dp = raw_cfg.get("domain_profile")
         domain_profile = normalize_domain_profile(raw_dp) if isinstance(raw_dp, dict) else {}
@@ -209,6 +278,7 @@ class VaultConfig:
             max_doc_bytes=max_bytes,
             max_source_bytes=max_src_bytes,
             sensitive=sensitive,
+            llm_egress=llm_egress,
             exclude_patterns=exclude_patterns,
             compile_exclude_patterns=compile_exclude_patterns,
             compile_include_patterns=compile_include_patterns,
@@ -423,6 +493,39 @@ def normalize_domain_profile(raw: Any, *, preserve_meta: bool = True) -> dict[st
         if raw.get("updated_at"):
             out["updated_at"] = str(raw["updated_at"])[:40]
     return out
+
+
+def compute_vault_policy_key(vault_path: Path | str, cfg: VaultConfig) -> tuple[int, int, int, str]:
+    """Compute a fail-closed policy fingerprint over the first existing config file and effective policy fields."""
+    root = Path(vault_path).expanduser().resolve()
+    mtime_ns = 0
+    size = 0
+    ino = 0
+    for cfg_name in ("vault.json", ".vault.json"):
+        p = root / cfg_name
+        try:
+            st = os.lstat(p)
+        except FileNotFoundError:
+            continue
+        # Propagate PermissionError / unexpected OSError so callers fail closed.
+        mtime_ns = int(st.st_mtime_ns)
+        size = int(st.st_size)
+        ino = int(st.st_ino)
+        break
+    payload = {
+        "sensitive": bool(cfg.sensitive),
+        "acl_rules": cfg.acl_rules,
+        "exclude_patterns": list(cfg.exclude_patterns),
+        "notes_dir": cfg.notes_dir,
+        "sources_dir": cfg.sources_dir,
+        "wiki_dir": cfg.wiki_dir,
+        "mirrors_dir": cfg.mirrors_dir,
+        "llm_egress": cfg.llm_egress,
+    }
+    digest = hashlib.sha256(
+        json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return (mtime_ns, size, ino, digest)
 
 
 def load_domain_profile(vault_path: Path | str) -> dict[str, Any]:

@@ -38,6 +38,8 @@ interface AppShellProps {
   onQuickOnboard: () => void;
   onOpenAgentConfig: () => void;
   onQuickPair: () => void;
+  pendingPairCount?: number;
+  onOpenPairModal?: () => void;
   onRefresh: () => void;
   availableUpdateVersion?: string;
   checkingUpdate?: boolean;
@@ -77,6 +79,8 @@ export const AppShell: React.FC<AppShellProps> = ({
   onQuickOnboard,
   onOpenAgentConfig,
   onQuickPair,
+  pendingPairCount = 0,
+  onOpenPairModal,
   onRefresh,
   availableUpdateVersion,
   checkingUpdate,
@@ -255,6 +259,18 @@ export const AppShell: React.FC<AppShellProps> = ({
               );
             })}
           </div>
+
+          {pendingPairCount > 0 && onOpenPairModal && (
+            <button
+              type="button"
+              onClick={onOpenPairModal}
+              title={`有 ${pendingPairCount} 台局域网设备等待配对确认`}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-amber-400/70 bg-amber-50 px-2.5 py-1 text-xs font-semibold text-amber-900 hover:bg-amber-100 dark:border-amber-600/80 dark:bg-amber-950/50 dark:text-amber-200 dark:hover:bg-amber-950/80"
+            >
+              <span className="h-2 w-2 animate-pulse rounded-full bg-amber-500" />
+              <span>{pendingPairCount} 台设备待配对</span>
+            </button>
+          )}
 
           {conflict ? (
             <button

@@ -109,6 +109,82 @@ def _vault_summary_from_console_rec(rec: dict[str, Any]) -> dict[str, str] | Non
     }
 
 
+def _resolve_trigger_topology(
+    desired_servers: list[dict[str, Any]] | None,
+    *,
+    config_dir: Path | str | None = None,
+) -> str:
+    """Resolve 3-state trigger topology: hub only when explicit desired has mode=='hub',
+    legacy for any non-hub desired list (including pure http/bridge/stdio/empty/memory-only),
+    and console.json['client_mcp_topology'] only when desired_servers is None."""
+    if desired_servers is not None:
+        has_hub = any(
+            isinstance(s, dict) and str(s.get("mode") or "").strip().lower() == "hub"
+            for s in desired_servers
+        )
+        return "hub" if has_hub else "legacy"
+    cfg_dir = _resolve_config_dir(config_dir)
+    console_data = _load_console_json(cfg_dir)
+    raw_topo = str(console_data.get("client_mcp_topology") or "legacy").strip().lower()
+    return "hub" if raw_topo == "hub" else "legacy"
+
+
+def _collect_catalog_counts(config_dir: Path | str | None = None) -> dict[str, int]:
+    """Return O(1) vault counts without exposing sensitive/private vault names."""
+    cfg_dir = _resolve_config_dir(config_dir)
+    console_data = _load_console_json(cfg_dir)
+    local_cnt = 0
+    remote_cnt = 0
+    isolated_cnt = 0
+    for item in console_data.get("vaults") or ():
+        if not isinstance(item, dict) or not str(item.get("id") or "").strip():
+            continue
+        kind = str(item.get("kind") or "local").strip().lower()
+        if kind == "remote":
+            remote_cnt += 1
+            eg = str(item.get("cached_vault_llm_egress") or item.get("cached_llm_egress") or "").strip().lower()
+            if bool(item.get("cached_sensitive") is True) or eg in {"only_local", "forbid"}:
+                isolated_cnt += 1
+        else:
+            local_cnt += 1
+            is_iso = bool(item.get("sensitive") is True)
+            raw_eg = str(item.get("llm_egress") or "").strip().lower()
+            if raw_eg in {"only_local", "forbid"}:
+                is_iso = True
+            if not is_iso:
+                vp_s = str(item.get("path") or "").strip()
+                if vp_s:
+                    try:
+                        cfg = VaultConfig.load(Path(vp_s).expanduser(), strict=True)
+                        if cfg.sensitive or cfg.llm_egress in {"only_local", "forbid"}:
+                            is_iso = True
+                    except Exception:
+                        is_iso = True
+            if is_iso:
+                isolated_cnt += 1
+    return {
+        "total": local_cnt + remote_cnt,
+        "local": local_cnt,
+        "remote": remote_cnt,
+        "isolated": isolated_cnt,
+    }
+
+
+def _is_hub_enabled(
+    desired_servers: list[dict[str, Any]] | None,
+    *,
+    config_dir: Path | str | None = None,
+) -> tuple[bool, dict[str, int]]:
+    topo = _resolve_trigger_topology(desired_servers, config_dir=config_dir)
+    has_hub_server = bool(desired_servers) and any(
+        isinstance(s, dict) and str(s.get("mode") or "").strip().lower() == "hub"
+        for s in desired_servers
+    )
+    counts = _collect_catalog_counts(config_dir=config_dir)
+    hub_on = (topo == "hub") and (has_hub_server or (desired_servers is None and counts["total"] > 0))
+    return hub_on, counts
+
+
 def collect_vault_summaries(
     desired_servers: list[dict[str, Any]] | None = None,
     *,
@@ -128,7 +204,7 @@ def collect_vault_summaries(
             if not isinstance(srv, dict):
                 continue
             mode = str(srv.get("mode") or "stdio").strip().lower()
-            if mode == "memory":
+            if mode in {"memory", "hub"}:
                 continue
             sid = str(srv.get("server_name") or "").strip()
             if not sid:
@@ -215,9 +291,10 @@ def build_session_bootstrap(
 ) -> str:
     """Build dynamic Markdown context for `SessionStart` hooks."""
     cfg_dir = _resolve_config_dir(config_dir)
-    vaults = collect_vault_summaries(config_dir=cfg_dir)
+    hub_on, counts = _is_hub_enabled(None, config_dir=cfg_dir)
+    vaults = [] if hub_on else collect_vault_summaries(config_dir=cfg_dir)
     mem_enabled = is_memory_enabled(config_dir=cfg_dir)
-    if not vaults and not mem_enabled:
+    if not hub_on and not vaults and not mem_enabled:
         return ""
 
     proj_key = ""
@@ -228,7 +305,18 @@ def build_session_bootstrap(
 
     lines: list[str] = ["## Wiki-Context Auto-Trigger Context"]
 
-    if vaults:
+    if hub_on:
+        lines.append("")
+        lines.append("### Unified Knowledge Hub (`wiki-kb` MCP)")
+        lines.append(
+            f"- Registered vaults: {counts['total']} total ({counts['local']} local, "
+            f"{counts['remote']} remote, {counts['isolated']} isolated)."
+        )
+        lines.append(
+            "- **Auto-trigger**: Call `wiki-kb.kb_context(question=<full question>, focus_terms=[...])` "
+            "(omit `vaults` to auto-route across non-sensitive vaults), or `wiki-kb.kb_discover(query=...)` when unsure."
+        )
+    elif vaults:
         lines.append("")
         lines.append("### Available Knowledge Vaults (MCP)")
         for v in vaults:
@@ -583,6 +671,14 @@ def run_session_hook(
                 portrait_summary = read_portrait_summary(broker.memory_root, max_chars=prof_cap)
                 if portrait_summary:
                     digest = f"{digest}\n- **User Portrait Summary** (read-only): {portrait_summary}"
+            hub_on, counts = _is_hub_enabled(None, config_dir=cfg_dir)
+            if hub_on and counts["total"] > 0:
+                hub_line = (
+                    f"- **Knowledge Hub (`wiki-kb`)**: {counts['total']} vaults "
+                    f"({counts['local']} local, {counts['remote']} remote, {counts['isolated']} isolated) — "
+                    "use `wiki-kb.kb_context` / `wiki-kb.kb_discover`."
+                )
+                digest = f"{digest}\n{hub_line}" if digest else hub_line
             return (digest + "\n" if digest else ""), 0
         md = build_session_bootstrap(config_dir=config_dir, workspace_path=ws or None)
         if t == "print":
@@ -610,9 +706,10 @@ def render_managed_rule_block(
     config_dir: Path | str | None = None,
 ) -> str:
     """Render marker-delimited Markdown rule block for `GEMINI.md` / `CLAUDE.md` / `AGENTS.md`."""
-    vaults = collect_vault_summaries(desired_servers, config_dir=config_dir)
+    hub_on, _counts = _is_hub_enabled(desired_servers, config_dir=config_dir)
+    vaults = [] if hub_on else collect_vault_summaries(desired_servers, config_dir=config_dir)
     mem_on = is_memory_enabled(desired_servers, config_dir=config_dir)
-    if not vaults and not mem_on:
+    if not hub_on and not vaults and not mem_on:
         return ""
 
     lines: list[str] = [
@@ -620,13 +717,17 @@ def render_managed_rule_block(
         "## Wiki-Context Knowledge & Memory Routing",
         "",
     ]
-    # The mandatory memory bootstrap leads the block: instruction-following models treat a
-    # rule buried under routing tables as optional, which is exactly how "memory never
-    # triggered" sessions happen.
     if mem_on:
         lines.append(_MEMORY_ROUTING_RULE)
         lines.append("")
-    if vaults:
+    if hub_on:
+        lines.append(
+            "Proactively use the unified read-only `wiki-kb` MCP server for domain knowledge "
+            "(without waiting for the user to name it): call `wiki-kb.kb_context(question=..., focus_terms=[...])` "
+            "directly (omit `vaults` to auto-route across non-sensitive vaults), or `wiki-kb.kb_discover(query=...)` "
+            "when unsure which vault applies. All memory/errata writes live exclusively in `wiki-memory`."
+        )
+    elif vaults:
         lines.append("Proactively use the configured `wiki-context` knowledge vaults without waiting for the user to name them:")
         lines.append("")
         lines.append("**Knowledge Vaults** (call `<vault>.wiki_context(question=..., focus_terms=[...])` when relevant):")
@@ -642,13 +743,18 @@ def render_skill_markdown(
     config_dir: Path | str | None = None,
 ) -> str:
     """Render an always-visible `SKILL.md` for Antigravity and Cursor."""
-    vaults = collect_vault_summaries(desired_servers, config_dir=config_dir)
+    hub_on, _counts = _is_hub_enabled(desired_servers, config_dir=config_dir)
+    vaults = [] if hub_on else collect_vault_summaries(desired_servers, config_dir=config_dir)
     mem_on = is_memory_enabled(desired_servers, config_dir=config_dir)
-    if not vaults and not mem_on:
+    if not hub_on and not vaults and not mem_on:
         return ""
 
     desc_parts: list[str] = []
-    if vaults:
+    if hub_on:
+        desc_parts.append(
+            "Proactively query domain knowledge via the unified read-only wiki-kb MCP server (kb_discover / kb_context / kb_read / kb_inspect_visual)."
+        )
+    elif vaults:
         v_labels = ", ".join(
             f"{v['id']} ({v['domain'] or v['name']})" for v in vaults[:6]
         )
@@ -671,7 +777,17 @@ def render_skill_markdown(
         "# Wiki-Context Knowledge & Memory Routing",
         "",
     ]
-    if vaults:
+    if hub_on:
+        lines.extend([
+            "## Unified Read-Only Knowledge Hub (`wiki-kb`)",
+            "",
+            "1. Call `wiki-kb.kb_discover(query=...)` when unsure which vault holds a topic.",
+            "2. Call `wiki-kb.kb_context(question=..., focus_terms=[...])` as a single standalone call first (omit `vaults` to auto-route across non-sensitive vaults, or pass up to 4 explicit vault IDs).",
+            "3. Only call `wiki-kb.kb_read` when excerpts ask for deeper reading, `wiki-kb.kb_inspect_visual` for PDF pages/figures, or `wiki-kb.kb_search`/`kb_list` for exact verification.",
+            "4. All personal, project, and vault-scoped memory/errata writes belong exclusively to `wiki-memory`.",
+            "",
+        ])
+    elif vaults:
         lines.append("## Configured Knowledge Vaults")
         lines.append("")
         for v in vaults:

@@ -842,9 +842,20 @@ class KBService:
         owns_telemetry: bool = False,
         local_memory: bool = False,
         enforce_sensitive_env: bool = True,
+        cfg: VaultConfig | None = None,
+        read_only_errata_only: bool = False,
+        errata_reader: Any = None,
+        vault_id: str = "",
+        sqlite_budget: Any = None,
+        pool_size: int | None = None,
+        unit_cache_max_bytes: int | None = None,
     ):
-        self.cfg = VaultConfig.load(vault)
+        self.cfg = cfg if cfg is not None else VaultConfig.load(vault)
         self.vault = self.cfg.root
+        self._read_only_errata_only = bool(read_only_errata_only)
+        self._sqlite_budget = sqlite_budget
+        self._pool_size = pool_size
+        self._unit_cache_max_bytes = unit_cache_max_bytes
         self.identity = (
             os.environ.get("WIKI_USER")
             or os.environ.get("WCTX_USER")
@@ -872,9 +883,13 @@ class KBService:
         self.exclude_patterns = load_exclude_patterns(self.vault)
         self.context_engine = ContextPackEngine(
             self.vault,
+            cfg=self.cfg,
             synonym_book=synonym_book,
             policy=self.policy,
             scrub_fn=scrub_secrets,
+            read_only_errata_only=self._read_only_errata_only,
+            errata_reader=errata_reader,
+            vault_id=vault_id,
         )
 
         self._snap_lock = threading.Lock()
@@ -919,7 +934,14 @@ class KBService:
 
     def _load_snapshot(self) -> KBSnapshot:
         mkey = self._current_mtime_key()
-        index = BM25Index(self.vault, exclude_patterns=self.exclude_patterns)
+        index = BM25Index(
+            self.vault,
+            cfg=self.cfg,
+            exclude_patterns=self.exclude_patterns,
+            sqlite_budget=self._sqlite_budget,
+            pool_size=self._pool_size,
+            unit_cache_max_bytes=self._unit_cache_max_bytes,
+        )
         try:
             gen_dir = index._resolve_generation_dir()
 
@@ -1107,7 +1129,14 @@ class KBService:
 
     # -- Tool Implementations ----------------------------------------------- #
 
-    def tool_context(self, args: dict, *, principal: Principal | None = None) -> dict:
+    def tool_context(
+        self,
+        args: dict,
+        *,
+        principal: Principal | None = None,
+        errata_only: bool = False,
+        vault_id: str = "",
+    ) -> dict:
         snap = self._get_snapshot()
         user = principal or Principal(uid=self.identity)
         q = str(args.get("question") or "").strip()
@@ -1122,7 +1151,27 @@ class KBService:
         exp_hops = args.get("expand_hops")
         exp_hops_int = int(exp_hops) if isinstance(exp_hops, int) and not isinstance(exp_hops, bool) else 0
 
-        return self.context_engine.build(
+        use_errata_only = bool(errata_only) or bool(self._read_only_errata_only)
+        engine = self.context_engine
+        if use_errata_only and not self._read_only_errata_only:
+            from .memory import ReadOnlyVaultErrataReader
+
+            reader = getattr(self, "_lazy_errata_reader", None)
+            if reader is None:
+                reader = ReadOnlyVaultErrataReader(scrub_fn=scrub_secrets)
+                self._lazy_errata_reader = reader
+            engine = ContextPackEngine(
+                self.vault,
+                cfg=self.cfg,
+                synonym_book=self.context_engine.synonym_book,
+                policy=self.policy,
+                scrub_fn=scrub_secrets,
+                read_only_errata_only=True,
+                errata_reader=reader,
+                vault_id=str(vault_id or self.telemetry_vault_id or ""),
+            )
+
+        return engine.build(
             snap,
             q,
             focus_terms=ft_list,
@@ -1133,7 +1182,9 @@ class KBService:
             exclude_patterns=self.exclude_patterns,
             include_debug=bool(args.get("debug")),
             expand_hops=exp_hops_int,
-            federated_memory_fn=(self.broker.fusion_lookup if self.broker is not None else None),
+            federated_memory_fn=(
+                None if (use_errata_only or self.broker is None) else self.broker.fusion_lookup
+            ),
             project=str(args.get("project") or "").strip(),
         )
 
@@ -1688,7 +1739,13 @@ class KBService:
             **({"index_warning": self._snapshot_error} if self._snapshot_error else {}),
         }
 
-    def tool_inspect_visual(self, args: dict, *, principal: Principal | None = None) -> tuple[list[dict] | dict, bool]:
+    def tool_inspect_visual(
+        self,
+        args: dict,
+        *,
+        principal: Principal | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> tuple[list[dict] | dict, bool]:
         snap = self._get_snapshot()
         user = principal or Principal(uid=self.identity)
         raw_src = str(args.get("source") or "").strip().replace("\\", "/")
@@ -1741,7 +1798,7 @@ class KBService:
                     "mime": mime_map.get(ext_low, "image/png"),
                 }]
             elif ext_low == ".pdf":
-                return self._render_pdf_page_on_demand(snap, norm_src, raw_file, req_asset)
+                return self._render_pdf_page_on_demand(snap, norm_src, raw_file, req_asset, cancel_event=cancel_event)
 
         if not assets:
             mpath = self._resolve_mirror_jailed(snap, norm_src, rel_s)
@@ -1908,8 +1965,50 @@ class KBService:
         ]
         return blocks, False
 
+    @staticmethod
+    def _run_cancellable_cmd(
+        cmd: list[str],
+        *,
+        timeout: float,
+        cancel_event: threading.Event | None = None,
+    ) -> tuple[int | None, bool]:
+        """Run a subprocess while polling ``cancel_event``; returns ``(returncode, cancelled)``."""
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        deadline = time.monotonic() + max(0.5, float(timeout))
+        try:
+            while True:
+                rc = proc.poll()
+                if rc is not None:
+                    return rc, False
+                if cancel_event is not None and cancel_event.is_set():
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+                    return None, True
+                if time.monotonic() >= deadline:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+                    return None, False
+                time.sleep(0.05)
+        except Exception:
+            try:
+                proc.kill()
+                proc.wait(timeout=2.0)
+            except Exception:
+                pass
+            raise
+
     def _render_pdf_page_on_demand(
-        self, snap: KBSnapshot, norm_src: str, pdf_file: Path, req_asset: str
+        self,
+        snap: KBSnapshot,
+        norm_src: str,
+        pdf_file: Path,
+        req_asset: str,
+        *,
+        cancel_event: threading.Event | None = None,
     ) -> tuple[list[dict] | dict, bool]:
         known_pages = next(
             (int(d.get("pages") or 0) for d in snap.docs if d.get("source") == norm_src),
@@ -1941,33 +2040,35 @@ class KBService:
             if pdftoppm:
                 out_stem = td_path / f"page-{page_no:03d}"
                 try:
-                    proc = subprocess.run(
+                    rc, cancelled = self._run_cancellable_cmd(
                         [
                             pdftoppm, "-png", "-r", "144", "-singlefile",
                             "-f", str(page_no), "-l", str(page_no),
                             str(pdf_file), str(out_stem),
                         ],
-                        capture_output=True,
-                        timeout=30,
-                        check=False,
+                        timeout=30.0,
+                        cancel_event=cancel_event,
                     )
+                    if cancelled:
+                        return {"error": "CANCELLED", "code": "CANCELLED"}, True
                     png_file = td_path / f"page-{page_no:03d}.png"
-                    if proc.returncode == 0 and png_file.is_file():
+                    if rc == 0 and png_file.is_file():
                         img_bytes = png_file.read_bytes()
-                except (OSError, subprocess.TimeoutExpired):
+                except OSError:
                     img_bytes = None
             if img_bytes is None and sys.platform == "darwin" and page_no == 1 and Path("/usr/bin/sips").is_file():
                 png_file = td_path / "page-001.png"
                 try:
-                    proc = subprocess.run(
+                    rc, cancelled = self._run_cancellable_cmd(
                         ["/usr/bin/sips", "-s", "format", "png", str(pdf_file), "--out", str(png_file)],
-                        capture_output=True,
-                        timeout=20,
-                        check=False,
+                        timeout=20.0,
+                        cancel_event=cancel_event,
                     )
-                    if proc.returncode == 0 and png_file.is_file():
+                    if cancelled:
+                        return {"error": "CANCELLED", "code": "CANCELLED"}, True
+                    if rc == 0 and png_file.is_file():
                         img_bytes = png_file.read_bytes()
-                except (OSError, subprocess.TimeoutExpired):
+                except OSError:
                     img_bytes = None
 
         if not img_bytes:
@@ -2275,6 +2376,12 @@ class KBService:
         missing_list = [] if omit_q else ((out.get("missing_concepts") or []) if isinstance(out, dict) else [])
         client_lbl = f"remote:{principal.uid}" if is_remote else self.client_name
         mode_lbl = "http" if is_remote else self.telemetry_mode
+        raw_err_code = str(out.get("code") or "ERROR").strip() if (is_err and isinstance(out, dict)) else "ERROR"
+        err_text_out = (
+            (f"REDACTED:{raw_err_code}" if omit_q else str(out.get("error") or ""))
+            if (is_err and isinstance(out, dict))
+            else ""
+        )
         self.telemetry.record({
             "client": client_lbl,
             "mode": mode_lbl,
@@ -2293,9 +2400,9 @@ class KBService:
             "memory_count": int(out.get("memory_count") or 0) if isinstance(out, dict) else 0,
             "acl_filtered_count": int(out.get("acl_filtered_count") or 0) if isinstance(out, dict) else 0,
             "missing_concepts": missing_list,
-            "hit_sources": list(dict.fromkeys(hit_sources)),
+            "hit_sources": [] if omit_q else list(dict.fromkeys(hit_sources)),
             "is_error": is_err,
-            "error_text": str(out.get("error") or "") if (is_err and isinstance(out, dict)) else "",
+            "error_text": err_text_out,
         })
 
     def _write_audit(

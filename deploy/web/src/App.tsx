@@ -1,6 +1,7 @@
 import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import { api, subscribeLogStream } from "./api/client";
 import { AgentConfigModal } from "./components/AgentConfigModal";
+import { DevicePairModal } from "./components/DevicePairModal";
 import { ToastHost, type ToastItem } from "./components/ToastHost";
 import { UpdateModal } from "./components/UpdateModal";
 import { AppShell, type WorkspaceTab } from "./layouts/AppShell";
@@ -12,6 +13,18 @@ import {
 } from "./platform/adapter";
 import { ThemeProvider } from "./theme";
 import { resolveBootOrCalibrationTab } from "./utils/assistantPoolRules";
+import {
+  PAIR_POLL_ACTIVE_MS,
+  PAIR_POLL_IDLE_MS,
+  pruneDismissedPairIds,
+  shouldAutoOpenPairModal,
+  syncPairExpiries,
+  syncPairSelections,
+  validatePairSelection,
+  type PairExpiryMap,
+  type PairSelection,
+  type PairSelectionMap,
+} from "./utils/devicePairing";
 import {
   UPDATE_CHECK_INITIAL_DELAY_MS,
   UPDATE_CHECK_INTERVAL_MS,
@@ -26,6 +39,8 @@ import {
 import type {
   AssistantConfigResponse,
   AsyncJobRecord,
+  DevicePairRequest,
+  DevicePairVaultOption,
   LogInvocation,
   LogStatsResponse,
   OverviewResponse,
@@ -127,6 +142,25 @@ const AppInner: React.FC = () => {
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
   const [updateError, setUpdateError] = useState("");
+  const [pairRequests, setPairRequests] = useState<DevicePairRequest[]>([]);
+  const [pairVaults, setPairVaults] = useState<DevicePairVaultOption[]>([]);
+  const [pairExpiries, setPairExpiries] = useState<PairExpiryMap>({});
+  const [pairSelections, setPairSelections] = useState<PairSelectionMap>({});
+  const [pairModalOpen, setPairModalOpen] = useState(false);
+  const [pairFocusRequestId, setPairFocusRequestId] = useState("");
+  const [pairBusyAction, setPairBusyAction] = useState<{
+    requestId: string;
+    action: "approve" | "reject";
+  } | null>(null);
+  const [pairError, setPairError] = useState("");
+  const dismissedPairIdsRef = useRef<Set<string>>(new Set());
+  const pairModalOpenRef = useRef(false);
+  pairModalOpenRef.current = pairModalOpen;
+  const pairPollInFlightRef = useRef(false);
+  const pairRequestsRef = useRef<DevicePairRequest[]>([]);
+  pairRequestsRef.current = pairRequests;
+  const pairSelectionsRef = useRef<PairSelectionMap>({});
+  pairSelectionsRef.current = pairSelections;
   const availableUpdateRef = useRef<AppUpdateHandle | null>(null);
   availableUpdateRef.current = availableUpdate;
   const inFlightUpdateCheckRef = useRef<Promise<AppUpdateHandle | null> | null>(null);
@@ -835,6 +869,7 @@ const AppInner: React.FC = () => {
         const hasActiveOverlay =
           agentModalOpenRef.current ||
           updateModalOpenRef.current ||
+          pairModalOpenRef.current ||
           (typeof document !== "undefined" && Boolean(document.querySelector("dialog[open]")));
         const decision = shouldAutoPromptUpdate({
           version: upd.version,
@@ -919,6 +954,165 @@ const AppInner: React.FC = () => {
     setUpdateModalOpen(false);
   }, [pushToast]);
 
+  const pollDevicePairRequests = useCallback(async () => {
+    if (pairPollInFlightRef.current) return;
+    pairPollInFlightRef.current = true;
+    try {
+      const res = await api.listDevicePairRequests();
+      const reqs = Array.isArray(res.requests) ? res.requests : [];
+      const vaults = Array.isArray(res.vaults) ? res.vaults : [];
+      setPairRequests(reqs);
+      setPairVaults(vaults);
+      setPairExpiries(syncPairExpiries(reqs, Date.now()));
+      setPairSelections((prev) => syncPairSelections(prev, reqs, vaults));
+      dismissedPairIdsRef.current = pruneDismissedPairIds(
+        dismissedPairIdsRef.current,
+        reqs,
+      );
+
+      if (reqs.length === 0) {
+        setPairModalOpen(false);
+        setPairError("");
+      } else {
+        const hasOtherOpenModal =
+          agentModalOpenRef.current ||
+          updateModalOpenRef.current ||
+          (!pairModalOpenRef.current &&
+            typeof document !== "undefined" &&
+            Boolean(document.querySelector("dialog[open]")));
+        if (
+          shouldAutoOpenPairModal({
+            requests: reqs,
+            dismissedIds: dismissedPairIdsRef.current,
+            modalOpen: pairModalOpenRef.current,
+            hasOtherOpenModal,
+          })
+        ) {
+          setPairError("");
+          const nextUnseen = reqs.find(
+            (r) => !dismissedPairIdsRef.current.has(r.request_id),
+          );
+          if (nextUnseen) setPairFocusRequestId(nextUnseen.request_id);
+          setPairModalOpen(true);
+        }
+      }
+    } catch {
+      // Transient polling errors should not spam toasts.
+    } finally {
+      pairPollInFlightRef.current = false;
+    }
+  }, []);
+
+  const hasOverview = overview !== null;
+  const lanGatewayRunning = Boolean(overview?.lan_gateway?.running);
+  useEffect(() => {
+    if (!hasOverview) return;
+    const intervalMs = lanGatewayRunning ? PAIR_POLL_ACTIVE_MS : PAIR_POLL_IDLE_MS;
+    void pollDevicePairRequests();
+    const iv = window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        void pollDevicePairRequests();
+      }
+    }, intervalMs);
+    const onWake = () => {
+      if (document.visibilityState === "visible") {
+        void pollDevicePairRequests();
+      }
+    };
+    document.addEventListener("visibilitychange", onWake);
+    window.addEventListener("focus", onWake);
+    return () => {
+      window.clearInterval(iv);
+      document.removeEventListener("visibilitychange", onWake);
+      window.removeEventListener("focus", onWake);
+    };
+  }, [hasOverview, lanGatewayRunning, pollDevicePairRequests]);
+
+  const handleOpenPairModal = useCallback((requestId?: string) => {
+    setPairFocusRequestId(requestId || "");
+    setPairError("");
+    setPairModalOpen(true);
+  }, []);
+
+  const handleDismissPairModal = useCallback(() => {
+    const next = new Set(dismissedPairIdsRef.current);
+    for (const r of pairRequestsRef.current) {
+      next.add(r.request_id);
+    }
+    dismissedPairIdsRef.current = next;
+    setPairModalOpen(false);
+    setPairError("");
+  }, []);
+
+  const handleChangePairSelection = useCallback(
+    (requestId: string, nextSel: PairSelection) => {
+      setPairError("");
+      setPairSelections((prev) => ({ ...prev, [requestId]: nextSel }));
+    },
+    [],
+  );
+
+  const handleApprovePairRequest = useCallback(
+    async (requestId: string) => {
+      const sel = pairSelectionsRef.current[requestId] || { vaults: [], scopes: [] };
+      const check = validatePairSelection(sel);
+      if (!check.valid) {
+        setPairError(check.error);
+        return;
+      }
+      setPairBusyAction({ requestId, action: "approve" });
+      setPairError("");
+      try {
+        const res = await api.approveDevicePairRequest(requestId, {
+          allowed_vaults: sel.vaults,
+          scopes: sel.scopes,
+        });
+        dismissedPairIdsRef.current.delete(requestId);
+        setPairRequests((prev) => {
+          const remaining = prev.filter((r) => r.request_id !== requestId);
+          if (remaining.length === 0) setPairModalOpen(false);
+          return remaining;
+        });
+        pushToast(
+          "success",
+          `已允许「${res.device_name || res.device_id}」连接，授权 ${res.allowed_vaults.length} 个知识库`,
+        );
+        void refresh();
+        void pollDevicePairRequests();
+      } catch (e) {
+        setPairError(e instanceof Error ? e.message : String(e));
+        void pollDevicePairRequests();
+      } finally {
+        setPairBusyAction(null);
+      }
+    },
+    [pollDevicePairRequests, pushToast, refresh],
+  );
+
+  const handleRejectPairRequest = useCallback(
+    async (requestId: string) => {
+      setPairBusyAction({ requestId, action: "reject" });
+      setPairError("");
+      try {
+        await api.rejectDevicePairRequest(requestId);
+        dismissedPairIdsRef.current.delete(requestId);
+        setPairRequests((prev) => {
+          const remaining = prev.filter((r) => r.request_id !== requestId);
+          if (remaining.length === 0) setPairModalOpen(false);
+          return remaining;
+        });
+        pushToast("info", "已拒绝设备配对请求");
+        void pollDevicePairRequests();
+      } catch (e) {
+        setPairError(e instanceof Error ? e.message : String(e));
+        void pollDevicePairRequests();
+      } finally {
+        setPairBusyAction(null);
+      }
+    },
+    [pollDevicePairRequests, pushToast],
+  );
+
   const handleInstallUpdate = async () => {
     if (!availableUpdate || installingUpdate) return;
     setInstallingUpdate(true);
@@ -988,6 +1182,8 @@ const AppInner: React.FC = () => {
           handleTabChange("network");
           setFocusPairSignal((n) => n + 1);
         }}
+        pendingPairCount={pairRequests.length}
+        onOpenPairModal={() => handleOpenPairModal()}
         compileJobs={compileJobs}
         syncJobs={syncJobs}
         onRefresh={() => void refresh()}
@@ -1095,8 +1291,11 @@ const AppInner: React.FC = () => {
               gatewayBaseUrl={overview?.gateway_base_url || ""}
               stats={stats}
               memoryMcpEnabled={Boolean(overview?.memory_mcp_enabled)}
+              clientMcpTopology={overview?.client_mcp_topology || "legacy"}
               mcpEngineStatus={overview?.mcp_engine_status || null}
               focusPairSignal={focusPairSignal}
+              pairRequests={pairRequests}
+              onOpenPairModal={handleOpenPairModal}
               onRefresh={() => void refresh()}
               onToast={pushToast}
             />
@@ -1110,6 +1309,21 @@ const AppInner: React.FC = () => {
         onClose={() => setAgentModalOpen(false)}
         onSaved={() => void refresh()}
         onToast={pushToast}
+      />
+
+      <DevicePairModal
+        open={pairModalOpen}
+        requests={pairRequests}
+        vaults={pairVaults}
+        expiries={pairExpiries}
+        selections={pairSelections}
+        initialRequestId={pairFocusRequestId}
+        busyAction={pairBusyAction}
+        error={pairError}
+        onChangeSelection={handleChangePairSelection}
+        onApprove={(rid) => void handleApprovePairRequest(rid)}
+        onReject={(rid) => void handleRejectPairRequest(rid)}
+        onDismiss={handleDismissPairModal}
       />
 
       <UpdateModal

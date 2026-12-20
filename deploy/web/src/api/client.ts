@@ -5,11 +5,14 @@ import type {
   AgentConversationDetail,
   AgentConversationSummary,
   AgentToolStep,
+  ApproveDevicePairResponse,
   AssistantCitation,
   AssistantConfigResponse,
   AssistantDoneMeta,
   AsyncJobRecord,
   CitationReadResponse,
+  ClientMcpTopology,
+  DevicePairRequestsResponse,
   DingTalkLoginStatusResponse,
   DingTalkMinutesPreviewResponse,
   DingTalkStatusResponse,
@@ -1002,6 +1005,21 @@ export const api = {
       latency_ms: number;
       connected_vaults: { id: string; remote_vault_id: string; name: string }[];
     }>("/api/network/connect-code", payload),
+  listDevicePairRequests: () =>
+    requestJson<DevicePairRequestsResponse>("/api/network/pair-requests"),
+  approveDevicePairRequest: (
+    requestId: string,
+    payload: { allowed_vaults: string[]; scopes: string[]; llm_egress_policy?: LlmEgressPolicy | "" },
+  ) =>
+    requestJson<ApproveDevicePairResponse>(
+      `/api/network/pair-requests/${encodeURIComponent(requestId)}/approve`,
+      payload,
+    ),
+  rejectDevicePairRequest: (requestId: string) =>
+    requestJson<{ ok: boolean }>(
+      `/api/network/pair-requests/${encodeURIComponent(requestId)}/reject`,
+      {},
+    ),
   lanGatewayStart: (port = 8090) => requestJson<unknown>("/api/lan-gateway/start", { host: "0.0.0.0", port }),
   lanGatewayStop: () => requestJson<unknown>("/api/lan-gateway/stop", {}),
   probeRemote: (gateway_url: string, token: string) =>
@@ -1104,7 +1122,18 @@ export const api = {
     gateway_url?: string;
     token?: string;
     include_memory?: boolean;
-  }) => requestJson<{ client_id: string; config_path: string; snippet: string }>("/api/clients/preview", payload),
+    topology?: ClientMcpTopology;
+    remove_unlisted_wctx?: boolean;
+  }) =>
+    requestJson<{
+      client_id: string;
+      config_path: string;
+      snippet: string;
+      topology?: ClientMcpTopology;
+      will_add?: string[];
+      will_keep?: string[];
+      will_remove?: string[];
+    }>("/api/clients/preview", payload),
   syncClients: (payload: {
     client_ids: string[];
     mode: string;
@@ -1113,6 +1142,7 @@ export const api = {
     token?: string;
     remove_unlisted_wctx?: boolean;
     include_memory?: boolean;
+    topology?: ClientMcpTopology;
   }) => requestJson<{ results: { client_id: string; client_name: string; path: string; written: string[] }[] }>(
     "/api/clients/sync",
     payload,

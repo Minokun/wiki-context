@@ -5,6 +5,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Clock,
   Code2,
   Copy,
   Eye,
@@ -16,6 +17,7 @@ import {
   RefreshCw,
   ScanSearch,
   Server,
+  Smartphone,
   Unlink,
   Wifi,
   X,
@@ -25,6 +27,12 @@ import { BrandGlyph } from "../components/BrandIcons";
 import { copyToClipboard } from "../platform/adapter";
 import { buildPairingAgentPrompt, buildTokenAgentPrompt } from "../utils/agentInstallPrompt";
 import { formatShanghaiDateTime } from "../utils/time";
+import { formatVerifyCode } from "../utils/devicePairing";
+import {
+  formatClientSyncBadge,
+  isHubTopologyEffective,
+  summarizePreviewDiff,
+} from "../utils/clientTopology";
 import {
   DEFAULT_FALLBACK_URL,
   getDetectedEndpointCandidates,
@@ -38,6 +46,8 @@ import {
 import type {
   AclRule,
   ClientInfo,
+  ClientMcpTopology,
+  DevicePairRequest,
   LanGatewayStatus,
   LlmEgressPolicy,
   LogStatsResponse,
@@ -56,8 +66,11 @@ interface NetworkPageProps {
   gatewayBaseUrl?: string;
   stats: LogStatsResponse | null;
   memoryMcpEnabled?: boolean;
+  clientMcpTopology?: ClientMcpTopology;
   mcpEngineStatus?: McpEngineStatus | null;
   focusPairSignal?: number;
+  pairRequests?: DevicePairRequest[];
+  onOpenPairModal?: (requestId?: string) => void;
   onRefresh: () => void;
   onToast: (kind: "success" | "error" | "info", msg: string) => void;
 }
@@ -71,8 +84,11 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
   gatewayBaseUrl = "",
   stats,
   memoryMcpEnabled = false,
+  clientMcpTopology = "legacy",
   mcpEngineStatus = null,
   focusPairSignal = 0,
+  pairRequests = [],
+  onOpenPairModal,
   onRefresh,
   onToast,
 }) => {
@@ -132,6 +148,7 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
   const [selectedClients, setSelectedClients] = useState<string[]>([]);
   const [selectedSyncVaults, setSelectedSyncVaults] = useState<string[]>([]);
   const [includeMemory, setIncludeMemory] = useState<boolean>(memoryMcpEnabled);
+  const [mcpTopology, setMcpTopology] = useState<ClientMcpTopology>(clientMcpTopology);
   const [syncMode, setSyncMode] = useState<"auto" | "stdio" | "http" | "bridge">("auto");
   const [showUnconnectedInstalled, setShowUnconnectedInstalled] = useState(true);
   const [showNotInstalled, setShowNotInstalled] = useState(false);
@@ -142,7 +159,13 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
     name: string;
     configPath: string;
     text: string;
+    topology: ClientMcpTopology;
+    willAdd: string[];
+    willKeep: string[];
+    willRemove: string[];
   } | null>(null);
+  const previewCidRef = useRef<string | null>(null);
+  const hubEffective = isHubTopologyEffective(mcpTopology, syncMode);
   const [copiedSnippet, setCopiedSnippet] = useState(false);
   const [syncingClients, setSyncingClients] = useState(false);
   const [reloadingStale, setReloadingStale] = useState(false);
@@ -178,6 +201,50 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
   useEffect(() => {
     setIncludeMemory(memoryMcpEnabled);
   }, [memoryMcpEnabled]);
+
+  useEffect(() => {
+    setMcpTopology(clientMcpTopology);
+  }, [clientMcpTopology]);
+
+  useEffect(() => {
+    previewCidRef.current = previewSnippet?.cid ?? null;
+  }, [previewSnippet?.cid]);
+
+  useEffect(() => {
+    const cid = previewCidRef.current;
+    if (!cid) return;
+    const targetClient = clients.find((item) => item.id === cid);
+    if (!targetClient) return;
+    let cancelled = false;
+    void api
+      .previewClient({
+        client_id: cid,
+        mode: syncMode,
+        vault_ids: selectedSyncVaults,
+        include_memory: includeMemory,
+        topology: mcpTopology,
+        remove_unlisted_wctx: true,
+      })
+      .then((res) => {
+        if (cancelled) return;
+        setPreviewSnippet({
+          cid,
+          name: shortClientName(targetClient),
+          configPath: res.config_path || targetClient.config_path,
+          text: res.snippet,
+          topology: res.topology || mcpTopology,
+          willAdd: res.will_add || [],
+          willKeep: res.will_keep || [],
+          willRemove: res.will_remove || [],
+        });
+      })
+      .catch(() => {
+        // Keep last preview visible if background refresh fails
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [mcpTopology, includeMemory, syncMode, selectedSyncVaults]);
 
   useEffect(() => {
     if (localVaults.length > 0 && pairVaults.length === 0) {
@@ -558,6 +625,8 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
         mode: syncMode,
         vault_ids: selectedSyncVaults,
         include_memory: includeMemory,
+        topology: mcpTopology,
+        remove_unlisted_wctx: true,
       });
       setCopiedSnippet(false);
       setPreviewSnippet({
@@ -565,6 +634,10 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
         name: shortClientName(c),
         configPath: res.config_path || c.config_path,
         text: res.snippet,
+        topology: res.topology || mcpTopology,
+        willAdd: res.will_add || [],
+        willKeep: res.will_keep || [],
+        willRemove: res.will_remove || [],
       });
     } catch (e) {
       onToast("error", e instanceof Error ? e.message : String(e));
@@ -607,6 +680,7 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
         vault_ids: selectedSyncVaults,
         remove_unlisted_wctx: true,
         include_memory: includeMemory,
+        topology: mcpTopology,
       });
       onToast("success", `已成功连接 ${res.results.length} 个 AI 工具，重启对应工具即可生效`);
       onRefresh();
@@ -759,6 +833,52 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
             </div>
           )}
 
+          {pairRequests.length > 0 && (
+            <section className="space-y-2.5 rounded-xl border border-amber-300 bg-amber-50/75 p-4 text-xs dark:border-amber-700/80 dark:bg-amber-950/35">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-[13px] font-bold text-amber-950 dark:text-amber-200">
+                  <span className="h-2 w-2 animate-pulse rounded-full bg-amber-500" />
+                  待审批的局域网设备配对请求（{pairRequests.length}）
+                </div>
+                <span className="text-[11px] text-amber-800 dark:text-amber-300">
+                  请核对设备屏幕上的 6 位验证码后授权连接
+                </span>
+              </div>
+              <div className="space-y-2">
+                {pairRequests.map((req) => (
+                  <div
+                    key={req.request_id}
+                    className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-200 bg-[var(--bg-surface)] px-3.5 py-2.5 dark:border-amber-800/70"
+                  >
+                    <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+                      <Smartphone className="h-4 w-4 shrink-0 text-[var(--accent)]" />
+                      <span className="font-semibold text-[var(--ink-primary)]">
+                        {req.device_name || req.device_id}
+                      </span>
+                      <span className="font-mono text-[11px] text-[var(--ink-muted)]">
+                        {req.client_ip}
+                      </span>
+                      <span className="rounded-md bg-[var(--accent-soft)] px-2 py-0.5 font-mono text-xs font-bold tracking-widest text-[var(--accent)] tabular-nums">
+                        {formatVerifyCode(req.verify_code)}
+                      </span>
+                      <span className="inline-flex items-center gap-1 font-mono text-[11px] text-[var(--ink-muted)] tabular-nums">
+                        <Clock className="h-3 w-3" />
+                        {Math.max(0, Math.floor(req.expires_in))}s 后过期
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onOpenPairModal?.(req.request_id)}
+                      className="rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)]"
+                    >
+                      核对并授权
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
+
           {/* Section 1 (Primary): Local AI Tools (Connected + Installed) */}
           <section className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -844,6 +964,47 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
               </div>
             )}
 
+            {/* MCP Access Topology Toggle (Unified Hub vs Legacy Per-Vault) */}
+            <div className="flex flex-col gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--bg-subtle)] p-3 text-xs sm:flex-row sm:items-center sm:justify-between">
+              <div className="space-y-0.5">
+                <div className="font-semibold text-[var(--ink-primary)]">MCP 接入拓扑</div>
+                <div className="text-[11px] text-[var(--ink-muted)]">
+                  {mcpTopology === "hub"
+                    ? "仅写入 wiki-kb（7 个只读工具）+ wiki-memory，多库上下文恒定不膨胀"
+                    : "每个知识库单独挂载 1 个 MCP 服务（随时可切换回滚）"}
+                </div>
+                {mcpTopology === "hub" && !hubEffective && (
+                  <div className="text-[11px] text-amber-700 dark:text-amber-300">
+                    当前为纯远程 / 桥接模式，将直接同步所选知识库，不写入 wiki-kb。
+                  </div>
+                )}
+              </div>
+              <div className="inline-flex shrink-0 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setMcpTopology("hub")}
+                  className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition ${
+                    mcpTopology === "hub"
+                      ? "bg-[var(--accent)] text-white"
+                      : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+                  }`}
+                >
+                  统一入口（双进程 · 推荐）
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMcpTopology("legacy")}
+                  className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition ${
+                    mcpTopology === "legacy"
+                      ? "bg-[var(--accent)] text-white"
+                      : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+                  }`}
+                >
+                  传统逐库
+                </button>
+              </div>
+            </div>
+
             {/* Vault Selection Pills & Quick Select */}
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
               <div className="flex flex-wrap items-center gap-1.5">
@@ -859,27 +1020,33 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
                 >
                   {includeMemory ? "✓ " : ""}个人记忆 (wiki-memory)
                 </button>
-                {vaults.map((v) => {
-                  const on = selectedSyncVaults.includes(v.id);
-                  return (
-                    <button
-                      key={v.id}
-                      type="button"
-                      onClick={() =>
-                        setSelectedSyncVaults((prev) =>
-                          on ? prev.filter((x) => x !== v.id) : [...prev, v.id],
-                        )
-                      }
-                      className={`rounded-md border px-2.5 py-0.5 font-semibold ${
-                        on
-                          ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
-                          : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--ink-secondary)]"
-                      }`}
-                    >
-                      {v.name}
-                    </button>
-                  );
-                })}
+                {hubEffective ? (
+                  <span className="rounded-md border border-[var(--accent)] bg-[var(--accent-soft)] px-2.5 py-0.5 font-semibold text-[var(--accent)]">
+                    ✓ 统一知识库中枢 (wiki-kb · 覆盖全部 {vaults.length} 个库)
+                  </span>
+                ) : (
+                  vaults.map((v) => {
+                    const on = selectedSyncVaults.includes(v.id);
+                    return (
+                      <button
+                        key={v.id}
+                        type="button"
+                        onClick={() =>
+                          setSelectedSyncVaults((prev) =>
+                            on ? prev.filter((x) => x !== v.id) : [...prev, v.id],
+                          )
+                        }
+                        className={`rounded-md border px-2.5 py-0.5 font-semibold ${
+                          on
+                            ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                            : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--ink-secondary)]"
+                        }`}
+                      >
+                        {v.name}
+                      </button>
+                    );
+                  })
+                )}
               </div>
               <div className="flex items-center gap-2 text-[11px]">
                 {connectedClients.length > 0 && (
@@ -960,10 +1127,7 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
                                   : "bg-amber-50 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300"
                               }`}
                             >
-                              {c.sync_status === "synced"
-                                ? `已连接 ${c.matched_count}/${c.total_vaults}`
-                                : `待更新 ${c.matched_count}/${c.total_vaults}`}
-                              {c.memory_configured ? " + 记忆" : ""}
+                              {formatClientSyncBadge(c)}
                             </span>
                           </div>
 
@@ -1119,11 +1283,14 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
             {previewSnippet && (
               <div className="overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-subtle)] text-[var(--ink-primary)]">
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-default)] px-4 py-2 text-xs">
-                  <div className="min-w-0">
+                  <div className="min-w-0 flex items-center gap-2 flex-wrap">
                     <span className="font-semibold text-[var(--accent)]">
                       配置预览 · {previewSnippet.name}
                     </span>
-                    <span className="ml-2 truncate font-mono text-[11px] text-[var(--ink-muted)]">
+                    <span className="rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--ink-secondary)]">
+                      {previewSnippet.topology === "hub" ? "统一入口" : "传统逐库"}
+                    </span>
+                    <span className="truncate font-mono text-[11px] text-[var(--ink-muted)]">
                       ({previewSnippet.configPath})
                     </span>
                   </div>
@@ -1157,6 +1324,37 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
                     </button>
                   </div>
                 </div>
+                {(() => {
+                  const summary = summarizePreviewDiff(previewSnippet);
+                  return (
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 px-4 py-2 text-[11px]">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-medium text-[var(--ink-secondary)]">变更预览：</span>
+                        {summary.addCount > 0 && (
+                          <span className="inline-flex items-center gap-1 rounded bg-emerald-50 px-1.5 py-0.5 font-mono text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
+                            + 新增 {previewSnippet.willAdd.join(", ")}
+                          </span>
+                        )}
+                        {summary.keepCount > 0 && (
+                          <span className="inline-flex items-center gap-1 rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[var(--ink-secondary)]">
+                            = 保留 {previewSnippet.willKeep.join(", ")}
+                          </span>
+                        )}
+                        {summary.removeCount > 0 && (
+                          <span className="inline-flex items-center gap-1 rounded bg-rose-50 px-1.5 py-0.5 font-mono text-rose-700 dark:bg-rose-950/60 dark:text-rose-300">
+                            - 移除旧项 {previewSnippet.willRemove.join(", ")}
+                          </span>
+                        )}
+                        {!summary.hasChanges && summary.keepCount === 0 && (
+                          <span className="text-[var(--ink-muted)]">当前无待变更项</span>
+                        )}
+                      </div>
+                      <span className="text-[var(--ink-muted)]">
+                        第三方 MCP 保持不动，自动备份 .wctx.bak
+                      </span>
+                    </div>
+                  );
+                })()}
                 <pre className="max-h-60 overflow-auto p-3.5 font-mono text-xs text-[var(--ink-secondary)]">
                   {previewSnippet.text}
                 </pre>

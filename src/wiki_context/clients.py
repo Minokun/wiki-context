@@ -663,6 +663,15 @@ def default_kb_user() -> str:
     return (os.environ.get("WCTX_USER") or os.environ.get("KB_USER") or os.environ.get("USER") or getpass.getuser() or "local").strip()
 
 
+def explicit_kb_user() -> str:
+    """Return an explicitly configured user identity without OS USER / getpass fallback."""
+    for key in ("WCTX_USER", "WIKI_USER", "KB_USER"):
+        cand = str(os.environ.get(key) or "").strip()
+        if cand and cand.lower() not in {"local", "anonymous"}:
+            return cand
+    return ""
+
+
 def _is_wctx_entry(
     command: str,
     args: list[str],
@@ -671,6 +680,8 @@ def _is_wctx_entry(
 ) -> bool:
     cmd_low = (command or "").lower()
     joined_args = " ".join(str(a) for a in (args or ())).lower()
+    if _is_hub_serve_args(args) or _is_memory_serve_args(args):
+        return True
     if any(k in cmd_low for k in ("wctx", "wiki-context", "wiki_context")):
         return True
     if any(k in joined_args for k in ("kb_mcp.py", "wiki_context", "wctx", "remote_stdio.py")):
@@ -698,6 +709,24 @@ def _is_memory_serve_args(args: list[str]) -> bool:
         if args[i] == "memory" and args[i + 1] == "serve":
             return True
     return False
+
+
+def _is_hub_serve_args(args: list[str]) -> bool:
+    for i in range(len(args) - 1):
+        if args[i] == "hub" and args[i + 1] == "serve":
+            return True
+    return False
+
+
+def _format_stdio_mode_args(base_args: list[str], server_spec: dict[str, Any]) -> list[str]:
+    mode = str(server_spec.get("mode") or "").strip().lower()
+    if mode not in {"hub", "memory"}:
+        raise ValueError(f"Unsupported stdio mode: {mode}")
+    out = [*base_args, mode, "serve"]
+    cfg_dir = str(server_spec.get("config_dir") or "").strip()
+    if cfg_dir:
+        out.extend(["--config-dir", cfg_dir])
+    return out
 
 
 def _extract_config_dir_from_args(args: list[str]) -> str:
@@ -763,6 +792,8 @@ def _parse_json_mcp_entry(cfg: dict[str, Any], *, fmt: str = "standard-json") ->
         mode = "http"
     elif "bridge" in args:
         mode = "bridge"
+    elif _is_hub_serve_args(args):
+        mode = "hub"
     elif _is_memory_serve_args(args):
         mode = "memory"
     else:
@@ -882,12 +913,12 @@ def _build_json_server_entry(
             entry = {"type": "stdio", **entry}
         return entry
 
-    if mode == "memory":
-        m_args = [*base_args, "memory", "serve"]
-        cfg_dir = str(server_spec.get("config_dir") or "").strip()
-        if cfg_dir:
-            m_args.extend(["--config-dir", cfg_dir])
-        env_map = {"WCTX_USER": kb_user, "PYTHONUTF8": "1"}
+    if mode in {"hub", "memory"}:
+        m_args = _format_stdio_mode_args(base_args, server_spec)
+        exp_user = explicit_kb_user()
+        env_map = {"PYTHONUTF8": "1"}
+        if exp_user:
+            env_map["WCTX_USER"] = exp_user
         if client_id:
             env_map["WCTX_CLIENT"] = client_id
         if eff_fmt == "opencode-json":
@@ -1024,6 +1055,8 @@ def _inspect_codex_toml(path: Path) -> tuple[dict[str, dict[str, Any]], int]:
                 c_mode = "http"
             elif "bridge" in args:
                 c_mode = "bridge"
+            elif _is_hub_serve_args(args):
+                c_mode = "hub"
             elif _is_memory_serve_args(args):
                 c_mode = "memory"
             else:
@@ -1068,17 +1101,19 @@ def _format_codex_section(
             env_items.append(f"WCTX_TOKEN = {json.dumps(token, ensure_ascii=False)}")
         return f"{hdr}\ncommand = {json.dumps(cmd, ensure_ascii=False)}\nargs = [{args_json}]\nenv = {{ {', '.join(env_items)} }}\n"
 
-    if mode == "memory":
-        m_args = [*base_args, "memory", "serve"]
-        cfg_dir = str(server_spec.get("config_dir") or "").strip()
-        if cfg_dir:
-            m_args.extend(["--config-dir", cfg_dir])
+    if mode in {"hub", "memory"}:
+        m_args = _format_stdio_mode_args(base_args, server_spec)
         args_json = ", ".join(json.dumps(x, ensure_ascii=False) for x in m_args)
+        exp_user = explicit_kb_user()
+        env_items = []
+        if exp_user:
+            env_items.append(f"WCTX_USER = {json.dumps(exp_user, ensure_ascii=False)}")
+        env_items.extend(['WCTX_CLIENT = "codex"', 'PYTHONUTF8 = "1"'])
         return (
             f"{hdr}\n"
             f"command = {json.dumps(cmd, ensure_ascii=False)}\n"
             f"args = [{args_json}]\n"
-            f"env = {{ WCTX_USER = {json.dumps(kb_user, ensure_ascii=False)}, WCTX_CLIENT = \"codex\", PYTHONUTF8 = \"1\" }}\n"
+            f"env = {{ {', '.join(env_items)} }}\n"
         )
 
     vault_path = str(Path(server_spec["vault_path"]).expanduser().resolve())
@@ -1239,6 +1274,8 @@ def _inspect_dsh_yaml(path: Path) -> tuple[dict[str, dict[str, Any]], int]:
                     d_mode = "http"
                 elif "bridge" in args:
                     d_mode = "bridge"
+                elif _is_hub_serve_args(args):
+                    d_mode = "hub"
                 elif _is_memory_serve_args(args):
                     d_mode = "memory"
                 else:
@@ -1290,13 +1327,13 @@ def _render_dsh_managed_block(
             url = str(s["url"])
             token = str(s.get("token") or "")
             s_args = [*base_args, "bridge", "--url", url]
-        elif mode == "memory":
-            has_memory = True
-            s_args = [*base_args, "memory", "serve"]
+        elif mode in {"hub", "memory"}:
+            if mode == "memory":
+                has_memory = True
+            s_args = _format_stdio_mode_args(base_args, s)
             cfg_dir = str(s.get("config_dir") or "").strip()
-            if cfg_dir:
+            if mode == "memory" and cfg_dir:
                 mem_cfg_dir = cfg_dir
-                s_args.extend(["--config-dir", cfg_dir])
         else:
             vault_path = str(Path(s["vault_path"]).expanduser().resolve())
             s_args = [*base_args, "serve", "--vault", vault_path]
@@ -1312,9 +1349,14 @@ def _render_dsh_managed_block(
         ])
         for arg in s_args:
             lines.append(f"          - {_yaml_single_quote(arg)}")
+        lines.append("        env:")
+        if mode in {"hub", "memory"}:
+            exp_user = explicit_kb_user()
+            if exp_user:
+                lines.append(f"          WCTX_USER: {_yaml_single_quote(exp_user)}")
+        else:
+            lines.append(f"          WCTX_USER: {_yaml_single_quote(kb_user)}")
         lines.extend([
-            "        env:",
-            f"          WCTX_USER: {_yaml_single_quote(kb_user)}",
             "          WCTX_CLIENT: 'dsh'",
             "          PYTHONUTF8: '1'",
         ])
@@ -1358,9 +1400,9 @@ def _patch_dsh_yaml(
     if not remove_unlisted_wctx:
         for old_name, old_info in existing.items():
             if old_name not in desired_names:
-                if old_info.get("mode") == "memory":
+                if old_info.get("mode") in {"memory", "hub"}:
                     cfg_dir = _extract_config_dir_from_args(list(old_info.get("args") or ()))
-                    spec_m: dict[str, Any] = {"server_name": old_name, "mode": "memory"}
+                    spec_m: dict[str, Any] = {"server_name": old_name, "mode": str(old_info.get("mode"))}
                     if cfg_dir:
                         spec_m["config_dir"] = cfg_dir
                     merged_list.append(spec_m)
@@ -1794,6 +1836,8 @@ def _parse_hermes_server_entry(
         h_mode = "http"
     elif "bridge" in args:
         h_mode = "bridge"
+    elif _is_hub_serve_args(args):
+        h_mode = "hub"
     elif _is_memory_serve_args(args):
         h_mode = "memory"
     else:
@@ -1872,16 +1916,16 @@ def _format_hermes_server_entry(
         ]
         if token:
             env_pairs.append(("WCTX_TOKEN", token))
-    elif mode == "memory":
-        s_args = [*base_args, "memory", "serve"]
-        cfg_dir = str(server_spec.get("config_dir") or "").strip()
-        if cfg_dir:
-            s_args.extend(["--config-dir", cfg_dir])
-        env_pairs = [
-            ("WCTX_USER", kb_user),
+    elif mode in {"hub", "memory"}:
+        s_args = _format_stdio_mode_args(base_args, server_spec)
+        env_pairs = []
+        exp_user = explicit_kb_user()
+        if exp_user:
+            env_pairs.append(("WCTX_USER", exp_user))
+        env_pairs.extend([
             ("WCTX_CLIENT", "hermes"),
             ("PYTHONUTF8", "1"),
-        ]
+        ])
     else:
         vault_path = str(Path(server_spec["vault_path"]).expanduser().resolve())
         s_args = [*base_args, "serve", "--vault", vault_path]
@@ -2021,58 +2065,59 @@ def _patch_hermes_yaml(
 # -- Public Inspection, Sync & Snippet Generation API ----------------------- #
 
 
-def inspect_all_clients(*, home: Path | None = None) -> list[dict[str, Any]]:
-    """Inspect all supported AI clients and return their installation & configured MCP status."""
+def inspect_client(spec: ClientSpec, *, home: Path | None = None) -> dict[str, Any]:
+    """Inspect one supported AI client and return its installation & configured MCP status."""
     from .agent_triggers import inspect_client_triggers
 
-    results: list[dict[str, Any]] = []
-    for spec in CLIENT_SPECS:
-        cpath = spec.config_path(home)
-        installed, detected_via = spec.detect_installation(home)
-        if spec.format == "dsh-yaml":
-            servers, other_count = _inspect_dsh_yaml(cpath)
-        elif spec.format == "hermes-yaml":
-            servers, other_count = _inspect_hermes_yaml(cpath)
-        elif spec.format == "codex-toml":
-            servers, other_count = _inspect_codex_toml(cpath)
-        else:
-            servers, other_count = _inspect_json_mcp_file(cpath, fmt=spec.format)
+    cpath = spec.config_path(home)
+    installed, detected_via = spec.detect_installation(home)
+    if spec.format == "dsh-yaml":
+        servers, other_count = _inspect_dsh_yaml(cpath)
+    elif spec.format == "hermes-yaml":
+        servers, other_count = _inspect_hermes_yaml(cpath)
+    elif spec.format == "codex-toml":
+        servers, other_count = _inspect_codex_toml(cpath)
+    else:
+        servers, other_count = _inspect_json_mcp_file(cpath, fmt=spec.format)
 
-        command_issues: list[str] = []
-        for sname, sinfo in servers.items():
-            scmd = str(sinfo.get("command") or "").strip()
-            if sinfo.get("mode") == "http":
-                continue
-            if not scmd:
-                command_issues.append(f"{sname}: missing command")
-            elif _is_relocatable_app_bundle_path(scmd):
-                command_issues.append(f"{sname}: points inside .app bundle ({scmd})")
-            elif not (Path(scmd).is_file() or shutil.which(scmd)):
-                command_issues.append(f"{sname}: command not found ({scmd})")
+    command_issues: list[str] = []
+    for sname, sinfo in servers.items():
+        scmd = str(sinfo.get("command") or "").strip()
+        if sinfo.get("mode") == "http":
+            continue
+        if not scmd:
+            command_issues.append(f"{sname}: missing command")
+        elif _is_relocatable_app_bundle_path(scmd):
+            command_issues.append(f"{sname}: points inside .app bundle ({scmd})")
+        elif not (Path(scmd).is_file() or shutil.which(scmd)):
+            command_issues.append(f"{sname}: command not found ({scmd})")
 
-        trig_info = inspect_client_triggers(spec.id, home=home)
+    trig_info = inspect_client_triggers(spec.id, home=home)
+    return {
+        "id": spec.id,
+        "name": spec.name,
+        "vendor": spec.vendor,
+        "category": spec.category,
+        "format": spec.format,
+        "description": spec.description,
+        "installed": installed,
+        "detected_via": detected_via,
+        "config_path": str(cpath),
+        "config_exists": cpath.is_file(),
+        "configured_servers": servers,
+        "wctx_server_count": len(servers),
+        "other_mcp_count": other_count,
+        "command_ok": len(command_issues) == 0,
+        "command_issues": command_issues,
+        "triggers_supported": bool(trig_info.get("supported")),
+        "triggers_configured": bool(trig_info.get("configured")),
+        "trigger_items": list(trig_info.get("items") or ()),
+    }
 
-        results.append({
-            "id": spec.id,
-            "name": spec.name,
-            "vendor": spec.vendor,
-            "category": spec.category,
-            "format": spec.format,
-            "description": spec.description,
-            "installed": installed,
-            "detected_via": detected_via,
-            "config_path": str(cpath),
-            "config_exists": cpath.is_file(),
-            "configured_servers": servers,
-            "wctx_server_count": len(servers),
-            "other_mcp_count": other_count,
-            "command_ok": len(command_issues) == 0,
-            "command_issues": command_issues,
-            "triggers_supported": bool(trig_info.get("supported")),
-            "triggers_configured": bool(trig_info.get("configured")),
-            "trigger_items": list(trig_info.get("items") or ()),
-        })
-    return results
+
+def inspect_all_clients(*, home: Path | None = None) -> list[dict[str, Any]]:
+    """Inspect all supported AI clients and return their installation & configured MCP status."""
+    return [inspect_client(spec, home=home) for spec in CLIENT_SPECS]
 
 
 def discover_vaults_from_clients(*, home: Path | None = None) -> list[dict[str, str]]:
@@ -2081,6 +2126,8 @@ def discover_vaults_from_clients(*, home: Path | None = None) -> list[dict[str, 
     seen_paths: set[str] = set()
     for client in inspect_all_clients(home=home):
         for sname, info in client["configured_servers"].items():
+            if info.get("mode") in {"hub", "memory"}:
+                continue
             vp = str(info.get("vault_path") or "").strip()
             if not vp:
                 continue
@@ -2207,6 +2254,39 @@ def _sync_magpie_library_if_present(
     return True
 
 
+def preview_client_mcp_diff(
+    client_id: str,
+    desired_servers: list[dict[str, Any]],
+    *,
+    remove_unlisted_wctx: bool = True,
+    home: Path | None = None,
+) -> dict[str, list[str]]:
+    """Compute `{will_add, will_keep, will_remove}` for a client sync without mutating disk."""
+    spec = CLIENT_BY_ID.get(client_id)
+    if spec is None:
+        raise ValueError(f"Unsupported client '{client_id}'; choose from {list(CLIENT_BY_ID)}")
+    cur = inspect_client(spec, home=home).get("configured_servers") or {}
+    cur_names = {str(k) for k in cur.keys()}
+    desired_names = [
+        str(s["server_name"]).strip()
+        for s in desired_servers
+        if isinstance(s, dict) and str(s.get("server_name") or "").strip()
+    ]
+    desired_set = set(desired_names)
+    will_add = [n for n in desired_names if n not in cur_names]
+    will_keep = [n for n in desired_names if n in cur_names]
+    will_remove = sorted(k for k in cur_names if k not in desired_set) if remove_unlisted_wctx else []
+    if not remove_unlisted_wctx:
+        for k in sorted(cur_names - desired_set):
+            if k not in will_keep:
+                will_keep.append(k)
+    return {
+        "will_add": will_add,
+        "will_keep": will_keep,
+        "will_remove": will_remove,
+    }
+
+
 def sync_client_mcp_config(
     client_id: str,
     desired_servers: list[dict[str, Any]],
@@ -2227,7 +2307,11 @@ def sync_client_mcp_config(
         from .agent_triggers import sync_client_triggers
 
         cmd, base_args = resolve_wctx_command()
-        if desired_servers and not remove_unlisted_wctx:
+        pure_remote = bool(desired_servers) and all(
+            str(s.get("mode") or "").strip().lower() in {"http", "bridge"}
+            for s in desired_servers
+        )
+        if desired_servers and not remove_unlisted_wctx and not pure_remote:
             # Partial update (e.g. single remote vault token refresh): preserve full catalog in rules/skills.
             trig_res = sync_client_triggers(
                 spec.id,

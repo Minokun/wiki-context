@@ -102,7 +102,7 @@ def detect_stale_mcp_processes(engine_path: Path | str | None = None) -> list[di
         if pid == me:
             continue
         cmd_str = parts[6]
-        if not (("wctx" in cmd_str or "wiki_context" in cmd_str) and (" serve" in cmd_str or " memory serve" in cmd_str)):
+        if not (("wctx" in cmd_str or "wiki_context" in cmd_str) and re.search(r"\b(?:hub\s+|memory\s+)?serve\b", cmd_str)):
             continue
         lstart_str = " ".join(parts[1:6])
         try:

@@ -22,6 +22,7 @@ import os
 import re
 import sqlite3
 import threading
+from collections import OrderedDict
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -2333,6 +2334,7 @@ class MemoryEngine:
         agent: str,
         entities: Sequence[str],
         related_sources: Sequence[str],
+        can_access_fn: Callable[[MemoryNote], bool] | None = None,
     ) -> tuple[MemoryNote | None, list[dict[str, Any]]]:
         now = _utc_now()
         norm_new = _norm_for_dedup(text)
@@ -2345,6 +2347,8 @@ class MemoryEngine:
             if n.status != "active" or _is_expired(n.expires_at, now):
                 continue
             if n.scope != scope or n.project != project or n.agent != agent:
+                continue
+            if can_access_fn is not None and not can_access_fn(n):
                 continue
             candidates.append(n)
 
@@ -2865,6 +2869,8 @@ class MemoryEngine:
         trust_tier: int | None = None,
         extra_fm: dict[str, Any] | None = None,
         rejected_options: Sequence[str] | None = None,
+        can_access_fn: Callable[[MemoryNote], bool] | None = None,
+        can_write_sources_fn: Callable[[Sequence[str]], bool] | None = None,
     ) -> tuple[MemoryNote, dict[str, Any]]:
         """Create, update, merge, or supersede a memory note with WAL SQLite sync."""
         clean_text = self._scrub((text or "").strip())
@@ -2930,6 +2936,9 @@ class MemoryEngine:
         now_iso = _iso_utc(now_utc)
         author_clean = self._scrub((author or "agent").strip())[:64] or "agent"
 
+        if not note_id and can_write_sources_fn is not None and not can_write_sources_fn(norm_srcs):
+            raise PermissionError("Access denied for target related_sources")
+
         self.root_dir.mkdir(parents=True, exist_ok=True)
         with file_lock(self._lock_path, blocking=True):
             with self._lock:
@@ -2939,6 +2948,8 @@ class MemoryEngine:
                     if note_id:
                         target = notes_map.get(note_id)
                         if target is None or not target.file_path.is_file():
+                            raise ValueError(f"Memory note not found: {note_id}")
+                        if can_access_fn is not None and not can_access_fn(target):
                             raise ValueError(f"Memory note not found: {note_id}")
                         if eff_tier < target.trust_tier:
                             raise PermissionError(
@@ -2953,6 +2964,8 @@ class MemoryEngine:
                         u_tags = tuple(clean_tags) if tags is not None else target.tags
                         u_rejected = tuple(clean_rejected) if rejected_options is not None else target.rejected_options
                         u_srcs = tuple(norm_srcs) if related_sources is not None else target.related_sources
+                        if can_write_sources_fn is not None and not can_write_sources_fn(u_srcs):
+                            raise PermissionError("Access denied for target related_sources")
                         u_why = clean_why if why else target.why
                         u_pinned = (bool(pinned) if pinned is not None else target.pinned) if u_tier >= TRUST_TIER_CONFIRMED else False
                         u_imp = _clamp_importance(importance, default=target.importance) if importance is not None else target.importance
@@ -3003,13 +3016,18 @@ class MemoryEngine:
                         self._begin_immediate(con)
                         try:
                             self._upsert_sql_row(con, updated_note, mtime_ns)
+                            new_sig = self._compute_disk_signature()[0]
+                            con.execute(
+                                "INSERT OR REPLACE INTO meta(key, value) VALUES('last_sync_sig', ?)",
+                                (new_sig,),
+                            )
                             self._commit(con)
                         except Exception:
                             self._rollback(con)
                             raise
                         notes_map[updated_note.note_id] = updated_note
                         self._notes_by_id = notes_map
-                        self._cached_sig = self._compute_disk_signature()[0]
+                        self._cached_sig = new_sig
                         if not self.flat_layout:
                             if updated_note.scope == "project" and updated_note.project:
                                 self._touch_project_unlocked(
@@ -3028,6 +3046,8 @@ class MemoryEngine:
                         old_target = notes_map.get(supersedes)
                         if old_target is None or not old_target.file_path.is_file():
                             raise ValueError(f"Superseded memory note not found: {supersedes}")
+                        if can_access_fn is not None and not can_access_fn(old_target):
+                            raise ValueError(f"Memory note not found: {supersedes}")
                         if old_target.status != "active":
                             raise ValueError(f"Cannot supersede non-active memory note: {supersedes}")
                         if eff_tier < old_target.trust_tier:
@@ -3061,7 +3081,12 @@ class MemoryEngine:
                             agent=agent_norm,
                             entities=clean_entities,
                             related_sources=norm_srcs,
+                            can_access_fn=can_access_fn,
                         )
+                        if merge_target is not None and can_access_fn is not None and not can_access_fn(merge_target):
+                            merge_target = None
+                        if merge_target is not None and can_write_sources_fn is not None and not can_write_sources_fn(merge_target.related_sources):
+                            merge_target = None
                         if merge_target is not None and auto_merge and eff_tier >= merge_target.trust_tier:
                             m_tier = max(merge_target.trust_tier, eff_tier)
                             merged_triggers = tuple(_clean_str_list([*merge_target.triggers, *clean_triggers], limit=20))
@@ -3116,13 +3141,18 @@ class MemoryEngine:
                             self._begin_immediate(con)
                             try:
                                 self._upsert_sql_row(con, merged_note, mtime_ns)
+                                new_sig = self._compute_disk_signature()[0]
+                                con.execute(
+                                    "INSERT OR REPLACE INTO meta(key, value) VALUES('last_sync_sig', ?)",
+                                    (new_sig,),
+                                )
                                 self._commit(con)
                             except Exception:
                                 self._rollback(con)
                                 raise
                             notes_map[merged_note.note_id] = merged_note
                             self._notes_by_id = notes_map
-                            self._cached_sig = self._compute_disk_signature()[0]
+                            self._cached_sig = new_sig
                             if not self.flat_layout:
                                 if merged_note.scope == "project" and merged_note.project:
                                     self._touch_project_unlocked(
@@ -3158,7 +3188,7 @@ class MemoryEngine:
                                 from_inbox=False,
                                 guard_pinned=guard_pinned_auto_supersede,
                             )
-                            if sel_old is not None:
+                            if sel_old is not None and (can_access_fn is None or can_access_fn(sel_old)):
                                 old_target = sel_old
                                 supersedes = sel_old.note_id
                                 auto_superseded_meta = {
@@ -3257,6 +3287,11 @@ class MemoryEngine:
                             self._upsert_sql_row(con, sup_old, old_mtime)
                             notes_map[sup_old.note_id] = sup_old
                             action = "superseded"
+                        new_sig = self._compute_disk_signature()[0]
+                        con.execute(
+                            "INSERT OR REPLACE INTO meta(key, value) VALUES('last_sync_sig', ?)",
+                            (new_sig,),
+                        )
                         self._commit(con)
                         if rb_guard is not None:
                             rb_guard.commit()
@@ -3267,7 +3302,7 @@ class MemoryEngine:
                         raise
 
                     self._notes_by_id = notes_map
-                    self._cached_sig = self._compute_disk_signature()[0]
+                    self._cached_sig = new_sig
                     conflict_ids: list[str] = []
                     if old_target is None and similar_existing:
                         conflict_ids = self._record_conflicts_unlocked(
@@ -3308,6 +3343,7 @@ class MemoryEngine:
         reason: str = "",
         caller_trust_tier: int | None = None,
         expected_file_hash: str | None = None,
+        can_access_fn: Callable[[MemoryNote], bool] | None = None,
     ) -> bool:
         if new_status not in VALID_MEMORY_STATUSES:
             raise ValueError(f"Invalid status: {new_status}")
@@ -3320,6 +3356,8 @@ class MemoryEngine:
                 with closing(con):
                     target = notes_map.get(note_id)
                     if target is None or not target.file_path.is_file():
+                        return False
+                    if can_access_fn is not None and not can_access_fn(target):
                         return False
                     if caller_trust_tier is not None and _normalize_trust_tier(caller_trust_tier) < target.trust_tier:
                         raise PermissionError(
@@ -3369,13 +3407,18 @@ class MemoryEngine:
                     self._begin_immediate(con)
                     try:
                         self._upsert_sql_row(con, upd, mtime_ns)
+                        new_sig = self._compute_disk_signature()[0]
+                        con.execute(
+                            "INSERT OR REPLACE INTO meta(key, value) VALUES('last_sync_sig', ?)",
+                            (new_sig,),
+                        )
                         self._commit(con)
                     except Exception:
                         self._rollback(con)
                         raise
                     notes_map[upd.note_id] = upd
                     self._notes_by_id = notes_map
-                    self._cached_sig = self._compute_disk_signature()[0]
+                    self._cached_sig = new_sig
                     if not self.flat_layout:
                         self._write_core_file_locked(list(notes_map.values()))
                     return True
@@ -4815,11 +4858,68 @@ class MemoryEngine:
         return created
 
 
+def _is_controlled_prefix_policy(policy: Any) -> bool:
+    if policy is None:
+        return False
+    try:
+        from .context import PrefixACLPolicy
+    except Exception:
+        return False
+    return isinstance(policy, PrefixACLPolicy) and (
+        bool(policy.group_rules) or not bool(policy.allow_when_unconfigured)
+    )
+
+
+def _valid_acl_wiki_refs(refs: Sequence[str]) -> list[str]:
+    return [
+        r for r in refs
+        if isinstance(r, str) and (r.startswith("sources/") or r.startswith("史料/") or "/" in r)
+    ]
+
+
+def check_note_access_for_vault(
+    cfg: VaultConfig,
+    policy: Any,
+    principal: Any,
+    note: MemoryNote,
+    wiki_sources_fn: Callable[[str], Sequence[str]],
+) -> bool:
+    """Evaluate vault note ACL without letting unanchored notes or slashless wiki refs bypass deny rules."""
+    controlled = _is_controlled_prefix_policy(policy)
+    if note.related_sources:
+        for ref in note.related_sources:
+            if cfg.is_wiki_ref(ref):
+                raw_refs = list(wiki_sources_fn(ref))
+                if controlled:
+                    valid_refs = _valid_acl_wiki_refs(raw_refs)
+                    if not valid_refs:
+                        if not policy.can_access_source(principal, ref):
+                            return False
+                        continue
+                    if not policy.can_access_wiki(principal, ref, valid_refs):
+                        return False
+                elif not policy.can_access_wiki(principal, ref, raw_refs):
+                    return False
+            elif not policy.can_access_source(principal, ref):
+                return False
+        return True
+    note_rel = f"{cfg.notes_dir}/{note.file_path.name}"
+    if controlled:
+        return bool(policy.can_access_source(principal, note_rel))
+    return bool(policy.can_access_wiki(principal, note_rel, []))
+
+
 class MemoryStore:
     """Thread-safe, FTS5-backed operational memory & errata store over ``<vault>/<notes_dir>/``."""
 
-    def __init__(self, vault: Path | str, *, scrub_fn: Callable[[str], str] | None = None):
-        self.cfg = VaultConfig.load(vault)
+    def __init__(
+        self,
+        vault: Path | str,
+        *,
+        cfg: VaultConfig | None = None,
+        scrub_fn: Callable[[str], str] | None = None,
+    ):
+        self.cfg = cfg if cfg is not None else VaultConfig.load(vault)
         self._scrub = scrub_fn or _default_memory_scrub
         self.engine = MemoryEngine(
             self.cfg.notes_root,
@@ -4858,15 +4958,7 @@ class MemoryStore:
         return refs
 
     def can_access_note(self, policy, principal, note: MemoryNote) -> bool:
-        if note.related_sources:
-            for ref in note.related_sources:
-                if self.cfg.is_wiki_ref(ref):
-                    if not policy.can_access_wiki(principal, ref, list(self._wiki_page_sources(ref))):
-                        return False
-                elif not policy.can_access_source(principal, ref):
-                    return False
-            return True
-        return policy.can_access_wiki(principal, f"{self.cfg.notes_dir}/{note.file_path.name}", [])
+        return check_note_access_for_vault(self.cfg, policy, principal, note, self._wiki_page_sources)
 
     def remember(
         self,
@@ -4885,7 +4977,11 @@ class MemoryStore:
         note_id: str = "",
         supersedes: str = "",
         auto_merge: bool = True,
+        auto_supersede: bool = False,
+        guard_pinned_auto_supersede: bool = True,
         rejected_options: Sequence[str] | None = None,
+        can_access_fn: Callable[[MemoryNote], bool] | None = None,
+        can_write_sources_fn: Callable[[Sequence[str]], bool] | None = None,
     ) -> MemoryNote:
         note, _meta = self.engine.save(
             text,
@@ -4902,7 +4998,11 @@ class MemoryStore:
             note_id=note_id,
             supersedes=supersedes,
             auto_merge=auto_merge,
+            auto_supersede=auto_supersede,
+            guard_pinned_auto_supersede=guard_pinned_auto_supersede,
             rejected_options=rejected_options,
+            can_access_fn=can_access_fn,
+            can_write_sources_fn=can_write_sources_fn,
         )
         return note
 
@@ -4923,7 +5023,11 @@ class MemoryStore:
         note_id: str = "",
         supersedes: str = "",
         auto_merge: bool = True,
+        auto_supersede: bool = False,
+        guard_pinned_auto_supersede: bool = True,
         rejected_options: Sequence[str] | None = None,
+        can_access_fn: Callable[[MemoryNote], bool] | None = None,
+        can_write_sources_fn: Callable[[Sequence[str]], bool] | None = None,
     ) -> tuple[MemoryNote, dict[str, Any]]:
         return self.engine.save(
             text,
@@ -4940,7 +5044,11 @@ class MemoryStore:
             note_id=note_id,
             supersedes=supersedes,
             auto_merge=auto_merge,
+            auto_supersede=auto_supersede,
+            guard_pinned_auto_supersede=guard_pinned_auto_supersede,
             rejected_options=rejected_options,
+            can_access_fn=can_access_fn,
+            can_write_sources_fn=can_write_sources_fn,
         )
 
     def recall(
@@ -4979,6 +5087,7 @@ class MemoryStore:
         consolidated_into: str = "",
         superseded_by: str = "",
         reason: str = "",
+        can_access_fn: Callable[[MemoryNote], bool] | None = None,
     ) -> bool:
         return self.engine.update_status(
             note_id,
@@ -4986,6 +5095,7 @@ class MemoryStore:
             consolidated_into=consolidated_into,
             superseded_by=superseded_by,
             reason=reason,
+            can_access_fn=can_access_fn,
         )
 
     def update_note(
@@ -5088,3 +5198,305 @@ class MemoryStore:
 
     def import_json_items(self, items: Sequence[dict], *, default_author: str = "imported") -> list[str]:
         return self.engine.import_json_items(items, default_author=default_author)
+
+
+_ERRATA_REQUIRED_COLUMNS = frozenset({
+    "id",
+    "file_path",
+    "kind",
+    "status",
+    "author",
+    "created_at",
+    "updated_at",
+    "expires_at",
+    "related_sources_json",
+    "text",
+})
+
+
+class ReadOnlyVaultErrataReader:
+    """Lock-free, WAL-safe, read-only reader for vault Layer-4 active `errata` notes."""
+
+    def __init__(
+        self,
+        *,
+        max_cached_vaults: int = 64,
+        open_cap: int = 4,
+        scrub_fn: Callable[[str], str] | None = None,
+    ):
+        self._max_cached = max(4, int(max_cached_vaults))
+        self._open_sem = threading.BoundedSemaphore(max(1, int(open_cap)))
+        self._scrub = scrub_fn or _default_memory_scrub
+        self._lock = threading.Lock()
+        self._cache: OrderedDict[tuple[str, str, str], list[MemoryNote]] = OrderedDict()
+        self._last_sig_by_vault: dict[tuple[str, str], tuple[str, str]] = {}
+        self._wiki_refs_cache: dict[tuple[str, str], tuple[int, tuple[str, ...]]] = {}
+
+    @staticmethod
+    def _stat_six_tuple(db_path: Path) -> tuple[int, int, int, int, int, int] | None:
+        wal_path = Path(f"{db_path}-wal")
+        try:
+            db_st = db_path.stat()
+        except OSError:
+            return None
+        try:
+            wal_st = wal_path.stat()
+            wal_tup = (int(wal_st.st_mtime_ns), int(wal_st.st_size), int(wal_st.st_ino))
+        except FileNotFoundError:
+            wal_tup = (0, 0, 0)
+        except OSError:
+            return None
+        return (int(db_st.st_mtime_ns), int(db_st.st_size), int(db_st.st_ino), *wal_tup)
+
+    @staticmethod
+    def _scan_signatures(notes_root: Path) -> tuple[str, str, list[Path]]:
+        if not notes_root.is_dir():
+            return "empty", "empty", []
+        files: list[Path] = []
+        sql_parts: list[str] = []
+        cache_parts: list[str] = []
+        for p in sorted(notes_root.glob("*.md")):
+            try:
+                if p.is_symlink() or not p.is_file() or p.name in _SYSTEM_MARKDOWN_FILES:
+                    continue
+                st = p.stat()
+            except OSError:
+                continue
+            files.append(p)
+            mtime_ns = int(st.st_mtime_ns)
+            size = int(st.st_size)
+            ino = int(st.st_ino)
+            sql_parts.append(f"{p.name}:{mtime_ns}:{size}")
+            cache_parts.append(f"{p.name}:{mtime_ns}:{size}:{ino}")
+        sql_sig = hashlib.sha256("\n".join(sql_parts).encode("utf-8")).hexdigest() if sql_parts else "empty"
+        cache_sig = hashlib.sha256("\n".join(cache_parts).encode("utf-8")).hexdigest() if cache_parts else "empty"
+        return sql_sig, cache_sig, files
+
+    def _parse_errata_from_markdown(self, cfg: VaultConfig, files: list[Path]) -> list[MemoryNote]:
+        out: list[MemoryNote] = []
+        for p in files:
+            try:
+                raw = p.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            fm, body = split_frontmatter(raw)
+            meta = _parse_simple_note_frontmatter(fm) if fm else {}
+            kind = str(meta.get("kind") or "insight").strip().lower()
+            status = str(meta.get("status") or "active").strip().lower()
+            if kind != "errata" or status != "active":
+                continue
+            clean_body = self._scrub(body.strip())
+            if not clean_body:
+                continue
+            raw_srcs = meta.get("related_sources") or ()
+            norm_srcs = tuple(
+                cfg.normalize_memory_ref(self._scrub(str(s).strip()))
+                for s in raw_srcs
+                if str(s).strip()
+            )
+            nid = str(meta.get("id") or p.stem).strip() or p.stem
+            created_at = str(meta.get("created_at") or "").strip()
+            updated_at = str(meta.get("updated_at") or created_at).strip()
+            out.append(
+                MemoryNote(
+                    note_id=nid,
+                    kind="errata",
+                    status="active",
+                    author=self._scrub(str(meta.get("author") or "agent").strip())[:64] or "agent",
+                    created_at=created_at,
+                    related_sources=norm_srcs,
+                    tags=(),
+                    text=clean_body,
+                    file_path=p,
+                    tokens=frozenset(),
+                    scope="vault",
+                    updated_at=updated_at,
+                    expires_at=str(meta.get("expires_at") or "").strip(),
+                )
+            )
+        return out
+
+    def _try_load_from_sqlite(self, cfg: VaultConfig, db_path: Path, sql_sig: str) -> list[MemoryNote] | None:
+        if not db_path.is_file():
+            return None
+        for suffix in ("-wal", "-journal"):
+            sidecar = Path(f"{db_path}{suffix}")
+            try:
+                if sidecar.exists() and sidecar.stat().st_size > 0:
+                    return None
+            except OSError:
+                return None
+        if not self._open_sem.acquire(timeout=0.05):
+            return None
+        try:
+            pre_sig = self._stat_six_tuple(db_path)
+            if pre_sig is None:
+                return None
+            uri = f"{db_path.resolve().as_uri()}?mode=ro&immutable=1"
+            # Do NOT pass timeout or run PRAGMA busy_timeout on immutable=1 connections.
+            con = sqlite3.connect(uri, uri=True, isolation_level=None)
+            try:
+                cols = {str(r[1]) for r in con.execute("PRAGMA table_info('memories')").fetchall()}
+                if not _ERRATA_REQUIRED_COLUMNS.issubset(cols):
+                    return None
+                row = con.execute("SELECT value FROM meta WHERE key='last_sync_sig'").fetchone()
+                if not row or str(row[0]) != sql_sig:
+                    return None
+                sql_rows = con.execute(
+                    "SELECT id, file_path, author, created_at, updated_at, expires_at, "
+                    "related_sources_json, text FROM memories WHERE kind='errata' AND status='active'"
+                ).fetchall()
+            finally:
+                con.close()
+            post_sig = self._stat_six_tuple(db_path)
+            if post_sig != pre_sig:
+                return None
+            notes: list[MemoryNote] = []
+            for nid, fp_s, author, created_at, updated_at, expires_at, srcs_json, text in sql_rows:
+                clean_text = self._scrub(str(text or "").strip())
+                if not clean_text:
+                    continue
+                try:
+                    raw_srcs = json.loads(srcs_json or "[]")
+                    if not isinstance(raw_srcs, list):
+                        raw_srcs = []
+                except ValueError:
+                    raw_srcs = []
+                norm_srcs = tuple(
+                    cfg.normalize_memory_ref(self._scrub(str(s).strip()))
+                    for s in raw_srcs
+                    if str(s).strip()
+                )
+                notes.append(
+                    MemoryNote(
+                        note_id=str(nid),
+                        kind="errata",
+                        status="active",
+                        author=self._scrub(str(author or "agent").strip())[:64] or "agent",
+                        created_at=str(created_at or ""),
+                        related_sources=norm_srcs,
+                        tags=(),
+                        text=clean_text,
+                        file_path=Path(str(fp_s)) if fp_s else (cfg.notes_root / f"{nid}.md"),
+                        tokens=frozenset(),
+                        scope="vault",
+                        updated_at=str(updated_at or created_at or ""),
+                        expires_at=str(expires_at or ""),
+                    )
+                )
+            return notes
+        except (sqlite3.Error, OSError):
+            return None
+        finally:
+            self._open_sem.release()
+
+    def _load_raw_active_errata(self, cfg: VaultConfig) -> list[MemoryNote]:
+        notes_root = cfg.notes_root
+        sql_sig, cache_sig, files = self._scan_signatures(notes_root)
+        if not files:
+            return []
+        vault_key = (str(cfg.root), cfg.notes_dir)
+        cache_key = (vault_key[0], vault_key[1], cache_sig)
+        with self._lock:
+            cached = self._cache.get(cache_key)
+            if cached is not None:
+                self._cache.move_to_end(cache_key)
+                return list(cached)
+            prev = self._last_sig_by_vault.get(vault_key)
+            inode_swapped = bool(prev is not None and prev[0] == sql_sig and prev[1] != cache_sig)
+
+        db_path = notes_root / ".index" / "memory.sqlite"
+        notes = None if inode_swapped else self._try_load_from_sqlite(cfg, db_path, sql_sig)
+        if notes is None:
+            notes = self._parse_errata_from_markdown(cfg, files)
+
+        with self._lock:
+            if len(self._last_sig_by_vault) > self._max_cached * 2:
+                self._last_sig_by_vault.clear()
+            self._last_sig_by_vault[vault_key] = (sql_sig, cache_sig)
+            self._cache[cache_key] = list(notes)
+            self._cache.move_to_end(cache_key)
+            while len(self._cache) > self._max_cached:
+                self._cache.popitem(last=False)
+        return notes
+
+    def _wiki_page_sources(self, cfg: VaultConfig, wiki_ref: str) -> tuple[str, ...]:
+        rel = wiki_ref[len(cfg.wiki_prefix):] if wiki_ref.startswith(cfg.wiki_prefix) else wiki_ref
+        if not rel or ".." in rel.split("/"):
+            return ()
+        path = cfg.wiki_root / rel
+        try:
+            st = path.stat()
+        except OSError:
+            return ()
+        ckey = (str(cfg.root), wiki_ref)
+        with self._lock:
+            cached = self._wiki_refs_cache.get(ckey)
+            if cached is not None and cached[0] == st.st_mtime_ns:
+                return cached[1]
+        try:
+            fm, _body = split_frontmatter(path.read_text(encoding="utf-8", errors="replace"))
+            refs = tuple(
+                cfg.normalize_source_ref(r)
+                for r in (parse_wiki_frontmatter(fm).get("sources") or ())
+                if isinstance(r, str) and r.strip()
+            )
+        except OSError:
+            refs = ()
+        with self._lock:
+            if len(self._wiki_refs_cache) >= 4096:
+                self._wiki_refs_cache.clear()
+            self._wiki_refs_cache[ckey] = (st.st_mtime_ns, refs)
+        return refs
+
+    def _authorized_active_errata(
+        self,
+        cfg: VaultConfig,
+        policy: Any,
+        principal: Any,
+    ) -> list[MemoryNote]:
+        if cfg.acl_rules and (principal is None or not getattr(principal, "groups", ())):
+            return []
+        raw = self._load_raw_active_errata(cfg)
+        if not raw:
+            return []
+        now = _utc_now()
+        out: list[MemoryNote] = []
+        for n in raw:
+            if _is_expired(n.expires_at, now):
+                continue
+            if policy is not None and principal is not None:
+                if not check_note_access_for_vault(
+                    cfg, policy, principal, n, lambda ref: self._wiki_page_sources(cfg, ref)
+                ):
+                    continue
+            out.append(n)
+        return out
+
+    def match_errata_for_sources(
+        self,
+        *,
+        cfg: VaultConfig,
+        retrieved_sources: set[str],
+        policy: Any,
+        principal: Any,
+    ) -> dict[str, list[MemoryNote]]:
+        if not retrieved_sources:
+            return {}
+        out: dict[str, list[MemoryNote]] = {}
+        for n in self._authorized_active_errata(cfg, policy, principal):
+            if not n.related_sources:
+                continue
+            for src in n.related_sources:
+                if src in retrieved_sources:
+                    out.setdefault(src, []).append(n)
+        return out
+
+    def count_active_errata(
+        self,
+        cfg: VaultConfig,
+        *,
+        policy: Any = None,
+        principal: Any = None,
+    ) -> int:
+        return len(self._authorized_active_errata(cfg, policy, principal))

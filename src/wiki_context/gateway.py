@@ -11,6 +11,7 @@ Supports hosting one or multiple vaults in a single threaded process:
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import ipaddress
@@ -37,7 +38,12 @@ if TYPE_CHECKING:
     from .telemetry import TelemetryStore
 
 MAX_HTTP_BODY_BYTES = 1 * 1024 * 1024
+MAX_VISUAL_IMAGE_BYTES = 4 * 1024 * 1024
+MAX_VISUAL_JSON_BYTES = 6 * 1024 * 1024
+MAX_VISUAL_META_HEADER_BYTES = 4096
 VALID_LLM_EGRESS_POLICIES = frozenset({"allow", "only_local", "forbid"})
+RESTRICTED_EGRESS = frozenset({"only_local", "forbid"})
+_EGRESS_PRECEDENCE = {"allow": 0, "": 0, "undeclared": 1, "only_local": 2, "forbid": 3}
 VALID_TOKEN_SCOPES = frozenset({"kb:context", "kb:ask", "kb:remote_proxy", "memory:read", "memory:write"})
 _TAILSCALE_CGNAT = ipaddress.ip_network("100.64.0.0/10")
 
@@ -92,20 +98,54 @@ def normalize_llm_egress_policy(raw: Any) -> str:
     return s if s in VALID_LLM_EGRESS_POLICIES else ""
 
 
-def resolve_effective_llm_egress(token_policy: str, *, vault_sensitive: bool) -> str:
-    """Resolve authoritative effective egress value on the gateway.
-
-    Iron law: a ``sensitive=True`` vault paired with an undeclared/legacy/env/allow
-    token MUST NEVER return ``undeclared`` or ``allow``; it resolves to at least
-    ``only_local`` (or ``forbid`` if the token explicitly forbids egress).
-    """
-    norm = normalize_llm_egress_policy(token_policy)
+def resolve_vault_llm_egress(vault_llm_egress: str, *, vault_sensitive: bool) -> str:
+    """Resolve vault-level LLM egress policy independent of caller token policy."""
+    norm = normalize_llm_egress_policy(vault_llm_egress)
     if norm == "forbid":
         return "forbid"
-    if vault_sensitive:
+    if vault_sensitive or norm == "only_local":
         return "only_local"
-    if norm in {"allow", "only_local"}:
-        return norm
+    return "allow"
+
+
+def merge_llm_egress(*policies: str, vault_sensitive: bool = False) -> str:
+    """Merge egress policies using strict precedence: forbid > only_local > undeclared > allow."""
+    best = "only_local" if vault_sensitive else "allow"
+    best_rank = _EGRESS_PRECEDENCE[best]
+    for raw in policies:
+        p = str(raw or "").strip().lower()
+        if not p:
+            continue
+        if p not in _EGRESS_PRECEDENCE:
+            p = "undeclared"
+        r = _EGRESS_PRECEDENCE[p]
+        if r > best_rank:
+            best = p
+            best_rank = r
+    return best
+
+
+def resolve_effective_llm_egress(
+    token_policy: str,
+    *,
+    vault_sensitive: bool,
+    vault_llm_egress: str = "",
+) -> str:
+    """Resolve authoritative effective egress value on the gateway.
+
+    Preserves legacy behavior when ``vault_llm_egress`` is empty. When declared,
+    enforces strict precedence across token policy, vault policy, and sensitivity.
+    """
+    t_norm = normalize_llm_egress_policy(token_policy)
+    v_norm = normalize_llm_egress_policy(vault_llm_egress)
+    if t_norm == "forbid" or v_norm == "forbid":
+        return "forbid"
+    if vault_sensitive or t_norm == "only_local" or v_norm == "only_local":
+        return "only_local"
+    if v_norm == "allow":
+        return "allow" if t_norm == "allow" else "undeclared"
+    if t_norm == "allow":
+        return "allow"
     return "undeclared"
 
 
@@ -522,6 +562,7 @@ class MultiVaultGateway:
         self.pair_request_manager = pair_request_manager
         self.memory_engine = memory_engine
         self._enforce_sensitive_env = bool(enforce_sensitive_env)
+        self._visual_sem = threading.BoundedSemaphore(2)
         self._lock = threading.RLock()
         self.services: dict[str, KBService] = {}
         self.default_vault_id: str = ""
@@ -636,6 +677,26 @@ class GatewayRoutesMixin:
                 for hk, hv in extra_headers.items():
                     self.send_header(hk, hv)  # type: ignore[attr-defined]
             self.end_headers()  # type: ignore[attr-defined]
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
+
+    def _send_bytes(
+        self,
+        status: int,
+        data: bytes,
+        *,
+        content_type: str,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        try:
+            self.send_response(status)  # type: ignore[attr-defined]
+            self.send_header("Content-Type", content_type)  # type: ignore[attr-defined]
+            self.send_header("Content-Length", str(len(data)))  # type: ignore[attr-defined]
+            if extra_headers:
+                for hk, hv in extra_headers.items():
+                    self.send_header(hk, hv)  # type: ignore[attr-defined]
+            self.end_headers()  # type: ignore[attr-defined]
+            self.wfile.write(data)  # type: ignore[attr-defined]
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             self.close_connection = True
 
@@ -886,7 +947,12 @@ class GatewayRoutesMixin:
                     except IndexUnavailableError:
                         continue
                     is_sens = bool(svc.cfg.sensitive)
-                    eff_egress = resolve_effective_llm_egress(tok_pol, vault_sensitive=is_sens)
+                    v_egress = resolve_vault_llm_egress(svc.cfg.llm_egress, vault_sensitive=is_sens)
+                    eff_egress = resolve_effective_llm_egress(
+                        tok_pol,
+                        vault_sensitive=is_sens,
+                        vault_llm_egress=svc.cfg.llm_egress,
+                    )
                     dp_raw = getattr(svc.cfg, "domain_profile", None)
                     dp = dict(dp_raw) if isinstance(dp_raw, dict) else {}
                     visible.append({
@@ -899,9 +965,12 @@ class GatewayRoutesMixin:
                         "sections": st["sections"],
                         "generation_id": st["generation_id"],
                         "sensitive": is_sens,
+                        "vault_llm_egress": v_egress,
                         "llm_egress": eff_egress,
                         "domain_profile": dp,
                         "supports_search": True,
+                        "supports_list": True,
+                        "supports_visual": True,
                     })
             eff_def = def_vid if (def_vid and user.can_access_vault(def_vid)) else (visible[0]["id"] if visible else "")
             self._send_json(200, {"default": eff_def, "vaults": visible})
@@ -953,7 +1022,12 @@ class GatewayRoutesMixin:
                     except IndexUnavailableError:
                         continue
                     is_sens = bool(svc.cfg.sensitive)
-                    eff_egress = resolve_effective_llm_egress(tok_pol, vault_sensitive=is_sens)
+                    v_egress = resolve_vault_llm_egress(svc.cfg.llm_egress, vault_sensitive=is_sens)
+                    eff_egress = resolve_effective_llm_egress(
+                        tok_pol,
+                        vault_sensitive=is_sens,
+                        vault_llm_egress=svc.cfg.llm_egress,
+                    )
                     dp_raw = getattr(svc.cfg, "domain_profile", None)
                     vaults.append({
                         "id": vid,
@@ -964,9 +1038,12 @@ class GatewayRoutesMixin:
                         "sections": st["sections"],
                         "generation_id": st["generation_id"],
                         "sensitive": is_sens,
+                        "vault_llm_egress": v_egress,
                         "llm_egress": eff_egress,
                         "domain_profile": dict(dp_raw) if isinstance(dp_raw, dict) else {},
                         "supports_search": True,
+                        "supports_list": True,
+                        "supports_visual": True,
                     })
             self._send_json(
                 200,
@@ -1194,6 +1271,8 @@ class GatewayRoutesMixin:
             "/v1/context",
             "/v1/read",
             "/v1/search",
+            "/v1/list",
+            "/v1/visual",
             "/v1/ask",
             "/v1/memory/recall",
             "/v1/memory/save",
@@ -1533,13 +1612,14 @@ class GatewayRoutesMixin:
             self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}})
             return True
 
-        # /v1/context, /v1/read, or /v1/search
+        # /v1/context, /v1/read, /v1/search, /v1/list, or /v1/visual
         body, err = self._read_json_body()
         if err is not None or not isinstance(body, dict):
             self._send_json(400, {"error": err or "JSON object body required"})
             return True
         body = dict(body)
         body.pop("user", None)
+        body.pop("groups", None)
         tok_pol = self.gateway.tokens.get_token_llm_egress_policy(auth_hdr)
         has_remote = self.gateway.tokens.token_has_scope(auth_hdr, "kb:remote_proxy")
         mgr = getattr(self.gateway, "ask_manager", None)
@@ -1554,7 +1634,15 @@ class GatewayRoutesMixin:
                 token_egress_policy=tok_pol,
             )
             if self.gateway.telemetry is not None:
-                omit_q = bool(body.get("omit_query")) or bool(out.get("sensitive"))
+                omit_q = (
+                    bool(body.get("omit_query"))
+                    or bool(out.get("sensitive"))
+                    or bool(out.get("force_omit_query"))
+                    or (str(out.get("llm_egress") or "") in RESTRICTED_EGRESS)
+                    or (tok_pol in RESTRICTED_EGRESS)
+                    or (status == 403)
+                )
+                err_code_out = str(out.get("code") or status)
                 self.gateway.telemetry.record({
                     "client": "http",
                     "mode": "http_multi",
@@ -1568,8 +1656,13 @@ class GatewayRoutesMixin:
                     "primary_count": int(out.get("primary_count") or 0),
                     "memory_count": int(out.get("memory_count") or 0),
                     "acl_filtered_count": int(out.get("acl_filtered_count") or 0),
+                    "hit_sources": [],
                     "is_error": status >= 400,
-                    "error_text": str(out.get("error") or "")[:300],
+                    "error_text": (
+                        (f"REDACTED:{err_code_out}" if omit_q else str(out.get("error") or "")[:300])
+                        if status >= 400
+                        else ""
+                    ),
                     "client_ip": client_ip,
                 })
             self._send_json(status, out)
@@ -1587,7 +1680,15 @@ class GatewayRoutesMixin:
                 token_egress_policy=tok_pol,
             )
             if status != 404 and self.gateway.telemetry is not None:
-                omit_q = bool(body.get("omit_query"))
+                omit_q = (
+                    bool(body.get("omit_query"))
+                    or bool(out.get("sensitive"))
+                    or bool(out.get("force_omit_query"))
+                    or (str(out.get("llm_egress") or "") in RESTRICTED_EGRESS)
+                    or (tok_pol in RESTRICTED_EGRESS)
+                    or (status == 403)
+                )
+                err_code_out = str(out.get("code") or status)
                 self.gateway.telemetry.record({
                     "client": "http",
                     "mode": "http_remote_proxy",
@@ -1601,8 +1702,13 @@ class GatewayRoutesMixin:
                     "primary_count": int(out.get("primary_count") or 0),
                     "memory_count": int(out.get("memory_count") or 0),
                     "acl_filtered_count": int(out.get("acl_filtered_count") or 0),
+                    "hit_sources": [],
                     "is_error": status >= 400,
-                    "error_text": str(out.get("error") or "")[:300],
+                    "error_text": (
+                        (f"REDACTED:{err_code_out}" if omit_q else str(out.get("error") or "")[:300])
+                        if status >= 400
+                        else ""
+                    ),
                     "client_ip": client_ip,
                 })
             self._send_json(status, out)
@@ -1613,17 +1719,123 @@ class GatewayRoutesMixin:
         if not user.can_access_vault(vid):
             self._send_json(403, {"error": f"Access denied to vault '{vid}'"})
             return True
-        eff_egress = resolve_effective_llm_egress(tok_pol, vault_sensitive=bool(svc.cfg.sensitive))
-        req_omit_q = bool(body.get("omit_query")) or (eff_egress == "only_local")
+        is_sens = bool(svc.cfg.sensitive)
+        v_egress = resolve_vault_llm_egress(svc.cfg.llm_egress, vault_sensitive=is_sens)
+        eff_egress = resolve_effective_llm_egress(
+            tok_pol,
+            vault_sensitive=is_sens,
+            vault_llm_egress=svc.cfg.llm_egress,
+        )
+        req_omit_q = (
+            bool(body.get("omit_query"))
+            or is_sens
+            or (eff_egress in RESTRICTED_EGRESS)
+            or (tok_pol in RESTRICTED_EGRESS)
+        )
         t_call0 = time.perf_counter()
+
+        if path == "/v1/visual":
+            sem = getattr(self.gateway, "_visual_sem", None)
+            if sem is not None and not sem.acquire(blocking=False):
+                self._send_json(429, {"code": "VISUAL_BUSY", "error": "Visual inspection concurrency limit reached"})
+                return True
+            cancel_ev = threading.Event()
+            done_ev = threading.Event()
+
+            def _watch_disconnect() -> None:
+                while not done_ev.wait(0.1):
+                    if self._is_client_closed():
+                        cancel_ev.set()
+                        return
+
+            watcher = threading.Thread(target=_watch_disconnect, daemon=True)
+            watcher.start()
+            try:
+                res, is_err = svc.tool_inspect_visual(body, principal=user, cancel_event=cancel_ev)
+            finally:
+                done_ev.set()
+                watcher.join(timeout=0.5)
+                if sem is not None:
+                    sem.release()
+            call_elapsed_ms = round((time.perf_counter() - t_call0) * 1000.0, 2)
+            out_dict = res if isinstance(res, dict) else {"content": res}
+            if is_err:
+                status = 499 if out_dict.get("code") == "CANCELLED" else (
+                    403 if "Access denied" in str(out_dict.get("error") or "") else 400
+                )
+                svc._record_telemetry(
+                    principal=user,
+                    tool="wiki_inspect_visual",
+                    args=body,
+                    out=out_dict,
+                    elapsed_ms=call_elapsed_ms,
+                    is_err=True,
+                    is_remote=True,
+                    client_ip=client_ip,
+                    force_omit_query=req_omit_q,
+                )
+                self._send_json(status, out_dict)
+                return True
+            svc._record_telemetry(
+                principal=user,
+                tool="wiki_inspect_visual",
+                args=body,
+                out={},
+                elapsed_ms=call_elapsed_ms,
+                is_err=False,
+                is_remote=True,
+                client_ip=client_ip,
+                force_omit_query=req_omit_q,
+            )
+            accept_hdr = str(self.headers.get("Accept") or "").lower()  # type: ignore[attr-defined]
+            prefer_json = "application/json" in accept_hdr and "image/" not in accept_hdr
+            blocks = res if isinstance(res, list) else []
+            img_blk = next((b for b in blocks if isinstance(b, dict) and b.get("type") == "image" and b.get("data")), None)
+            txt_blk = next((b for b in blocks if isinstance(b, dict) and b.get("type") == "text" and b.get("text")), None)
+            if img_blk is not None and not prefer_json:
+                try:
+                    img_bytes = base64.b64decode(str(img_blk["data"]), validate=False)
+                except Exception:
+                    img_bytes = b""
+                meta_obj: Any = {}
+                if txt_blk is not None:
+                    try:
+                        meta_obj = json.loads(str(txt_blk["text"]))
+                    except ValueError:
+                        meta_obj = {"text": str(txt_blk["text"])}
+                meta_hdr_bytes = json.dumps(meta_obj, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+                if img_bytes and len(img_bytes) <= MAX_VISUAL_IMAGE_BYTES and len(meta_hdr_bytes) <= MAX_VISUAL_META_HEADER_BYTES:
+                    mime = str(img_blk.get("mimeType") or "image/png")
+                    self._send_bytes(
+                        200,
+                        img_bytes,
+                        content_type=mime,
+                        extra_headers={"X-WCTX-Visual-Meta": meta_hdr_bytes.decode("ascii")},
+                    )
+                    return True
+            json_raw = json.dumps({"content": blocks}, ensure_ascii=False).encode("utf-8")
+            if len(json_raw) > MAX_VISUAL_JSON_BYTES:
+                self._send_json(413, {"code": "VISUAL_TOO_LARGE", "error": "Visual payload exceeds 6MB JSON limit"})
+                return True
+            self._send_bytes(200, json_raw, content_type="application/json; charset=utf-8")
+            return True
+
         if path == "/v1/context":
-            out = svc.tool_context(body, principal=user)
-            if isinstance(out, dict) and isinstance(out.get("context_markdown"), str):
-                out["context_markdown"] = apply_secret_scrub(out["context_markdown"])
+            errata_only = bool(body.get("errata_only"))
+            out = svc.tool_context(body, principal=user, errata_only=errata_only, vault_id=vid or "")
+            if isinstance(out, dict):
+                if isinstance(out.get("context_markdown"), str):
+                    out["context_markdown"] = apply_secret_scrub(out["context_markdown"])
+                out.setdefault("vault_llm_egress", v_egress)
+                out.setdefault("llm_egress", eff_egress)
+                out.setdefault("force_omit_query", req_omit_q)
             tool_name = "wiki_context"
         elif path == "/v1/search":
             out = svc.tool_search(body, principal=user)
             tool_name = "wiki_search"
+        elif path == "/v1/list":
+            out = svc.tool_list(body, principal=user)
+            tool_name = "wiki_list"
         else:
             out = svc.tool_read(body, principal=user)
             tool_name = "wiki_read"
@@ -1640,7 +1852,7 @@ class GatewayRoutesMixin:
             is_err=("error" in out),
             is_remote=True,
             client_ip=client_ip,
-            force_omit_query=req_omit_q,
+            force_omit_query=req_omit_q or (status == 403),
         )
         self._send_json(status, out)
         return True

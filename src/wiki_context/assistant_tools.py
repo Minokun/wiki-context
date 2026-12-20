@@ -88,44 +88,69 @@ def validate_sensitive_pool_selection(selected_vaults: list[dict[str, Any]]) -> 
     """Enforce bidirectional cross-sensitive-pool isolation rules.
 
     Rules:
-    - Local ``sensitive=True`` cannot be mixed with ANY remote vault.
-    - Remote ``only_local`` or ``sensitive=True`` cannot be mixed with ANY other
-      remote vault or any local ``sensitive=True`` vault.
+    - Local ``sensitive=True`` or vault-level ``only_local``/``forbid`` cannot be mixed with ANY remote vault.
+    - Remote ``only_local``/``forbid`` or ``sensitive=True`` cannot be mixed with ANY other
+      remote vault or any local restricted/sensitive vault.
+    - A normal remote vault paired with an ``only_local``/``forbid`` token MAY mix with
+      normal local vaults, returning ``200`` with ``force_omit_query=True`` and top-level
+      ``llm_egress`` preserving the token's restriction level.
     """
-    local_sensitive = [
-        v for v in selected_vaults if isinstance(v, dict) and v.get("kind") != "remote" and bool(v.get("sensitive"))
-    ]
+    from .gateway import RESTRICTED_EGRESS, merge_llm_egress
+
+    def _vault_egress_of(v: dict[str, Any]) -> str:
+        raw_v = v.get("vault_llm_egress")
+        if raw_v is not None and str(raw_v).strip() != "":
+            return str(raw_v).strip().lower()
+        return str(v.get("llm_egress") or "").strip().lower()
+
+    def _eff_egress_of(v: dict[str, Any]) -> str:
+        return str(v.get("llm_egress") or v.get("vault_llm_egress") or "").strip().lower()
+
+    local_vaults = [v for v in selected_vaults if isinstance(v, dict) and v.get("kind") != "remote"]
     remote_vaults = [v for v in selected_vaults if isinstance(v, dict) and v.get("kind") == "remote"]
-    remote_sensitive = [
-        v
-        for v in remote_vaults
-        if bool(v.get("sensitive")) or str(v.get("llm_egress") or "").strip().lower() == "only_local"
+    local_restricted = [
+        v for v in local_vaults
+        if bool(v.get("sensitive")) or _vault_egress_of(v) in RESTRICTED_EGRESS
+    ]
+    remote_restricted = [
+        v for v in remote_vaults
+        if bool(v.get("sensitive")) or _vault_egress_of(v) in RESTRICTED_EGRESS
     ]
 
-    if local_sensitive and remote_vaults:
+    eff_list = [_eff_egress_of(v) for v in selected_vaults if isinstance(v, dict)]
+    top_egress = merge_llm_egress(
+        *eff_list,
+        vault_sensitive=bool(local_restricted or remote_restricted),
+    )
+
+    if local_restricted and remote_vaults:
         return {
             "allowed": False,
             "code": 403,
-            "error": "包含敏感本地库时不可与任何远端库混问",
+            "error": "包含敏感或仅本机/禁止外发本地库时不可与任何远端库混问",
             "session_is_sensitive": True,
             "force_omit_query": True,
+            "llm_egress": top_egress if top_egress in RESTRICTED_EGRESS else "only_local",
         }
-    if remote_sensitive and (len(remote_vaults) > 1 or local_sensitive):
+    if remote_restricted and (len(remote_vaults) > 1 or local_restricted):
         return {
             "allowed": False,
             "code": 403,
-            "error": "包含仅本机/敏感远端库时不可与其他远端库或敏感库混问",
+            "error": "包含仅本机/禁止外发/敏感远端库时不可与其他远端库或敏感库混问",
             "session_is_sensitive": True,
             "force_omit_query": True,
+            "llm_egress": top_egress if top_egress in RESTRICTED_EGRESS else "only_local",
         }
 
-    is_sensitive = bool(local_sensitive or remote_sensitive)
+    is_sensitive = bool(local_restricted or remote_restricted)
+    force_omit = bool(is_sensitive or top_egress in RESTRICTED_EGRESS)
     return {
         "allowed": True,
         "code": 200,
         "error": "",
         "session_is_sensitive": is_sensitive,
-        "force_omit_query": is_sensitive,
+        "force_omit_query": force_omit,
+        "llm_egress": top_egress,
     }
 
 

@@ -234,6 +234,8 @@ export interface AclRule {
   deny: string[];
 }
 
+export type ClientMcpTopology = "hub" | "legacy";
+
 export interface ClientInfo {
   id: string;
   name: string;
@@ -258,6 +260,7 @@ export interface ClientInfo {
   sync_status: "idle" | "synced" | "partial" | "unconfigured";
   matched_count: number;
   total_vaults: number;
+  hub_configured?: boolean;
   memory_configured?: boolean;
   triggers_supported?: boolean;
   triggers_configured?: boolean;
@@ -309,6 +312,7 @@ export interface OverviewResponse {
   lan_gateway: LanGatewayStatus;
   llm_compiler?: LlmCompilerStatus;
   memory_mcp_enabled?: boolean;
+  client_mcp_topology?: ClientMcpTopology;
   mcp_engine_status?: McpEngineStatus;
   wctx_command: string;
   vaults: VaultInfo[];
@@ -535,6 +539,40 @@ export interface NetworkDiscoveryResponse {
     latency_ms: number;
     last_seen_at: string;
   }[];
+}
+
+export type DevicePairScope = "kb:context" | "kb:ask" | "memory:read" | "memory:write";
+
+export interface DevicePairRequest {
+  request_id: string;
+  device_id: string;
+  device_name: string;
+  client_ip: string;
+  verify_code: string;
+  requested_scopes: string[];
+  created_at: number;
+  expires_in: number;
+}
+
+export interface DevicePairVaultOption {
+  id: string;
+  name: string;
+  sensitive: boolean;
+}
+
+export interface DevicePairRequestsResponse {
+  requests: DevicePairRequest[];
+  vaults: DevicePairVaultOption[];
+}
+
+export interface ApproveDevicePairResponse {
+  ok: boolean;
+  request_id: string;
+  device_id: string;
+  device_name: string;
+  token_id: string;
+  allowed_vaults: string[];
+  scopes: string[];
 }
 
 export interface AssistantVaultAuth {

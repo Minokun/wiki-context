@@ -86,15 +86,25 @@ _PARTIAL_TAIL_RE = re.compile(
 )
 
 
-def _resolve_egress_policy(token_policy: str, *, vault_sensitive: bool) -> str:
-    norm = str(token_policy or "").strip().lower()
-    if norm == "forbid":
-        return "forbid"
-    if vault_sensitive:
-        return "only_local"
-    if norm in {"allow", "only_local"}:
-        return norm
-    return "undeclared"
+def _resolve_egress_policy(
+    token_policy: str,
+    *,
+    vault_sensitive: bool,
+    vault_llm_egress: str = "",
+) -> str:
+    from .gateway import resolve_effective_llm_egress
+
+    return resolve_effective_llm_egress(
+        token_policy,
+        vault_sensitive=vault_sensitive,
+        vault_llm_egress=vault_llm_egress,
+    )
+
+
+def _resolve_vault_egress(vault_llm_egress: str, *, vault_sensitive: bool) -> str:
+    from .gateway import resolve_vault_llm_egress
+
+    return resolve_vault_llm_egress(vault_llm_egress, vault_sensitive=vault_sensitive)
 
 
 def sanitize_for_speech(text: str, *, max_chars: int = 0) -> str:
@@ -655,7 +665,12 @@ class GatewayAskManager:
                 continue
             st = svc.tool_status()
             is_sens = bool(svc.cfg.sensitive)
-            eff_egress = _resolve_egress_policy(token_egress_policy, vault_sensitive=is_sens)
+            v_egress = _resolve_vault_egress(svc.cfg.llm_egress, vault_sensitive=is_sens)
+            eff_egress = _resolve_egress_policy(
+                token_egress_policy,
+                vault_sensitive=is_sens,
+                vault_llm_egress=svc.cfg.llm_egress,
+            )
             dp_raw = getattr(svc.cfg, "domain_profile", None)
             dp = dict(dp_raw) if isinstance(dp_raw, dict) else {}
             visible.append({
@@ -667,9 +682,12 @@ class GatewayAskManager:
                 "sections": int(st["sections"]),
                 "generation_id": st["generation_id"],
                 "sensitive": is_sens,
+                "vault_llm_egress": v_egress,
                 "llm_egress": eff_egress,
                 "domain_profile": dp,
                 "supports_search": True,
+                "supports_list": True,
+                "supports_visual": True,
             })
 
         if has_remote_scope:
@@ -677,8 +695,12 @@ class GatewayAskManager:
                 if not principal.can_access_vault(vid):
                     continue
                 is_sens = bool(rmeta.get("sensitive") is True)
-                raw_eg = str(rmeta.get("llm_egress") or "")
-                eff_egress = _resolve_egress_policy(raw_eg or token_egress_policy, vault_sensitive=is_sens)
+                raw_v_eg = str(rmeta.get("vault_llm_egress") or rmeta.get("llm_egress") or "")
+                eff_egress = _resolve_egress_policy(
+                    token_egress_policy,
+                    vault_sensitive=is_sens,
+                    vault_llm_egress=raw_v_eg,
+                )
                 visible.append({
                     "id": vid,
                     "name": str(rmeta.get("name") or vid),
@@ -688,6 +710,7 @@ class GatewayAskManager:
                     "sections": int(rmeta.get("sections") or 0),
                     "generation_id": "",
                     "sensitive": is_sens,
+                    "vault_llm_egress": raw_v_eg or ("only_local" if is_sens else "undeclared"),
                     "llm_egress": eff_egress,
                     "domain_profile": dict(rmeta.get("domain_profile") or {}),
                     "supports_search": bool(rmeta.get("supports_search", True)),
@@ -708,13 +731,19 @@ class GatewayAskManager:
 
         def _build_local_meta(vid: str, svc: Any) -> dict[str, Any]:
             is_sens = bool(svc.cfg.sensitive)
+            v_egress = _resolve_vault_egress(svc.cfg.llm_egress, vault_sensitive=is_sens)
             return {
                 "id": vid,
                 "name": svc.cfg.name or vid,
                 "kind": "local",
                 "svc": svc,
                 "sensitive": is_sens,
-                "llm_egress": _resolve_egress_policy(token_egress_policy, vault_sensitive=is_sens),
+                "vault_llm_egress": v_egress,
+                "llm_egress": _resolve_egress_policy(
+                    token_egress_policy,
+                    vault_sensitive=is_sens,
+                    vault_llm_egress=svc.cfg.llm_egress,
+                ),
                 "domain_profile": dict(getattr(svc.cfg, "domain_profile", None) or {}),
                 "manual_description": "",
                 "supports_search": True,
@@ -722,8 +751,12 @@ class GatewayAskManager:
 
         def _build_remote_meta(vid: str, rmeta: dict[str, Any]) -> dict[str, Any]:
             is_sens = bool(rmeta.get("sensitive") is True)
-            raw_eg = str(rmeta.get("llm_egress") or "")
-            eff_eg = _resolve_egress_policy(raw_eg or token_egress_policy, vault_sensitive=is_sens)
+            raw_v_eg = str(rmeta.get("vault_llm_egress") or rmeta.get("llm_egress") or "")
+            eff_egress = _resolve_egress_policy(
+                token_egress_policy,
+                vault_sensitive=is_sens,
+                vault_llm_egress=raw_v_eg,
+            )
             return {
                 "id": vid,
                 "name": str(rmeta.get("name") or vid),
@@ -733,7 +766,8 @@ class GatewayAskManager:
                 "token": str(rmeta.get("token") or "").strip(),
                 "docs": int(rmeta.get("docs") or 0),
                 "sensitive": is_sens,
-                "llm_egress": eff_eg,
+                "vault_llm_egress": raw_v_eg or ("only_local" if is_sens else "undeclared"),
+                "llm_egress": eff_egress,
                 "domain_profile": dict(rmeta.get("domain_profile") or {}),
                 "manual_description": str(rmeta.get("manual_description") or ""),
                 "supports_search": bool(rmeta.get("supports_search", True)),
@@ -839,12 +873,18 @@ class GatewayAskManager:
             return 502, {"error": f"Remote vault '{vid}' is missing gateway URL or credentials"}
 
         is_sens = bool(rmeta.get("sensitive") is True)
-        eff_egress = _resolve_egress_policy(str(rmeta.get("llm_egress") or "") or token_egress_policy, vault_sensitive=is_sens)
+        raw_v_eg = str(rmeta.get("vault_llm_egress") or rmeta.get("llm_egress") or "")
+        eff_egress = _resolve_egress_policy(
+            token_egress_policy,
+            vault_sensitive=is_sens,
+            vault_llm_egress=raw_v_eg,
+        )
         payload = dict(body)
         payload.pop("user", None)
+        payload.pop("groups", None)
         payload.pop("vaults", None)
         payload["vault"] = rvid
-        if eff_egress == "only_local" or is_sens:
+        if eff_egress in {"only_local", "forbid"} or is_sens:
             payload["omit_query"] = True
 
         try:
@@ -893,12 +933,19 @@ class GatewayAskManager:
         metas = list(resolved)  # type: ignore[arg-type]
         pool_check = validate_sensitive_pool_selection(metas)
         if not pool_check.get("allowed"):
-            return 403, {"error": str(pool_check.get("error") or "Sensitive pool mixing forbidden")}
+            return 403, {
+                "code": "POOL_ISOLATION",
+                "error": str(pool_check.get("error") or "Sensitive pool mixing forbidden"),
+                "llm_egress": str(pool_check.get("llm_egress") or "only_local"),
+                "force_omit_query": True,
+                "sensitive": True,
+            }
 
         chosen = metas[:4]
         per_budget = int(body.get("max_tokens") or 1800)
         if len(chosen) > 1:
             per_budget = max(800, min(per_budget, 1200))
+        errata_only = bool(body.get("errata_only"))
 
         def _query_one(meta: dict[str, Any]) -> dict[str, Any]:
             vid = meta["id"]
@@ -907,6 +954,8 @@ class GatewayAskManager:
                     "question": question,
                     "max_tokens": per_budget,
                 }
+                if errata_only:
+                    r_body["errata_only"] = True
                 if isinstance(body.get("focus_terms"), list):
                     r_body["focus_terms"] = body["focus_terms"]
                 if isinstance(body.get("expanded_terms"), list):
@@ -926,9 +975,9 @@ class GatewayAskManager:
             args.pop("vaults", None)
             args.pop("vault", None)
             args["max_tokens"] = per_budget
-            if bool(pool_check["force_omit_query"]) or bool(svc.cfg.sensitive):
+            if bool(pool_check["force_omit_query"]) or bool(svc.cfg.sensitive) or str(meta.get("llm_egress") or "") in {"only_local", "forbid"}:
                 args["omit_query"] = True
-            res = svc.tool_context(args, principal=principal)
+            res = svc.tool_context(args, principal=principal, errata_only=errata_only, vault_id=vid)
             if isinstance(res, dict) and isinstance(res.get("context_markdown"), str):
                 res["context_markdown"] = apply_secret_scrub(res["context_markdown"])
             st = 400 if (isinstance(res, dict) and "error" in res) else 200
@@ -979,7 +1028,8 @@ class GatewayAskManager:
             "memory_count": total_memory,
             "acl_filtered_count": total_acl_flt,
             "sensitive": bool(pool_check["session_is_sensitive"]),
-            "llm_egress": "only_local" if pool_check["session_is_sensitive"] else "allow",
+            "force_omit_query": bool(pool_check["force_omit_query"]),
+            "llm_egress": str(pool_check.get("llm_egress") or ("only_local" if pool_check["session_is_sensitive"] else "allow")),
             "vault_results": vault_results,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
@@ -1078,11 +1128,14 @@ class GatewayAskManager:
         force_omit_query = bool(pool_check["force_omit_query"])
 
         for m in selected:
-            if m["llm_egress"] == "forbid":
+            if m["llm_egress"] == "forbid" or m.get("vault_llm_egress") == "forbid":
                 return 403, {
                     "code": "EGRESS_FORBIDDEN",
                     "error": f"知识库 '{m['id']}' 策略禁止模型外发 (forbid)",
                     "spoken_hint": "该知识库禁止模型外发，无法回答。",
+                    "llm_egress": "forbid",
+                    "force_omit_query": True,
+                    "sensitive": True,
                 }
 
         ready, rt = self.is_ask_ready()

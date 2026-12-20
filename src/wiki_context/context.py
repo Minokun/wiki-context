@@ -22,7 +22,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from statistics import median
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from .config import VaultConfig, format_domain_profile
 from .edges import extract_canonical_std_variants, p1_edges_enabled
@@ -174,6 +174,82 @@ class Principal:
         if "*" in self.allowed_vaults or "admin" in self.groups:
             return True
         return vault_id in self.allowed_vaults
+
+
+def resolve_local_principal(
+    cfg: VaultConfig,
+    config_dir: Path | str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> tuple[Principal, dict[str, Any]]:
+    """Resolve a trusted local principal without implicit `groups=('all',)` or OS `USER` fallback."""
+    env_map = os.environ if env is None else env
+    raw_uid = ""
+    for key in ("WCTX_USER", "WIKI_USER", "KB_USER"):
+        cand = str(env_map.get(key) or "").strip()
+        if cand and cand.lower() not in {"local", "anonymous"}:
+            raw_uid = cand
+            break
+
+    explicit_groups: tuple[str, ...] = ()
+    group_source = "none"
+    if raw_uid and config_dir is not None:
+        cfg_dir = Path(config_dir).expanduser().resolve()
+        console_p = cfg_dir / "console.json"
+        if console_p.is_file():
+            try:
+                data = json.loads(console_p.read_text(encoding="utf-8"))
+                lp = data.get("local_principals") if isinstance(data, dict) else None
+                raw_grps = lp.get(raw_uid) if isinstance(lp, dict) else None
+                if isinstance(raw_grps, list):
+                    explicit_groups = tuple(
+                        dict.fromkeys(
+                            g.strip() for g in raw_grps if isinstance(g, str) and g.strip()
+                        )
+                    )
+                    if explicit_groups:
+                        group_source = "console.json"
+            except (OSError, ValueError):
+                pass
+    if not explicit_groups:
+        raw_env_grps = str(env_map.get("WCTX_GROUPS") or "").strip()
+        if raw_env_grps:
+            explicit_groups = tuple(
+                dict.fromkeys(g.strip() for g in raw_env_grps.split(",") if g.strip())
+            )
+            if explicit_groups:
+                group_source = "env"
+
+    has_acl = bool(cfg.acl_rules)
+    if has_acl:
+        if not raw_uid or not explicit_groups:
+            return (
+                Principal(uid=raw_uid or "anonymous", groups=()),
+                {
+                    "explicit_uid": bool(raw_uid),
+                    "has_explicit_groups": False,
+                    "group_source": group_source,
+                    "acl_restricted": True,
+                },
+            )
+        return (
+            Principal(uid=raw_uid, groups=explicit_groups),
+            {
+                "explicit_uid": True,
+                "has_explicit_groups": True,
+                "group_source": group_source,
+                "acl_restricted": False,
+            },
+        )
+    return (
+        Principal(uid=raw_uid or "local", groups=explicit_groups),
+        {
+            "explicit_uid": bool(raw_uid),
+            "has_explicit_groups": bool(explicit_groups),
+            "group_source": group_source,
+            "acl_restricted": False,
+        },
+    )
 
 
 @dataclass(frozen=True)
@@ -1141,11 +1217,15 @@ class ContextPackEngine:
         self,
         vault: Path | str,
         *,
+        cfg: VaultConfig | None = None,
         synonym_book: SynonymBook | None = None,
         policy: AccessPolicy | None = None,
         scrub_fn: Callable[[str], str] | None = None,
+        read_only_errata_only: bool = False,
+        errata_reader: Any = None,
+        vault_id: str = "",
     ):
-        self.cfg = VaultConfig.load(vault)
+        self.cfg = cfg if cfg is not None else VaultConfig.load(vault)
         self.vault = self.cfg.root
         self.synonym_book = synonym_book or SynonymBook(
             self.cfg.synonyms_path if self.cfg.synonyms_path.is_file() else None
@@ -1153,7 +1233,12 @@ class ContextPackEngine:
         self.policy = policy or policy_for_vault(self.cfg)
         self.catalog = CatalogCache(self.cfg)
         self._scrub = scrub_fn if scrub_fn is not None else _default_scrub
-        self.memory_store = MemoryStore(self.vault, scrub_fn=self._scrub)
+        self.read_only_errata_only = bool(read_only_errata_only)
+        self.errata_reader = errata_reader
+        self.vault_id = str(vault_id or "").strip()
+        self.memory_store: MemoryStore | None = (
+            None if self.read_only_errata_only else MemoryStore(self.vault, scrub_fn=self._scrub)
+        )
         self._inline_src_re = re.compile(
             rf"(?:{re.escape(self.cfg.sources_dir)}|sources|史料)/[^\s`\"'<>)\]）】；，,]+"
         )
@@ -1815,26 +1900,56 @@ class ContextPackEngine:
             for twin in (s_blk.get("also_at") or ()):
                 retrieved_src_set.add(twin)
 
-        errata_by_src, standalone_notes = self.memory_store.match_for_context(
-            weighted_tokens=plan.weighted_tokens,
-            retrieved_sources=retrieved_src_set,
-            policy=self.policy,
-            principal=user,
-            query=question,
-        )
+        if self.read_only_errata_only:
+            if self.errata_reader is not None and retrieved_src_set:
+                errata_by_src = self.errata_reader.match_errata_for_sources(
+                    cfg=self.cfg,
+                    retrieved_sources=retrieved_src_set,
+                    policy=self.policy,
+                    principal=user,
+                )
+            else:
+                errata_by_src = {}
+            standalone_notes = []
+        else:
+            assert self.memory_store is not None
+            errata_by_src, standalone_notes = self.memory_store.match_for_context(
+                weighted_tokens=plan.weighted_tokens,
+                retrieved_sources=retrieved_src_set,
+                policy=self.policy,
+                principal=user,
+                query=question,
+            )
+
+        max_pin_chars = max(200, int(plan.char_budget * 0.10)) if self.read_only_errata_only else 0
+        used_pin_chars = 0
+        unique_pin_ids: set[str] = set()
         pinned_errata_texts: list[str] = []
+
+        def _make_pin_dict(enote: Any) -> dict[str, Any]:
+            pin: dict[str, Any] = {
+                "id": enote.note_id,
+                "author": enote.author,
+                "text": enote.text,
+            }
+            if self.vault_id:
+                pin["vault"] = self.vault_id
+            return pin
+
         for w_blk in formatted_wiki:
             w_src = w_blk.get("source") or ""
             w_pins: list[dict] = []
             seen_w_pin_ids: set[str] = set()
             for enote in errata_by_src.get(w_src, ()):
                 if enote.note_id not in seen_w_pin_ids:
+                    if self.read_only_errata_only:
+                        est_c = len(enote.text) + 48
+                        if unique_pin_ids and (used_pin_chars + est_c) > max_pin_chars:
+                            continue
+                        used_pin_chars += est_c
                     seen_w_pin_ids.add(enote.note_id)
-                    w_pins.append({
-                        "id": enote.note_id,
-                        "author": enote.author,
-                        "text": enote.text,
-                    })
+                    unique_pin_ids.add(enote.note_id)
+                    w_pins.append(_make_pin_dict(enote))
                     pinned_errata_texts.append(enote.text)
             if w_pins:
                 w_blk["errata_pins"] = w_pins
@@ -1846,12 +1961,14 @@ class ContextPackEngine:
             for cs in cand_srcs:
                 for enote in errata_by_src.get(cs, ()):
                     if enote.note_id not in seen_pin_ids:
+                        if self.read_only_errata_only:
+                            est_c = len(enote.text) + 48
+                            if unique_pin_ids and (used_pin_chars + est_c) > max_pin_chars:
+                                continue
+                            used_pin_chars += est_c
                         seen_pin_ids.add(enote.note_id)
-                        pins.append({
-                            "id": enote.note_id,
-                            "author": enote.author,
-                            "text": enote.text,
-                        })
+                        unique_pin_ids.add(enote.note_id)
+                        pins.append(_make_pin_dict(enote))
                         pinned_errata_texts.append(enote.text)
             if pins:
                 s_blk["errata_pins"] = pins
@@ -1859,28 +1976,29 @@ class ContextPackEngine:
         max_mem_chars = max(600, int(plan.char_budget * 0.12))
         used_mem_chars = 0
         memory_blocks: list[dict] = []
-        for n in standalone_notes:
-            item_chars = len(n.text) + len(n.why) + 60
-            if memory_blocks and (used_mem_chars + item_chars) > max_mem_chars:
-                break
-            used_mem_chars += item_chars
-            memory_blocks.append({
-                "id": n.note_id,
-                "kind": n.kind,
-                "author": n.author,
-                "created_at": to_shanghai_iso(n.created_at),
-                "updated_at": to_shanghai_iso(n.updated_at or n.created_at),
-                "why": n.why,
-                "triggers": list(n.triggers),
-                "related_sources": list(n.related_sources),
-                "text": n.text,
-            })
+        if not self.read_only_errata_only:
+            for n in standalone_notes:
+                item_chars = len(n.text) + len(n.why) + 60
+                if memory_blocks and (used_mem_chars + item_chars) > max_mem_chars:
+                    break
+                used_mem_chars += item_chars
+                memory_blocks.append({
+                    "id": n.note_id,
+                    "kind": n.kind,
+                    "author": n.author,
+                    "created_at": to_shanghai_iso(n.created_at),
+                    "updated_at": to_shanghai_iso(n.updated_at or n.created_at),
+                    "why": n.why,
+                    "triggers": list(n.triggers),
+                    "related_sources": list(n.related_sources),
+                    "text": n.text,
+                })
 
         # Cross-project Agent Memory (wiki-memory broker): dominance-gated passive fusion.
         # Kept out of `combined_text` on purpose — the vault gap diagnosis below stays about
         # vault documents; memory coverage is reported separately so the agent cites [M#].
         federated_blocks: list[dict] = []
-        if federated_memory_fn is not None:
+        if not self.read_only_errata_only and federated_memory_fn is not None:
             fed_budget = max(600, int(plan.char_budget * 0.12)) - used_mem_chars
             fed_used = 0
             try:
@@ -2003,15 +2121,23 @@ class ContextPackEngine:
             "boundary_notes": boundary_notes,
             "wiki_count": len(formatted_wiki),
             "primary_count": len(formatted_l2),
-            "memory_count": len(memory_blocks) + len(pinned_errata_texts) + len(federated_blocks),
+            "memory_count": (
+                len(unique_pin_ids)
+                if self.read_only_errata_only
+                else len(memory_blocks) + len(pinned_errata_texts) + len(federated_blocks)
+            ),
+            "errata_pin_count": len(unique_pin_ids),
             "acl_filtered_count": acl_filtered_count,
             "elapsed_ms": elapsed_ms,
             "wiki_hits": formatted_wiki,
             "primary_hits": formatted_l2,
-            "memory_hits": memory_blocks,
-            "federated_memory_hits": federated_blocks,
+            "memory_hits": [] if self.read_only_errata_only else memory_blocks,
+            "federated_memory_hits": [] if self.read_only_errata_only else federated_blocks,
             "context_markdown": context_md,
         }
+        if self.read_only_errata_only:
+            out["standalone_notes"] = []
+            out["memory_covered_concepts"] = []
         if include_debug:
             out["plan_debug"] = {
                 "route_mode": plan.route_mode,
