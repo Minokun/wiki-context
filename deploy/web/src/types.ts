@@ -1128,3 +1128,39 @@ export interface DingTalkMinutesPreviewResponse {
   }[];
   tags: { tag_id: string; name: string }[];
 }
+
+export interface WebUpdateStatus {
+  phase:
+    | "idle"
+    | "checking"
+    | "available"
+    | "downloading"
+    | "installing"
+    | "restarting"
+    | "installed_restart_required"
+    | "failed";
+  current_version: string;
+  target_version: string;
+  downloaded: number;
+  total: number;
+  percent?: number | null;
+  error?: string;
+  can_restart?: boolean;
+  message?: string;
+}
+
+export interface WebUpdateCheckResponse {
+  supported: boolean;
+  can_auto_install: boolean;
+  can_restart: boolean;
+  install_method: string;
+  reason: string;
+  manual_command: string;
+  current_version: string;
+  available: boolean;
+  latest_version: string;
+  date: string;
+  notes: string;
+  wheel_available: boolean;
+  status: WebUpdateStatus;
+}

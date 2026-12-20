@@ -1,4 +1,5 @@
-import type { BootstrapConfig } from "../types";
+import type { BootstrapConfig, WebUpdateCheckResponse, WebUpdateStatus } from "../types";
+import { isServerRestarted } from "../utils/updatePolicy.ts";
 
 declare global {
   interface Window {
@@ -175,13 +176,20 @@ export interface AppUpdateInfo {
   currentVersion: string;
   date?: string;
   body?: string;
+  isWeb?: boolean;
+  canAutoInstall?: boolean;
+  canRestart?: boolean;
+  installMethod?: string;
+  reason?: string;
+  manualCommand?: string;
 }
 
 export interface UpdateProgress {
-  phase: "downloading" | "installing";
+  phase: "downloading" | "installing" | "restarting" | "restart_required";
   downloaded: number;
   total?: number;
   percent?: number;
+  message?: string;
 }
 
 export interface AppUpdateHandle extends AppUpdateInfo {
@@ -189,8 +197,204 @@ export interface AppUpdateHandle extends AppUpdateInfo {
   close: () => Promise<void>;
 }
 
-export async function checkForAppUpdate(): Promise<AppUpdateHandle | null> {
-  if (!isTauriRuntime()) return null;
+async function webUpdateRequest<T>(
+  path: string,
+  init?: RequestInit,
+  timeoutMs = 15000,
+): Promise<{ ok: boolean; status: number; data: T | null; error?: string }> {
+  const boot = await getBootstrapConfig();
+  const base = boot.baseUrl || "";
+  const headers: Record<string, string> = { ...(init?.headers as Record<string, string> | undefined) };
+  if (boot.adminToken) {
+    headers["X-WCTX-Admin-Token"] = boot.adminToken;
+  } else if (boot.csrfToken) {
+    headers["X-WCTX-CSRF"] = boot.csrfToken;
+  }
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(new Error(`Request timed out after ${timeoutMs}ms`)), timeoutMs);
+  try {
+    const resp = await fetch(`${base}${path}`, {
+      ...init,
+      headers,
+      cache: "no-store",
+      signal: ctrl.signal,
+    });
+    const text = await resp.text();
+    let parsed: unknown = null;
+    try {
+      parsed = text ? JSON.parse(text) : null;
+    } catch {
+      parsed = null;
+    }
+    if (!resp.ok) {
+      const errMsg =
+        parsed && typeof parsed === "object" && "error" in parsed
+          ? String((parsed as { error?: unknown }).error || resp.statusText)
+          : text || resp.statusText;
+      return { ok: false, status: resp.status, data: null, error: errMsg };
+    }
+    return { ok: true, status: resp.status, data: parsed as T };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function waitForWebServerRestart(
+  targetVersion: string,
+  previousCsrfToken?: string,
+  previousInstanceId?: string,
+  timeoutMs = 60000,
+): Promise<void> {
+  const boot = await getBootstrapConfig();
+  const base = boot.baseUrl || "";
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 1000));
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 4000);
+    try {
+      const resp = await fetch(`${base}/api/bootstrap`, {
+        cache: "no-store",
+        signal: ctrl.signal,
+      });
+      if (resp.ok) {
+        const data = (await resp.json()) as {
+          version?: string;
+          csrfToken?: string;
+          instanceId?: string;
+        };
+        if (isServerRestarted(data, targetVersion, previousCsrfToken, previousInstanceId)) {
+          window.location.reload();
+          return;
+        }
+      }
+    } catch {
+      // Expected while the server exits and execs into the new version.
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw new Error("服务重启超时，请检查后台进程日志后手动刷新页面");
+}
+
+export async function checkForAppUpdate(options?: {
+  force?: boolean;
+}): Promise<AppUpdateHandle | null> {
+  if (!isTauriRuntime()) {
+    const initialBoot = await getBootstrapConfig();
+    const res = await webUpdateRequest<WebUpdateCheckResponse>(
+      `/api/update/check${options?.force ? "?force=1" : ""}`,
+      undefined,
+      18000,
+    );
+    if (!res.ok || !res.data) {
+      throw new Error(res.error || "检查更新失败");
+    }
+    const info = res.data;
+    if (!info.supported || !info.available) return null;
+
+    return {
+      version: info.latest_version,
+      currentVersion: info.current_version,
+      date: info.date || undefined,
+      body: info.notes || undefined,
+      isWeb: true,
+      canAutoInstall: info.can_auto_install,
+      canRestart: info.can_restart,
+      installMethod: info.install_method,
+      reason: info.reason || undefined,
+      manualCommand: info.manual_command || undefined,
+      close: async () => {},
+      install: async (onProgress) => {
+        if (!info.can_auto_install) {
+          throw new Error(info.reason || "当前环境不支持一键自动更新，请使用下方手动命令更新");
+        }
+        onProgress?.({ phase: "downloading", downloaded: 0, percent: 0 });
+        const startRes = await webUpdateRequest<{ ok: boolean; status: WebUpdateStatus }>(
+          "/api/update/install",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ version: info.latest_version }),
+          },
+          15000,
+        );
+        if (!startRes.ok) {
+          throw new Error(startRes.error || "启动更新任务失败");
+        }
+
+        const deadline = Date.now() + 4 * 60 * 1000;
+        let sawRestart = false;
+        while (Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 600));
+          let statusRes: { ok: boolean; status: number; data: WebUpdateStatus | null; error?: string };
+          try {
+            statusRes = await webUpdateRequest<WebUpdateStatus>("/api/update/status", undefined, 8000);
+          } catch {
+            // Network drop during status polling likely means the server has started restarting.
+            sawRestart = true;
+            break;
+          }
+          if (!statusRes.ok || !statusRes.data) {
+            if (statusRes.status >= 500 || statusRes.status === 0) {
+              sawRestart = true;
+              break;
+            }
+            throw new Error(statusRes.error || "获取更新进度失败");
+          }
+          const st = statusRes.data;
+          if (st.phase === "downloading") {
+            onProgress?.({
+              phase: "downloading",
+              downloaded: st.downloaded || 0,
+              total: st.total > 0 ? st.total : undefined,
+              percent: typeof st.percent === "number" ? st.percent : undefined,
+              message: st.message || undefined,
+            });
+          } else if (st.phase === "installing") {
+            onProgress?.({
+              phase: "installing",
+              downloaded: st.downloaded || 0,
+              total: st.total > 0 ? st.total : undefined,
+              percent: typeof st.percent === "number" ? st.percent : 100,
+              message: st.message || undefined,
+            });
+          } else if (st.phase === "restarting") {
+            sawRestart = true;
+            break;
+          } else if (st.phase === "installed_restart_required") {
+            onProgress?.({
+              phase: "restart_required",
+              downloaded: st.downloaded || 0,
+              total: st.total > 0 ? st.total : undefined,
+              percent: 100,
+              message: st.message || "新版本已安装完成，请手动重启 wiki-context 服务使新版本生效。",
+            });
+            return;
+          } else if (st.phase === "failed") {
+            throw new Error(st.error || "更新安装失败");
+          }
+        }
+
+        if (!sawRestart) {
+          throw new Error("更新超时，请检查后台日志");
+        }
+        onProgress?.({
+          phase: "restarting",
+          downloaded: 0,
+          percent: 100,
+          message: "正在重启服务并重新连接...",
+        });
+        await waitForWebServerRestart(
+          info.latest_version,
+          initialBoot.csrfToken,
+          initialBoot.instanceId,
+          60000,
+        );
+      },
+    };
+  }
+
   const { check } = await import("@tauri-apps/plugin-updater");
   const update = await check({ timeout: 15000 });
   if (!update) return null;

@@ -43,6 +43,8 @@ import type {
   ResearchPlanResponse,
   TokenRecord,
   VisualCandidate,
+  WebUpdateCheckResponse,
+  WebUpdateStatus,
   WorkspaceBlock,
   WorkspaceDiffHunk,
   WorkspaceState,
@@ -1657,4 +1659,30 @@ export async function streamAgentAsk(
     buffer = lines.pop() || "";
     feedLines(lines);
   }
+}
+
+export async function checkWebUpdate(force = false): Promise<WebUpdateCheckResponse> {
+  return requestJson<WebUpdateCheckResponse>(
+    `/api/update/check${force ? "?force=1" : ""}`,
+    undefined,
+    { timeoutMs: 18000 },
+  );
+}
+
+export async function getWebUpdateStatus(): Promise<WebUpdateStatus> {
+  return requestJson<WebUpdateStatus>("/api/update/status", undefined, { timeoutMs: 8000 });
+}
+
+export async function installWebUpdate(
+  version?: string,
+): Promise<{ ok: boolean; status: WebUpdateStatus }> {
+  return requestJson<{ ok: boolean; status: WebUpdateStatus }>(
+    "/api/update/install",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(version ? { version } : {}),
+    },
+    { timeoutMs: 15000 },
+  );
 }

@@ -187,3 +187,24 @@ export function markCheckedAt(
     lastCheckedAt: nowMs,
   };
 }
+
+export function isServerRestarted(
+  bootPayload: { version?: string; csrfToken?: string; instanceId?: string } | null | undefined,
+  targetVersion: string,
+  previousCsrfToken?: string,
+  previousInstanceId?: string,
+): boolean {
+  if (!bootPayload) return false;
+  const ver = normalizeVersionStr(bootPayload.version);
+  const target = normalizeVersionStr(targetVersion);
+  if (ver && target && compareSemver(ver, target) >= 0) {
+    return true;
+  }
+  if (previousCsrfToken && bootPayload.csrfToken && bootPayload.csrfToken !== previousCsrfToken) {
+    return true;
+  }
+  if (previousInstanceId && bootPayload.instanceId && bootPayload.instanceId !== previousInstanceId) {
+    return true;
+  }
+  return false;
+}

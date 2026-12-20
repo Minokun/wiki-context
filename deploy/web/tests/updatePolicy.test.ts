@@ -7,6 +7,7 @@ import {
   applySkipVersionAction,
   applySnoozeAction,
   compareSemver,
+  isServerRestarted,
   markCheckedAt,
   normalizeUpdatePromptState,
   shouldAutoPromptUpdate,
@@ -151,5 +152,25 @@ describe("updatePolicy anti-nagging and scheduling", () => {
     const postUpgrade = normalizeUpdatePromptState(clamped, "0.7.3", now);
     assert.equal(postUpgrade.snoozedVersion, undefined);
     assert.equal(postUpgrade.snoozedUntil, undefined);
+  });
+
+  it("detects web server restart via target version, rotated csrfToken, or new instanceId", () => {
+    assert.equal(isServerRestarted(null, "0.8.3", "tok_old", "inst_1"), false);
+    assert.equal(
+      isServerRestarted({ version: "0.8.2", csrfToken: "tok_old", instanceId: "inst_1" }, "0.8.3", "tok_old", "inst_1"),
+      false,
+    );
+    assert.equal(
+      isServerRestarted({ version: "0.8.3", csrfToken: "tok_old", instanceId: "inst_1" }, "0.8.3", "tok_old", "inst_1"),
+      true,
+    );
+    assert.equal(
+      isServerRestarted({ version: "0.8.2", csrfToken: "tok_new", instanceId: "inst_1" }, "0.8.3", "tok_old", "inst_1"),
+      true,
+    );
+    assert.equal(
+      isServerRestarted({ version: "0.8.2", csrfToken: "tok_old", instanceId: "inst_2" }, "0.8.3", "tok_old", "inst_1"),
+      true,
+    );
   });
 });

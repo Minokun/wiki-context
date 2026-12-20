@@ -91,6 +91,7 @@ from .compiler import (
     test_llm_connection,
 )
 from .context import AllowAllPolicy, PrefixACLPolicy, Principal, SynonymBook
+from .updater import WebUpdateManager, build_restart_argv
 from .discovery import (
     DevicePairRequestManager,
     LanDiscoveryResponder,
@@ -8518,6 +8519,7 @@ def create_console_server(
     allow_remote_admin: bool = False,
     admin_token: str | None = None,
     shutdown_event: threading.Event | None = None,
+    updater: WebUpdateManager | None = None,
 ) -> _HighBacklogHTTPServer:
     if not allow_remote_admin and not _is_loopback_host(host):
         raise ValueError(
@@ -8527,6 +8529,7 @@ def create_console_server(
     csrf_token = secrets.token_urlsafe(24)
     eff_admin_token = (admin_token if admin_token is not None else os.environ.get("WCTX_ADMIN_TOKEN") or "").strip()
     stop_evt = shutdown_event or threading.Event()
+    eff_updater = updater if updater is not None else WebUpdateManager(sidecar=bool(eff_admin_token))
     ui_dist_dir = Path(__file__).resolve().parent / "ui_dist"
     if not ui_dist_dir.is_dir():
         meipass = getattr(sys, "_MEIPASS", None)
@@ -10481,6 +10484,16 @@ def create_console_server(
                         skip_probe = (qs.get("skip_remote_probe") or ["0"])[0].strip().lower() in {"1", "true", "yes"}
                         self._send_json(200, self._build_overview(skip_remote_probe=skip_probe))
                         return
+                    if path == "/api/update/check":
+                        force = (qs.get("force") or ["0"])[0].strip().lower() in {"1", "true", "yes"}
+                        try:
+                            self._send_json(200, eff_updater.check(force=force))
+                        except Exception as exc:
+                            self._send_json(502, {"error": str(exc)})
+                        return
+                    if path == "/api/update/status":
+                        self._send_json(200, eff_updater.get_status())
+                        return
                     if path == "/api/doctor":
                         actual_port = self.server.server_address[1]  # type: ignore[attr-defined]
                         self._send_json(
@@ -10847,6 +10860,12 @@ def create_console_server(
                 return
 
             try:
+                if path == "/api/update/install":
+                    target_ver = str(body.get("version") or "").strip()
+                    code, payload = eff_updater.start_install(target_version=target_ver)
+                    self._send_json(code, payload)
+                    return
+
                 if path == "/api/fs/inspect":
                     info = inspect_folder(str(body.get("path") or ""))
                     existing_ids = {v["id"] for v in state.list_vaults_detailed()}
@@ -12355,8 +12374,22 @@ def run_console(
         lock_ctx.__enter__()
 
     shutdown_event = threading.Event()
+    restart_requested = threading.Event()
     state: ConsoleState | None = None
     srv: _HighBacklogHTTPServer | None = None
+    actual_port = port
+
+    def _trigger_shutdown(*_args) -> None:
+        if not shutdown_event.is_set():
+            shutdown_event.set()
+            if srv is not None:
+                threading.Thread(target=srv.shutdown, daemon=True).start()
+
+    def _request_restart() -> None:
+        restart_requested.set()
+        _trigger_shutdown()
+
+    updater = WebUpdateManager(sidecar=sidecar, on_request_restart=_request_restart)
     try:
         state = ConsoleState(
             config_dir=cfg_base,
@@ -12369,6 +12402,7 @@ def run_console(
             port=port,
             allow_remote_admin=allow_remote_admin,
             shutdown_event=shutdown_event,
+            updater=updater,
         )
         actual_port = srv.server_address[1]
         lan_stat = state.get_lan_gateway_status()
@@ -12385,12 +12419,6 @@ def run_console(
             name="wctx-upgrade-reload",
             daemon=True,
         ).start()
-
-        def _trigger_shutdown(*_args) -> None:
-            if not shutdown_event.is_set():
-                shutdown_event.set()
-                if srv is not None:
-                    threading.Thread(target=srv.shutdown, daemon=True).start()
 
         if threading.current_thread() is threading.main_thread():
             for sig_name in ("SIGINT", "SIGTERM"):
@@ -12452,6 +12480,20 @@ def run_console(
             lock_ctx.__exit__(None, None, None)
         except Exception:
             pass
+    if restart_requested.is_set() and os.name == "posix":
+        restart_argv = build_restart_argv(
+            host=host,
+            port=actual_port,
+            config_dir=cfg_base,
+            allow_remote_admin=allow_remote_admin,
+            watch_stdin_eof=watch_stdin_eof,
+            extra_vault_specs=extra_vault_specs,
+        )
+        print(
+            f"wiki-context updated; restarting in-place on {host}:{actual_port} (pid={os.getpid()})...",
+            flush=True,
+        )
+        os.execv(sys.executable, [sys.executable, "-m", "wiki_context", *restart_argv])
     return 0
 
 

@@ -151,7 +151,7 @@ export const AppShell: React.FC<AppShellProps> = ({
           <span className="hidden truncate text-[14px] font-bold tracking-tight text-[var(--ink-primary)] sm:inline">
             wiki-context
           </span>
-          {mode === "desktop" && onCheckUpdate ? (
+          {onCheckUpdate ? (
             <button
               type="button"
               disabled={checkingUpdate}
@@ -166,7 +166,7 @@ export const AppShell: React.FC<AppShellProps> = ({
               v{overview?.version || "0.5.25"}
             </span>
           )}
-          {mode === "desktop" && availableUpdateVersion && onOpenUpdateModal && (
+          {availableUpdateVersion && onOpenUpdateModal && (
             <button
               type="button"
               onClick={onOpenUpdateModal}

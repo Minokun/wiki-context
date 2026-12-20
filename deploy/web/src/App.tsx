@@ -802,7 +802,7 @@ const AppInner: React.FC = () => {
 
   const runUpdateCheck = useCallback(
     async (trigger: "startup" | "interval" | "visibility" | "manual") => {
-      if (mode !== "desktop" || installingUpdateRef.current) return;
+      if (installingUpdateRef.current) return;
       if (trigger === "manual" && checkingUpdateRef.current) return;
       if (trigger === "visibility") {
         const st = loadUpdatePromptState(overviewVersionRef.current);
@@ -811,7 +811,7 @@ const AppInner: React.FC = () => {
 
       let checkPromise = inFlightUpdateCheckRef.current;
       if (!checkPromise) {
-        checkPromise = checkForAppUpdate().finally(() => {
+        checkPromise = checkForAppUpdate({ force: trigger === "manual" }).finally(() => {
           if (inFlightUpdateCheckRef.current === checkPromise) {
             inFlightUpdateCheckRef.current = null;
           }
@@ -885,7 +885,7 @@ const AppInner: React.FC = () => {
         }
       } catch {
         if (trigger === "manual") {
-          pushToast("info", "暂未检测到线上新版本（请确认网络或已发布 GitHub Release）");
+          pushToast("info", "检查更新失败，请确认服务器可访问 GitHub Releases");
         }
       } finally {
         if (trigger === "manual") {
@@ -893,12 +893,12 @@ const AppInner: React.FC = () => {
         }
       }
     },
-    [mode, pushToast],
+    [pushToast],
   );
 
-  // Scheduled background update checks in desktop mode (startup + 4h interval + wake catch-up)
+  // Scheduled background update checks (startup + 4h interval + wake catch-up)
   useEffect(() => {
-    if (mode !== "desktop") return;
+    if (!bootResolved) return;
     const startupTimer = setTimeout(() => {
       void runUpdateCheck("startup");
     }, UPDATE_CHECK_INITIAL_DELAY_MS);
@@ -916,7 +916,7 @@ const AppInner: React.FC = () => {
       clearInterval(intervalTimer);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [mode, runUpdateCheck]);
+  }, [bootResolved, runUpdateCheck]);
 
   const handleManualCheckUpdate = () => {
     void runUpdateCheck("manual");
@@ -1118,8 +1118,15 @@ const AppInner: React.FC = () => {
     setInstallingUpdate(true);
     setUpdateError("");
     setUpdateProgress({ phase: "downloading", downloaded: 0, percent: 0 });
+    let restartRequired = false;
     try {
-      await availableUpdate.install((p) => setUpdateProgress(p));
+      await availableUpdate.install((p) => {
+        if (p.phase === "restart_required") restartRequired = true;
+        setUpdateProgress(p);
+      });
+      if (restartRequired) {
+        setInstallingUpdate(false);
+      }
     } catch (e) {
       setUpdateError(e instanceof Error ? e.message : String(e));
       setInstallingUpdate(false);
