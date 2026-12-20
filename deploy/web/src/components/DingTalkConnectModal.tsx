@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   BookOpen,
   Check,
+  Clock,
   CloudDownload,
   Copy,
   ExternalLink,
@@ -20,8 +21,25 @@ import type {
   DingTalkLoginStatusResponse,
   DingTalkMinutesPreviewResponse,
   DingTalkStatusResponse,
+  DingTalkSyncInterval,
   DingTalkWikiSpace,
 } from "../types";
+
+const DINGTALK_SYNC_INTERVALS: { id: DingTalkSyncInterval; label: string }[] = [
+  { id: "off", label: "关闭" },
+  { id: "1h", label: "1 小时" },
+  { id: "1d", label: "1 天" },
+  { id: "1w", label: "1 周" },
+  { id: "1m", label: "1 月" },
+];
+
+function formatSyncTime(iso?: string): string {
+  if (!iso) return "尚未执行";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
 
 interface DingTalkConnectModalProps {
   open: boolean;
@@ -67,6 +85,8 @@ export const DingTalkConnectModal: React.FC<DingTalkConnectModalProps> = ({
   const [minPreview, setMinPreview] = useState<DingTalkMinutesPreviewResponse | null>(null);
   const [loadingMin, setLoadingMin] = useState(false);
   const [connectingMin, setConnectingMin] = useState(false);
+  const [savingSchedule, setSavingSchedule] = useState(false);
+  const [triggeringAll, setTriggeringAll] = useState(false);
 
   const clearPoll = useCallback(() => {
     if (pollRef.current !== null) {
@@ -247,6 +267,119 @@ export const DingTalkConnectModal: React.FC<DingTalkConnectModalProps> = ({
     } catch (err) {
       onToast("error", `退出失败：${(err as Error).message}`);
     }
+  };
+
+  const handleChangeSchedule = async (next: DingTalkSyncInterval) => {
+    if (savingSchedule || status?.auto_sync_interval === next) return;
+    setSavingSchedule(true);
+    try {
+      const res = await api.setDingTalkSchedule(next);
+      setStatus(res.status);
+      const label = DINGTALK_SYNC_INTERVALS.find((o) => o.id === next)?.label || next;
+      onToast(
+        "success",
+        next === "off" ? "已关闭钉钉定时同步" : `已设置钉钉定时增量同步：每 ${label}`,
+      );
+    } catch (err) {
+      onToast("error", `设置定时周期失败：${(err as Error).message}`);
+    } finally {
+      setSavingSchedule(false);
+    }
+  };
+
+  const handleSyncAllNow = async () => {
+    if (triggeringAll || status?.auto_sync_running) return;
+    setTriggeringAll(true);
+    try {
+      const res = await api.syncAllDingTalkVaults(false);
+      setStatus(res.status);
+      if (res.vault_count === 0) {
+        onToast("info", "当前尚未接入任何钉钉知识库或听记");
+      } else if (res.already_running) {
+        onToast("info", "定时巡检正在后台串行运行中");
+      } else {
+        onToast("success", `已启动后台串行增量同步（共 ${res.vault_count} 个钉钉库）`);
+      }
+    } catch (err) {
+      onToast("error", `触发全部同步失败：${(err as Error).message}`);
+    } finally {
+      setTriggeringAll(false);
+    }
+  };
+
+  const currentSchedule: DingTalkSyncInterval = status?.auto_sync_interval || "1d";
+  const renderScheduleCard = (compact = false) => {
+    if (!status?.authenticated) return null;
+    const vaultCount = status.connected_vaults?.length || 0;
+    return (
+      <div
+        className={`rounded-xl border border-[var(--border-default)] bg-[var(--bg-subtle)] ${
+          compact ? "space-y-2 px-3 py-2.5" : "space-y-2.5 px-3.5 py-3"
+        }`}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 font-semibold text-[var(--ink-primary)]">
+            <Clock className="h-3.5 w-3.5 text-[var(--accent)]" />
+            <span>定时增量同步</span>
+            <span className="font-normal text-[11px] text-[var(--ink-muted)]">
+              （{vaultCount} 个已接入库 · 后台串行）
+            </span>
+          </div>
+          <button
+            type="button"
+            disabled={vaultCount === 0 || Boolean(status.auto_sync_running) || triggeringAll}
+            onClick={() => void handleSyncAllNow()}
+            className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium hover:border-[var(--accent)] disabled:opacity-50"
+          >
+            <RefreshCw
+              className={`h-3 w-3 ${status.auto_sync_running || triggeringAll ? "animate-spin" : ""}`}
+            />
+            {status.auto_sync_running ? "巡检中..." : "立即同步全部"}
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          {DINGTALK_SYNC_INTERVALS.map((opt) => {
+            const active = currentSchedule === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                disabled={savingSchedule}
+                onClick={() => void handleChangeSchedule(opt.id)}
+                className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 ${
+                  active
+                    ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                    : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--ink-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--ink-primary)]"
+                }`}
+              >
+                {opt.label}
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-[var(--ink-muted)]">
+          <span>上次巡检：{formatSyncTime(status.auto_sync_last_run_at)}</span>
+          <span>
+            下次计划：
+            {status.auto_sync_running
+              ? "正在执行..."
+              : currentSchedule === "off"
+                ? "已关闭"
+                : vaultCount === 0
+                  ? "接入知识库后生效"
+                  : formatSyncTime(status.auto_sync_next_run_at)}
+          </span>
+        </div>
+
+        {status.auto_sync_last_error && (
+          <div className="rounded-lg border border-rose-200 bg-rose-50/70 px-2.5 py-1.5 text-[11px] text-rose-700 dark:border-rose-800 dark:bg-rose-950/40 dark:text-rose-300">
+            最近异常：{status.auto_sync_last_error}
+          </div>
+        )}
+      </div>
+    );
   };
 
   const handleConnectWiki = async (sp: DingTalkWikiSpace) => {
@@ -433,6 +566,8 @@ export const DingTalkConnectModal: React.FC<DingTalkConnectModalProps> = ({
                   </div>
                 </div>
 
+                {renderScheduleCard(false)}
+
                 {status.profiles.length > 0 && (
                   <div className="space-y-1.5">
                     <div className="font-semibold text-[var(--ink-secondary)]">
@@ -618,6 +753,7 @@ export const DingTalkConnectModal: React.FC<DingTalkConnectModalProps> = ({
           <div className="py-10 text-center text-[var(--ink-muted)]">请先在「账号连接」标签完成扫码登录并选定组织账号。</div>
         ) : tab === "wiki" ? (
           <div className="space-y-3">
+            {renderScheduleCard(true)}
             <div className="flex items-center justify-between gap-2">
               <div className="flex gap-1.5">
                 {(

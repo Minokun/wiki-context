@@ -142,6 +142,96 @@ from .freshness import snapshot_wiki_hashes
 from .ima_sync import ImaClient, ImaOpenApiError, _mask_secret, sync_ima_kb_to_vault
 
 READONLY_SYNC_SOURCE_TYPES = frozenset({"ima", "dingtalk_wiki", "dingtalk_minutes"})
+DINGTALK_AUTO_SYNC_INTERVALS: dict[str, int] = {
+    "off": 0,
+    "1h": 3600,
+    "1d": 86400,
+    "1w": 7 * 86400,
+    "1m": 30 * 86400,
+}
+DEFAULT_DINGTALK_AUTO_SYNC_INTERVAL = "1d"
+
+
+def normalize_dingtalk_sync_interval(
+    raw: Any,
+    *,
+    default: str = DEFAULT_DINGTALK_AUTO_SYNC_INTERVAL,
+    strict: bool = False,
+) -> str:
+    text = str(raw or "").strip().lower()
+    if not text:
+        if strict:
+            raise ValueError("不支持的定时周期，仅支持 off / 1h / 1d / 1w / 1m")
+        return default
+    if text in DINGTALK_AUTO_SYNC_INTERVALS:
+        return text
+    if strict:
+        raise ValueError(f"不支持的定时周期：{text}（仅支持 off / 1h / 1d / 1w / 1m）")
+    return default
+
+
+def _parse_iso_timestamp(raw: Any) -> float | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        from datetime import datetime, timezone
+
+        dt = datetime.fromisoformat(text)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def _format_epoch_iso_shanghai(epoch_ts: float) -> str:
+    from datetime import datetime, timedelta, timezone
+
+    return datetime.fromtimestamp(epoch_ts, tz=timezone(timedelta(hours=8))).isoformat(timespec="seconds")
+
+
+def compute_due_dingtalk_vaults(
+    vaults: list[dict[str, Any]],
+    *,
+    interval: str,
+    now_ts: float | None = None,
+    backoff_until_map: dict[str, float] | None = None,
+) -> tuple[list[dict[str, Any]], float | None]:
+    """Return due DingTalk vaults (oldest-synced first) and earliest next-run epoch."""
+    norm = normalize_dingtalk_sync_interval(interval, default=DEFAULT_DINGTALK_AUTO_SYNC_INTERVAL)
+    if norm == "off":
+        return [], None
+    interval_sec = DINGTALK_AUTO_SYNC_INTERVALS[norm]
+    now = time.time() if now_ts is None else float(now_ts)
+    backoff = backoff_until_map or {}
+
+    due_items: list[tuple[float, dict[str, Any]]] = []
+    earliest_next: float | None = None
+
+    for v in vaults:
+        if not isinstance(v, dict):
+            continue
+        if str(v.get("source_type") or "") not in {"dingtalk_wiki", "dingtalk_minutes"}:
+            continue
+        vid = str(v.get("id") or "").strip()
+        if not vid:
+            continue
+        ref_ts = _parse_iso_timestamp(v.get("dingtalk_last_synced_at"))
+        if ref_ts is None:
+            ref_ts = _parse_iso_timestamp(v.get("added_at"))
+        base_due = (ref_ts + interval_sec) if ref_ts is not None else now
+        eff_due = max(base_due, float(backoff.get(vid, 0.0)))
+        if earliest_next is None or eff_due < earliest_next:
+            earliest_next = eff_due
+        if eff_due <= now:
+            sort_key = ref_ts if ref_ts is not None else 0.0
+            due_items.append((sort_key, v))
+
+    due_items.sort(key=lambda pair: (pair[0], str(pair[1].get("id") or "")))
+    return [item for _, item in due_items], earliest_next
 from .lint import lint_vault
 from .indexer import compute_vault_storage_bytes, rebuild_index
 from .mcp_server import _is_catalog_ref, scrub_secrets
@@ -1267,6 +1357,8 @@ class ConsoleState:
         client_home: Path | None = None,
         enable_watcher: bool = True,
         defer_vault_hydration: bool = False,
+        dingtalk_sched_tick_sec: float = 60.0,
+        dingtalk_sched_startup_delay_sec: float = 45.0,
     ):
         base = config_dir or os.environ.get("WCTX_HOME") or (Path.home() / ".wiki-context")
         self.config_dir = Path(base).expanduser().resolve()
@@ -1305,6 +1397,15 @@ class ConsoleState:
         self.dws_bin = DwsBinaryManager(self.config_dir)
         self.dws_runner = DwsReadOnlyRunner(self.dws_bin)
         self.dingtalk_login = DingTalkLoginManager(self.dws_bin, self.dws_runner)
+        self._dt_sched_stop = threading.Event()
+        self._dt_sched_wake = threading.Event()
+        self._dt_sched_running = False
+        self._dt_sched_manual_sweep = False
+        self._dt_sched_manual_force = False
+        self._dt_sched_backoff_until: dict[str, float] = {}
+        self._dt_sched_tick_sec = max(0.05, float(dingtalk_sched_tick_sec))
+        self._dt_sched_startup_delay_sec = max(0.0, float(dingtalk_sched_startup_delay_sec))
+        self._dt_sched_thread: threading.Thread | None = None
         self._assistant_stream_timeout = DEFAULT_STREAM_READ_TIMEOUT
         self._assistant_plain_timeout = DEFAULT_PLAIN_READ_TIMEOUT
         self._assistant_total_timeout = DEFAULT_TOTAL_TIMEOUT
@@ -1403,6 +1504,7 @@ class ConsoleState:
                     self._refresh_watcher_targets()
                     if enable_watcher:
                         self._watcher.start()
+                        self._start_dingtalk_scheduler()
                         self._trigger_startup_profile_backfill([vid for vid, _ in local_specs])
                 except Exception:
                     pass
@@ -1412,6 +1514,7 @@ class ConsoleState:
             self._refresh_watcher_targets(init_data)
             if enable_watcher:
                 self._watcher.start()
+                self._start_dingtalk_scheduler()
                 self._trigger_startup_profile_backfill([vid for vid, _ in local_specs])
 
         lan_cfg = init_data.get("lan_gateway")
@@ -1426,6 +1529,11 @@ class ConsoleState:
                 self._lan_conflict = str(exc)
 
     def close(self) -> None:
+        self._dt_sched_stop.set()
+        self._dt_sched_wake.set()
+        sched_thread = self._dt_sched_thread
+        if sched_thread is not None and sched_thread.is_alive() and sched_thread is not threading.current_thread():
+            sched_thread.join(timeout=3.0)
         self._watcher.stop()
         with self._job_lock:
             self._closed = True
@@ -3788,13 +3896,242 @@ class ConsoleState:
     def _update_dingtalk_config(self, updates: dict[str, Any]) -> dict[str, Any]:
         def _mut(tx: _StateTx) -> dict[str, Any]:
             cur = dict(tx.console.get("dingtalk") or {}) if isinstance(tx.console.get("dingtalk"), dict) else {}
-            for k in ("active_profile", "corp_id", "corp_name", "user_name", "region", "installed_bin_path"):
+            for k in (
+                "active_profile",
+                "corp_id",
+                "corp_name",
+                "user_name",
+                "region",
+                "installed_bin_path",
+                "auto_sync_interval",
+                "auto_sync_last_run_at",
+                "auto_sync_last_error",
+            ):
                 if k in updates:
                     cur[k] = str(updates[k] or "").strip()
             tx.console["dingtalk"] = cur
             return cur
 
         return self._mutate_state(_mut)
+
+    def _start_dingtalk_scheduler(self) -> None:
+        with self._job_lock:
+            if self._closed or (self._dt_sched_thread is not None and self._dt_sched_thread.is_alive()):
+                return
+            t = threading.Thread(
+                target=self._dingtalk_scheduler_loop,
+                name="wctx-dingtalk-scheduler",
+                daemon=True,
+            )
+            self._dt_sched_thread = t
+            t.start()
+
+    def _wake_dingtalk_scheduler(self) -> None:
+        self._dt_sched_wake.set()
+
+    def set_dingtalk_auto_sync(self, interval: str) -> dict[str, Any]:
+        norm = normalize_dingtalk_sync_interval(interval, strict=True)
+        self._update_dingtalk_config({"auto_sync_interval": norm, "auto_sync_last_error": ""})
+        with self._job_lock:
+            self._dt_sched_backoff_until.clear()
+        self._wake_dingtalk_scheduler()
+        return self.get_dingtalk_status()
+
+    def trigger_dingtalk_sync_all(self, *, force: bool = False) -> dict[str, Any]:
+        bin_info = self.dws_bin.detect()
+        dt_cfg = self._get_dingtalk_config()
+        active_profile = str(dt_cfg.get("active_profile") or "").strip()
+        if not bin_info["installed"] or not active_profile:
+            raise ValueError("尚未登录或选定钉钉组织账号，请先扫码连接钉钉")
+        with self._lock:
+            cdata = self._load_console_data()
+        dt_vaults = [
+            v
+            for v in (cdata.get("vaults") or [])
+            if isinstance(v, dict) and v.get("source_type") in {"dingtalk_wiki", "dingtalk_minutes"}
+        ]
+        if not dt_vaults:
+            return {
+                "ok": True,
+                "already_running": False,
+                "vault_count": 0,
+                "status": self.get_dingtalk_status(),
+            }
+        with self._job_lock:
+            if self._dt_sched_running:
+                return {
+                    "ok": True,
+                    "already_running": True,
+                    "vault_count": len(dt_vaults),
+                    "status": self.get_dingtalk_status(),
+                }
+            self._dt_sched_manual_sweep = True
+            self._dt_sched_manual_force = bool(force)
+        if self._dt_sched_thread is None or not self._dt_sched_thread.is_alive():
+            self._start_dingtalk_scheduler()
+        self._wake_dingtalk_scheduler()
+        return {
+            "ok": True,
+            "already_running": False,
+            "vault_count": len(dt_vaults),
+            "status": self.get_dingtalk_status(),
+        }
+
+    def run_dingtalk_scheduled_sweep(
+        self,
+        *,
+        force_all: bool = False,
+        force_rebuild: bool = False,
+        now_ts: float | None = None,
+        inter_vault_delay_sec: float = 2.0,
+        poll_interval_sec: float = 0.25,
+    ) -> dict[str, Any]:
+        with self._job_lock:
+            if self._closed or self._dt_sched_running:
+                return {"ran": False, "reason": "busy_or_closed"}
+            self._dt_sched_running = True
+        try:
+            with self._lock:
+                cdata = self._load_console_data()
+            dt_cfg = dict(cdata.get("dingtalk") or {}) if isinstance(cdata.get("dingtalk"), dict) else {}
+            interval = normalize_dingtalk_sync_interval(
+                dt_cfg.get("auto_sync_interval"),
+                default=DEFAULT_DINGTALK_AUTO_SYNC_INTERVAL,
+            )
+            if not force_all and interval == "off":
+                return {"ran": False, "reason": "disabled"}
+
+            bin_info = self.dws_bin.detect()
+            active_profile = str(dt_cfg.get("active_profile") or "").strip()
+            if not bin_info["installed"] or not active_profile:
+                return {"ran": False, "reason": "not_authenticated"}
+
+            vaults = [v for v in (cdata.get("vaults") or []) if isinstance(v, dict)]
+            if force_all:
+                targets = [
+                    v for v in vaults if str(v.get("source_type") or "") in {"dingtalk_wiki", "dingtalk_minutes"}
+                ]
+            else:
+                with self._job_lock:
+                    backoff_snap = dict(self._dt_sched_backoff_until)
+                targets, _ = compute_due_dingtalk_vaults(
+                    vaults,
+                    interval=interval,
+                    now_ts=now_ts,
+                    backoff_until_map=backoff_snap,
+                )
+            if not targets:
+                return {"ran": False, "reason": "none_due"}
+
+            synced_count = 0
+            failed_count = 0
+            skipped_count = 0
+            last_error = ""
+            eff_now = time.time() if now_ts is None else float(now_ts)
+            interval_sec = DINGTALK_AUTO_SYNC_INTERVALS.get(interval, 86400)
+            backoff_sec = min(max(interval_sec, 1800), 1800) if interval_sec > 0 else 1800
+
+            for idx, rec in enumerate(targets):
+                if self._dt_sched_stop.is_set():
+                    break
+                if not force_all:
+                    live_cfg = self._get_dingtalk_config()
+                    if normalize_dingtalk_sync_interval(live_cfg.get("auto_sync_interval")) == "off":
+                        break
+                vid = str(rec.get("id") or "").strip()
+                vname = str(rec.get("name") or vid)
+                if not vid:
+                    skipped_count += 1
+                    continue
+                with self._job_lock:
+                    if self._closed:
+                        break
+                    if vid in self._active_sync_jobs or vid in self._active_compile_jobs:
+                        skipped_count += 1
+                        continue
+                try:
+                    job = self.start_sync_job(vid, force=force_rebuild, trigger="scheduler")
+                except Exception as exc:
+                    failed_count += 1
+                    err_msg = str(exc)
+                    last_error = f"{vname}: {err_msg[:200]}"
+                    with self._job_lock:
+                        self._dt_sched_backoff_until[vid] = eff_now + backoff_sec
+                    low = err_msg.lower()
+                    if any(tok in low for tok in ("auth", "登录", "token", "401", "过期", "unauthorized")):
+                        break
+                    continue
+
+                jid = str(job.get("job_id") or "")
+                deadline = time.monotonic() + 1800.0
+                final_job = job
+                while jid and time.monotonic() < deadline:
+                    with self._job_lock:
+                        cur_job = self._jobs.get(jid)
+                        if cur_job is not None:
+                            final_job = dict(cur_job)
+                    if final_job.get("status") != "running":
+                        break
+                    if self._dt_sched_stop.wait(poll_interval_sec):
+                        break
+
+                st_val = str(final_job.get("status") or "")
+                if st_val == "done":
+                    synced_count += 1
+                    with self._job_lock:
+                        self._dt_sched_backoff_until.pop(vid, None)
+                elif st_val in {"failed", "error"}:
+                    failed_count += 1
+                    err_msg = str(final_job.get("error") or "同步失败")
+                    last_error = f"{vname}: {err_msg[:200]}"
+                    with self._job_lock:
+                        self._dt_sched_backoff_until[vid] = eff_now + backoff_sec
+                    low = err_msg.lower()
+                    if any(tok in low for tok in ("auth", "登录", "token", "401", "过期", "unauthorized")):
+                        break
+                else:
+                    skipped_count += 1
+
+                if idx < len(targets) - 1 and inter_vault_delay_sec > 0 and not self._dt_sched_stop.is_set():
+                    self._dt_sched_stop.wait(inter_vault_delay_sec)
+
+            updates: dict[str, Any] = {"auto_sync_last_run_at": _now_iso()}
+            if failed_count == 0 and synced_count > 0:
+                updates["auto_sync_last_error"] = ""
+            elif last_error:
+                updates["auto_sync_last_error"] = last_error
+            self._update_dingtalk_config(updates)
+            return {
+                "ran": True,
+                "synced": synced_count,
+                "failed": failed_count,
+                "skipped": skipped_count,
+                "error": last_error,
+            }
+        finally:
+            with self._job_lock:
+                self._dt_sched_running = False
+
+    def _dingtalk_scheduler_loop(self) -> None:
+        if self._dt_sched_startup_delay_sec > 0:
+            self._dt_sched_wake.wait(self._dt_sched_startup_delay_sec)
+        while not self._dt_sched_stop.is_set():
+            with self._job_lock:
+                force_all = self._dt_sched_manual_sweep
+                force_rebuild = self._dt_sched_manual_force
+                self._dt_sched_manual_sweep = False
+                self._dt_sched_manual_force = False
+                self._dt_sched_wake.clear()
+            try:
+                self.run_dingtalk_scheduled_sweep(force_all=force_all, force_rebuild=force_rebuild)
+            except Exception as exc:
+                try:
+                    self._update_dingtalk_config({"auto_sync_last_error": str(exc)[:200]})
+                except Exception:
+                    pass
+            if self._dt_sched_stop.is_set():
+                break
+            self._dt_sched_wake.wait(self._dt_sched_tick_sec)
 
     def _update_dingtalk_vault_sync_ts(self, vault_id: str, synced_at: str) -> None:
         if not synced_at:
@@ -3854,6 +4191,7 @@ class ConsoleState:
 
         with self._lock:
             cdata = self._load_console_data()
+        all_vaults = [v for v in (cdata.get("vaults") or []) if isinstance(v, dict)]
         connected_vaults = [
             {
                 "vault_id": str(v.get("id") or ""),
@@ -3862,9 +4200,22 @@ class ConsoleState:
                 "target_id": str(v.get("dingtalk_target_id") or ""),
                 "last_synced_at": str(v.get("dingtalk_last_synced_at") or ""),
             }
-            for v in (cdata.get("vaults") or [])
-            if isinstance(v, dict) and v.get("source_type") in {"dingtalk_wiki", "dingtalk_minutes"}
+            for v in all_vaults
+            if v.get("source_type") in {"dingtalk_wiki", "dingtalk_minutes"}
         ]
+        sched_interval = normalize_dingtalk_sync_interval(
+            dt_cfg.get("auto_sync_interval"),
+            default=DEFAULT_DINGTALK_AUTO_SYNC_INTERVAL,
+        )
+        with self._job_lock:
+            sched_running = bool(self._dt_sched_running)
+            backoff_snap = dict(self._dt_sched_backoff_until)
+        _, next_run_ts = compute_due_dingtalk_vaults(
+            all_vaults,
+            interval=sched_interval,
+            backoff_until_map=backoff_snap,
+        )
+        next_run_iso = _format_epoch_iso_shanghai(next_run_ts) if next_run_ts is not None else ""
         return {
             "bin_installed": bool(bin_info["installed"]),
             "bin_version": str(bin_info["version"] or ""),
@@ -3878,6 +4229,12 @@ class ConsoleState:
             "connected_vaults": connected_vaults,
             "is_remote_client": bool(is_remote_client),
             "login_state": self.dingtalk_login.current_state(),
+            "auto_sync_interval": sched_interval,
+            "auto_sync_interval_sec": DINGTALK_AUTO_SYNC_INTERVALS[sched_interval],
+            "auto_sync_last_run_at": str(dt_cfg.get("auto_sync_last_run_at") or ""),
+            "auto_sync_next_run_at": next_run_iso,
+            "auto_sync_running": sched_running,
+            "auto_sync_last_error": str(dt_cfg.get("auto_sync_last_error") or ""),
         }
 
     def install_dingtalk_cli(self, *, force: bool = False) -> dict[str, Any]:
@@ -5406,7 +5763,7 @@ class ConsoleState:
                 cjob: dict[str, Any] | None = None
                 if rt["ready"] and rt["auto_compile_on_sync"]:
                     should_compile = True
-                    if trigger == "watcher":
+                    if trigger in {"watcher", "scheduler"}:
                         idx_res = res.get("index")
                         idx_rebuilt = (
                             isinstance(idx_res, dict)
@@ -11837,6 +12194,22 @@ def create_console_server(
                         return
                     job_dt = state.start_sync_job(vid_dt, force=bool(body.get("force", False)), trigger="manual")
                     self._send_json(200, job_dt)
+                    return
+
+                if path == "/api/integrations/dingtalk/schedule":
+                    try:
+                        st_sched = state.set_dingtalk_auto_sync(str(body.get("interval") or ""))
+                        self._send_json(200, {"ok": True, "status": st_sched})
+                    except ValueError as exc:
+                        self._send_json(400, {"error": str(exc)})
+                    return
+
+                if path == "/api/integrations/dingtalk/sync-all":
+                    try:
+                        res_all = state.trigger_dingtalk_sync_all(force=bool(body.get("force", False)))
+                        self._send_json(200, res_all)
+                    except ValueError as exc:
+                        self._send_json(400, {"error": str(exc)})
                     return
 
                 if path == "/api/integrations/dingtalk/disconnect":

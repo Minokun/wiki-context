@@ -1076,6 +1076,8 @@ export interface DingTalkConnectedVault {
   last_synced_at?: string;
 }
 
+export type DingTalkSyncInterval = "off" | "1h" | "1d" | "1w" | "1m";
+
 export interface DingTalkStatusResponse {
   bin_installed: boolean;
   bin_version: string;
@@ -1089,6 +1091,12 @@ export interface DingTalkStatusResponse {
   connected_vaults: DingTalkConnectedVault[];
   is_remote_client: boolean;
   login_state: string;
+  auto_sync_interval?: DingTalkSyncInterval;
+  auto_sync_interval_sec?: number;
+  auto_sync_last_run_at?: string;
+  auto_sync_next_run_at?: string;
+  auto_sync_running?: boolean;
+  auto_sync_last_error?: string;
 }
 
 export interface DingTalkLoginStatusResponse {

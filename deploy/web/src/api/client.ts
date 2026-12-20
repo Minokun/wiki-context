@@ -16,6 +16,7 @@ import type {
   DingTalkLoginStatusResponse,
   DingTalkMinutesPreviewResponse,
   DingTalkStatusResponse,
+  DingTalkSyncInterval,
   DingTalkWikiSpace,
   DoctorResponse,
   ImaKbItem,
@@ -950,6 +951,18 @@ export const api = {
     }>("/api/integrations/dingtalk/connect", payload),
   syncDingTalkVault: (vault_id: string, force = false) =>
     requestJson<AsyncJobRecord>("/api/integrations/dingtalk/sync", { vault_id, force }),
+  setDingTalkSchedule: (interval: DingTalkSyncInterval) =>
+    requestJson<{ ok: boolean; status: DingTalkStatusResponse }>(
+      "/api/integrations/dingtalk/schedule",
+      { interval },
+    ),
+  syncAllDingTalkVaults: (force = false) =>
+    requestJson<{
+      ok: boolean;
+      already_running: boolean;
+      vault_count: number;
+      status: DingTalkStatusResponse;
+    }>("/api/integrations/dingtalk/sync-all", { force }),
   disconnectDingTalk: (payload: { vault_id?: string; logout?: boolean }) =>
     requestJson<{ ok: boolean; removed_vault: boolean; status: DingTalkStatusResponse }>(
       "/api/integrations/dingtalk/disconnect",
