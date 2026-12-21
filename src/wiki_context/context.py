@@ -1291,6 +1291,7 @@ class ContextPackEngine:
         expand_hops: int = 0,
         federated_memory_fn: Callable[[str, int, str], list[dict]] | None = None,
         project: str = "",
+        omit_query: bool = False,
     ) -> dict:
         """Build the context pack.
 
@@ -2062,6 +2063,7 @@ class ContextPackEngine:
             uncovered_facets=uncovered_facets,
             in_vault_unpacked=tier_b_concepts,
             docs_by_src=docs_by_src,
+            omit_query=omit_query,
         )
 
         memory_covered: list[str] = []
@@ -4095,6 +4097,7 @@ class ContextPackEngine:
         uncovered_facets: list[str] | None = None,
         in_vault_unpacked: list[str] | None = None,
         docs_by_src: dict[str, dict] | None = None,
+        omit_query: bool = False,
     ) -> list[str]:
         notes: list[str] = []
         summary = getattr(snap, "summary", {}) or {}
@@ -4164,8 +4167,14 @@ class ContextPackEngine:
                     else f"'{src}' contains {len(vpages)} visual/diagram page(s); plain-text mirror may omit figure details"
                 )
 
+        from .gateway import RESTRICTED_EGRESS, resolve_vault_llm_egress
+
+        v_sens = bool(getattr(self.cfg, "sensitive", False))
+        v_egress = resolve_vault_llm_egress(getattr(self.cfg, "llm_egress", ""), vault_sensitive=v_sens)
+        suppress_concepts = bool(omit_query) or v_sens or (v_egress in RESTRICTED_EGRESS)
+
         if in_vault_unpacked and len(notes) < 6:
-            if getattr(self.cfg, "sensitive", False):
+            if suppress_concepts:
                 notes.append(
                     "受单轮预算或窗口裁剪限制，部分提问概念未在本轮原文片段中完整展示，可按需调用 wiki_search / wiki_read 进一步核实"
                     if is_zh
@@ -4180,12 +4189,19 @@ class ContextPackEngine:
                 )
 
         if uncovered_facets and len(notes) < 6:
-            shown_f = ", ".join(uncovered_facets[:3])
-            notes.append(
-                f"多面问题中关于「{shown_f}」的证据未完整进槽，建议对其单独调用 wiki_search / wiki_read"
-                if is_zh
-                else f"In-vault facet(s) [{shown_f}] were not fully covered in this top-K pack; run wiki_search / wiki_read for those terms"
-            )
+            if suppress_concepts:
+                notes.append(
+                    "多面问题中部分子主题证据未完整进槽，建议对其单独调用 wiki_search / wiki_read"
+                    if is_zh
+                    else "Some in-vault facets were not fully covered in this top-K pack; run wiki_search / wiki_read to verify"
+                )
+            else:
+                shown_f = ", ".join(uncovered_facets[:3])
+                notes.append(
+                    f"多面问题中关于「{shown_f}」的证据未完整进槽，建议对其单独调用 wiki_search / wiki_read"
+                    if is_zh
+                    else f"In-vault facet(s) [{shown_f}] were not fully covered in this top-K pack; run wiki_search / wiki_read for those terms"
+                )
 
         vis_failed = [s for s in failed_srcs if allowed_l2 is None or allowed_l2(s)]
         if vis_failed and len(notes) < 6:

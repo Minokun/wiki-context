@@ -23,14 +23,14 @@ from typing import Any, Callable
 
 from . import __version__
 from .assistant import CancelToken
-from .config import VaultConfig, compute_vault_policy_key, normalize_domain_profile
+from .config import VaultConfig, compute_vault_policy_key, is_private_vault, normalize_domain_profile
 from .context import (
     AccessPolicy,
     Principal,
     policy_for_vault,
     resolve_local_principal,
 )
-from .gateway import RESTRICTED_EGRESS, merge_llm_egress
+from .gateway import RESTRICTED_EGRESS, merge_llm_egress, resolve_vault_llm_egress
 from .mcp_server import KBService, SUPPORTED_PROTOCOL_VERSIONS, scrub_secrets
 from .memory import ReadOnlyVaultErrataReader, is_vault_private
 from .remote_client import RemoteVaultClient
@@ -166,6 +166,20 @@ HUB_TOOLS_SPEC: list[dict[str, Any]] = [
 _HUB_TOOL_NAMES = frozenset(t["name"] for t in HUB_TOOLS_SPEC)
 _RESTRICTED_EGRESS = RESTRICTED_EGRESS
 _merge_egress_values = merge_llm_egress
+
+_CONCEPT_NOTE_SCRUB_RES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"概念「[^」]*」"), "部分提问概念"),
+    (re.compile(r"关于「[^」]*」"), "关于部分子主题"),
+    (re.compile(r"Concept\(s\) \[[^\]]*\]"), "Some query concept(s)"),
+    (re.compile(r"facet\(s\) \[[^\]]*\]"), "Some in-vault facet(s)"),
+)
+
+
+def _scrub_boundary_note_concepts(note: str) -> str:
+    cleaned = str(note or "")
+    for pat, repl in _CONCEPT_NOTE_SCRUB_RES:
+        cleaned = pat.sub(repl, cleaned)
+    return cleaned
 
 
 def _default_hub_config_dir(config_dir: Path | str | None = None) -> Path:
@@ -480,7 +494,7 @@ class KBHubService:
         except Exception as exc:
             return None, None, None, {}, "POLICY_UNAVAILABLE", f"Invalid or unreadable vault config: {exc}"
         principal, pmeta = resolve_local_principal(cfg, self.config_dir)
-        is_priv = cfg.sensitive or is_vault_private(entry.vault_id, config_dir=self.config_dir, vault_path=str(vpath))
+        is_priv = is_private_vault(cfg, vault_id=entry.vault_id, config_dir=self.config_dir)
         if is_priv and (not pmeta["explicit_uid"] or os.environ.get("WCTX_INTERNAL_MODEL") != "1"):
             return (
                 cfg,
@@ -547,6 +561,7 @@ class KBHubService:
             sqlite_budget=self.sqlite_budget,
             pool_size=pool_sz,
             unit_cache_max_bytes=cache_bytes,
+            config_dir=self.config_dir,
         )
         handle = HubVaultHandle(
             vault_id=vid,
@@ -651,8 +666,8 @@ class KBHubService:
         if cfg is None:
             self._record_policy_block(entry.vault_id, pkey, err_code, err_msg)
             return None, "forbid", True, err_code, err_msg
-        v_egress = cfg.llm_egress or ("only_local" if cfg.sensitive else "allow")
-        is_sens = bool(cfg.sensitive or is_vault_private(entry.vault_id, config_dir=self.config_dir, vault_path=str(cfg.root)))
+        is_sens = is_private_vault(cfg, vault_id=entry.vault_id, config_dir=self.config_dir)
+        v_egress = resolve_vault_llm_egress(cfg.llm_egress, vault_sensitive=is_sens)
         acl_restricted = bool(pmeta.get("acl_restricted"))
         if err_code:
             self._record_policy_block(entry.vault_id, pkey, err_code, err_msg)
@@ -821,10 +836,13 @@ class KBHubService:
                     break
 
         pool_metas: list[dict[str, Any]] = []
+        guard_error: dict[str, Any] | None = None
         for ent, sc in chosen_entries:
             cfg, v_egress, is_sens, blk_code, blk_msg = self._entry_security_meta(ent)
-            if blk_code == "POLICY_UNAVAILABLE" or blk_code == "SENSITIVE_GUARD_REQUIRED":
+            if blk_code == "POLICY_UNAVAILABLE":
                 return {"error": blk_msg, "code": blk_code, "vault": ent.vault_id}
+            if blk_code == "SENSITIVE_GUARD_REQUIRED" and guard_error is None:
+                guard_error = {"error": blk_msg, "code": blk_code, "vault": ent.vault_id}
             pool_metas.append({
                 "id": ent.vault_id,
                 "name": (cfg.name if cfg is not None else ent.name) or ent.vault_id,
@@ -845,6 +863,8 @@ class KBHubService:
                 "sensitive": True,
                 "omit_query": True,
             }
+        if guard_error is not None:
+            return guard_error
 
         raw_budget = args.get("max_tokens")
         total_budget = max(1000, min(int(raw_budget) if isinstance(raw_budget, int) and not isinstance(raw_budget, bool) else 4800, 8000))
@@ -899,6 +919,7 @@ class KBHubService:
                         "expanded_terms": args.get("expanded_terms"),
                         "max_tokens": budget,
                         "expand_hops": args.get("expand_hops") or 0,
+                        "omit_query": omit_query,
                     },
                     principal=principal,
                 )
@@ -949,8 +970,9 @@ class KBHubService:
                 if mc not in missing_concepts:
                     missing_concepts.append(mc)
             for bn in r.get("boundary_notes") or ():
-                if bn not in boundary_notes:
-                    boundary_notes.append(bn)
+                clean_bn = _scrub_boundary_note_concepts(bn) if omit_query else bn
+                if clean_bn not in boundary_notes:
+                    boundary_notes.append(clean_bn)
             for bh in r.get("bridge_hints") or ():
                 if bh not in bridge_hints:
                     bridge_hints.append(bh)
@@ -1144,8 +1166,11 @@ class KBHubService:
                 "ready": snap is not None,
                 "index_warning": handle.index_warning,
                 "acl_restricted": bool(pmeta.get("acl_restricted")),
-                "sensitive": handle.cfg.sensitive,
-                "vault_llm_egress": handle.cfg.llm_egress or ("only_local" if handle.cfg.sensitive else "allow"),
+                "sensitive": is_private_vault(handle.cfg, vault_id=ent.vault_id, config_dir=self.config_dir),
+                "vault_llm_egress": resolve_vault_llm_egress(
+                    handle.cfg.llm_egress,
+                    vault_sensitive=is_private_vault(handle.cfg, vault_id=ent.vault_id, config_dir=self.config_dir),
+                ),
                 "errata_count": errata_cnt,
             }
         finally:

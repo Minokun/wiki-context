@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from . import __version__
-from .config import VaultConfig
+from .config import VaultConfig, is_private_vault
 from .context import (
     AccessPolicy,
     ContextPackEngine,
@@ -849,9 +849,11 @@ class KBService:
         sqlite_budget: Any = None,
         pool_size: int | None = None,
         unit_cache_max_bytes: int | None = None,
+        config_dir: Path | str | None = None,
     ):
         self.cfg = cfg if cfg is not None else VaultConfig.load(vault)
         self.vault = self.cfg.root
+        self.config_dir: Path | None = Path(config_dir).expanduser().resolve() if config_dir else None
         self._read_only_errata_only = bool(read_only_errata_only)
         self._sqlite_budget = sqlite_budget
         self._pool_size = pool_size
@@ -1171,6 +1173,10 @@ class KBService:
                 vault_id=str(vault_id or self.telemetry_vault_id or ""),
             )
 
+        eff_vid = str(vault_id or self.telemetry_vault_id or "")
+        eff_omit = bool(args.get("omit_query")) or is_private_vault(
+            self.cfg, vault_id=eff_vid, config_dir=self.config_dir
+        )
         return engine.build(
             snap,
             q,
@@ -1186,6 +1192,7 @@ class KBService:
                 None if (use_errata_only or self.broker is None) else self.broker.fusion_lookup
             ),
             project=str(args.get("project") or "").strip(),
+            omit_query=eff_omit,
         )
 
     def tool_search(self, args: dict, *, principal: Principal | None = None) -> dict:
@@ -2353,7 +2360,11 @@ class KBService:
     ) -> None:
         if self.telemetry is None:
             return
-        omit_q = bool(self.cfg.sensitive) or bool(args.get("omit_query")) or bool(force_omit_query)
+        omit_q = (
+            is_private_vault(self.cfg, vault_id=self.telemetry_vault_id, config_dir=self.config_dir)
+            or bool(args.get("omit_query"))
+            or bool(force_omit_query)
+        )
         query_str = "" if omit_q else str(args.get("question") or args.get("query") or args.get("source") or args.get("filter") or "")
         if is_err and not query_str and not omit_q and isinstance(args, dict) and args:
             try:
@@ -2417,7 +2428,11 @@ class KBService:
     ) -> None:
         if not self._audit_log:
             return
-        omit_q = bool(self.cfg.sensitive) or bool(args.get("omit_query")) or bool(omit_query)
+        omit_q = (
+            is_private_vault(self.cfg, vault_id=self.telemetry_vault_id, config_dir=self.config_dir)
+            or bool(args.get("omit_query"))
+            or bool(omit_query)
+        )
         record = {
             "ts": iso_shanghai(),
             "uid": uid,

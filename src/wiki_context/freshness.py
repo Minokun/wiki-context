@@ -190,13 +190,68 @@ def load_indexed_hashes(cfg: VaultConfig) -> dict[str, str]:
     return hashes
 
 
+def _iter_wiki_md_files(wiki_root: Path) -> list[Path]:
+    """Safely enumerate Markdown files under ``wiki_root`` skipping hidden components and symlinks."""
+    if not wiki_root.is_dir():
+        return []
+    root_resolved = wiki_root.resolve()
+    out: list[Path] = []
+    for wp in wiki_root.rglob("*.md"):
+        try:
+            rel = wp.relative_to(wiki_root)
+        except ValueError:
+            continue
+        if any(part.startswith(".") for part in rel.parts):
+            continue
+        cur = wiki_root
+        has_symlink = False
+        for part in rel.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                has_symlink = True
+                break
+        if has_symlink or not wp.is_file():
+            continue
+        if root_resolved not in wp.resolve().parents:
+            continue
+        out.append(wp)
+    return sorted(out, key=lambda p: p.relative_to(wiki_root).as_posix())
+
+
+def _resolve_safe_wiki_subpath(wiki_root: Path, page: str) -> Path | None:
+    """Resolve a nested relative Wiki page subpath safely inside ``wiki_root``."""
+    raw = str(page or "").strip().replace("\\", "/")
+    if not raw or raw.startswith("/") or (len(raw) >= 2 and raw[1] == ":"):
+        return None
+    parts = [p for p in raw.split("/") if p]
+    if not parts or any(p in {".", ".."} or p.startswith(".") for p in parts):
+        return None
+    rel_str = "/".join(parts)
+    if not rel_str.endswith(".md"):
+        rel_str = f"{rel_str}.md"
+    rel_parts = rel_str.split("/")
+    cur = wiki_root
+    for part in rel_parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return None
+    root_resolved = wiki_root.resolve()
+    try:
+        cand_resolved = cur.resolve()
+    except OSError:
+        return None
+    if root_resolved not in cand_resolved.parents or not cur.is_file():
+        return None
+    return cur
+
+
 def check_vault_freshness(vault: Path | str, *, only_stale: bool = False) -> list[dict]:
     cfg = VaultConfig.load(vault)
     indexed_hashes = load_indexed_hashes(cfg)
     results: list[dict] = []
     if not cfg.wiki_root.is_dir():
         return results
-    for md_path in sorted(cfg.wiki_root.glob("*.md")):
+    for md_path in _iter_wiki_md_files(cfg.wiki_root):
         raw = md_path.read_text(encoding="utf-8", errors="replace")
         fm, _ = split_frontmatter(raw)
         meta = parse_wiki_frontmatter(fm)
@@ -205,9 +260,10 @@ def check_vault_freshness(vault: Path | str, *, only_stale: bool = False) -> lis
         )
         if only_stale and state not in {"stale", "missing"}:
             continue
+        rel_posix = md_path.relative_to(cfg.wiki_root).as_posix()
         results.append({
-            "page": md_path.name,
-            "source": f"{cfg.wiki_dir}/{md_path.name}",
+            "page": rel_posix,
+            "source": f"{cfg.wiki_dir}/{rel_posix}",
             "state": state,
             "sources": meta["sources"],
         })
@@ -224,12 +280,11 @@ def snapshot_wiki_hashes(vault: Path | str, *, page: str | None = None) -> list[
     updated_pages: list[str] = []
     targets: list[Path] = []
     if page:
-        clean_name = page if page.endswith(".md") else f"{page}.md"
-        candidate = cfg.wiki_root / Path(clean_name).name
-        if candidate.is_file():
+        candidate = _resolve_safe_wiki_subpath(cfg.wiki_root, page)
+        if candidate is not None:
             targets.append(candidate)
     else:
-        targets = sorted(cfg.wiki_root.glob("*.md"))
+        targets = _iter_wiki_md_files(cfg.wiki_root)
 
     for md_path in targets:
         raw = md_path.read_text(encoding="utf-8", errors="replace")
@@ -270,5 +325,5 @@ def snapshot_wiki_hashes(vault: Path | str, *, page: str | None = None) -> list[
             tmp = md_path.with_suffix(".md.tmp")
             tmp.write_text(new_raw, encoding="utf-8")
             tmp.replace(md_path)
-            updated_pages.append(md_path.name)
+            updated_pages.append(md_path.relative_to(cfg.wiki_root).as_posix())
     return updated_pages

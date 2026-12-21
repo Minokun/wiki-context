@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Any, Callable
 from urllib.parse import parse_qs, urlparse
 
 from . import __version__
+from .config import VaultConfig, compute_vault_policy_key, is_private_vault
 from .context import PrefixACLPolicy, Principal
 from .mcp_server import KBService, handle_jsonrpc_message
 from .search import IndexUnavailableError
@@ -213,6 +214,39 @@ def is_loopback_ip(raw: str | None) -> bool:
         return bool(ipaddress.ip_address(norm).is_loopback)
     except ValueError:
         return False
+
+
+_PROXY_FORWARDING_HEADERS = (
+    "X-Forwarded-For",
+    "X-Real-IP",
+    "Forwarded",
+    "X-Forwarded-Proto",
+    "X-Forwarded-Host",
+)
+
+
+def is_direct_loopback_request(handler: Any) -> bool:
+    """Return True only when TCP peer AND resolved client IP are loopback with zero forwarding headers."""
+    addr = getattr(handler, "client_address", None)
+    peer_raw = addr[0] if (isinstance(addr, (tuple, list)) and len(addr) >= 1) else ""
+    peer = normalize_client_ip(str(peer_raw or ""))
+    if not is_loopback_ip(peer):
+        return False
+    headers = getattr(handler, "headers", None)
+    if headers is not None:
+        if hasattr(headers, "keys"):
+            present = {str(k).lower() for k in headers.keys()}
+            for hdr in _PROXY_FORWARDING_HEADERS:
+                if hdr.lower() in present:
+                    return False
+        else:
+            for hdr in _PROXY_FORWARDING_HEADERS:
+                if headers.get(hdr) is not None:
+                    return False
+    client_ip_fn = getattr(handler, "_client_ip", None)
+    if callable(client_ip_fn):
+        return is_loopback_ip(client_ip_fn())
+    return True
 
 
 def normalize_ip_rule(raw: str | None) -> str:
@@ -550,6 +584,7 @@ class MultiVaultGateway:
         pair_request_manager: Any = None,
         memory_engine: Any = None,
         enforce_sensitive_env: bool = True,
+        config_dir: Path | str | None = None,
     ):
         if not vault_map and not allow_empty_vaults:
             raise ValueError("At least one vault must be configured for MultiVaultGateway")
@@ -562,16 +597,36 @@ class MultiVaultGateway:
         self.pair_request_manager = pair_request_manager
         self.memory_engine = memory_engine
         self._enforce_sensitive_env = bool(enforce_sensitive_env)
+        self.config_dir: Path | None = Path(config_dir).expanduser().resolve() if config_dir else None
         self._visual_sem = threading.BoundedSemaphore(2)
         self._lock = threading.RLock()
         self.services: dict[str, KBService] = {}
+        self._policy_keys: dict[str, tuple[int, int, int, str]] = {}
         self.default_vault_id: str = ""
         for vid, vpath in vault_map.items():
             self.upsert_vault(vid, vpath)
 
-    def _build_policy(self, vpath: Path | str) -> PrefixACLPolicy:
-        from .config import VaultConfig
+    def get_effective_vault_config(self, vault_id: str, svc: KBService) -> VaultConfig:
+        del vault_id
+        return VaultConfig.load(svc.vault, strict=True)
 
+    def is_service_private(self, vault_id: str, svc: KBService) -> bool:
+        try:
+            live_cfg = self.get_effective_vault_config(vault_id, svc)
+        except Exception:
+            return True
+        return is_private_vault(live_cfg, vault_id=vault_id, config_dir=self.config_dir)
+
+    def is_vault_id_private(self, vault_id: str) -> bool:
+        with self._lock:
+            svc = self.services.get(vault_id)
+        if svc is not None:
+            return self.is_service_private(vault_id, svc)
+        from .memory import is_vault_private
+
+        return bool(is_vault_private(vault_id, config_dir=self.config_dir))
+
+    def _build_policy(self, vpath: Path | str) -> PrefixACLPolicy:
         vcfg = VaultConfig.load(vpath)
 
         def _rules() -> dict[str, dict[str, list[str]]]:
@@ -585,17 +640,32 @@ class MultiVaultGateway:
         clean_id = vault_id.strip().strip("/")
         if not clean_id:
             raise ValueError("vault_id cannot be empty")
+        cfg = VaultConfig.load(vault_path)
+        pkey = compute_vault_policy_key(vault_path, cfg)
+        with self._lock:
+            existing = self.services.get(clean_id)
+            if (
+                existing is not None
+                and self._policy_keys.get(clean_id) == pkey
+                and existing.vault == cfg.root
+            ):
+                if not self.default_vault_id or self.default_vault_id not in self.services:
+                    self.default_vault_id = clean_id
+                return existing
         svc = KBService(
             vault_path,
+            cfg=cfg,
             policy=self._build_policy(vault_path),
             telemetry=self.telemetry,
             telemetry_vault_id=clean_id,
             telemetry_mode="http",
             enforce_sensitive_env=self._enforce_sensitive_env,
+            config_dir=self.config_dir,
         )
         with self._lock:
             old = self.services.get(clean_id)
             self.services[clean_id] = svc
+            self._policy_keys[clean_id] = pkey
             if not self.default_vault_id or self.default_vault_id not in self.services:
                 self.default_vault_id = clean_id
         if old is not None:
@@ -606,6 +676,7 @@ class MultiVaultGateway:
         clean_id = vault_id.strip().strip("/")
         with self._lock:
             old = self.services.pop(clean_id, None)
+            self._policy_keys.pop(clean_id, None)
             if self.default_vault_id == clean_id:
                 self.default_vault_id = next(iter(self.services), "")
         if old is not None:
@@ -771,6 +842,9 @@ class GatewayRoutesMixin:
                         return cand
         return peer
 
+    def _is_direct_loopback_request(self) -> bool:
+        return is_direct_loopback_request(self)
+
     def _record_ip_activity(
         self,
         *,
@@ -865,6 +939,7 @@ class GatewayRoutesMixin:
         return False, "", None
 
     def try_gateway_get(self, path: str) -> bool:
+        direct_loopback = self._is_direct_loopback_request()
         if path == "/healthz":
             auth_hdr = self.headers.get("Authorization") or ""
             user = self.gateway.tokens.authenticate(auth_hdr) if auth_hdr else None
@@ -875,22 +950,25 @@ class GatewayRoutesMixin:
                     items = list(self.gateway.services.items())
                     raw_def = self.gateway.default_vault_id
                 for vid, svc in items:
-                    if user.can_access_vault(vid):
-                        try:
-                            st = svc.tool_status()
-                        except IndexUnavailableError:
-                            continue
-                        vaults_stat[vid] = {
-                            "name": svc.cfg.name,
-                            "generation_id": st["generation_id"],
-                            "docs": st["docs"],
-                            "source_bytes": int(st.get("source_bytes") or 0),
-                            "workspace_bytes": int(st.get("workspace_bytes") or 0),
-                            "sections": st["sections"],
-                        }
+                    if not user.can_access_vault(vid):
+                        continue
+                    if not direct_loopback and self.gateway.is_service_private(vid, svc):
+                        continue
+                    try:
+                        st = svc.tool_status()
+                    except IndexUnavailableError:
+                        continue
+                    vaults_stat[vid] = {
+                        "name": svc.cfg.name,
+                        "generation_id": st["generation_id"],
+                        "docs": st["docs"],
+                        "source_bytes": int(st.get("source_bytes") or 0),
+                        "workspace_bytes": int(st.get("workspace_bytes") or 0),
+                        "sections": st["sections"],
+                    }
                 def_vid = (
                     raw_def
-                    if (raw_def and user.can_access_vault(raw_def))
+                    if (raw_def and raw_def in vaults_stat)
                     else (next(iter(vaults_stat), ""))
                 )
             payload: dict[str, Any] = {"status": "ok", "default_vault": def_vid, "vaults": vaults_stat}
@@ -901,13 +979,22 @@ class GatewayRoutesMixin:
             self._send_json(200, payload)
             return True
 
-        is_mcp, vid, _ = self._match_mcp_route(path)
+        is_mcp, vid, mcp_svc = self._match_mcp_route(path)
         if is_mcp:
             user = self._require_auth(vault_id=vid, path=path)
             if user is None:
                 return True
             if vid and not user.can_access_vault(vid):
                 self._send_json(403, {"error": f"Access denied to vault '{vid}'"})
+                return True
+            if not direct_loopback and mcp_svc is not None and self.gateway.is_service_private(vid, mcp_svc):
+                self._send_json(
+                    403,
+                    {
+                        "code": "PRIVATE_LOCAL_ONLY",
+                        "error": f"Vault '{vid}' is restricted to direct loopback access",
+                    },
+                )
                 return True
             self._send_empty(405, {"Allow": "POST, DELETE"})
             return True
@@ -941,38 +1028,46 @@ class GatewayRoutesMixin:
                 def_vid = self.gateway.default_vault_id
             visible = []
             for vid, svc in items:
-                if user.can_access_vault(vid):
-                    try:
-                        st = svc.tool_status()
-                    except IndexUnavailableError:
-                        continue
-                    is_sens = bool(svc.cfg.sensitive)
-                    v_egress = resolve_vault_llm_egress(svc.cfg.llm_egress, vault_sensitive=is_sens)
-                    eff_egress = resolve_effective_llm_egress(
-                        tok_pol,
-                        vault_sensitive=is_sens,
-                        vault_llm_egress=svc.cfg.llm_egress,
-                    )
-                    dp_raw = getattr(svc.cfg, "domain_profile", None)
-                    dp = dict(dp_raw) if isinstance(dp_raw, dict) else {}
-                    visible.append({
-                        "id": vid,
-                        "name": svc.cfg.name,
-                        "layout": svc.cfg.layout,
-                        "docs": st["docs"],
-                        "source_bytes": int(st.get("source_bytes") or 0),
-                        "workspace_bytes": int(st.get("workspace_bytes") or 0),
-                        "sections": st["sections"],
-                        "generation_id": st["generation_id"],
-                        "sensitive": is_sens,
-                        "vault_llm_egress": v_egress,
-                        "llm_egress": eff_egress,
-                        "domain_profile": dp,
-                        "supports_search": True,
-                        "supports_list": True,
-                        "supports_visual": True,
-                    })
-            eff_def = def_vid if (def_vid and user.can_access_vault(def_vid)) else (visible[0]["id"] if visible else "")
+                if not user.can_access_vault(vid):
+                    continue
+                is_sens = self.gateway.is_service_private(vid, svc)
+                if is_sens and not direct_loopback:
+                    continue
+                try:
+                    live_cfg = self.gateway.get_effective_vault_config(vid, svc)
+                except Exception:
+                    continue
+                try:
+                    st = svc.tool_status()
+                except IndexUnavailableError:
+                    continue
+                v_egress = resolve_vault_llm_egress(live_cfg.llm_egress, vault_sensitive=is_sens)
+                eff_egress = resolve_effective_llm_egress(
+                    tok_pol,
+                    vault_sensitive=is_sens,
+                    vault_llm_egress=live_cfg.llm_egress,
+                )
+                dp_raw = getattr(live_cfg, "domain_profile", None)
+                dp = dict(dp_raw) if isinstance(dp_raw, dict) else {}
+                visible.append({
+                    "id": vid,
+                    "name": live_cfg.name,
+                    "layout": live_cfg.layout,
+                    "docs": st["docs"],
+                    "source_bytes": int(st.get("source_bytes") or 0),
+                    "workspace_bytes": int(st.get("workspace_bytes") or 0),
+                    "sections": st["sections"],
+                    "generation_id": st["generation_id"],
+                    "sensitive": is_sens,
+                    "vault_llm_egress": v_egress,
+                    "llm_egress": eff_egress,
+                    "domain_profile": dp,
+                    "supports_search": True,
+                    "supports_list": True,
+                    "supports_visual": True,
+                })
+            visible_ids = {v["id"] for v in visible}
+            eff_def = def_vid if (def_vid and def_vid in visible_ids) else (visible[0]["id"] if visible else "")
             self._send_json(200, {"default": eff_def, "vaults": visible})
             return True
 
@@ -996,6 +1091,7 @@ class GatewayRoutesMixin:
                     user,
                     token_egress_policy=tok_pol,
                     has_remote_scope=has_remote,
+                    is_direct_loopback=direct_loopback,
                 )
                 limits = {
                     "max_ask_inflight": mgr.max_inflight,
@@ -1017,23 +1113,29 @@ class GatewayRoutesMixin:
                 for vid, svc in items:
                     if not user.can_access_vault(vid):
                         continue
+                    is_sens = self.gateway.is_service_private(vid, svc)
+                    if is_sens and not direct_loopback:
+                        continue
+                    try:
+                        live_cfg = self.gateway.get_effective_vault_config(vid, svc)
+                    except Exception:
+                        continue
                     try:
                         st = svc.tool_status()
                     except IndexUnavailableError:
                         continue
-                    is_sens = bool(svc.cfg.sensitive)
-                    v_egress = resolve_vault_llm_egress(svc.cfg.llm_egress, vault_sensitive=is_sens)
+                    v_egress = resolve_vault_llm_egress(live_cfg.llm_egress, vault_sensitive=is_sens)
                     eff_egress = resolve_effective_llm_egress(
                         tok_pol,
                         vault_sensitive=is_sens,
-                        vault_llm_egress=svc.cfg.llm_egress,
+                        vault_llm_egress=live_cfg.llm_egress,
                     )
-                    dp_raw = getattr(svc.cfg, "domain_profile", None)
+                    dp_raw = getattr(live_cfg, "domain_profile", None)
                     vaults.append({
                         "id": vid,
-                        "name": svc.cfg.name,
+                        "name": live_cfg.name,
                         "kind": "local",
-                        "layout": svc.cfg.layout,
+                        "layout": live_cfg.layout,
                         "docs": st["docs"],
                         "sections": st["sections"],
                         "generation_id": st["generation_id"],
@@ -1124,6 +1226,18 @@ class GatewayRoutesMixin:
                 if job is None:
                     self._send_json(404, {"code": "JOB_NOT_FOUND", "error": f"Unknown job '{job_id}'"})
                     return True
+                job_is_private = bool(getattr(job, "has_private_vault", False)) or any(
+                    self.gateway.is_vault_id_private(v) for v in getattr(job, "vault_ids", ())
+                )
+                if job_is_private and not direct_loopback:
+                    self._send_json(
+                        403,
+                        {
+                            "code": "PRIVATE_LOCAL_ONLY",
+                            "error": f"Job '{job_id}' references a private local-only vault",
+                        },
+                    )
+                    return True
                 qs = parse_qs(urlparse(getattr(self, "path", "")).query)
                 raw_last_id = (
                     self.headers.get("Last-Event-ID")  # type: ignore[attr-defined]
@@ -1152,12 +1266,25 @@ class GatewayRoutesMixin:
             if job is None:
                 self._send_json(404, {"code": "JOB_NOT_FOUND", "error": f"Unknown job '{job_id}'"})
                 return True
+            job_is_private = bool(getattr(job, "has_private_vault", False)) or any(
+                self.gateway.is_vault_id_private(v) for v in getattr(job, "vault_ids", ())
+            )
+            if job_is_private and not direct_loopback:
+                self._send_json(
+                    403,
+                    {
+                        "code": "PRIVATE_LOCAL_ONLY",
+                        "error": f"Job '{job_id}' references a private local-only vault",
+                    },
+                )
+                return True
             self._send_json(200, job.snapshot())
             return True
 
         return False
 
     def try_gateway_delete(self, path: str) -> bool:
+        direct_loopback = self._is_direct_loopback_request()
         if path.startswith("/v1/jobs/"):
             user = self._require_auth(path=path)
             if user is None:
@@ -1172,6 +1299,22 @@ class GatewayRoutesMixin:
             job_id = path[len("/v1/jobs/") :].strip("/")
             if "/" in job_id or not job_id:
                 return False
+            job = mgr.get_job(job_id, owner_uid=user.uid)
+            if job is None:
+                self._send_json(404, {"code": "JOB_NOT_FOUND", "error": f"Unknown job '{job_id}'"})
+                return True
+            job_is_private = bool(getattr(job, "has_private_vault", False)) or any(
+                self.gateway.is_vault_id_private(v) for v in getattr(job, "vault_ids", ())
+            )
+            if job_is_private and not direct_loopback:
+                self._send_json(
+                    403,
+                    {
+                        "code": "PRIVATE_LOCAL_ONLY",
+                        "error": f"Job '{job_id}' references a private local-only vault",
+                    },
+                )
+                return True
             job = mgr.cancel_job(job_id, owner_uid=user.uid)
             if job is None:
                 self._send_json(404, {"code": "JOB_NOT_FOUND", "error": f"Unknown job '{job_id}'"})
@@ -1179,13 +1322,22 @@ class GatewayRoutesMixin:
             self._send_json(200, {"job_id": job.job_id, "status": job.status})
             return True
 
-        is_mcp, vid, _ = self._match_mcp_route(path)
+        is_mcp, vid, mcp_svc = self._match_mcp_route(path)
         if is_mcp:
             user = self._require_auth(vault_id=vid, path=path)
             if user is None:
                 return True
             if vid and not user.can_access_vault(vid):
                 self._send_json(403, {"error": f"Access denied to vault '{vid}'"})
+                return True
+            if not direct_loopback and mcp_svc is not None and self.gateway.is_service_private(vid, mcp_svc):
+                self._send_json(
+                    403,
+                    {
+                        "code": "PRIVATE_LOCAL_ONLY",
+                        "error": f"Vault '{vid}' is restricted to direct loopback access",
+                    },
+                )
                 return True
             self._send_empty(200)
             return True
@@ -1280,6 +1432,7 @@ class GatewayRoutesMixin:
             return False
 
         client_ip = self._client_ip()
+        direct_loopback = self._is_direct_loopback_request()
         user = self._require_auth(vault_id=mcp_vid, path=path)
         if user is None:
             return True
@@ -1464,6 +1617,7 @@ class GatewayRoutesMixin:
                 has_remote_scope=has_remote,
                 body=body,
                 client_ip=client_ip,
+                is_direct_loopback=direct_loopback,
             )
             if status_code != 200:
                 self._send_json(status_code, started_obj)
@@ -1586,6 +1740,15 @@ class GatewayRoutesMixin:
             if not user.can_access_vault(mcp_vid):
                 self._send_json(403, {"error": f"Access denied to vault '{mcp_vid}'"})
                 return True
+            if not direct_loopback and self.gateway.is_service_private(mcp_vid, mcp_svc):
+                self._send_json(
+                    403,
+                    {
+                        "code": "PRIVATE_LOCAL_ONLY",
+                        "error": f"Vault '{mcp_vid}' is restricted to direct loopback access",
+                    },
+                )
+                return True
             body, err = self._read_json_body()
             if err is not None:
                 status = 413 if "exceeds" in err else 400
@@ -1632,6 +1795,7 @@ class GatewayRoutesMixin:
                 principal=user,
                 has_remote_scope=has_remote,
                 token_egress_policy=tok_pol,
+                is_direct_loopback=direct_loopback,
             )
             if self.gateway.telemetry is not None:
                 omit_q = (
@@ -1678,6 +1842,7 @@ class GatewayRoutesMixin:
                 principal=user,
                 has_remote_scope=has_remote,
                 token_egress_policy=tok_pol,
+                is_direct_loopback=direct_loopback,
             )
             if status != 404 and self.gateway.telemetry is not None:
                 omit_q = (
@@ -1719,12 +1884,46 @@ class GatewayRoutesMixin:
         if not user.can_access_vault(vid):
             self._send_json(403, {"error": f"Access denied to vault '{vid}'"})
             return True
-        is_sens = bool(svc.cfg.sensitive)
-        v_egress = resolve_vault_llm_egress(svc.cfg.llm_egress, vault_sensitive=is_sens)
+        is_sens = self.gateway.is_service_private(vid, svc)
+        if is_sens and not direct_loopback:
+            if self.gateway.telemetry is not None:
+                self.gateway.telemetry.record({
+                    "client": "http",
+                    "mode": "http",
+                    "principal_uid": user.uid,
+                    "vault_id": vid or "",
+                    "tool": path.rsplit("/", 1)[-1],
+                    "query": "",
+                    "omit_query": True,
+                    "elapsed_ms": 0.0,
+                    "is_error": True,
+                    "error_text": "REDACTED:PRIVATE_LOCAL_ONLY",
+                    "client_ip": client_ip,
+                })
+            self._send_json(
+                403,
+                {
+                    "code": "PRIVATE_LOCAL_ONLY",
+                    "error": f"Vault '{vid}' is restricted to direct loopback access",
+                },
+            )
+            return True
+        try:
+            live_cfg = self.gateway.get_effective_vault_config(vid, svc)
+        except Exception:
+            self._send_json(
+                403,
+                {
+                    "code": "PRIVATE_LOCAL_ONLY",
+                    "error": f"Vault '{vid}' configuration unreadable; failing closed",
+                },
+            )
+            return True
+        v_egress = resolve_vault_llm_egress(live_cfg.llm_egress, vault_sensitive=is_sens)
         eff_egress = resolve_effective_llm_egress(
             tok_pol,
             vault_sensitive=is_sens,
-            vault_llm_egress=svc.cfg.llm_egress,
+            vault_llm_egress=live_cfg.llm_egress,
         )
         req_omit_q = (
             bool(body.get("omit_query"))

@@ -429,6 +429,7 @@ class GatewayJob:
         vault_names: list[str],
         sensitive: bool,
         ttl_sec: float,
+        has_private_vault: bool = False,
     ) -> None:
         self.job_id = job_id
         self.owner_uid = owner_uid
@@ -440,6 +441,7 @@ class GatewayJob:
         self.vault_ids = list(vault_ids)
         self.vault_names = list(vault_names)
         self.sensitive = sensitive
+        self.has_private_vault = bool(has_private_vault)
         self.status = "running"
         self.phase = "routing"
         self.created_at = time.monotonic()
@@ -649,12 +651,31 @@ class GatewayAskManager:
             pass
         return {}
 
+    def _is_local_service_private(self, vid: str, svc: Any) -> bool:
+        fn = getattr(self.gateway, "is_service_private", None)
+        if callable(fn):
+            return bool(fn(vid, svc))
+        from .config import is_private_vault
+
+        return is_private_vault(svc.cfg, vault_id=vid, config_dir=getattr(self.gateway, "config_dir", None))
+
+    def _is_remote_meta_private(self, vid: str, rmeta: dict[str, Any]) -> bool:
+        from .gateway import RESTRICTED_EGRESS
+        from .memory import is_vault_private
+
+        is_sens = bool(rmeta.get("sensitive") is True)
+        raw_v_eg = str(rmeta.get("vault_llm_egress") or rmeta.get("llm_egress") or "").strip().lower()
+        if is_sens or raw_v_eg in RESTRICTED_EGRESS:
+            return True
+        return bool(is_vault_private(vid, config_dir=getattr(self.gateway, "config_dir", None)))
+
     def list_visible_vaults(
         self,
         principal: Principal,
         *,
         token_egress_policy: str,
         has_remote_scope: bool,
+        is_direct_loopback: bool = True,
     ) -> list[dict[str, Any]]:
         visible: list[dict[str, Any]] = []
         with self.gateway._lock:
@@ -663,21 +684,28 @@ class GatewayAskManager:
         for vid, svc in local_items:
             if not principal.can_access_vault(vid):
                 continue
+            is_sens = self._is_local_service_private(vid, svc)
+            if is_sens and not is_direct_loopback:
+                continue
+            cfg_fn = getattr(self.gateway, "get_effective_vault_config", None)
+            try:
+                live_cfg = cfg_fn(vid, svc) if callable(cfg_fn) else svc.cfg
+            except Exception:
+                continue
             st = svc.tool_status()
-            is_sens = bool(svc.cfg.sensitive)
-            v_egress = _resolve_vault_egress(svc.cfg.llm_egress, vault_sensitive=is_sens)
+            v_egress = _resolve_vault_egress(live_cfg.llm_egress, vault_sensitive=is_sens)
             eff_egress = _resolve_egress_policy(
                 token_egress_policy,
                 vault_sensitive=is_sens,
-                vault_llm_egress=svc.cfg.llm_egress,
+                vault_llm_egress=live_cfg.llm_egress,
             )
-            dp_raw = getattr(svc.cfg, "domain_profile", None)
+            dp_raw = getattr(live_cfg, "domain_profile", None)
             dp = dict(dp_raw) if isinstance(dp_raw, dict) else {}
             visible.append({
                 "id": vid,
-                "name": svc.cfg.name,
+                "name": live_cfg.name,
                 "kind": "local",
-                "layout": svc.cfg.layout,
+                "layout": live_cfg.layout,
                 "docs": int(st["docs"]),
                 "sections": int(st["sections"]),
                 "generation_id": st["generation_id"],
@@ -694,7 +722,10 @@ class GatewayAskManager:
             for vid, rmeta in self._get_remote_vaults_raw().items():
                 if not principal.can_access_vault(vid):
                     continue
-                is_sens = bool(rmeta.get("sensitive") is True)
+                is_priv_remote = self._is_remote_meta_private(vid, rmeta)
+                if is_priv_remote and not is_direct_loopback:
+                    continue
+                is_sens = bool(rmeta.get("sensitive") is True) or is_priv_remote
                 raw_v_eg = str(rmeta.get("vault_llm_egress") or rmeta.get("llm_egress") or "")
                 eff_egress = _resolve_egress_policy(
                     token_egress_policy,
@@ -724,33 +755,41 @@ class GatewayAskManager:
         principal: Principal,
         token_egress_policy: str,
         has_remote_scope: bool,
+        is_direct_loopback: bool = True,
     ) -> tuple[int, dict[str, Any] | list[dict[str, Any]]]:
         with self.gateway._lock:
             local_map = dict(self.gateway.services)
         remote_map = self._get_remote_vaults_raw()
 
         def _build_local_meta(vid: str, svc: Any) -> dict[str, Any]:
-            is_sens = bool(svc.cfg.sensitive)
-            v_egress = _resolve_vault_egress(svc.cfg.llm_egress, vault_sensitive=is_sens)
+            is_sens = self._is_local_service_private(vid, svc)
+            cfg_fn = getattr(self.gateway, "get_effective_vault_config", None)
+            try:
+                live_cfg = cfg_fn(vid, svc) if callable(cfg_fn) else svc.cfg
+            except Exception:
+                live_cfg = svc.cfg
+            v_egress = _resolve_vault_egress(live_cfg.llm_egress, vault_sensitive=is_sens)
             return {
                 "id": vid,
-                "name": svc.cfg.name or vid,
+                "name": live_cfg.name or vid,
                 "kind": "local",
                 "svc": svc,
                 "sensitive": is_sens,
+                "is_private_vault": is_sens,
                 "vault_llm_egress": v_egress,
                 "llm_egress": _resolve_egress_policy(
                     token_egress_policy,
                     vault_sensitive=is_sens,
-                    vault_llm_egress=svc.cfg.llm_egress,
+                    vault_llm_egress=live_cfg.llm_egress,
                 ),
-                "domain_profile": dict(getattr(svc.cfg, "domain_profile", None) or {}),
+                "domain_profile": dict(getattr(live_cfg, "domain_profile", None) or {}),
                 "manual_description": "",
                 "supports_search": True,
             }
 
         def _build_remote_meta(vid: str, rmeta: dict[str, Any]) -> dict[str, Any]:
-            is_sens = bool(rmeta.get("sensitive") is True)
+            is_priv_remote = self._is_remote_meta_private(vid, rmeta)
+            is_sens = bool(rmeta.get("sensitive") is True) or is_priv_remote
             raw_v_eg = str(rmeta.get("vault_llm_egress") or rmeta.get("llm_egress") or "")
             eff_egress = _resolve_egress_policy(
                 token_egress_policy,
@@ -766,6 +805,7 @@ class GatewayAskManager:
                 "token": str(rmeta.get("token") or "").strip(),
                 "docs": int(rmeta.get("docs") or 0),
                 "sensitive": is_sens,
+                "is_private_vault": is_priv_remote,
                 "vault_llm_egress": raw_v_eg or ("only_local" if is_sens else "undeclared"),
                 "llm_egress": eff_egress,
                 "domain_profile": dict(rmeta.get("domain_profile") or {}),
@@ -796,14 +836,28 @@ class GatewayAskManager:
 
         if is_auto:
             all_visible: list[dict[str, Any]] = []
+            had_private_only = False
             for vid, svc in local_map.items():
-                if principal.can_access_vault(vid):
-                    all_visible.append(_build_local_meta(vid, svc))
+                if not principal.can_access_vault(vid):
+                    continue
+                if not is_direct_loopback and self._is_local_service_private(vid, svc):
+                    had_private_only = True
+                    continue
+                all_visible.append(_build_local_meta(vid, svc))
             if has_remote_scope:
                 for vid, rmeta in remote_map.items():
                     if vid not in local_map and principal.can_access_vault(vid):
+                        if not is_direct_loopback and self._is_remote_meta_private(vid, rmeta):
+                            had_private_only = True
+                            continue
                         all_visible.append(_build_remote_meta(vid, rmeta))
             if not all_visible:
+                if had_private_only:
+                    return 403, {
+                        "code": "PRIVATE_LOCAL_ONLY",
+                        "error": "All authorized vaults are restricted to direct loopback access",
+                        "spoken_hint": "相关知识库仅限本机直连访问。",
+                    }
                 return 403, {
                     "code": "NO_AUTHORIZED_VAULTS",
                     "error": "当前令牌没有可访问的知识库",
@@ -826,6 +880,12 @@ class GatewayAskManager:
                         "error": f"Access denied to vault '{vid}'",
                         "spoken_hint": "没有权限访问这个知识库。",
                     }
+                if not is_direct_loopback and self._is_local_service_private(vid, local_map[vid]):
+                    return 403, {
+                        "code": "PRIVATE_LOCAL_ONLY",
+                        "error": f"Vault '{vid}' is restricted to direct loopback access",
+                        "spoken_hint": "这个知识库仅限本机直连访问。",
+                    }
                 selected.append(_build_local_meta(vid, local_map[vid]))
             elif vid in remote_map:
                 if not has_remote_scope:
@@ -839,6 +899,12 @@ class GatewayAskManager:
                         "code": "ACCESS_DENIED",
                         "error": f"Access denied to vault '{vid}'",
                         "spoken_hint": "没有权限访问这个知识库。",
+                    }
+                if not is_direct_loopback and self._is_remote_meta_private(vid, remote_map[vid]):
+                    return 403, {
+                        "code": "PRIVATE_LOCAL_ONLY",
+                        "error": f"Vault '{vid}' is restricted to direct loopback access",
+                        "spoken_hint": "这个知识库仅限本机直连访问。",
                     }
                 selected.append(_build_remote_meta(vid, remote_map[vid]))
             else:
@@ -858,6 +924,7 @@ class GatewayAskManager:
         has_remote_scope: bool,
         token_egress_policy: str,
         cancel_token: CancelToken | None = None,
+        is_direct_loopback: bool = True,
     ) -> tuple[int, dict[str, Any]]:
         if not has_remote_scope:
             return 403, {"error": f"Token lacks 'kb:remote_proxy' scope for remote vault '{vid}'"}
@@ -866,6 +933,11 @@ class GatewayAskManager:
         rmeta = self._get_remote_vaults_raw().get(vid)
         if rmeta is None:
             return 404, {"error": f"Unknown vault '{vid}'"}
+        if not is_direct_loopback and self._is_remote_meta_private(vid, rmeta):
+            return 403, {
+                "code": "PRIVATE_LOCAL_ONLY",
+                "error": f"Vault '{vid}' is restricted to direct loopback access",
+            }
         gw_url = str(rmeta.get("gateway_url") or "").strip().rstrip("/")
         tok = str(rmeta.get("token") or "").strip()
         rvid = str(rmeta.get("remote_vault_id") or vid).strip()
@@ -916,6 +988,7 @@ class GatewayAskManager:
         principal: Principal,
         has_remote_scope: bool,
         token_egress_policy: str,
+        is_direct_loopback: bool = True,
     ) -> tuple[int, dict[str, Any]]:
         question = str(body.get("question") or "").strip()
         if not question:
@@ -925,10 +998,14 @@ class GatewayAskManager:
             principal=principal,
             token_egress_policy=token_egress_policy,
             has_remote_scope=has_remote_scope,
+            is_direct_loopback=is_direct_loopback,
         )
         if code != 200:
             err_obj = resolved if isinstance(resolved, dict) else {"error": "Vault resolution failed"}
-            return code, {"error": str(err_obj.get("error") or "Vault resolution failed")}
+            err_out: dict[str, Any] = {"error": str(err_obj.get("error") or "Vault resolution failed")}
+            if err_obj.get("code"):
+                err_out["code"] = str(err_obj["code"])
+            return code, err_out
 
         metas = list(resolved)  # type: ignore[arg-type]
         pool_check = validate_sensitive_pool_selection(metas)
@@ -968,6 +1045,7 @@ class GatewayAskManager:
                     principal=principal,
                     has_remote_scope=has_remote_scope,
                     token_egress_policy=token_egress_policy,
+                    is_direct_loopback=is_direct_loopback,
                 )
                 return {"vault_id": vid, "vault_name": meta["name"], "kind": "remote", "status": st, "res": res}
             svc = meta["svc"]
@@ -975,7 +1053,7 @@ class GatewayAskManager:
             args.pop("vaults", None)
             args.pop("vault", None)
             args["max_tokens"] = per_budget
-            if bool(pool_check["force_omit_query"]) or bool(svc.cfg.sensitive) or str(meta.get("llm_egress") or "") in {"only_local", "forbid"}:
+            if bool(pool_check["force_omit_query"]) or bool(meta.get("sensitive")) or str(meta.get("llm_egress") or "") in {"only_local", "forbid"}:
                 args["omit_query"] = True
             res = svc.tool_context(args, principal=principal, errata_only=errata_only, vault_id=vid)
             if isinstance(res, dict) and isinstance(res.get("context_markdown"), str):
@@ -1076,6 +1154,7 @@ class GatewayAskManager:
         has_remote_scope: bool,
         body: dict[str, Any],
         client_ip: str = "",
+        is_direct_loopback: bool = True,
     ) -> tuple[int, GatewayJob | dict[str, Any]]:
         question = str(body.get("question") or "").strip()
         if not question:
@@ -1111,6 +1190,7 @@ class GatewayAskManager:
             principal=principal,
             token_egress_policy=token_egress_policy,
             has_remote_scope=has_remote_scope,
+            is_direct_loopback=is_direct_loopback,
         )
         if v_code != 200:
             return v_code, dict(resolved)  # type: ignore[arg-type]
@@ -1192,6 +1272,7 @@ class GatewayAskManager:
             topic = extract_topic(question)
             vault_ids = [m["id"] for m in selected]
             vault_names = [m["name"] for m in selected]
+            has_private_vault = any(bool(m.get("is_private_vault")) for m in selected)
             job = GatewayJob(
                 job_id=job_id,
                 owner_uid=principal.uid,
@@ -1204,6 +1285,7 @@ class GatewayAskManager:
                 vault_names=vault_names,
                 sensitive=session_sensitive,
                 ttl_sec=self.job_ttl_sec,
+                has_private_vault=has_private_vault,
             )
             with self._jobs_lock:
                 self._jobs[job_id] = job

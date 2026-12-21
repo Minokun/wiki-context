@@ -17,6 +17,7 @@ from typing import Any
 from .state_lock import file_lock, replace_with_retry
 
 VALID_LLM_EGRESS = frozenset({"", "allow", "only_local", "forbid"})
+VALID_REDACTION_STATES = frozenset({"idle", "pending", "pending_cleanup", "complete", "failed"})
 
 LAYOUT_PRESETS: dict[str, dict[str, str]] = {
     "en": {
@@ -70,6 +71,9 @@ class VaultConfig:
     max_source_bytes: int = DEFAULT_MAX_SOURCE_BYTES
     sensitive: bool = False
     llm_egress: str = ""
+    redaction_epoch: int = 0
+    redaction_state: str = "idle"
+    last_compiled_redaction_epoch: int = 0
     exclude_patterns: tuple[str, ...] = ()
     compile_exclude_patterns: tuple[str, ...] = ()
     compile_include_patterns: tuple[str, ...] = ()
@@ -167,6 +171,35 @@ class VaultConfig:
         else:
             cand_egress = str(raw_egress or "").strip().lower() if isinstance(raw_egress, str) else ""
             llm_egress = cand_egress if cand_egress in VALID_LLM_EGRESS else ""
+
+        def _parse_nonneg_int(field_name: str, default_val: int = 0) -> int:
+            raw_int = raw_cfg.get(field_name)
+            if raw_int is None:
+                return default_val
+            if strict and (isinstance(raw_int, bool) or not isinstance(raw_int, int) or raw_int < 0):
+                raise ValueError(f"Vault config field '{field_name}' must be a non-negative integer")
+            try:
+                if isinstance(raw_int, bool):
+                    return default_val
+                return max(0, int(raw_int))
+            except (TypeError, ValueError):
+                return default_val
+
+        redaction_epoch = _parse_nonneg_int("redaction_epoch", 0)
+        last_compiled_redaction_epoch = _parse_nonneg_int("last_compiled_redaction_epoch", 0)
+
+        raw_red_state = raw_cfg.get("redaction_state")
+        if strict and raw_red_state is not None:
+            if not isinstance(raw_red_state, str):
+                raise ValueError("Vault config field 'redaction_state' must be a string")
+            redaction_state = raw_red_state.strip().lower()
+            if redaction_state not in VALID_REDACTION_STATES:
+                raise ValueError(
+                    f"Vault config field 'redaction_state' must be one of {sorted(VALID_REDACTION_STATES)}, got '{redaction_state}'"
+                )
+        else:
+            cand_rs = str(raw_red_state or "idle").strip().lower() if isinstance(raw_red_state, str) else "idle"
+            redaction_state = cand_rs if cand_rs in VALID_REDACTION_STATES else "idle"
 
         excl_raw = raw_cfg.get("exclude_patterns") or ()
         exclude_patterns = tuple(
@@ -279,6 +312,9 @@ class VaultConfig:
             max_source_bytes=max_src_bytes,
             sensitive=sensitive,
             llm_egress=llm_egress,
+            redaction_epoch=redaction_epoch,
+            redaction_state=redaction_state,
+            last_compiled_redaction_epoch=last_compiled_redaction_epoch,
             exclude_patterns=exclude_patterns,
             compile_exclude_patterns=compile_exclude_patterns,
             compile_include_patterns=compile_include_patterns,
@@ -521,11 +557,59 @@ def compute_vault_policy_key(vault_path: Path | str, cfg: VaultConfig) -> tuple[
         "wiki_dir": cfg.wiki_dir,
         "mirrors_dir": cfg.mirrors_dir,
         "llm_egress": cfg.llm_egress,
+        "redaction_epoch": int(cfg.redaction_epoch),
+        "redaction_state": str(cfg.redaction_state or "idle"),
+        "last_compiled_redaction_epoch": int(cfg.last_compiled_redaction_epoch),
     }
     digest = hashlib.sha256(
         json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
     return (mtime_ns, size, ino, digest)
+
+
+def is_private_vault(
+    cfg: VaultConfig,
+    *,
+    vault_id: str = "",
+    config_dir: Path | str | None = None,
+) -> bool:
+    """Return True when a vault is opt-in private by config, egress policy, or privacy registry."""
+    from .gateway import RESTRICTED_EGRESS, resolve_vault_llm_egress
+    from .memory import is_vault_private
+
+    if bool(cfg.sensitive):
+        return True
+    eff_egress = resolve_vault_llm_egress(cfg.llm_egress, vault_sensitive=bool(cfg.sensitive))
+    if eff_egress in RESTRICTED_EGRESS:
+        return True
+    return bool(is_vault_private(vault_id, config_dir=config_dir, vault_path=str(cfg.root)))
+
+
+def assert_vault_llm_allowed(
+    cfg: VaultConfig,
+    base_url: str | None = "",
+    *,
+    vault_id: str = "",
+    config_dir: Path | str | None = None,
+) -> None:
+    """Enforce vault LLM egress rules fail-closed (never skips empty `base_url` when restricted)."""
+    from .assistant import is_local_llm_url
+    from .gateway import resolve_vault_llm_egress
+    from .memory import is_vault_private
+
+    eff_egress = resolve_vault_llm_egress(cfg.llm_egress, vault_sensitive=bool(cfg.sensitive))
+    if eff_egress == "forbid":
+        raise PermissionError(
+            f"Vault '{cfg.name}' forbids all LLM calls (llm_egress=forbid)."
+        )
+    priv_by_policy = bool(is_vault_private(vault_id, config_dir=config_dir, vault_path=str(cfg.root)))
+    if eff_egress == "only_local" or priv_by_policy:
+        resolved_url = str(base_url or "").strip()
+        if not resolved_url or not is_local_llm_url(resolved_url):
+            raise PermissionError(
+                f"Vault '{cfg.name}' restricts LLM egress to local loopback endpoints only; "
+                f"got '{resolved_url or '<empty>'}'."
+            )
 
 
 def load_domain_profile(vault_path: Path | str) -> dict[str, Any]:

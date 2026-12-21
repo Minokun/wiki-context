@@ -27,10 +27,12 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 from urllib.parse import urlparse
 
-from .config import VaultConfig, normalize_domain_profile, save_domain_profile
+from .config import VaultConfig, assert_vault_llm_allowed, normalize_domain_profile, save_domain_profile
 from .freshness import (
+    _iter_wiki_md_files,
     check_vault_freshness,
     clean_source_ref,
+    first_scalar_field,
     parse_wiki_frontmatter,
     snapshot_wiki_hashes,
     split_frontmatter,
@@ -1258,6 +1260,26 @@ def _is_stub_mirror(m_path: Path) -> bool:
     return False
 
 
+def is_digest_page(rel_path: str) -> bool:
+    """Return True when a Wiki-relative path lives under the isolated `digests/` subtree."""
+    norm = str(rel_path or "").strip().replace("\\", "/").lstrip("/")
+    for pfx in ("wiki/", "知识库/"):
+        if norm.startswith(pfx):
+            norm = norm[len(pfx):]
+            break
+    return norm == "digests" or norm.startswith("digests/")
+
+
+def _parse_redacted_epoch(fm: str) -> int:
+    raw = first_scalar_field(fm, ("redacted_epoch",))
+    if not raw:
+        return 0
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 0
+
+
 def plan_compilation(
     vault: Path | str,
     *,
@@ -1272,7 +1294,7 @@ def plan_compilation(
     eff_rollup = cfg.compile_project_rollup if project_rollup is None else bool(project_rollup)
     covered_sources: set[str] = set()
     if cfg.wiki_root.is_dir():
-        for wp in sorted(cfg.wiki_root.glob("*.md")):
+        for wp in _iter_wiki_md_files(cfg.wiki_root):
             raw = wp.read_text(encoding="utf-8", errors="replace")
             fm, body = split_frontmatter(raw)
             meta = parse_wiki_frontmatter(fm)
@@ -1399,10 +1421,32 @@ def plan_compilation(
         is_zh=(cfg.layout == "zh"),
     )
     raw_stale_pages = check_vault_freshness(cfg.root, only_stale=True)
+    # Force-invalidate non-digest wiki pages compiled under an older redaction_epoch
+    if cfg.redaction_epoch > 0 and cfg.wiki_root.is_dir():
+        seen_stale = {s["page"] for s in raw_stale_pages}
+        for wp_ep in _iter_wiki_md_files(cfg.wiki_root):
+            rel_ep = wp_ep.relative_to(cfg.wiki_root).as_posix()
+            if rel_ep in seen_stale or is_digest_page(rel_ep):
+                continue
+            raw_ep = wp_ep.read_text(encoding="utf-8", errors="replace")
+            fm_ep, _ = split_frontmatter(raw_ep)
+            meta_ep = parse_wiki_frontmatter(fm_ep)
+            if meta_ep["sources"] and _parse_redacted_epoch(fm_ep) < cfg.redaction_epoch:
+                raw_stale_pages.append({
+                    "page": rel_ep,
+                    "source": f"{cfg.wiki_dir}/{rel_ep}",
+                    "state": "stale",
+                    "sources": meta_ep["sources"],
+                })
+                seen_stale.add(rel_ep)
     eligible_stale_pages: list[dict] = []
     skipped_reviewed_pages: list[str] = []
     skipped_missing_pages: list[str] = []
+    skipped_digest_pages: list[str] = []
     for s_item in raw_stale_pages:
+        if is_digest_page(s_item["page"]):
+            skipped_digest_pages.append(s_item["page"])
+            continue
         existing_mirrors, _missing_srcs = _resolve_stale_source_mirrors(
             cfg, s_item.get("sources") or [], manifest
         )
@@ -1431,6 +1475,7 @@ def plan_compilation(
         "stale_pages": [s["page"] for s in stale_pages],
         "skipped_reviewed_pages": skipped_reviewed_pages,
         "skipped_missing_pages": skipped_missing_pages,
+        "skipped_digest_pages": skipped_digest_pages,
         "active_notes": [n.note_id for n in active_notes],
         "duplicate_sources_skipped": duplicate_skipped,
         "cluster_count": len(clusters),
@@ -1482,6 +1527,16 @@ def compile_vault(
         else (1 if llm_fn is not None else max(1, cfg.compile_workers))
     )
 
+    eff_base = str(base_url or os.environ.get("WCTX_BASE_URL") or "").strip()
+    if not dry_run:
+        from .gateway import resolve_vault_llm_egress
+
+        eff_egress = resolve_vault_llm_egress(cfg.llm_egress, vault_sensitive=bool(cfg.sensitive))
+        if eff_egress == "forbid" or llm_fn is None:
+            assert_vault_llm_allowed(cfg, eff_base)
+        elif eff_base:
+            assert_vault_llm_allowed(cfg, eff_base)
+
     plan = plan_compilation(
         cfg.root,
         include_images=include_images,
@@ -1527,6 +1582,8 @@ def compile_vault(
     eligible_stale_all: list[dict] = []
     skipped_reviewed_pages: list[str] = []
     for s_item in plan["_stale_items"]:
+        if is_digest_page(s_item["page"]):
+            continue
         wp_check = cfg.wiki_root / s_item["page"]
         if not overwrite_reviewed and wp_check.is_file():
             fm_s, _ = split_frontmatter(wp_check.read_text(encoding="utf-8", errors="replace"))
@@ -2487,10 +2544,13 @@ def generate_domain_profile(
 
     eff_cfg = llm_cfg or {}
     eff_base = str(eff_cfg.get("base_url") or os.environ.get("WCTX_BASE_URL") or "").strip()
-    if cfg.sensitive and caller is None and eff_base and not is_local_llm_url(eff_base):
-        raise ValueError(
-            f"Vault '{cfg.name}' is marked `sensitive: true`; refusing remote LLM endpoint '{eff_base}' for domain profile."
-        )
+    from .gateway import resolve_vault_llm_egress
+
+    eff_egress = resolve_vault_llm_egress(cfg.llm_egress, vault_sensitive=bool(cfg.sensitive))
+    if eff_egress == "forbid" or caller is None:
+        assert_vault_llm_allowed(cfg, eff_base)
+    elif eff_base:
+        assert_vault_llm_allowed(cfg, eff_base)
 
     eff_caller = caller or build_http_llm_caller(
         model=eff_cfg.get("model"),
