@@ -154,12 +154,15 @@ def _open_wal_db(db_path: Path) -> sqlite3.Connection:
             """
             CREATE TABLE IF NOT EXISTS digest_runs (
                 run_id TEXT PRIMARY KEY,
-                vault_id TEXT NOT NULL DEFAULT '',
-                period TEXT NOT NULL DEFAULT '',
-                target_path TEXT NOT NULL DEFAULT '',
+                digest_rel TEXT NOT NULL DEFAULT '',
+                scope_type TEXT NOT NULL DEFAULT '',
+                scope_key TEXT NOT NULL DEFAULT '',
+                period_key TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT '',
+                source_count INTEGER NOT NULL DEFAULT 0,
                 source_anchors_json TEXT NOT NULL DEFAULT '[]',
-                created_at TEXT NOT NULL DEFAULT '',
-                status TEXT NOT NULL DEFAULT ''
+                redacted_epoch INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT ''
             )
             """
         )
