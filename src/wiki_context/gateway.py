@@ -961,6 +961,7 @@ class GatewayRoutesMixin:
                     vaults_stat[vid] = {
                         "name": svc.cfg.name,
                         "generation_id": st["generation_id"],
+                        "generated_at": str(st.get("generated_at") or ""),
                         "docs": st["docs"],
                         "source_bytes": int(st.get("source_bytes") or 0),
                         "workspace_bytes": int(st.get("workspace_bytes") or 0),
@@ -1058,6 +1059,7 @@ class GatewayRoutesMixin:
                     "workspace_bytes": int(st.get("workspace_bytes") or 0),
                     "sections": st["sections"],
                     "generation_id": st["generation_id"],
+                    "generated_at": str(st.get("generated_at") or ""),
                     "sensitive": is_sens,
                     "vault_llm_egress": v_egress,
                     "llm_egress": eff_egress,

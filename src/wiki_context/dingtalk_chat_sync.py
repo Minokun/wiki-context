@@ -229,13 +229,26 @@ def _extract_next_cursor(payload: Any) -> str:
         if isinstance(sub, dict):
             holders.append(sub)
     for h in holders:
-        for meta_key in ("meta", "pagination"):
+        for meta_key in ("meta", "pagination", "paging"):
             m = h.get(meta_key)
             if isinstance(m, dict):
                 holders.append(m)
                 pag = m.get("pagination")
                 if isinstance(pag, dict):
                     holders.append(pag)
+    has_more_false_or_exhausted = any(
+        h.get("hasMore") is False or h.get("has_more") is False or h.get("sourceExhausted") is True
+        for h in holders
+    )
+    has_more_true_or_truncated = any(
+        h.get("hasMore") is True
+        or h.get("has_more") is True
+        or h.get("truncated") is True
+        or h.get("isTruncated") is True
+        for h in holders
+    )
+    if has_more_false_or_exhausted and not has_more_true_or_truncated:
+        return ""
     for h in holders:
         for k in ("nextCursor", "next_cursor", "nextPageToken", "next_page_token", "next_token", "nextToken", "cursor"):
             raw_val = h.get(k)
@@ -865,9 +878,16 @@ def _extract_list_all_messages_and_completeness(payload: Any) -> tuple[list[dict
         h_pag = holder.get("pagination")
         if isinstance(h_pag, dict):
             inspect_objs.append(h_pag)
+        h_paging = holder.get("paging")
+        if isinstance(h_paging, dict):
+            inspect_objs.append(h_paging)
 
-    explicit_complete = False
-    has_blocker = False
+    has_more_true = any(obj.get("hasMore") is True or obj.get("has_more") is True for obj in inspect_objs)
+    has_more_false = any(obj.get("hasMore") is False or obj.get("has_more") is False for obj in inspect_objs)
+    source_exhausted = any(obj.get("sourceExhausted") is True for obj in inspect_objs)
+
+    explicit_complete = has_more_false or source_exhausted
+    has_blocker = has_more_true
     for obj in inspect_objs:
         err_val = obj.get("error")
         if err_val not in (None, False, "", {}, []):
@@ -879,17 +899,14 @@ def _extract_list_all_messages_and_completeness(payload: Any) -> tuple[list[dict
             has_blocker = True
         if obj.get("truncated") is True or obj.get("isTruncated") is True:
             has_blocker = True
-        if obj.get("hasMore") is True or obj.get("has_more") is True:
-            has_blocker = True
-        elif obj.get("hasMore") is False or obj.get("has_more") is False:
-            explicit_complete = True
-        for ck in _CURSOR_KEYS:
-            raw_ck = obj.get(ck)
-            if raw_ck is None or isinstance(raw_ck, bool):
-                continue
-            s_ck = str(raw_ck).strip()
-            if s_ck and s_ck != "0":
-                has_blocker = True
+        if not (has_more_false or source_exhausted):
+            for ck in _CURSOR_KEYS:
+                raw_ck = obj.get(ck)
+                if raw_ck is None or isinstance(raw_ck, bool):
+                    continue
+                s_ck = str(raw_ck).strip()
+                if s_ck and s_ck != "0":
+                    has_blocker = True
         if "autoPageComplete" in obj:
             if obj["autoPageComplete"] is True:
                 explicit_complete = True
@@ -1046,7 +1063,7 @@ def sync_dingtalk_chat_to_vault(
     now_dt = datetime.now(SHANGHAI_TZ)
     now_ms = int(now_dt.timestamp() * 1000.0)
     now_sec = now_dt.timestamp()
-    lookback_days = max(1, int(edit_lookback_days))
+    lookback_days = max(1, min(365, int(edit_lookback_days)))
     end_iso = iso_shanghai(now_dt)
 
     with closing(_open_wal_db(wal_path)) as con:
@@ -1070,7 +1087,8 @@ def sync_dingtalk_chat_to_vault(
             start_ms = max(0, now_ms - lookback_days * 86400 * 1000)
             did_lookback = True
         elif (now_sec - last_lookback_at) >= LOOKBACK_INTERVAL_SEC:
-            start_ms = min(max(0, high_water_ms - OVERLAP_MS), max(0, now_ms - lookback_days * 86400 * 1000))
+            routine_sweep_days = min(lookback_days, 7)
+            start_ms = min(max(0, high_water_ms - OVERLAP_MS), max(0, now_ms - routine_sweep_days * 86400 * 1000))
             did_lookback = True
         else:
             start_ms = max(0, high_water_ms - OVERLAP_MS)
@@ -1083,6 +1101,79 @@ def sync_dingtalk_chat_to_vault(
         listing_complete = False
         errors: list[dict[str, str]] = []
         dm_skipped_count = 0
+
+        def _run_per_group_fallback() -> None:
+            nonlocal fetch_mode, raw_messages, listing_complete, errors, dm_skipped_count
+            fetch_mode = "per_group_fallback"
+            raw_messages = []
+            errors = []
+            target_groups: list[dict[str, Any]] = []
+            if scope_mode == "allowlist":
+                target_groups = [{"conversation_id": cid, "name": conv_names.get(cid, "")} for cid in allow_ids]
+                fb_list_complete = True
+            else:
+                try:
+                    g_res = list_dingtalk_groups(
+                        runner,
+                        profile=profile,
+                        request_interval=request_interval,
+                        sleep_fn=sleep_fn,
+                    )
+                    target_groups = list(g_res.get("groups") or [])
+                    fb_list_complete = bool(g_res.get("complete", False))
+                except Exception as g_exc:
+                    errors.append({"conversation_id": scope_key, "error": apply_secret_scrub(str(g_exc))})
+                    target_groups = []
+                    fb_list_complete = False
+
+            listing_complete = fb_list_complete
+            for grp in target_groups:
+                cid = str(grp.get("conversation_id") or "").strip()
+                if not cid:
+                    continue
+                g_type = _extract_conv_type(grp)
+                g_name = str(grp.get("name") or conv_names.get(cid) or "").strip()
+                if grp.get("type_verified") is False or not g_type or g_type.upper() == "UNKNOWN_TYPE":
+                    g_type, looked_name = _resolve_group_type(
+                        runner,
+                        profile=profile,
+                        conversation_id=cid,
+                        cached_types=conv_types,
+                        request_interval=request_interval,
+                        sleep_fn=sleep_fn,
+                    )
+                    if looked_name and (not g_name or g_name == cid[-8:]):
+                        g_name = looked_name
+                if not _is_group_type(g_type):
+                    dm_skipped_count += 1
+                    continue
+                conv_types[cid] = g_type
+                if g_name:
+                    conv_names[cid] = g_name
+                try:
+                    g_msgs, g_comp = _fetch_messages_for_group(
+                        runner,
+                        profile=profile,
+                        conversation_id=cid,
+                        start_iso=start_iso,
+                        end_iso=end_iso,
+                        request_interval=request_interval,
+                        sleep_fn=sleep_fn,
+                    )
+                    if not g_comp:
+                        listing_complete = False
+                    for gm in g_msgs:
+                        if not isinstance(gm, dict):
+                            continue
+                        enriched = dict(gm)
+                        enriched.setdefault("conversationId", cid)
+                        enriched.setdefault("conversationType", g_type)
+                        if g_name:
+                            enriched.setdefault("conversationName", g_name)
+                        raw_messages.append(enriched)
+                except Exception as m_exc:
+                    listing_complete = False
+                    errors.append({"conversation_id": cid, "error": apply_secret_scrub(str(m_exc))})
 
         if scope_mode == "allowlist" and not allow_ids:
             listing_complete = True
@@ -1098,77 +1189,13 @@ def sync_dingtalk_chat_to_vault(
                 )
             except Exception as exc:
                 if _is_entitlement_error(exc):
-                    fetch_mode = "per_group_fallback"
-                    target_groups: list[dict[str, Any]] = []
-                    if scope_mode == "allowlist":
-                        target_groups = [{"conversation_id": cid, "name": conv_names.get(cid, "")} for cid in allow_ids]
-                        fb_list_complete = True
-                    else:
-                        try:
-                            g_res = list_dingtalk_groups(
-                                runner,
-                                profile=profile,
-                                request_interval=request_interval,
-                                sleep_fn=sleep_fn,
-                            )
-                            target_groups = list(g_res.get("groups") or [])
-                            fb_list_complete = bool(g_res.get("complete", False))
-                        except Exception as g_exc:
-                            errors.append({"conversation_id": scope_key, "error": apply_secret_scrub(str(g_exc))})
-                            target_groups = []
-                            fb_list_complete = False
-
-                    listing_complete = fb_list_complete
-                    for grp in target_groups:
-                        cid = str(grp.get("conversation_id") or "").strip()
-                        if not cid:
-                            continue
-                        g_type = _extract_conv_type(grp)
-                        g_name = str(grp.get("name") or conv_names.get(cid) or "").strip()
-                        if grp.get("type_verified") is False or not g_type or g_type.upper() == "UNKNOWN_TYPE":
-                            g_type, looked_name = _resolve_group_type(
-                                runner,
-                                profile=profile,
-                                conversation_id=cid,
-                                cached_types=conv_types,
-                                request_interval=request_interval,
-                                sleep_fn=sleep_fn,
-                            )
-                            if looked_name and (not g_name or g_name == cid[-8:]):
-                                g_name = looked_name
-                        if not _is_group_type(g_type):
-                            dm_skipped_count += 1
-                            continue
-                        conv_types[cid] = g_type
-                        if g_name:
-                            conv_names[cid] = g_name
-                        try:
-                            g_msgs, g_comp = _fetch_messages_for_group(
-                                runner,
-                                profile=profile,
-                                conversation_id=cid,
-                                start_iso=start_iso,
-                                end_iso=end_iso,
-                                request_interval=request_interval,
-                                sleep_fn=sleep_fn,
-                            )
-                            if not g_comp:
-                                listing_complete = False
-                            for gm in g_msgs:
-                                if not isinstance(gm, dict):
-                                    continue
-                                enriched = dict(gm)
-                                enriched.setdefault("conversationId", cid)
-                                enriched.setdefault("conversationType", g_type)
-                                if g_name:
-                                    enriched.setdefault("conversationName", g_name)
-                                raw_messages.append(enriched)
-                        except Exception as m_exc:
-                            listing_complete = False
-                            errors.append({"conversation_id": cid, "error": apply_secret_scrub(str(m_exc))})
+                    _run_per_group_fallback()
                 else:
                     errors.append({"conversation_id": scope_key, "error": apply_secret_scrub(str(exc))})
                     listing_complete = False
+            else:
+                if scope_mode == "allowlist" and not listing_complete:
+                    _run_per_group_fallback()
 
         if not _check_redaction_epoch(vdir, expected_redaction_epoch):
             return _aborted_epoch_report("dingtalk_chat", scope_key, expected_epoch=int(expected_redaction_epoch or 0))

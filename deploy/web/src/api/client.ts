@@ -957,6 +957,14 @@ export const api = {
       "/api/integrations/dingtalk/schedule",
       { interval },
     ),
+  updateDingTalkChatLookback: (payload: { vault_id: string; days: number; resync?: boolean }) =>
+    requestJson<{
+      ok: boolean;
+      vault_id: string;
+      days: number;
+      job?: AsyncJobRecord | null;
+      status: DingTalkStatusResponse;
+    }>("/api/integrations/dingtalk/chat-lookback", payload),
   syncAllDingTalkVaults: (force = false) =>
     requestJson<{
       ok: boolean;

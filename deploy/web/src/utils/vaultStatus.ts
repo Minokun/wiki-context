@@ -1,4 +1,48 @@
 import type { AsyncJobRecord, VaultInfo } from "../types";
+import { parseTimestamp } from "./time.ts";
+
+export interface VaultTimestamps {
+  createdAt: string;
+  updatedAt: string;
+}
+
+/**
+ * Resolve normalized creation and latest-update timestamps for a vault card.
+ */
+export function resolveVaultTimestamps(
+  v: Pick<
+    VaultInfo,
+    | "created_at"
+    | "added_at"
+    | "updated_at"
+    | "generated_at"
+    | "ima_last_synced_at"
+    | "dingtalk_last_synced_at"
+  >,
+): VaultTimestamps {
+  const createdAt = (v.created_at || v.added_at || "").trim();
+  const candidates = [
+    v.updated_at,
+    v.generated_at,
+    v.ima_last_synced_at,
+    v.dingtalk_last_synced_at,
+  ]
+    .map((s) => (s || "").trim())
+    .filter(Boolean);
+
+  let best = "";
+  let bestMs = -Infinity;
+  for (const cand of candidates) {
+    const parsed = parseTimestamp(cand);
+    const ms = parsed ? parsed.getTime() : NaN;
+    if (Number.isFinite(ms) && ms > bestMs) {
+      bestMs = ms;
+      best = cand;
+    }
+  }
+  const updatedAt = best || candidates[0] || "";
+  return { createdAt, updatedAt };
+}
 
 export type VaultSidebarInput = Pick<
   VaultInfo,

@@ -23,6 +23,8 @@ export const DINGTALK_PRIVACY_LABEL =
 export const DINGTALK_MINUTES_RETENTION_NOTE =
   "滚动回溯天数仅控制增量拉取窗口，不会删除已归档的历史会议纪要；仅拉取文本产物，不下载音视频原文件，摘要图片不会离线保存。";
 
+export const DINGTALK_CHAT_LOOKBACK_PRESETS = [7, 30, 90] as const;
+
 export const DINGTALK_PRIVACY_MODES: readonly {
   id: DingTalkPrivacyMode;
   shortLabel: string;
@@ -172,6 +174,7 @@ export function buildChatConnectPayload(opts: {
   chatScopeMode: "allowlist" | "all_groups";
   conversationIds: readonly string[];
   name?: string;
+  days?: number;
   privacyEnabled?: boolean;
   forbidLlm?: boolean;
   syncNow?: boolean;
@@ -180,6 +183,10 @@ export function buildChatConnectPayload(opts: {
     Boolean(opts.privacyEnabled),
     Boolean(opts.forbidLlm),
   );
+  const clampedDays =
+    opts.days !== undefined
+      ? Math.max(1, Math.min(365, Math.round(Number(opts.days) || 1)))
+      : undefined;
   if (opts.chatScopeMode === "all_groups") {
     return {
       source_type: "dingtalk_chat",
@@ -187,6 +194,7 @@ export function buildChatConnectPayload(opts: {
       name: opts.name?.trim() || "钉钉全部群聊",
       filter: {
         chat_scope_mode: "all_groups",
+        ...(clampedDays !== undefined ? { days: clampedDays } : {}),
       },
       sync_now: opts.syncNow ?? true,
       async: true,
@@ -211,6 +219,7 @@ export function buildChatConnectPayload(opts: {
     filter: {
       chat_scope_mode: "allowlist",
       conversation_ids: uniqueIds,
+      ...(clampedDays !== undefined ? { days: clampedDays } : {}),
     },
     sync_now: opts.syncNow ?? true,
     async: true,

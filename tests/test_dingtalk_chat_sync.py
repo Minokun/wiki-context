@@ -735,6 +735,141 @@ class TestDingTalkChatSync(unittest.TestCase):
             self.assertIn("第二页消息", md_fb)
             self.assertIn("核验后的真实群", md_fb)
 
+    def test_echoed_cursor_allowlist_fallback_and_routine_sweep_cap(self) -> None:
+        echoed_cursor = "x" * 256
+        exhausted_payload = {
+            "arguments": [],
+            "success": True,
+            "paging": {
+                "hasMore": False,
+                "lastCursor": echoed_cursor,
+                "pages": 7,
+                "requestSatisfied": True,
+                "sourceExhausted": True,
+                "total": 1,
+                "truncated": False,
+            },
+            "result": {
+                "hasMore": False,
+                "nextCursor": echoed_cursor,
+                "conversationMessagesList": [
+                    {
+                        "openConversationId": "cid_echo",
+                        "singleChat": False,
+                        "title": "回显游标群",
+                        "messages": [
+                            {
+                                "messageId": "m_echo_1",
+                                "messageType": "text",
+                                "createTime": "2026-12-21 15:00:00",
+                                "sender": "张三",
+                                "text": "已完成分页拉取",
+                            }
+                        ],
+                    }
+                ],
+            },
+        }
+        runner = _MockChatRunner(list_all_pages=[exhausted_payload])
+        with tempfile.TemporaryDirectory() as tmp:
+            vdir = Path(tmp) / "vault_echo"
+            init_vault(vdir, layout="zh", name="回显游标测试")
+            rep = sync_dingtalk_chat_to_vault(
+                runner,  # type: ignore[arg-type]
+                profile="c1:u1",
+                vault_dir=vdir,
+                chat_scope_mode="all_groups",
+                request_interval=0,
+                sleep_fn=lambda _s: None,
+                skip_vault_index=True,
+            )
+            self.assertEqual(rep["status"], "SUCCEEDED")
+            self.assertTrue(rep["listing_complete"])
+            self.assertEqual(rep["synced_count"], 1)
+            la_calls = [args for svc, sub, args in runner.calls if (svc, sub) == ("chat", "message")]
+            self.assertEqual(len(la_calls), 1)
+            con = sqlite3.connect(str(vdir / WAL_DB_FILENAME))
+            try:
+                hw = con.execute("SELECT high_water_ms FROM cursors WHERE scope_key = 'all_groups'").fetchone()
+                self.assertEqual(hw[0], _ms("2026-12-21T15:00:00"))
+            finally:
+                con.close()
+
+        # Allowlist falls back to per-group +chat-messages when list-all returns truncated/incomplete
+        trunc_payload = {
+            "success": True,
+            "paging": {"hasMore": True, "sourceExhausted": False, "truncated": True},
+            "result": {"hasMore": True, "nextCursor": "", "conversationMessagesList": []},
+        }
+        fb_runner = _MockChatRunner(
+            list_all_pages=[trunc_payload],
+            conv_info_map={
+                "cid_allow_fb": {
+                    "success": True,
+                    "result": {"conversationInfo": {"openConversationId": "cid_allow_fb", "singleChat": False, "title": "白名单群"}},
+                }
+            },
+            group_messages_map={
+                "cid_allow_fb": {
+                    "messages": [
+                        {
+                            "messageId": "m_af_1",
+                            "createTime": "2026-12-21 12:00:00",
+                            "sender": "李四",
+                            "text": "白名单回退成功",
+                        }
+                    ],
+                    "complete": True,
+                    "hasMore": False,
+                }
+            },
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            vdir = Path(tmp) / "vault_allow_fb"
+            init_vault(vdir, layout="zh", name="白名单回退测试")
+            rep_fb = sync_dingtalk_chat_to_vault(
+                fb_runner,  # type: ignore[arg-type]
+                profile="c1:u1",
+                vault_dir=vdir,
+                chat_scope_mode="allowlist",
+                conversation_ids=("cid_allow_fb",),
+                edit_lookback_days=90,
+                request_interval=0,
+                sleep_fn=lambda _s: None,
+                skip_vault_index=True,
+            )
+            self.assertEqual(rep_fb["status"], "SUCCEEDED")
+            self.assertEqual(rep_fb["fetch_mode"], "per_group_fallback")
+            self.assertEqual(rep_fb["synced_count"], 1)
+            la_args = next(args for svc, sub, args in fb_runner.calls if (svc, sub) == ("chat", "message"))
+            start_dt = datetime.fromisoformat(la_args[la_args.index("--start") + 1])
+            end_dt = datetime.fromisoformat(la_args[la_args.index("--end") + 1])
+            self.assertGreaterEqual((end_dt - start_dt).total_seconds(), 89 * 86400)
+
+            # Routine 24h edit sweep after high_water_ms > 0 caps lookback at 7 days even when edit_lookback_days=90
+            con = sqlite3.connect(str(vdir / WAL_DB_FILENAME))
+            try:
+                con.execute("UPDATE cursors SET last_lookback_at = 0 WHERE scope_key = 'allowlist:cid_allow_fb'")
+                con.commit()
+            finally:
+                con.close()
+            routine_runner = _MockChatRunner(list_all_pages=[{**exhausted_payload, "result": {"hasMore": False, "nextCursor": "", "conversationMessagesList": []}}])
+            sync_dingtalk_chat_to_vault(
+                routine_runner,  # type: ignore[arg-type]
+                profile="c1:u1",
+                vault_dir=vdir,
+                chat_scope_mode="allowlist",
+                conversation_ids=("cid_allow_fb",),
+                edit_lookback_days=90,
+                request_interval=0,
+                sleep_fn=lambda _s: None,
+                skip_vault_index=True,
+            )
+            r_args = next(args for svc, sub, args in routine_runner.calls if (svc, sub) == ("chat", "message"))
+            r_start = datetime.fromisoformat(r_args[r_args.index("--start") + 1])
+            r_end = datetime.fromisoformat(r_args[r_args.index("--end") + 1])
+            self.assertLessEqual((r_end - r_start).total_seconds(), 7 * 86400 + 60)
+
 
 if __name__ == "__main__":
     unittest.main()

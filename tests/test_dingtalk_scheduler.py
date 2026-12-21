@@ -750,6 +750,111 @@ class TestDingTalkSchedulerIntegration(unittest.TestCase):
             srv.server_close()
             t.join(timeout=3.0)
 
+    def test_schedule_change_anchors_without_immediate_sweep_and_chat_lookback_api(self) -> None:
+        # Clear dt-v1 sync timestamp so it would otherwise look immediately overdue
+        def _clear_ts(tx):
+            for v in tx.console.get("vaults") or []:
+                if isinstance(v, dict) and v.get("id") == "dt-v1":
+                    v["dingtalk_last_synced_at"] = ""
+
+        self.state._mutate_state(_clear_ts)
+        srv = create_console_server(self.state, host="127.0.0.1", port=0)
+        port = srv.server_address[1]
+        base = f"http://127.0.0.1:{port}"
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with urllib.request.urlopen(f"{base}/api/bootstrap", timeout=5) as resp:
+                csrf = json.loads(resp.read().decode("utf-8"))["csrfToken"]
+            headers = {"X-WCTX-CSRF": csrf, "Content-Type": "application/json"}
+
+            with (
+                mock.patch.object(
+                    self.state.dws_bin,
+                    "detect",
+                    return_value={"installed": True, "version": "1.0.0", "bin_path": "/bin/dws"},
+                ),
+                mock.patch.object(self.state, "_list_dingtalk_profiles_safe", return_value=[]),
+                mock.patch.object(self.state, "sync_registered_vault") as mock_sync,
+            ):
+                t0 = time.time()
+                req_sched = urllib.request.Request(
+                    f"{base}/api/integrations/dingtalk/schedule",
+                    data=json.dumps({"interval": "1h"}).encode("utf-8"),
+                    headers=headers,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_sched, timeout=5) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(payload["ok"])
+                next_iso = payload["status"]["auto_sync_next_run_at"]
+                next_ts = datetime.fromisoformat(next_iso).timestamp()
+                self.assertGreaterEqual(next_ts, t0 + 3590.0)
+                time.sleep(0.15)
+                mock_sync.assert_not_called()
+                self.assertEqual(
+                    self.state.run_dingtalk_scheduled_sweep(inter_vault_delay_sec=0.0)["reason"],
+                    "none_due",
+                )
+
+                # Invalid lookback days rejected with 400
+                for bad_days in (0, 400):
+                    req_bad = urllib.request.Request(
+                        f"{base}/api/integrations/dingtalk/connect",
+                        data=json.dumps({
+                            "source_type": "dingtalk_chat",
+                            "filter": {"chat_scope_mode": "allowlist", "conversation_ids": ["cid_lb"], "days": bad_days},
+                            "sync_now": False,
+                        }).encode("utf-8"),
+                        headers=headers,
+                        method="POST",
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_b:
+                        urllib.request.urlopen(req_bad, timeout=5)
+                    with ctx_b.exception:
+                        self.assertEqual(ctx_b.exception.code, 400)
+
+                # Valid chat lookback days persisted on connect and exposed in status
+                req_c = urllib.request.Request(
+                    f"{base}/api/integrations/dingtalk/connect",
+                    data=json.dumps({
+                        "source_type": "dingtalk_chat",
+                        "name": "回溯群",
+                        "filter": {"chat_scope_mode": "allowlist", "conversation_ids": ["cid_lb"], "days": 30},
+                        "sync_now": False,
+                    }).encode("utf-8"),
+                    headers=headers,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_c, timeout=5) as resp:
+                    c_res = json.loads(resp.read().decode("utf-8"))
+                vid = c_res["vault_id"]
+                rec = self.state.get_vault_record(vid)
+                self.assertEqual(rec["dingtalk_filter"]["days"], 30)
+                st = self.state.get_dingtalk_status()
+                cv = next(v for v in st["connected_vaults"] if v["vault_id"] == vid)
+                self.assertEqual(cv["lookback_days"], 30)
+
+                # POST /api/integrations/dingtalk/chat-lookback updates days and triggers forced manual sync
+                with mock.patch.object(self.state, "start_sync_job", return_value={"job_id": "j-lb", "status": "running"}) as mock_job:
+                    req_lb = urllib.request.Request(
+                        f"{base}/api/integrations/dingtalk/chat-lookback",
+                        data=json.dumps({"vault_id": vid, "days": 90, "resync": True}).encode("utf-8"),
+                        headers=headers,
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req_lb, timeout=5) as resp:
+                        lb_res = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(lb_res["ok"])
+                self.assertEqual(lb_res["days"], 90)
+                self.assertEqual(lb_res["job"]["job_id"], "j-lb")
+                mock_job.assert_called_once_with(vid, force=True, trigger="manual")
+                self.assertEqual(self.state.get_vault_record(vid)["dingtalk_filter"]["days"], 90)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=3.0)
+
 
 if __name__ == "__main__":
     unittest.main()

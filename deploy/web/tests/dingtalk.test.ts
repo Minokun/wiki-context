@@ -133,6 +133,21 @@ describe("DingTalk 4-tab modal & vault helpers", () => {
       sensitive: true,
       llm_egress: "forbid",
     });
+
+    const withDays = buildChatConnectPayload({
+      chatScopeMode: "allowlist",
+      conversationIds: ["cid_1"],
+      days: 30,
+    });
+    assert.equal(withDays.filter?.days, 30);
+    assert.equal(
+      buildChatConnectPayload({ chatScopeMode: "all_groups", conversationIds: [], days: 0 }).filter?.days,
+      1,
+    );
+    assert.equal(
+      buildChatConnectPayload({ chatScopeMode: "all_groups", conversationIds: [], days: 999 }).filter?.days,
+      365,
+    );
   });
 
   it("builds dingtalk_minutes connect payload with default privacy OFF and opt-in only_local", () => {

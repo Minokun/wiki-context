@@ -20,6 +20,7 @@ import {
 import { api } from "../api/client";
 import { copyToClipboard } from "../platform/adapter";
 import {
+  DINGTALK_CHAT_LOOKBACK_PRESETS,
   DINGTALK_MINUTES_RETENTION_NOTE,
   DINGTALK_MODAL_TABS,
   DINGTALK_PRIVACY_LABEL,
@@ -134,9 +135,12 @@ export const DingTalkConnectModal: React.FC<DingTalkConnectModalProps> = ({
   const [groupSearch, setGroupSearch] = useState("");
   const [selectedGroupIds, setSelectedGroupIds] = useState<string[]>([]);
   const [chatName, setChatName] = useState("");
+  const [chatDays, setChatDays] = useState(7);
   const [chatPrivacyEnabled, setChatPrivacyEnabled] = useState(false);
   const [chatForbidLlm, setChatForbidLlm] = useState(false);
   const [connectingChat, setConnectingChat] = useState(false);
+  const [vaultLookbackDrafts, setVaultLookbackDrafts] = useState<Record<string, number>>({});
+  const [updatingLookbackId, setUpdatingLookbackId] = useState("");
 
   const [savingSchedule, setSavingSchedule] = useState(false);
   const [triggeringAll, setTriggeringAll] = useState(false);
@@ -241,8 +245,10 @@ export const DingTalkConnectModal: React.FC<DingTalkConnectModalProps> = ({
       setGroupSearch("");
       setSelectedGroupIds([]);
       setChatName("");
+      setChatDays(7);
       setChatPrivacyEnabled(false);
       setChatForbidLlm(false);
+      setVaultLookbackDrafts({});
       setTab(initialTab);
       if (!dlg.open) dlg.showModal();
       void loadStatus().then((st) => {
@@ -359,7 +365,9 @@ export const DingTalkConnectModal: React.FC<DingTalkConnectModalProps> = ({
       const label = DINGTALK_SYNC_INTERVALS.find((o) => o.id === next)?.label || next;
       onToast(
         "success",
-        next === "off" ? "已关闭钉钉定时同步" : `已设置钉钉定时增量同步：每 ${label}`,
+        next === "off"
+          ? "已关闭钉钉定时同步"
+          : `已设置定时增量同步：每 ${label}（将按新周期自动执行，如需立即同步请点「立即同步全部」）`,
       );
     } catch (err) {
       onToast("error", `设置定时周期失败：${(err as Error).message}`);
@@ -533,6 +541,7 @@ export const DingTalkConnectModal: React.FC<DingTalkConnectModalProps> = ({
         chatScopeMode,
         conversationIds: selectedGroupIds,
         name: chatName,
+        days: chatDays,
         privacyEnabled: chatPrivacyEnabled,
         forbidLlm: chatForbidLlm,
         syncNow: true,
@@ -551,6 +560,27 @@ export const DingTalkConnectModal: React.FC<DingTalkConnectModalProps> = ({
       onToast("error", `创建群聊同步库失败：${(err as Error).message}`);
     } finally {
       setConnectingChat(false);
+    }
+  };
+
+  const handleUpdateChatLookback = async (vault: DingTalkConnectedVault) => {
+    const rawDraft = vaultLookbackDrafts[vault.vault_id] ?? vault.lookback_days ?? 7;
+    const days = Math.max(1, Math.min(365, Math.round(Number(rawDraft) || 7)));
+    setUpdatingLookbackId(vault.vault_id);
+    try {
+      const res = await api.updateDingTalkChatLookback({
+        vault_id: vault.vault_id,
+        days,
+        resync: true,
+      });
+      setStatus(res.status);
+      setVaultLookbackDrafts((prev) => ({ ...prev, [vault.vault_id]: res.days }));
+      onToast("success", `已更新「${vault.name}」回溯天数为 ${res.days} 天，正在后台补拉`);
+      onConnected?.(vault.vault_id, res.job || null);
+    } catch (err) {
+      onToast("error", `更新群聊回溯天数失败：${(err as Error).message}`);
+    } finally {
+      setUpdatingLookbackId("");
     }
   };
 
@@ -666,11 +696,41 @@ export const DingTalkConnectModal: React.FC<DingTalkConnectModalProps> = ({
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-[var(--ink-muted)]">
                     <span>最近同步：{formatSyncTime(cv.last_synced_at)}</span>
+                    {cv.source_type === "dingtalk_chat" && (
+                      <span>回溯 {cv.lookback_days ?? 7} 天</span>
+                    )}
                     {cv.last_partial_at && <span>部分成功：{formatSyncTime(cv.last_partial_at)}</span>}
                     {cv.error && <span className="text-rose-600 dark:text-rose-400">{cv.error}</span>}
                   </div>
                 </div>
-                {renderVaultStatusBadges(cv)}
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {cv.source_type === "dingtalk_chat" && (
+                    <div className="flex items-center gap-1">
+                      <input
+                        type="number"
+                        min={1}
+                        max={365}
+                        aria-label={`${cv.name || cv.vault_id} 回溯天数`}
+                        value={vaultLookbackDrafts[cv.vault_id] ?? cv.lookback_days ?? 7}
+                        onChange={(e) => {
+                          const v = Math.max(1, Math.min(365, Math.round(Number(e.target.value) || 1)));
+                          setVaultLookbackDrafts((prev) => ({ ...prev, [cv.vault_id]: v }));
+                        }}
+                        className="w-14 rounded border border-[var(--border-default)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px]"
+                      />
+                      <span className="text-[10px] text-[var(--ink-muted)]">天</span>
+                      <button
+                        type="button"
+                        disabled={updatingLookbackId === cv.vault_id}
+                        onClick={() => void handleUpdateChatLookback(cv)}
+                        className="rounded border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10px] font-medium text-[var(--ink-primary)] hover:border-[var(--accent)] disabled:opacity-50"
+                      >
+                        {updatingLookbackId === cv.vault_id ? "补拉中..." : "保存并补拉"}
+                      </button>
+                    </div>
+                  )}
+                  {renderVaultStatusBadges(cv)}
+                </div>
               </div>
             );
           })}
@@ -1328,6 +1388,45 @@ export const DingTalkConnectModal: React.FC<DingTalkConnectModalProps> = ({
                 将自动同步当前账号可访问的所有群聊消息，严格过滤私聊（仅群聊，不含私聊）。
               </div>
             )}
+
+            <div className="space-y-1.5 rounded-xl border border-[var(--border-default)] bg-[var(--bg-subtle)] px-3 py-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label htmlFor="chat-lookback-days" className="text-[11px] font-medium text-[var(--ink-secondary)]">
+                  回溯天数
+                </label>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {DINGTALK_CHAT_LOOKBACK_PRESETS.map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => setChatDays(preset)}
+                      className={`rounded border px-2 py-0.5 text-[10px] font-medium transition-colors ${
+                        chatDays === preset
+                          ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                          : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--ink-secondary)] hover:border-[var(--border-strong)]"
+                      }`}
+                    >
+                      {preset} 天
+                    </button>
+                  ))}
+                  <input
+                    id="chat-lookback-days"
+                    type="number"
+                    min={1}
+                    max={365}
+                    value={chatDays}
+                    onChange={(e) =>
+                      setChatDays(Math.max(1, Math.min(365, Math.round(Number(e.target.value) || 1))))
+                    }
+                    className="w-16 rounded border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px]"
+                  />
+                  <span className="text-[11px] text-[var(--ink-muted)]">天</span>
+                </div>
+              </div>
+              <p className="text-[10px] text-[var(--ink-muted)]">
+                控制首次拉取与补拉的历史天数（1–365 天）；日常增量仅拉新消息，不会删除已归档记录。
+              </p>
+            </div>
 
             <div className="flex items-end gap-2">
               <label className="flex-1 space-y-1">

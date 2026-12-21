@@ -4,6 +4,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Clock,
   CloudDownload,
   Copy,
   Edit3,
@@ -39,6 +40,7 @@ import {
   formatSyncProgressLabel,
   formatUnsyncedTooltip,
   getVaultSummaryStatusText,
+  resolveVaultTimestamps,
 } from "../utils/vaultStatus";
 import { BrandGlyph } from "../components/BrandIcons";
 import { FolderPickerModal } from "../components/FolderPickerModal";
@@ -1655,6 +1657,7 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                         ? formatUnsyncedTooltip(v.unsynced_sample, unsyncedCnt)
                         : undefined;
                     const selected = v.id === activeVault?.id;
+                    const { createdAt, updatedAt } = resolveVaultTimestamps(v);
                     return (
                       <div
                         key={v.id}
@@ -1821,6 +1824,36 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                             </div>
                           </div>
                         )}
+
+                        <div className="mt-2.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-[var(--ink-muted)]">
+                          <span
+                            className="inline-flex items-center gap-1 whitespace-nowrap"
+                            title={
+                              updatedAt
+                                ? `最新更新时间：${formatShanghaiDateTime(updatedAt)}（上海时间）`
+                                : "暂无更新记录"
+                            }
+                          >
+                            <Clock className="h-3 w-3 shrink-0 opacity-75" />
+                            <span>最新更新</span>
+                            <span className="font-mono text-[var(--ink-secondary)]">
+                              {formatShanghaiDateTime(updatedAt)}
+                            </span>
+                          </span>
+                          <span
+                            className="inline-flex items-center gap-1 whitespace-nowrap"
+                            title={
+                              createdAt
+                                ? `创建时间：${formatShanghaiDateTime(createdAt)}（上海时间）`
+                                : "暂无创建时间记录"
+                            }
+                          >
+                            <span>创建时间</span>
+                            <span className="font-mono text-[var(--ink-secondary)]">
+                              {formatShanghaiDateTime(createdAt)}
+                            </span>
+                          </span>
+                        </div>
 
                         <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2.5 text-xs">
                           <div
@@ -3675,14 +3708,29 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                         {activeVault.generation_id || "—"}
                       </span>
                     </div>
-                    <div className="flex items-center justify-between py-2">
-                      <span className="text-[var(--ink-muted)]">最近更新时间</span>
-                      <span className="font-mono text-[var(--ink-primary)]">
-                        {activeVault.generated_at
-                          ? formatShanghaiDateTime(activeVault.generated_at)
-                          : "—"}
-                      </span>
-                    </div>
+                    {(() => {
+                      const activeTimes = resolveVaultTimestamps(activeVault);
+                      return (
+                        <>
+                          <div className="flex items-center justify-between py-2">
+                            <span className="text-[var(--ink-muted)]">最新更新时间</span>
+                            <span className="font-mono text-[var(--ink-primary)]">
+                              {activeTimes.updatedAt
+                                ? formatShanghaiDateTime(activeTimes.updatedAt)
+                                : "—"}
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-between py-2">
+                            <span className="text-[var(--ink-muted)]">创建时间</span>
+                            <span className="font-mono text-[var(--ink-primary)]">
+                              {activeTimes.createdAt
+                                ? formatShanghaiDateTime(activeTimes.createdAt)
+                                : "—"}
+                            </span>
+                          </div>
+                        </>
+                      );
+                    })()}
                   </div>
                 )}
               </div>

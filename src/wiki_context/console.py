@@ -11,6 +11,7 @@ Provides a zero-dependency local Web Control Plane for:
 from __future__ import annotations
 
 import base64
+import datetime as dt
 import hashlib
 import hmac
 import ipaddress
@@ -190,6 +191,21 @@ def _normalize_chat_scope_filter(dt_filter: dict[str, Any] | None) -> tuple[str,
     if not conv_ids:
         raise ValueError("请至少选择一个要同步的钉钉群聊")
     return "allowlist", conv_ids, f"allowlist:{','.join(conv_ids)}"
+
+
+def _normalize_chat_lookback_days(raw: Any, *, default: int = 7) -> int:
+    """Validate DingTalk group-chat lookback window in days (1..365)."""
+    if raw is None or raw == "":
+        return default
+    if isinstance(raw, bool):
+        raise ValueError("群聊回溯天数需在 1-365 之间")
+    try:
+        days = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError("群聊回溯天数需在 1-365 之间")
+    if days < 1 or days > 365:
+        raise ValueError("群聊回溯天数需在 1-365 之间")
+    return days
 
 
 def _extract_dt_error_meta(dt_res: dict[str, Any] | None) -> tuple[str, str, bool, str]:
@@ -456,6 +472,7 @@ def compute_due_dingtalk_vaults(
     interval: str,
     now_ts: float | None = None,
     backoff_until_map: dict[str, float] | None = None,
+    schedule_anchor_ts: float | None = None,
 ) -> tuple[list[dict[str, Any]], float | None]:
     """Return due DingTalk vaults (oldest-synced first) and earliest next-run epoch."""
     norm = normalize_dingtalk_sync_interval(interval, default=DEFAULT_DINGTALK_AUTO_SYNC_INTERVAL)
@@ -479,7 +496,11 @@ def compute_due_dingtalk_vaults(
         ref_ts = _parse_iso_timestamp(v.get("dingtalk_last_synced_at"))
         if ref_ts is None:
             ref_ts = _parse_iso_timestamp(v.get("added_at"))
-        base_due = (ref_ts + interval_sec) if ref_ts is not None else now
+        if schedule_anchor_ts is not None:
+            eff_ref = max(ref_ts, schedule_anchor_ts) if ref_ts is not None else schedule_anchor_ts
+        else:
+            eff_ref = ref_ts
+        base_due = (eff_ref + interval_sec) if eff_ref is not None else now
         eff_due = max(base_due, float(backoff.get(vid, 0.0)))
         if earliest_next is None or eff_due < earliest_next:
             earliest_next = eff_due
@@ -522,7 +543,7 @@ from .state_lock import (
 )
 from .sync import HttpVLMProvider, detect_unsynced_sources, sync_vault
 from .telemetry import TelemetryStore, is_telemetry_enabled
-from .time_utils import iso_shanghai, slug_shanghai, to_shanghai_iso
+from .time_utils import SHANGHAI_TZ, iso_shanghai, parse_iso_epoch, slug_shanghai, to_shanghai_iso
 from .ui_assets import render_console_html
 from .watcher import VaultWatcherManager
 from .workspace import (
@@ -537,6 +558,77 @@ from .workspace import (
 
 def _now_iso() -> str:
     return iso_shanghai()
+
+
+_GEN_ID_TS_RE = re.compile(r"^gen-(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(?:-|$)")
+
+
+def _timestamp_from_generation_id(gen_id: str) -> str:
+    """Extract a Shanghai ISO-8601 timestamp from ``gen-YYYYMMDDTHHMMSS-...``."""
+    raw = str(gen_id or "").strip()
+    m = _GEN_ID_TS_RE.match(raw)
+    if not m:
+        return ""
+    try:
+        parsed = dt.datetime(
+            int(m.group(1)),
+            int(m.group(2)),
+            int(m.group(3)),
+            int(m.group(4)),
+            int(m.group(5)),
+            int(m.group(6)),
+            tzinfo=SHANGHAI_TZ,
+        )
+    except ValueError:
+        return ""
+    return iso_shanghai(parsed)
+
+
+def _resolve_vault_created_at(item: dict[str, Any], vpath: Path | None = None) -> str:
+    """Resolve normalized Shanghai creation timestamp from registry, vault.json, or directory stat."""
+    raw = str(item.get("created_at") or item.get("added_at") or "").strip()
+    if raw:
+        return to_shanghai_iso(raw)
+    if vpath is not None:
+        for cfg_name in ("vault.json", ".vault.json"):
+            cfg_file = vpath / cfg_name
+            try:
+                if cfg_file.is_file():
+                    loaded = json.loads(cfg_file.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        c_raw = str(loaded.get("created_at") or "").strip()
+                        if c_raw:
+                            return to_shanghai_iso(c_raw)
+            except (OSError, ValueError):
+                pass
+        try:
+            st = vpath.stat()
+            birthtime = getattr(st, "st_birthtime", None)
+            if isinstance(birthtime, (int, float)) and birthtime > 0:
+                ts = float(birthtime)
+            else:
+                positives = [float(t) for t in (st.st_ctime, st.st_mtime) if t and t > 0]
+                ts = min(positives) if positives else 0.0
+            if ts > 0:
+                return iso_shanghai(dt.datetime.fromtimestamp(ts, tz=SHANGHAI_TZ))
+        except OSError:
+            pass
+    return ""
+
+
+def _resolve_vault_updated_at(*candidates: Any) -> str:
+    """Return the latest valid timestamp among candidates, normalized to Shanghai ISO-8601."""
+    best_raw = ""
+    best_epoch = 0.0
+    for cand in candidates:
+        raw = str(cand or "").strip()
+        if not raw:
+            continue
+        epoch = parse_iso_epoch(raw)
+        if epoch > best_epoch:
+            best_epoch = epoch
+            best_raw = raw
+    return to_shanghai_iso(best_raw) if best_raw else ""
 
 
 def _sha256_hex(raw: str) -> str:
@@ -1202,6 +1294,8 @@ def probe_remote_gateway(gateway_url: str, token: str, *, timeout: float = 4.0) 
         eff_egress = resolve_effective_llm_egress(str(v.get("llm_egress") or "").strip(), vault_sensitive=is_sens)
         dp_raw = v.get("domain_profile")
         dp = dict(dp_raw) if isinstance(dp_raw, dict) else {}
+        gen_id = str(v.get("generation_id") or hz_info.get("generation_id") or "")
+        gen_at = to_shanghai_iso(str(v.get("generated_at") or hz_info.get("generated_at") or "")) or _timestamp_from_generation_id(gen_id)
         discovered.append({
             "remote_vault_id": rvid,
             "name": str(v.get("name") or rvid),
@@ -1210,7 +1304,8 @@ def probe_remote_gateway(gateway_url: str, token: str, *, timeout: float = 4.0) 
             "source_bytes": int(v.get("source_bytes") if v.get("source_bytes") is not None else (hz_info.get("source_bytes") or 0)),
             "workspace_bytes": int(v.get("workspace_bytes") if v.get("workspace_bytes") is not None else (hz_info.get("workspace_bytes") or 0)),
             "sections": int(v.get("sections") if v.get("sections") is not None else (hz_info.get("sections") or 0)),
-            "generation_id": str(v.get("generation_id") or hz_info.get("generation_id") or ""),
+            "generation_id": gen_id,
+            "generated_at": gen_at,
             "mcp_url": f"{base}/mcp/{rvid}",
             "sensitive": is_sens,
             "llm_egress": eff_egress,
@@ -3140,6 +3235,12 @@ class ConsoleState:
                         err_msg = f"远端网关未授权或不存在知识库 '{rvid}'"
 
                 ready = matched_remote is not None
+                created_at = _resolve_vault_created_at(item)
+                rem_gen_id = str((matched_remote or {}).get("generation_id") or "")
+                rem_updated = _resolve_vault_updated_at(
+                    (matched_remote or {}).get("generated_at"),
+                    item.get("cached_generated_at"),
+                ) or _timestamp_from_generation_id(rem_gen_id)
                 out.append({
                     "id": vid,
                     "kind": "remote",
@@ -3156,12 +3257,15 @@ class ConsoleState:
                     "instance_id": str(item.get("instance_id") or ""),
                     "name": str((matched_remote or {}).get("name") or item.get("name") or rvid),
                     "layout": str((matched_remote or {}).get("layout") or item.get("layout") or "zh"),
-                    "added_at": str(item.get("added_at") or ""),
+                    "added_at": created_at,
+                    "created_at": created_at,
+                    "generated_at": rem_updated,
+                    "updated_at": rem_updated,
                     "exists": True,
                     "ready": ready,
                     "probe_pending": probe_pending,
                     "online_error": "" if (ready or probe_pending) else err_msg,
-                    "generation_id": str((matched_remote or {}).get("generation_id") or ""),
+                    "generation_id": rem_gen_id,
                     "docs": int((matched_remote or {}).get("docs") if matched_remote else (item.get("cached_docs") or 0)),
                     "source_bytes": int((matched_remote or {}).get("source_bytes") or 0),
                     "workspace_bytes": int((matched_remote or {}).get("workspace_bytes") or 0),
@@ -3187,13 +3291,16 @@ class ConsoleState:
                 access_err = self._vault_access_errors.get(vid, "")
 
             if is_hydrating:
+                created_at = _resolve_vault_created_at(item)
                 out.append({
                     "id": vid,
                     "kind": "local",
                     "capabilities": _vault_capabilities("local"),
                     "watching": vid in watched_set,
                     "path": raw_p,
-                    "added_at": item.get("added_at") or "",
+                    "added_at": created_at,
+                    "created_at": created_at,
+                    "updated_at": "",
                     "exists": True,
                     "hydrating": True,
                     "ready": False,
@@ -3211,13 +3318,16 @@ class ConsoleState:
                 continue
 
             if access_err:
+                created_at = _resolve_vault_created_at(item)
                 out.append({
                     "id": vid,
                     "kind": "local",
                     "capabilities": _vault_capabilities("local"),
                     "watching": vid in watched_set,
                     "path": raw_p,
-                    "added_at": item.get("added_at") or "",
+                    "added_at": created_at,
+                    "created_at": created_at,
+                    "updated_at": "",
                     "exists": True,
                     "ready": False,
                     "name": fallback_name,
@@ -3239,13 +3349,16 @@ class ConsoleState:
             except PermissionError:
                 err_txt = "无文件夹访问权限（请在 系统设置 -> 隐私与安全性 -> 文件与文件夹 中允许 wiki-context）"
                 self._vault_access_errors[vid] = err_txt
+                created_at = _resolve_vault_created_at(item)
                 out.append({
                     "id": vid,
                     "kind": "local",
                     "capabilities": _vault_capabilities("local"),
                     "watching": vid in watched_set,
                     "path": raw_p,
-                    "added_at": item.get("added_at") or "",
+                    "added_at": created_at,
+                    "created_at": created_at,
+                    "updated_at": "",
                     "exists": True,
                     "ready": False,
                     "name": fallback_name,
@@ -3261,13 +3374,16 @@ class ConsoleState:
                 })
                 continue
 
+            created_at = _resolve_vault_created_at(item, vpath if dir_exists else None)
             entry: dict[str, Any] = {
                 "id": vid,
                 "kind": "local",
                 "capabilities": _vault_capabilities("local"),
                 "watching": vid in watched_set,
                 "path": str(vpath),
-                "added_at": item.get("added_at") or "",
+                "added_at": created_at,
+                "created_at": created_at,
+                "updated_at": "",
                 "exists": dir_exists,
             }
             if not dir_exists:
@@ -3474,6 +3590,12 @@ class ConsoleState:
                     "active_memory_notes": mem_cnt,
                     "sample_sources": [],
                 })
+
+            entry["updated_at"] = _resolve_vault_updated_at(
+                entry.get("generated_at"),
+                entry.get("ima_last_synced_at"),
+                entry.get("dingtalk_last_synced_at"),
+            )
 
             # Attach cached compilation backlog counts + active compile job status
             try:
@@ -3892,6 +4014,7 @@ class ConsoleState:
                     raw_tid = str(rec.get("dingtalk_target_id") or "")
                     if raw_tid.startswith("allowlist:"):
                         conv_ids = [x.strip() for x in raw_tid[len("allowlist:"):].split(",") if x.strip()]
+                chat_days = _normalize_chat_lookback_days(dt_filter.get("days"), default=7)
                 dingtalk_report = sync_dingtalk_chat_to_vault(
                     self.dws_runner,
                     profile=prof,
@@ -3904,6 +4027,7 @@ class ConsoleState:
                     sensitive=dt_priv,
                     expected_redaction_epoch=exp_epoch,
                     on_progress=eff_on_progress,
+                    edit_lookback_days=chat_days,
                 )
                 rep = dict(dingtalk_report.get("index_report") or {})
             if dingtalk_report is not None:
@@ -4157,6 +4281,7 @@ class ConsoleState:
                 "layout": "zh",
                 "path": str(vdir),
                 "ima_last_synced_at": "",
+                "added_at": _resolve_vault_created_at({}, vdir) or _now_iso(),
             })
             tx.console["vaults"] = vaults
             _enable_vault_in_tx(tx, new_vid, base_url=cur_base, model=cur_model)
@@ -4230,6 +4355,7 @@ class ConsoleState:
             "region",
             "installed_bin_path",
             "auto_sync_interval",
+            "auto_sync_schedule_updated_at",
             "auto_sync_last_run_at",
             "auto_sync_last_error",
         ):
@@ -4309,13 +4435,52 @@ class ConsoleState:
     def set_dingtalk_auto_sync(self, interval: str) -> dict[str, Any]:
         norm = normalize_dingtalk_sync_interval(interval, strict=True)
         self._update_dingtalk_config(
-            {"auto_sync_interval": norm, "auto_sync_last_error": "", "auto_sync_auth_required": False}
+            {
+                "auto_sync_interval": norm,
+                "auto_sync_schedule_updated_at": _now_iso() if norm != "off" else "",
+                "auto_sync_last_error": "",
+                "auto_sync_auth_required": False,
+            }
         )
         with self._job_lock:
             self._dt_sched_backoff_until.clear()
             self._dt_sched_fail_streak.clear()
-        self._wake_dingtalk_scheduler()
         return self.get_dingtalk_status()
+
+    def update_dingtalk_chat_lookback(
+        self,
+        vault_id: str,
+        days: Any,
+        *,
+        resync: bool = True,
+    ) -> dict[str, Any]:
+        vid = str(vault_id or "").strip()
+        if not vid:
+            raise ValueError("缺少 vault_id")
+        if days is None or days == "":
+            raise ValueError("请指定回溯天数（1-365）")
+        eff_days = _normalize_chat_lookback_days(days, default=7)
+
+        def _mut(tx: _StateTx) -> bool:
+            for v in tx.console.get("vaults") or []:
+                if isinstance(v, dict) and str(v.get("id") or "") == vid:
+                    if str(v.get("source_type") or "") != "dingtalk_chat":
+                        raise ValueError("仅钉钉群聊知识库支持设置回溯天数")
+                    filt = dict(v.get("dingtalk_filter") or {}) if isinstance(v.get("dingtalk_filter"), dict) else {}
+                    filt["days"] = eff_days
+                    v["dingtalk_filter"] = filt
+                    return True
+            raise ValueError(f"未找到知识库 '{vid}'")
+
+        self._mutate_state(_mut)
+        job = self.start_sync_job(vid, force=True, trigger="manual") if resync else None
+        return {
+            "ok": True,
+            "vault_id": vid,
+            "days": eff_days,
+            "job": job,
+            "status": self.get_dingtalk_status(),
+        }
 
     def trigger_dingtalk_sync_all(self, *, force: bool = False) -> dict[str, Any]:
         bin_info = self.dws_bin.detect()
@@ -4401,6 +4566,7 @@ class ConsoleState:
                     interval=interval,
                     now_ts=now_ts,
                     backoff_until_map=backoff_snap,
+                    schedule_anchor_ts=_parse_iso_timestamp(dt_cfg.get("auto_sync_schedule_updated_at")),
                 )
             if not targets:
                 return {"ran": False, "reason": "none_due"}
@@ -4702,6 +4868,9 @@ class ConsoleState:
                 conn_entry["dm_skipped_count"] = int(v.get("dingtalk_dm_skipped_count") or 0)
             if v_fm:
                 conn_entry["fetch_mode"] = v_fm
+            if v.get("source_type") == "dingtalk_chat":
+                raw_filt = v.get("dingtalk_filter") if isinstance(v.get("dingtalk_filter"), dict) else {}
+                conn_entry["lookback_days"] = _normalize_chat_lookback_days(raw_filt.get("days"), default=7)
             connected_vaults.append(conn_entry)
         sched_interval = normalize_dingtalk_sync_interval(
             dt_cfg.get("auto_sync_interval"),
@@ -4714,6 +4883,7 @@ class ConsoleState:
             all_vaults,
             interval=sched_interval,
             backoff_until_map=backoff_snap,
+            schedule_anchor_ts=_parse_iso_timestamp(dt_cfg.get("auto_sync_schedule_updated_at")),
         )
         next_run_iso = _format_epoch_iso_shanghai(next_run_ts) if next_run_ts is not None else ""
         return {
@@ -5415,7 +5585,8 @@ class ConsoleState:
             tid = f"{scope}:{tag_id or f'days-{days}'}"
         if stype == "dingtalk_chat":
             chat_mode, sorted_cids, canon_tid = _normalize_chat_scope_filter(eff_filter)
-            eff_filter = {"chat_scope_mode": chat_mode, "conversation_ids": sorted_cids}
+            chat_days = _normalize_chat_lookback_days(eff_filter.get("days"), default=7)
+            eff_filter = {"chat_scope_mode": chat_mode, "conversation_ids": sorted_cids, "days": chat_days}
             tid = canon_tid
 
         if stype == "dingtalk_wiki":
@@ -5529,6 +5700,7 @@ class ConsoleState:
                         "name": display_name,
                         "layout": "zh",
                         "path": str(vdir),
+                        "added_at": _resolve_vault_created_at({}, vdir) or _now_iso(),
                     }
                 )
                 tx.console["vaults"] = vaults
@@ -5579,6 +5751,7 @@ class ConsoleState:
                     "name": display_name,
                     "layout": "zh",
                     "path": str(vdir),
+                    "added_at": _now_iso(),
                 }
             )
             tx.console["vaults"] = vaults
@@ -5848,6 +6021,7 @@ class ConsoleState:
                         "cached_llm_egress": str(rv.get("llm_egress") or "undeclared"),
                         "cached_domain_profile": dict(rv.get("domain_profile") or {}),
                         "cached_supports_search": bool(rv.get("supports_search") is True),
+                        "cached_generated_at": str(rv.get("generated_at") or ""),
                     })
                 else:
                     if rvid not in existing_ids:
@@ -5871,6 +6045,7 @@ class ConsoleState:
                         "cached_llm_egress": str(rv.get("llm_egress") or "undeclared"),
                         "cached_domain_profile": dict(rv.get("domain_profile") or {}),
                         "cached_supports_search": bool(rv.get("supports_search") is True),
+                        "cached_generated_at": str(rv.get("generated_at") or ""),
                         "added_at": _now_iso(),
                     })
                     is_sens = bool(rv.get("sensitive") is True)
@@ -13331,6 +13506,20 @@ def create_console_server(
                     try:
                         st_sched = state.set_dingtalk_auto_sync(str(body.get("interval") or ""))
                         self._send_json(200, {"ok": True, "status": st_sched})
+                    except ValueError as exc:
+                        self._send_json(400, {"error": str(exc)})
+                    return
+
+                if path == "/api/integrations/dingtalk/chat-lookback":
+                    try:
+                        res_lb = state.update_dingtalk_chat_lookback(
+                            str(body.get("vault_id") or ""),
+                            body.get("days"),
+                            resync=bool(body.get("resync", True)),
+                        )
+                        self._send_json(200, res_lb)
+                    except ConflictError as exc:
+                        self._send_json(409, {"error": str(exc), "code": exc.code})
                     except ValueError as exc:
                         self._send_json(400, {"error": str(exc)})
                     return

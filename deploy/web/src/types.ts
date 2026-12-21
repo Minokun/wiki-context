@@ -147,6 +147,9 @@ export interface VaultInfo {
   active_memory_notes: number;
   generation_id: string;
   generated_at?: string;
+  added_at?: string;
+  created_at?: string;
+  updated_at?: string;
   sources_dir?: string;
   wiki_dir?: string;
   notes_dir?: string;
@@ -1078,6 +1081,7 @@ export interface DingTalkConnectedVault {
   source_type: "dingtalk_wiki" | "dingtalk_minutes" | "dingtalk_chat" | string;
   target_id: string;
   last_synced_at?: string;
+  lookback_days?: number;
   dm_skipped_count?: number;
   fetch_mode?: string;
   last_partial_at?: string;

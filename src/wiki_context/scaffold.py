@@ -14,7 +14,7 @@ from pathlib import Path
 from .config import LAYOUT_PRESETS, VaultConfig, validate_external_source_path
 from .policy import AUDIO_VIDEO_EXTS, IMAGE_EXTS, READABLE_EXTS
 from .state_lock import atomic_write_text
-from .time_utils import hm_shanghai, today_shanghai
+from .time_utils import hm_shanghai, iso_shanghai, today_shanghai
 
 _IGNORED_DOT_NAMES = frozenset({".DS_Store", ".git", ".obsidian", ".vscode", ".idea", "__pycache__", "Thumbs.db"})
 _VAULT_MARKER_NAMES = frozenset({
@@ -165,6 +165,7 @@ def init_vault(
     vault_cfg: dict = {
         "name": vault_name,
         "layout": lay,
+        "created_at": iso_shanghai(),
         "max_doc_bytes": 2097152,
         "sensitive": False,
         "exclude_patterns": [],
@@ -562,6 +563,7 @@ def _scaffold_missing_files(
         vault_cfg: dict = {
             "name": vault_name,
             "layout": layout,
+            "created_at": iso_shanghai(),
             "max_doc_bytes": 2097152,
             "sensitive": False,
             "exclude_patterns": [],

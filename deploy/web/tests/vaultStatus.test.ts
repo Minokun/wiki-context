@@ -8,6 +8,7 @@ import {
   formatUnsyncedTooltip,
   getVaultSidebarStatus,
   getVaultSummaryStatusText,
+  resolveVaultTimestamps,
   type VaultSidebarInput,
 } from "../src/utils/vaultStatus.ts";
 
@@ -312,5 +313,35 @@ describe("vaultStatus helpers", () => {
     assert.equal(exact.zeroCount, 0);
     assert.equal(exact.activeItems.some((x) => x.isOther), false);
     assert.equal(exact.activeItems[0].id, "rd");
+  });
+
+  it("resolves vault created_at and latest updated_at across mixed timezones", () => {
+    assert.deepEqual(resolveVaultTimestamps({}), { createdAt: "", updatedAt: "" });
+
+    assert.deepEqual(
+      resolveVaultTimestamps({
+        added_at: "2026-11-23T05:01:12Z",
+        generated_at: "2026-12-14T10:30:09+08:00",
+        ima_last_synced_at: "2026-12-14T03:00:00Z", // 11:00:00+08:00 (latest)
+      }),
+      {
+        createdAt: "2026-11-23T05:01:12Z",
+        updatedAt: "2026-12-14T03:00:00Z",
+      },
+    );
+
+    assert.deepEqual(
+      resolveVaultTimestamps({
+        created_at: "2026-12-01T08:00:00+08:00",
+        added_at: "2026-11-23T05:01:12Z",
+        updated_at: "2026-12-21T14:07:28+08:00",
+        generated_at: "2026-12-21T14:10:07+08:00",
+        dingtalk_last_synced_at: "2026-12-21T14:07:28+08:00",
+      }),
+      {
+        createdAt: "2026-12-01T08:00:00+08:00",
+        updatedAt: "2026-12-21T14:10:07+08:00",
+      },
+    );
   });
 });
