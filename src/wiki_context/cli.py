@@ -13,8 +13,9 @@ from pathlib import Path
 
 from . import __version__
 from .compiler import compile_vault, generate_domain_profile
-from .config import VaultConfig, load_domain_profile
+from .config import VaultConfig, is_private_vault, load_domain_profile
 from .console import (
+    DINGTALK_SYNC_SOURCE_TYPES,
     ConsoleState,
     build_standalone_gateway_context,
     load_console_vault_map,
@@ -443,6 +444,41 @@ def _build_parser() -> argparse.ArgumentParser:
     p_hook.add_argument("--config-dir", help="Console & memory config directory (default: ~/.wiki-context)")
     p_hook.add_argument("--project", help="Explicit workspace path or project key override")
 
+    # dingtalk (headless sync, status, local read-only stdio MCP, client wiring, digest)
+    p_dt = sub.add_parser(
+        "dingtalk",
+        help="DingTalk integration: status, headless sync, local read-only stdio MCP (`wiki-dingtalk`), clients, digests",
+    )
+    dt_sub = p_dt.add_subparsers(dest="dingtalk_action", required=True)
+
+    p_dt_st = dt_sub.add_parser("status", help="Inspect DingTalk binary, auth state, and connected vaults")
+    p_dt_st.add_argument("--config-dir", help="wctx config directory containing console.json (default: ~/.wiki-context)")
+    p_dt_st.add_argument("--dws-home", help="Explicit isolated dws home directory (never overrides --config-dir)")
+
+    p_dt_sync = dt_sub.add_parser("sync", help="Headlessly sync connected DingTalk vault(s) without starting Console UI")
+    dt_sync_grp = p_dt_sync.add_mutually_exclusive_group(required=True)
+    dt_sync_grp.add_argument("--vault", help="Specific registered vault ID to sync")
+    dt_sync_grp.add_argument("--all", action="store_true", help="Sync all registered DingTalk vaults sequentially")
+    p_dt_sync.add_argument("--force", action="store_true", help="Force re-sync ignoring incremental checkpoints")
+    p_dt_sync.add_argument("--config-dir", help="wctx config directory containing console.json (default: ~/.wiki-context)")
+    p_dt_sync.add_argument("--dws-home", help="Explicit isolated dws home directory (never overrides --config-dir)")
+
+    p_dt_srv = dt_sub.add_parser("serve", help="Run local read-only stdio MCP server (`wiki-dingtalk`, DWS_ALLOW_SEND=0)")
+    p_dt_srv.add_argument("--config-dir", help="wctx config directory containing console.json (default: ~/.wiki-context)")
+    p_dt_srv.add_argument("--dws-home", help="Explicit isolated dws home directory (never overrides --config-dir)")
+
+    p_dt_cli = dt_sub.add_parser("sync-clients", help="Opt-in write or remove `wiki-dingtalk` in detected local AI clients")
+    p_dt_cli.add_argument("--disable", action="store_true", help="Remove `wiki-dingtalk` from detected AI clients")
+    p_dt_cli.add_argument("--config-dir", help="wctx config directory containing console.json (default: ~/.wiki-context)")
+    p_dt_cli.add_argument("--dws-home", help="Explicit isolated dws home directory (never overrides --config-dir)")
+
+    p_dt_dig = dt_sub.add_parser("digest", help="Generate isolated periodic LLM digests under `<wiki_dir>/digests/`")
+    p_dt_dig.add_argument("--vault", required=True, help="Registered vault ID or vault directory path")
+    p_dt_dig.add_argument("--period", choices=["weekly", "monthly"], default="weekly", help="Digest period (default: weekly)")
+    p_dt_dig.add_argument("--min-messages", type=int, default=5, help="Minimum messages per group digest (default: 5)")
+    p_dt_dig.add_argument("--dry-run", action="store_true", help="Preview digest plan without invoking LLM or writing files")
+    p_dt_dig.add_argument("--config-dir", help="wctx config directory containing console.json (default: ~/.wiki-context)")
+
     return p
 
 
@@ -656,6 +692,7 @@ def main(argv: list[str] | None = None) -> int:
                 on_redeem_pairing=gw_ctx["on_redeem_pairing"],
                 pair_request_manager=gw_ctx["pair_request_manager"],
                 memory_engine=gw_ctx["memory_engine"],
+                config_dir=args.config_dir,
             )
             gw.ask_manager = GatewayAskManager(
                 gw,
@@ -1236,6 +1273,236 @@ def main(argv: list[str] | None = None) -> int:
             if out_text:
                 print(out_text, end="" if out_text.endswith("\n") else "\n", flush=True)
             return rc
+
+        if args.cmd == "dingtalk":
+            cfg_dir = resolve_config_dir(args.config_dir)
+            dws_home_arg = Path(args.dws_home).expanduser().resolve() if getattr(args, "dws_home", None) else None
+
+            if args.dingtalk_action == "serve":
+                from .dingtalk_mcp import run_dingtalk_mcp_stdio
+
+                return run_dingtalk_mcp_stdio(cfg_dir, dws_home=dws_home_arg)
+
+            if args.dingtalk_action == "sync-clients":
+                from .clients import sync_dingtalk_mcp_clients
+
+                enabled = not bool(args.disable)
+                results = sync_dingtalk_mcp_clients(
+                    cfg_dir,
+                    enable=enabled,
+                    dws_home=dws_home_arg,
+                )
+                print(json.dumps({"enabled": enabled, "config_dir": str(cfg_dir), "dws_home": str(dws_home_arg) if dws_home_arg else "", "results": results}, ensure_ascii=False, indent=2))
+                return 0
+
+            console_file = cfg_dir / "console.json"
+            cdata: dict[str, object] = {}
+            if console_file.is_file():
+                raw_c = json.loads(console_file.read_text(encoding="utf-8"))
+                if isinstance(raw_c, dict):
+                    cdata = raw_c
+            dt_cfg = cdata.get("dingtalk") if isinstance(cdata.get("dingtalk"), dict) else {}
+            all_vaults = [v for v in (cdata.get("vaults") or []) if isinstance(v, dict)]
+
+            if args.dingtalk_action == "status":
+                from .dws_client import DwsBinaryManager, read_auth_state
+
+                bm = DwsBinaryManager(cfg_dir, dws_home=dws_home_arg)
+                det = bm.detect()
+                auth_st = read_auth_state(bm.dws_cfg_dir)
+                connected = [
+                    {
+                        "vault_id": str(v.get("id") or ""),
+                        "name": str(v.get("name") or ""),
+                        "source_type": str(v.get("source_type") or ""),
+                        "target_id": str(v.get("dingtalk_target_id") or ""),
+                        "last_synced_at": str(v.get("dingtalk_last_synced_at") or ""),
+                        "last_partial_at": str(v.get("dingtalk_last_partial_at") or ""),
+                        "redaction_state": str(v.get("redaction_state") or "idle"),
+                        "sensitive": bool(v.get("sensitive", False)),
+                        "llm_egress": str(v.get("llm_egress") or ""),
+                    }
+                    for v in all_vaults
+                    if v.get("source_type") in DINGTALK_SYNC_SOURCE_TYPES
+                ]
+                print(json.dumps({
+                    "config_dir": str(cfg_dir),
+                    "dws_home": str(bm.dws_home),
+                    "dws_cfg_dir": str(bm.dws_cfg_dir),
+                    "bin_installed": bool(det.get("installed")),
+                    "bin_version": str(det.get("version") or ""),
+                    "bin_path": str(det.get("bin_path") or ""),
+                    "auth_state": str(auth_st.get("state") or "ACTIVE"),
+                    "auth_epoch": int(auth_st.get("auth_epoch") or 0),
+                    "active_profile": "" if auth_st.get("state") == "LOGGED_OUT" else str(dt_cfg.get("active_profile") or ""),
+                    "connected_vaults": connected,
+                }, ensure_ascii=False, indent=2))
+                return 0
+
+            if args.dingtalk_action == "digest":
+                from .dingtalk_digest import generate_dingtalk_digests
+
+                target_arg = str(args.vault or "").strip()
+                vpath_dig: Path | None = None
+                cand_path = Path(target_arg).expanduser()
+                if cand_path.is_dir() and (cand_path / "vault.json").is_file():
+                    vpath_dig = cand_path.resolve()
+                else:
+                    matched = next((v for v in all_vaults if str(v.get("id") or "") == target_arg), None)
+                    if matched is None:
+                        raise ValueError(f"Vault '{target_arg}' not found in {console_file}")
+                    raw_p = str(matched.get("path") or "").strip()
+                    if not raw_p:
+                        raise ValueError(f"Vault '{target_arg}' has no configured path")
+                    vpath_dig = Path(raw_p).expanduser().resolve()
+                rep_dig = generate_dingtalk_digests(
+                    vpath_dig,
+                    period=args.period,
+                    min_messages=args.min_messages,
+                    config_dir=cfg_dir,
+                    dry_run=bool(args.dry_run),
+                )
+                print(json.dumps(rep_dig, ensure_ascii=False, indent=2))
+                return 0
+
+            if args.dingtalk_action == "sync":
+                from .dingtalk_chat_sync import sync_dingtalk_chat_to_vault
+                from .dingtalk_sync import sync_dingtalk_minutes_to_vault, sync_dingtalk_wiki_to_vault
+                from .dws_client import DwsBinaryManager, DwsReadOnlyRunner, read_auth_state
+                from .state_lock import atomic_write_json, file_lock
+
+                bm = DwsBinaryManager(cfg_dir, dws_home=dws_home_arg)
+                runner = DwsReadOnlyRunner(bm)
+                auth_st = read_auth_state(bm.dws_cfg_dir)
+                if str(auth_st.get("state") or "ACTIVE") == "LOGGED_OUT":
+                    raise PermissionError("DingTalk is logged out (LOGGED_OUT); please log in before syncing")
+                revoked = {str(p).strip() for p in (auth_st.get("revoked_profiles") or []) if str(p).strip()}
+
+                if args.all:
+                    targets = [v for v in all_vaults if v.get("source_type") in DINGTALK_SYNC_SOURCE_TYPES]
+                else:
+                    vid_req = str(args.vault or "").strip()
+                    matched_v = next((v for v in all_vaults if str(v.get("id") or "") == vid_req), None)
+                    if matched_v is None:
+                        raise ValueError(f"Vault '{vid_req}' not found in {console_file}")
+                    if matched_v.get("source_type") not in DINGTALK_SYNC_SOURCE_TYPES:
+                        raise ValueError(f"Vault '{vid_req}' is not a DingTalk sync vault (source_type={matched_v.get('source_type')})")
+                    targets = [matched_v]
+
+                results_sync: list[dict[str, object]] = []
+                any_failed = False
+                for rec in targets:
+                    vid = str(rec.get("id") or "").strip()
+                    stype = str(rec.get("source_type") or "").strip()
+                    raw_p = str(rec.get("path") or "").strip()
+                    vdir = Path(raw_p).expanduser().resolve()
+                    vcfg = VaultConfig.load(vdir, strict=True)
+                    if vcfg.redaction_state in {"pending", "failed"}:
+                        any_failed = True
+                        results_sync.append({
+                            "vault_id": vid,
+                            "source_type": stype,
+                            "status": "FAILED",
+                            "ok": False,
+                            "error": f"redaction_state={vcfg.redaction_state}",
+                        })
+                        continue
+                    prof = str(rec.get("dingtalk_profile") or dt_cfg.get("active_profile") or "").strip()
+                    if not prof or prof in revoked:
+                        any_failed = True
+                        results_sync.append({
+                            "vault_id": vid,
+                            "source_type": stype,
+                            "status": "FAILED",
+                            "ok": False,
+                            "error": "No valid non-revoked DingTalk profile configured",
+                        })
+                        continue
+                    dt_priv = is_private_vault(vcfg, vault_id=vid, config_dir=cfg_dir)
+                    exp_epoch = int(vcfg.redaction_epoch)
+                    dt_filter = rec.get("dingtalk_filter") if isinstance(rec.get("dingtalk_filter"), dict) else {}
+                    if stype == "dingtalk_wiki":
+                        rep_dt = sync_dingtalk_wiki_to_vault(
+                            runner,
+                            profile=prof,
+                            workspace_id=str(rec.get("dingtalk_target_id") or ""),
+                            workspace_name=str(rec.get("name") or vid),
+                            vault_dir=vdir,
+                            config_dir=cfg_dir,
+                            force=bool(args.force),
+                            sensitive=dt_priv,
+                            expected_redaction_epoch=exp_epoch,
+                        )
+                    elif stype == "dingtalk_minutes":
+                        rep_dt = sync_dingtalk_minutes_to_vault(
+                            runner,
+                            profile=prof,
+                            scope=str(dt_filter.get("scope") or "all"),
+                            days=int(dt_filter.get("days") if dt_filter.get("days") is not None else 90),
+                            tag_id=str(dt_filter.get("tag_id") or ""),
+                            vault_name=str(rec.get("name") or vid),
+                            vault_dir=vdir,
+                            config_dir=cfg_dir,
+                            force=bool(args.force),
+                            sensitive=dt_priv,
+                            expected_redaction_epoch=exp_epoch,
+                        )
+                    else:
+                        scope_mode = str(dt_filter.get("chat_scope_mode") or "allowlist")
+                        conv_ids = list(dt_filter.get("conversation_ids") or ())
+                        if not conv_ids and scope_mode == "allowlist":
+                            raw_tid = str(rec.get("dingtalk_target_id") or "")
+                            if raw_tid.startswith("allowlist:"):
+                                conv_ids = [x.strip() for x in raw_tid[len("allowlist:"):].split(",") if x.strip()]
+                        rep_dt = sync_dingtalk_chat_to_vault(
+                            runner,
+                            profile=prof,
+                            vault_dir=vdir,
+                            chat_scope_mode=scope_mode,
+                            conversation_ids=conv_ids,
+                            vault_name=str(rec.get("name") or vid),
+                            config_dir=cfg_dir,
+                            force=bool(args.force),
+                            sensitive=dt_priv,
+                            expected_redaction_epoch=exp_epoch,
+                        )
+                    if rep_dt.get("index_report") is None and not rep_dt.get("aborted"):
+                        rep_dt["index_report"] = sync_vault(vdir, config_dir=cfg_dir, rebuild=True)
+
+                    dt_st = str(rep_dt.get("status") or "").upper()
+                    if rep_dt.get("aborted") or dt_st == "FAILED":
+                        any_failed = True
+                    if console_file.is_file() and not rep_dt.get("aborted"):
+                        synced_at = str(rep_dt.get("synced_at") or "")
+                        with file_lock(cfg_dir / ".state.lock", blocking=True):
+                            live_doc = json.loads(console_file.read_text(encoding="utf-8"))
+                            if isinstance(live_doc, dict):
+                                changed = False
+                                for lv in live_doc.get("vaults") or []:
+                                    if isinstance(lv, dict) and str(lv.get("id") or "") == vid:
+                                        if synced_at and dt_st == "SUCCEEDED":
+                                            lv["dingtalk_last_synced_at"] = synced_at
+                                            changed = True
+                                        elif synced_at and dt_st == "PARTIAL_SAVED":
+                                            lv["dingtalk_last_partial_at"] = synced_at
+                                            changed = True
+                                        if rep_dt.get("dm_skipped_count") is not None:
+                                            lv["dingtalk_dm_skipped_count"] = max(0, int(rep_dt["dm_skipped_count"]))
+                                            changed = True
+                                        if rep_dt.get("fetch_mode"):
+                                            lv["dingtalk_fetch_mode"] = str(rep_dt["fetch_mode"])
+                                            changed = True
+                                        break
+                                if changed:
+                                    atomic_write_json(console_file, live_doc)
+                    results_sync.append({"vault_id": vid, **rep_dt})
+                print(json.dumps({
+                    "ok": not any_failed,
+                    "config_dir": str(cfg_dir),
+                    "dws_home": str(bm.dws_home),
+                    "results": results_sync,
+                }, ensure_ascii=False, indent=2))
+                return 1 if any_failed else 0
 
     except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)

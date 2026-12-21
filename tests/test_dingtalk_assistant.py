@@ -17,6 +17,7 @@ from wiki_context.assistant import (
 )
 from wiki_context.assistant_tools import AgentToolExecutor, EvidencePool, KB_READ_LINES_MAX_CHARS
 from wiki_context.console import ConsoleState, create_console_server
+from wiki_context.scaffold import init_vault
 
 
 class TestDingTalkAssistantTools(unittest.TestCase):
@@ -221,6 +222,103 @@ class TestDingTalkAssistantTools(unittest.TestCase):
             finally:
                 server.shutdown()
                 server.server_close()
+                state.close()
+
+    def test_console_privacy_gates_for_only_local_and_forbid(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_dir = root / "cfg"
+            v_local_only = root / "v-only-local"
+            v_forbid = root / "v-forbid"
+            init_vault(v_local_only, layout="zh", name="仅本机库")
+            init_vault(v_forbid, layout="zh", name="禁止模型库")
+            for vp, egress in ((v_local_only, "only_local"), (v_forbid, "forbid")):
+                vj = json.loads((vp / "vault.json").read_text(encoding="utf-8"))
+                vj["sensitive"] = False
+                vj["llm_egress"] = egress
+                (vp / "vault.json").write_text(json.dumps(vj, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            state = ConsoleState(
+                config_dir=cfg_dir,
+                client_home=root / "home",
+                defer_vault_hydration=True,
+                enable_watcher=False,
+            )
+            try:
+                state._mutate_state(
+                    lambda tx: (
+                        tx.console["vaults"].extend([
+                            {"id": "v_ol", "kind": "local", "name": "仅本机库", "path": str(v_local_only)},
+                            {"id": "v_fb", "kind": "local", "name": "禁止模型库", "path": str(v_forbid)},
+                            {"id": "rem1", "kind": "remote", "name": "远端库", "gateway_url": "http://127.0.0.1:19999", "remote_vault_id": "rv1"},
+                        ]),
+                        tx.console.setdefault("assistant", {}).setdefault("enabled_vaults", {}).update({
+                            "v_ol": {"enabled": True},
+                            "v_fb": {"enabled": True},
+                            "rem1": {"enabled": True},
+                        }),
+                    )
+                )
+                state.update_assistant_llm_config({
+                    "mode": "custom",
+                    "base_url": "http://127.0.0.1:11434/v1",
+                    "model": "mock-local",
+                    "protocol": "openai",
+                })
+                asst_cfg = state.get_assistant_config()
+                self.assertTrue(asst_cfg["vaults"]["v_ol"]["sensitive"])
+                self.assertEqual(asst_cfg["vaults"]["v_ol"]["llm_egress"], "only_local")
+                self.assertTrue(asst_cfg["vaults"]["v_fb"]["sensitive"])
+                self.assertEqual(asst_cfg["vaults"]["v_fb"]["llm_egress"], "forbid")
+                # forbid blocked even on loopback
+                with self.assertRaises(PermissionError):
+                    state.prepare_assistant_ask("v_fb")
+                # only_local allowed on loopback
+                state.prepare_assistant_ask("v_ol")
+                code_fb, _ = state._resolve_assistant_local_file(vault_id="v_fb", source="知识库/a.md")
+                self.assertEqual(code_fb, 403)
+                # Switching to cloud LLM blocks only_local too
+                state.update_assistant_llm_config({
+                    "mode": "custom",
+                    "base_url": "https://api.example.com/v1",
+                    "model": "mock-cloud",
+                    "protocol": "openai",
+                    "api_key": "sk-test",
+                })
+                with self.assertRaises(PermissionError):
+                    state.prepare_assistant_ask("v_ol")
+                self.assertFalse(state.maybe_auto_generate_domain_profile_async("v_fb"))
+
+                server = create_console_server(state, host="127.0.0.1", port=0)
+                port = server.server_address[1]
+                t = threading.Thread(target=server.serve_forever, daemon=True)
+                t.start()
+                try:
+                    base = f"http://127.0.0.1:{port}"
+                    boot = json.loads(urllib.request.urlopen(f"{base}/api/bootstrap", timeout=5).read().decode("utf-8"))
+                    hdrs = {"Content-Type": "application/json", "X-WCTX-CSRF": boot["csrfToken"]}
+                    state.update_assistant_llm_config({
+                        "mode": "custom",
+                        "base_url": "http://127.0.0.1:11434/v1",
+                        "model": "mock-local",
+                        "protocol": "openai",
+                    })
+                    # Mixing only_local + remote must be rejected with 403
+                    req_mix = urllib.request.Request(
+                        f"{base}/api/assistant/agent-ask",
+                        data=json.dumps({"vault_ids": ["v_ol", "rem1"], "question": "混合查询"}).encode("utf-8"),
+                        headers=hdrs,
+                        method="POST",
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_m:
+                        urllib.request.urlopen(req_mix, timeout=5)
+                    with ctx_m.exception:
+                        self.assertEqual(ctx_m.exception.code, 403)
+                finally:
+                    server.shutdown()
+                    server.server_close()
+                    t.join(timeout=3.0)
+            finally:
                 state.close()
 
 
