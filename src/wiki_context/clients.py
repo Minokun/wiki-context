@@ -680,7 +680,7 @@ def _is_wctx_entry(
 ) -> bool:
     cmd_low = (command or "").lower()
     joined_args = " ".join(str(a) for a in (args or ())).lower()
-    if _is_hub_serve_args(args) or _is_memory_serve_args(args):
+    if _is_hub_serve_args(args) or _is_memory_serve_args(args) or _is_dingtalk_serve_args(args):
         return True
     if any(k in cmd_low for k in ("wctx", "wiki-context", "wiki_context")):
         return True
@@ -718,14 +718,25 @@ def _is_hub_serve_args(args: list[str]) -> bool:
     return False
 
 
+def _is_dingtalk_serve_args(args: list[str]) -> bool:
+    for i in range(len(args) - 1):
+        if args[i] == "dingtalk" and args[i + 1] == "serve":
+            return True
+    return False
+
+
 def _format_stdio_mode_args(base_args: list[str], server_spec: dict[str, Any]) -> list[str]:
     mode = str(server_spec.get("mode") or "").strip().lower()
-    if mode not in {"hub", "memory"}:
+    if mode not in {"hub", "memory", "dingtalk"}:
         raise ValueError(f"Unsupported stdio mode: {mode}")
     out = [*base_args, mode, "serve"]
     cfg_dir = str(server_spec.get("config_dir") or "").strip()
     if cfg_dir:
         out.extend(["--config-dir", cfg_dir])
+    if mode == "dingtalk":
+        dws_home = str(server_spec.get("dws_home") or "").strip()
+        if dws_home:
+            out.extend(["--dws-home", str(Path(dws_home).expanduser().resolve())])
     return out
 
 
@@ -734,6 +745,15 @@ def _extract_config_dir_from_args(args: list[str]) -> str:
         if a == "--config-dir" and i + 1 < len(args):
             return str(args[i + 1])
         if a.startswith("--config-dir="):
+            return a.split("=", 1)[1]
+    return ""
+
+
+def _extract_dws_home_from_args(args: list[str]) -> str:
+    for i, a in enumerate(args):
+        if a == "--dws-home" and i + 1 < len(args):
+            return str(args[i + 1])
+        if a.startswith("--dws-home="):
             return a.split("=", 1)[1]
     return ""
 
@@ -796,6 +816,8 @@ def _parse_json_mcp_entry(cfg: dict[str, Any], *, fmt: str = "standard-json") ->
         mode = "hub"
     elif _is_memory_serve_args(args):
         mode = "memory"
+    elif _is_dingtalk_serve_args(args):
+        mode = "dingtalk"
     else:
         mode = "stdio"
     return cmd, args, url, hdrs, mode
@@ -913,10 +935,12 @@ def _build_json_server_entry(
             entry = {"type": "stdio", **entry}
         return entry
 
-    if mode in {"hub", "memory"}:
+    if mode in {"hub", "memory", "dingtalk"}:
         m_args = _format_stdio_mode_args(base_args, server_spec)
         exp_user = explicit_kb_user()
         env_map = {"PYTHONUTF8": "1"}
+        if mode == "dingtalk":
+            env_map["DWS_ALLOW_SEND"] = "0"
         if exp_user:
             env_map["WCTX_USER"] = exp_user
         if client_id:
@@ -1059,6 +1083,8 @@ def _inspect_codex_toml(path: Path) -> tuple[dict[str, dict[str, Any]], int]:
                 c_mode = "hub"
             elif _is_memory_serve_args(args):
                 c_mode = "memory"
+            elif _is_dingtalk_serve_args(args):
+                c_mode = "dingtalk"
             else:
                 c_mode = "stdio"
             out[srv_part] = {
@@ -1101,13 +1127,15 @@ def _format_codex_section(
             env_items.append(f"WCTX_TOKEN = {json.dumps(token, ensure_ascii=False)}")
         return f"{hdr}\ncommand = {json.dumps(cmd, ensure_ascii=False)}\nargs = [{args_json}]\nenv = {{ {', '.join(env_items)} }}\n"
 
-    if mode in {"hub", "memory"}:
+    if mode in {"hub", "memory", "dingtalk"}:
         m_args = _format_stdio_mode_args(base_args, server_spec)
         args_json = ", ".join(json.dumps(x, ensure_ascii=False) for x in m_args)
         exp_user = explicit_kb_user()
         env_items = []
         if exp_user:
             env_items.append(f"WCTX_USER = {json.dumps(exp_user, ensure_ascii=False)}")
+        if mode == "dingtalk":
+            env_items.append('DWS_ALLOW_SEND = "0"')
         env_items.extend(['WCTX_CLIENT = "codex"', 'PYTHONUTF8 = "1"'])
         return (
             f"{hdr}\n"
@@ -1278,6 +1306,8 @@ def _inspect_dsh_yaml(path: Path) -> tuple[dict[str, dict[str, Any]], int]:
                     d_mode = "hub"
                 elif _is_memory_serve_args(args):
                     d_mode = "memory"
+                elif _is_dingtalk_serve_args(args):
+                    d_mode = "dingtalk"
                 else:
                     d_mode = "stdio"
                 out[srv_name] = {
@@ -1327,7 +1357,7 @@ def _render_dsh_managed_block(
             url = str(s["url"])
             token = str(s.get("token") or "")
             s_args = [*base_args, "bridge", "--url", url]
-        elif mode in {"hub", "memory"}:
+        elif mode in {"hub", "memory", "dingtalk"}:
             if mode == "memory":
                 has_memory = True
             s_args = _format_stdio_mode_args(base_args, s)
@@ -1350,10 +1380,12 @@ def _render_dsh_managed_block(
         for arg in s_args:
             lines.append(f"          - {_yaml_single_quote(arg)}")
         lines.append("        env:")
-        if mode in {"hub", "memory"}:
+        if mode in {"hub", "memory", "dingtalk"}:
             exp_user = explicit_kb_user()
             if exp_user:
                 lines.append(f"          WCTX_USER: {_yaml_single_quote(exp_user)}")
+            if mode == "dingtalk":
+                lines.append("          DWS_ALLOW_SEND: '0'")
         else:
             lines.append(f"          WCTX_USER: {_yaml_single_quote(kb_user)}")
         lines.extend([
@@ -1400,11 +1432,15 @@ def _patch_dsh_yaml(
     if not remove_unlisted_wctx:
         for old_name, old_info in existing.items():
             if old_name not in desired_names:
-                if old_info.get("mode") in {"memory", "hub"}:
+                if old_info.get("mode") in {"memory", "hub", "dingtalk"}:
                     cfg_dir = _extract_config_dir_from_args(list(old_info.get("args") or ()))
                     spec_m: dict[str, Any] = {"server_name": old_name, "mode": str(old_info.get("mode"))}
                     if cfg_dir:
                         spec_m["config_dir"] = cfg_dir
+                    if old_info.get("mode") == "dingtalk":
+                        dws_home = _extract_dws_home_from_args(list(old_info.get("args") or ()))
+                        if dws_home:
+                            spec_m["dws_home"] = dws_home
                     merged_list.append(spec_m)
                 elif old_info.get("vault_path"):
                     merged_list.append({"server_name": old_name, "mode": "stdio", "vault_path": old_info["vault_path"]})
@@ -1840,6 +1876,8 @@ def _parse_hermes_server_entry(
         h_mode = "hub"
     elif _is_memory_serve_args(args):
         h_mode = "memory"
+    elif _is_dingtalk_serve_args(args):
+        h_mode = "dingtalk"
     else:
         h_mode = "stdio"
 
@@ -1916,12 +1954,14 @@ def _format_hermes_server_entry(
         ]
         if token:
             env_pairs.append(("WCTX_TOKEN", token))
-    elif mode in {"hub", "memory"}:
+    elif mode in {"hub", "memory", "dingtalk"}:
         s_args = _format_stdio_mode_args(base_args, server_spec)
         env_pairs = []
         exp_user = explicit_kb_user()
         if exp_user:
             env_pairs.append(("WCTX_USER", exp_user))
+        if mode == "dingtalk":
+            env_pairs.append(("DWS_ALLOW_SEND", "0"))
         env_pairs.extend([
             ("WCTX_CLIENT", "hermes"),
             ("PYTHONUTF8", "1"),
@@ -2126,7 +2166,7 @@ def discover_vaults_from_clients(*, home: Path | None = None) -> list[dict[str, 
     seen_paths: set[str] = set()
     for client in inspect_all_clients(home=home):
         for sname, info in client["configured_servers"].items():
-            if info.get("mode") in {"hub", "memory"}:
+            if info.get("mode") in {"hub", "memory", "dingtalk"}:
                 continue
             vp = str(info.get("vault_path") or "").strip()
             if not vp:
@@ -2464,3 +2504,227 @@ def render_client_snippet(
         }
     }
     return json.dumps(obj, ensure_ascii=False, indent=2)
+
+
+DINGTALK_MCP_SERVER_NAME = "wiki-dingtalk"
+
+
+def _dsh_info_to_server_spec(name: str, info: dict[str, Any]) -> dict[str, Any] | None:
+    mode = str(info.get("mode") or "stdio")
+    args = list(info.get("args") or ())
+    if mode in {"memory", "hub", "dingtalk"}:
+        spec_m: dict[str, Any] = {"server_name": name, "mode": mode}
+        cfg_dir = _extract_config_dir_from_args(args)
+        if cfg_dir:
+            spec_m["config_dir"] = cfg_dir
+        if mode == "dingtalk":
+            dws_home = _extract_dws_home_from_args(args)
+            if dws_home:
+                spec_m["dws_home"] = dws_home
+        return spec_m
+    if mode in {"http", "bridge"} and info.get("url"):
+        return {"server_name": name, "mode": mode, "url": str(info["url"])}
+    if info.get("vault_path"):
+        return {"server_name": name, "mode": "stdio", "vault_path": str(info["vault_path"])}
+    return None
+
+
+def _remove_named_server_from_magpie(home: Path | None, server_name: str) -> bool:
+    h = (home or Path.home()).expanduser().resolve()
+    magpie_path = h / ".config" / "magpie" / "library.json"
+    if not magpie_path.is_file():
+        return False
+    try:
+        old_raw = magpie_path.read_text(encoding="utf-8")
+        lib = json.loads(old_raw)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(lib, dict) or not isinstance(lib.get("mcp"), list):
+        return False
+    changed = False
+    new_mcp: list[Any] = []
+    for item in lib["mcp"]:
+        if isinstance(item, dict) and str(item.get("name") or "").strip() == server_name:
+            c_str = str(item.get("command") or "")
+            a_lst = [str(x) for x in (item.get("args") or []) if isinstance(x, (str, int, float))]
+            u_str = str(item.get("url") or "") or _extract_url_from_args(a_lst)
+            hdrs = item.get("headers") if isinstance(item.get("headers"), dict) else None
+            if _is_wctx_entry(c_str, a_lst, u_str, hdrs):
+                changed = True
+                continue
+        new_mcp.append(item)
+    lib["mcp"] = new_mcp
+    applied = lib.get("applied")
+    if isinstance(applied, dict):
+        for ag_cfg in applied.values():
+            if isinstance(ag_cfg, dict) and isinstance(ag_cfg.get("mcp"), list):
+                filtered = [x for x in ag_cfg["mcp"] if str(x) != server_name]
+                if len(filtered) != len(ag_cfg["mcp"]):
+                    ag_cfg["mcp"] = filtered
+                    changed = True
+    if changed:
+        _atomic_write_with_backup(magpie_path, json.dumps(lib, ensure_ascii=False, indent=2) + "\n")
+    return changed
+
+
+def _remove_named_server_from_client(
+    spec: ClientSpec,
+    server_name: str,
+    *,
+    home: Path | None = None,
+    config_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    cpath = spec.config_path(home)
+    if not cpath.is_file():
+        return {"client_id": spec.id, "client_name": spec.name, "path": str(cpath), "written": [], "removed": []}
+    removed: list[str] = []
+    if spec.format == "dsh-yaml":
+        from .agent_triggers import dsh_plugin_path
+
+        plugin_file = dsh_plugin_path(config_dir)
+        targets = [cpath]
+        h = (home or Path.home()).expanduser().resolve()
+        web_cpath = h / ".dsh" / "profiles" / "web" / "cordis.patch.yml"
+        if web_cpath != cpath and web_cpath.is_file():
+            targets.append(web_cpath)
+        for tpath in targets:
+            existing = _read_dsh_wctx_servers(tpath)
+            if server_name not in existing:
+                continue
+            remaining = [
+                item
+                for nm, info in existing.items()
+                if nm != server_name
+                for item in (_dsh_info_to_server_spec(nm, info),)
+                if item is not None
+            ]
+            res = _patch_dsh_yaml(tpath, remaining, remove_unlisted_wctx=True, dsh_plugin_file=plugin_file)
+            if tpath == cpath:
+                removed = list(res.get("removed") or [])
+    elif spec.format == "hermes-yaml":
+        raw_text = cpath.read_text(encoding="utf-8")
+        lines = raw_text.splitlines()
+        located = _locate_hermes_mcp_section(lines)
+        if located is not None:
+            header_idx, section_end, entry_indent, _ = located
+            leading_lines, existing_entries = _split_hermes_server_entries(
+                lines[header_idx + 1 : section_end],
+                entry_indent,
+            )
+            rebuilt_lines: list[str] = []
+            for nm, entry_lines in existing_entries:
+                info = _parse_hermes_server_entry(nm, entry_lines, entry_indent)
+                if nm == server_name and info.get("is_wctx"):
+                    removed.append(nm)
+                    continue
+                rebuilt_lines.extend(entry_lines)
+            if removed:
+                if not rebuilt_lines and not any(ln.strip() for ln in leading_lines):
+                    sec_lines = ["mcp_servers: {}"]
+                else:
+                    sec_lines = ["mcp_servers:", *leading_lines, *rebuilt_lines]
+                new_text = "\n".join([*lines[:header_idx], *sec_lines, *lines[section_end:]]).rstrip("\n") + "\n"
+                _atomic_write_with_backup(cpath, new_text)
+    elif spec.format == "codex-toml":
+        existing_wctx = _read_codex_wctx_servers(cpath)
+        if server_name in existing_wctx:
+            lines = cpath.read_text(encoding="utf-8").splitlines()
+            kept_lines: list[str] = []
+            skipping = False
+            for ln in lines:
+                m = _TOML_HEADER_RE.match(ln)
+                if m:
+                    sec = m.group(1).strip()
+                    if sec.startswith("mcp_servers."):
+                        head_key = sec[len("mcp_servers."):].strip().split(".", 1)[0].strip('"').strip("'")
+                        skipping = head_key == server_name
+                    else:
+                        skipping = False
+                if not skipping:
+                    kept_lines.append(ln)
+            while kept_lines and not kept_lines[-1].strip():
+                kept_lines.pop()
+            final_text = ("\n".join(kept_lines) + "\n") if kept_lines else ""
+            _atomic_write_with_backup(cpath, final_text)
+            removed.append(server_name)
+    else:
+        root_key = _json_root_key_for_format(spec.format)
+        raw = cpath.read_text(encoding="utf-8").strip()
+        if raw:
+            loaded = _load_json_lenient(raw)
+            if isinstance(loaded, dict) and isinstance(loaded.get(root_key), dict):
+                mcp_map = loaded[root_key]
+                entry = mcp_map.get(server_name)
+                if isinstance(entry, dict):
+                    c_str, a_lst, u_str, hdrs, _ = _parse_json_mcp_entry(entry, fmt=spec.format)
+                    if _is_wctx_entry(c_str, a_lst, u_str, hdrs):
+                        mcp_map.pop(server_name, None)
+                        removed.append(server_name)
+                        _atomic_write_with_backup(cpath, json.dumps(loaded, ensure_ascii=False, indent=2) + "\n")
+    return {"client_id": spec.id, "client_name": spec.name, "path": str(cpath), "written": [], "removed": removed}
+
+
+def sync_dingtalk_mcp_clients(
+    config_dir: Path | str,
+    *,
+    enable: bool = True,
+    dws_home: Path | str | None = None,
+    home: Path | None = None,
+    client_ids: list[str] | tuple[str, ...] | None = None,
+    sync_magpie: bool = True,
+    server_name: str = DINGTALK_MCP_SERVER_NAME,
+) -> list[dict[str, Any]]:
+    """Opt-in write or remove the local-only `wiki-dingtalk` MCP entry across detected AI clients.
+
+    Preserves unrelated vault, `wiki-hub`, `wiki-memory`, and third-party MCP entries.
+    `--config-dir` always refers to `wctx_config_dir`; `--dws-home` is emitted solely for
+    `mode == "dingtalk"` when explicitly provided.
+    """
+    cfg_dir = str(Path(config_dir).expanduser().resolve())
+    sname = str(server_name or DINGTALK_MCP_SERVER_NAME).strip() or DINGTALK_MCP_SERVER_NAME
+
+    if client_ids is not None:
+        target_specs: list[ClientSpec] = []
+        for cid in client_ids:
+            spec = CLIENT_BY_ID.get(str(cid).strip())
+            if spec is None:
+                raise ValueError(f"Unsupported client '{cid}'; choose from {list(CLIENT_BY_ID)}")
+            target_specs.append(spec)
+    else:
+        target_specs = []
+        for info in inspect_all_clients(home=home):
+            if info.get("installed") or info.get("config_exists"):
+                spec = CLIENT_BY_ID.get(str(info["id"]))
+                if spec is not None:
+                    target_specs.append(spec)
+
+    results: list[dict[str, Any]] = []
+    if enable:
+        server_spec: dict[str, Any] = {
+            "server_name": sname,
+            "mode": "dingtalk",
+            "config_dir": cfg_dir,
+        }
+        if dws_home is not None and str(dws_home).strip():
+            server_spec["dws_home"] = str(Path(dws_home).expanduser().resolve())
+        for spec in target_specs:
+            res = sync_client_mcp_config(
+                spec.id,
+                [server_spec],
+                remove_unlisted_wctx=False,
+                home=home,
+                sync_magpie=False,
+                sync_triggers=False,
+                config_dir=cfg_dir,
+            )
+            results.append(res)
+        if sync_magpie and target_specs:
+            _sync_magpie_library_if_present(home, [server_spec], remove_unlisted_wctx=False)
+    else:
+        for spec in target_specs:
+            results.append(
+                _remove_named_server_from_client(spec, sname, home=home, config_dir=cfg_dir)
+            )
+        if sync_magpie:
+            _remove_named_server_from_magpie(home, sname)
+    return results
