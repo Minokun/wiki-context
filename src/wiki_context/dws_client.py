@@ -16,6 +16,7 @@ Provides:
 from __future__ import annotations
 
 import atexit
+import contextlib
 import hashlib
 import json
 import os
@@ -24,6 +25,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -33,11 +35,11 @@ import urllib.request
 import uuid
 import zipfile
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from .net import ssl_context
 from .qr_svg import render_qr_svg_data_uri
-from .state_lock import resolve_external_tool
+from .state_lock import atomic_write_json, file_lock, resolve_external_tool
 from .telemetry import apply_secret_scrub
 
 DEFAULT_MAX_STAGE_FILE_BYTES = 50 * 1024 * 1024  # 50 MiB
@@ -58,6 +60,7 @@ DWS_READONLY_ALLOWLIST: frozenset[tuple[str, str]] = frozenset(
         ("chat", "+chat-messages"),
         ("chat", "+search-msg"),
         ("chat", "+conversation-info"),
+        ("chat", "message"),
         ("aisearch", "+search-person"),
         ("aisearch", "enterprise"),
         ("wiki", "+space-list"),
@@ -94,11 +97,18 @@ DWS_READONLY_ALLOWLIST: frozenset[tuple[str, str]] = frozenset(
 
 _MINUTES_TAG_ALLOWED_SUBCOMMANDS = frozenset({"list", "query"})
 _NESTED_READONLY_SUBCOMMANDS: dict[tuple[str, str], frozenset[str]] = {
+    ("chat", "message"): frozenset({"list-all"}),
     ("minutes", "tag"): _MINUTES_TAG_ALLOWED_SUBCOMMANDS,
     ("sheet", "range"): frozenset({"read", "get"}),
     ("aitable", "table"): frozenset({"list", "get"}),
     ("aitable", "record"): frozenset({"list", "query", "get"}),
 }
+
+AUTH_STATES: frozenset[str] = frozenset({"ACTIVE", "LOGIN_IN_PROGRESS", "LOGOUT_PARTIAL", "LOGGED_OUT"})
+CMD_LOCK_FILENAME = ".dws.cmd.lock"
+LOGIN_LOCK_FILENAME = ".dws.login.lock"
+LOGIN_STATE_FILENAME = ".dws.login.json"
+LOGIN_LOCK_TIMEOUT_SEC = 15.0
 
 _FORBIDDEN_FLAGS = frozenset(
     {
@@ -213,6 +223,211 @@ def _validate_readonly_command(service: str, subcommand: str, args: list[str]) -
         flag_name = s.split("=", 1)[0]
         if flag_name in _FORBIDDEN_FLAGS:
             raise DwsWriteBlockedError(f"Blocked forbidden dws flag: {flag_name}")
+
+
+def _terminate_pid_group(pid: int | None, pgid: int | None = None, *, wait_sec: float = 3.0) -> None:
+    """Safely terminate a cross-process child or process group without ever signalling self or init."""
+    try:
+        pid_int = int(pid) if pid is not None else 0
+    except (TypeError, ValueError):
+        pid_int = 0
+    try:
+        pgid_int = int(pgid) if pgid is not None else 0
+    except (TypeError, ValueError):
+        pgid_int = 0
+
+    if pid_int <= 1 and pgid_int <= 1:
+        return
+    my_pid = os.getpid()
+    if pid_int == my_pid:
+        return
+
+    if os.name == "nt":
+        if pid_int > 1:
+            try:
+                subprocess.run(
+                    ["taskkill", "/T", "/F", "/PID", str(pid_int)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+        return
+
+    my_pgrp = os.getpgrp()
+    target_pgid = pgid_int if pgid_int > 1 else 0
+    if target_pgid == 0 and pid_int > 1:
+        try:
+            cand = os.getpgid(pid_int)
+            if cand > 1:
+                target_pgid = cand
+        except (ProcessLookupError, PermissionError, OSError):
+            target_pgid = 0
+
+    use_pgid = target_pgid > 1 and target_pgid != my_pgrp
+    if not use_pgid and pid_int <= 1:
+        return
+
+    def _is_alive() -> bool:
+        try:
+            if use_pgid:
+                os.killpg(target_pgid, 0)
+            else:
+                os.kill(pid_int, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+
+    try:
+        if use_pgid:
+            os.killpg(target_pgid, signal.SIGTERM)
+        else:
+            os.kill(pid_int, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        return
+
+    deadline = time.monotonic() + max(0.0, float(wait_sec))
+    while time.monotonic() < deadline:
+        if not _is_alive():
+            return
+        time.sleep(0.05)
+
+    try:
+        if use_pgid:
+            os.killpg(target_pgid, signal.SIGKILL)
+        else:
+            os.kill(pid_int, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+def _extract_pid_pgid(proc: Any) -> tuple[int | None, int | None]:
+    raw_pid = getattr(proc, "pid", None)
+    try:
+        pid = int(raw_pid) if raw_pid is not None else None
+    except (TypeError, ValueError):
+        return None, None
+    if pid is None or pid <= 1:
+        return None, None
+    if os.name == "nt":
+        return pid, None
+    try:
+        pgid = int(os.getpgid(pid))
+        if pgid <= 1 or pgid == os.getpgrp():
+            return pid, None
+        return pid, pgid
+    except (ProcessLookupError, PermissionError, OSError):
+        return pid, None
+
+
+def _default_auth_state(*, state: str = "ACTIVE", logged_out_all: bool = False) -> dict[str, Any]:
+    eff_state = state if state in AUTH_STATES else "LOGGED_OUT"
+    return {
+        "auth_epoch": 0,
+        "state": eff_state,
+        "revoked_profiles": [],
+        "logged_out_all": bool(logged_out_all),
+        "prev_state": eff_state,
+        "prev_revoked_profiles": [],
+        "active_pid": None,
+        "active_pgid": None,
+        "active_session_id": "",
+        "updated_at": 0.0,
+    }
+
+
+def _normalize_auth_state(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return _default_auth_state(state="LOGGED_OUT", logged_out_all=True)
+    st = str(raw.get("state") or "").strip().upper()
+    if st not in AUTH_STATES:
+        st = "LOGGED_OUT"
+    prev_st = str(raw.get("prev_state") or "").strip().upper()
+    if prev_st not in AUTH_STATES:
+        prev_st = "LOGGED_OUT" if st == "LOGGED_OUT" else "ACTIVE"
+    try:
+        epoch = max(0, int(raw.get("auth_epoch") or 0))
+    except (TypeError, ValueError):
+        epoch = 0
+
+    def _clean_profiles(val: Any) -> list[str]:
+        if not isinstance(val, (list, tuple, set)):
+            return []
+        out: list[str] = []
+        seen: set[str] = set()
+        for item in val:
+            s = str(item or "").strip()
+            if s and s not in seen:
+                seen.add(s)
+                out.append(s)
+        return out
+
+    def _clean_pid(val: Any) -> int | None:
+        if val is None or val == "":
+            return None
+        try:
+            iv = int(val)
+            return iv if iv > 1 else None
+        except (TypeError, ValueError):
+            return None
+
+    try:
+        updated_at = float(raw.get("updated_at") or 0.0)
+    except (TypeError, ValueError):
+        updated_at = 0.0
+
+    return {
+        "auth_epoch": epoch,
+        "state": st,
+        "revoked_profiles": _clean_profiles(raw.get("revoked_profiles")),
+        "logged_out_all": bool(raw.get("logged_out_all", st == "LOGGED_OUT")),
+        "prev_state": prev_st,
+        "prev_revoked_profiles": _clean_profiles(raw.get("prev_revoked_profiles")),
+        "active_pid": _clean_pid(raw.get("active_pid")),
+        "active_pgid": _clean_pid(raw.get("active_pgid")),
+        "active_session_id": str(raw.get("active_session_id") or "").strip(),
+        "updated_at": updated_at,
+    }
+
+
+def _read_auth_state_unlocked(dws_cfg_dir: Path) -> dict[str, Any]:
+    path = Path(dws_cfg_dir) / LOGIN_STATE_FILENAME
+    if not path.exists():
+        return _default_auth_state(state="ACTIVE", logged_out_all=False)
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return _default_auth_state(state="LOGGED_OUT", logged_out_all=True)
+    return _normalize_auth_state(raw)
+
+
+def _write_auth_state_unlocked(dws_cfg_dir: Path, state: dict[str, Any]) -> dict[str, Any]:
+    cfg_dir = Path(dws_cfg_dir)
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        try:
+            os.chmod(cfg_dir, 0o700)
+        except OSError:
+            pass
+    norm = _normalize_auth_state(state)
+    atomic_write_json(cfg_dir / LOGIN_STATE_FILENAME, norm, private_mode=True)
+    return norm
+
+
+def read_auth_state(dws_cfg_dir: Path | str) -> dict[str, Any]:
+    """Read authoritative `.dws.login.json` auth state under `.dws.login.lock`."""
+    cfg_dir = Path(dws_cfg_dir).expanduser().resolve()
+    lock_path = cfg_dir / LOGIN_LOCK_FILENAME
+    if not lock_path.parent.exists() and not (cfg_dir / LOGIN_STATE_FILENAME).exists():
+        return _default_auth_state(state="ACTIVE", logged_out_all=False)
+    with file_lock(lock_path, blocking=True, timeout=LOGIN_LOCK_TIMEOUT_SEC, busy_message="dws 登录状态锁繁忙"):
+        return dict(_read_auth_state_unlocked(cfg_dir))
 
 
 def _terminate_process_group(proc: subprocess.Popen[Any], *, wait_sec: float = 3.0) -> None:
@@ -475,12 +690,17 @@ class DwsBinaryManager:
         self,
         config_dir: Path,
         *,
+        dws_home: Path | None = None,
         bin_locator: Callable[[str], str | None] | None = None,
         version_runner: Callable[[list[str]], tuple[int, str, str]] | None = None,
         http_opener: Callable[..., Any] | None = None,
     ) -> None:
         self.config_dir = Path(config_dir).expanduser().resolve()
-        self.dws_home = self.config_dir / "integrations" / "dingtalk" / "dws_home"
+        if dws_home is not None and str(dws_home).strip():
+            self.dws_home = Path(dws_home).expanduser().resolve()
+        else:
+            self.dws_home = self.config_dir / "integrations" / "dingtalk" / "dws_home"
+        self.dws_cfg_dir = self.dws_home / ".dws"
         self.stage_root = self.config_dir / "tmp" / "dws-jobs"
         self.managed_bin_path = self.config_dir / "bin" / ("dws.exe" if os.name == "nt" else "dws")
         self._bin_locator = bin_locator or resolve_external_tool
@@ -489,12 +709,12 @@ class DwsBinaryManager:
 
     def ensure_dirs(self) -> None:
         self.dws_home.mkdir(parents=True, exist_ok=True)
-        (self.dws_home / ".dws").mkdir(parents=True, exist_ok=True)
+        self.dws_cfg_dir.mkdir(parents=True, exist_ok=True)
         self.stage_root.mkdir(parents=True, exist_ok=True)
         if os.name != "nt":
             try:
                 os.chmod(self.dws_home, 0o700)
-                os.chmod(self.dws_home / ".dws", 0o700)
+                os.chmod(self.dws_cfg_dir, 0o700)
             except OSError:
                 pass
 
@@ -696,7 +916,33 @@ class DwsReadOnlyRunner:
             raise DwsError("尚未安装 dws-cli，请先点击安装或配置本机 dws", category="discovery", reason="dws_missing")
         return bin_path
 
-    def run_json(
+    @contextlib.contextmanager
+    def _cmd_lock(self, eff_timeout: int) -> Iterator[None]:
+        self.binary_manager.ensure_dirs()
+        lock_path = self.binary_manager.dws_cfg_dir / CMD_LOCK_FILENAME
+        wait_sec = max(60.0, float(eff_timeout) + 40.0)
+        try:
+            cm = file_lock(
+                lock_path,
+                blocking=True,
+                timeout=wait_sec,
+                busy_message=f"另一个 dws 命令正在执行（等待超过 {int(wait_sec)}s）",
+            )
+            cm.__enter__()
+        except RuntimeError as exc:
+            raise DwsError(
+                str(exc) or "dws 命令锁繁忙，请稍后重试",
+                code=1,
+                category="api",
+                reason="dws_busy",
+                retryable=True,
+            ) from exc
+        try:
+            yield
+        finally:
+            cm.__exit__(*sys.exc_info())
+
+    def _exec_dws_unlocked(
         self,
         service: str,
         subcommand: str,
@@ -755,6 +1001,60 @@ class DwsReadOnlyRunner:
                 reason="invalid_json",
             ) from exc
 
+    def _exec_auth_logout_unlocked(
+        self,
+        bin_path: str,
+        *,
+        profile: str = "",
+        all_accounts: bool = False,
+        timeout_sec: int = 20,
+    ) -> None:
+        """Execute strictly `auth logout` under an already-held `.dws.cmd.lock`."""
+        cmd = _build_dws_argv(bin_path, ["auth", "logout", "--format", "json"])
+        prof = str(profile or "").strip()
+        if prof and not all_accounts:
+            cmd.extend(["--profile", prof])
+        try:
+            proc = self._subprocess_run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=max(5, int(timeout_sec)),
+                cwd=str(self.binary_manager.dws_home),
+                env=self._build_env(),
+                stdin=subprocess.DEVNULL,
+                shell=False,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise DwsError(f"退出钉钉登录失败: {exc}", category="internal") from exc
+        if int(proc.returncode) != 0:
+            raise _parse_dws_error(proc.stderr or "", proc.stdout or "", int(proc.returncode))
+
+    def run_json(
+        self,
+        service: str,
+        subcommand: str,
+        args: list[str] | None = None,
+        *,
+        profile: str = "",
+        timeout_sec: int | None = None,
+        cwd: Path | None = None,
+    ) -> Any:
+        extra = [str(a) for a in (args or [])]
+        _validate_readonly_command(service, subcommand, extra)
+        self._resolve_bin_or_raise()
+        eff_timeout = max(5, int(timeout_sec or self.default_timeout_sec))
+        with self._cmd_lock(eff_timeout):
+            return self._exec_dws_unlocked(
+                service,
+                subcommand,
+                extra,
+                profile=profile,
+                timeout_sec=eff_timeout,
+                cwd=cwd,
+            )
+
     def run_in_stage_dir(
         self,
         service: str,
@@ -778,15 +1078,19 @@ class DwsReadOnlyRunner:
         stage_dir = (self.binary_manager.stage_root / f"job-{uuid.uuid4().hex}").resolve()
         stage_dir.mkdir(parents=True, exist_ok=False)
         try:
-            extra_args = args_builder(rel_clean)
-            res = self.run_json(
-                service,
-                subcommand,
-                extra_args,
-                profile=profile,
-                timeout_sec=timeout_sec,
-                cwd=stage_dir,
-            )
+            extra_args = [str(a) for a in args_builder(rel_clean)]
+            _validate_readonly_command(service, subcommand, extra_args)
+            self._resolve_bin_or_raise()
+            eff_timeout = max(5, int(timeout_sec))
+            with self._cmd_lock(eff_timeout):
+                res = self._exec_dws_unlocked(
+                    service,
+                    subcommand,
+                    extra_args,
+                    profile=profile,
+                    timeout_sec=eff_timeout,
+                    cwd=stage_dir,
+                )
             found_files: list[Path] = []
             for p in stage_dir.rglob("*"):
                 if p.is_symlink():
@@ -943,6 +1247,19 @@ class DingTalkLoginManager:
         if register_atexit:
             atexit.register(self.shutdown)
 
+    @contextlib.contextmanager
+    def _login_lock(self) -> Iterator[None]:
+        cfg_dir = self.binary_manager.dws_cfg_dir
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        lock_path = cfg_dir / LOGIN_LOCK_FILENAME
+        with file_lock(
+            lock_path,
+            blocking=True,
+            timeout=LOGIN_LOCK_TIMEOUT_SEC,
+            busy_message="dws 登录状态锁繁忙",
+        ):
+            yield
+
     def _build_env(self, *, intl: bool = False, lang: str = "zh") -> dict[str, str]:
         self.binary_manager.ensure_dirs()
         return _build_isolated_dws_env(self.binary_manager.dws_home, intl=intl, lang=lang)
@@ -1002,31 +1319,56 @@ class DingTalkLoginManager:
 
         session_id = uuid.uuid4().hex[:16]
         now = time.time()
-        with self._lock:
-            old_proc = self._kill_active_locked()
-            self._sessions[session_id] = {
-                "session_id": session_id,
-                "mode_used": req_mode,
-                "mode_forced": mode_forced,
-                "intl": bool(intl),
-                "state": "STARTING",
-                "verification_uri": "",
-                "user_code": "",
-                "qr_svg_data_uri": "",
-                "pat_auth_uri": "",
-                "pat_user_code": "",
-                "pat_message": "",
-                "pat_qr_svg_data_uri": "",
-                "expires_at": int(now + DEFAULT_LOGIN_EXPIRES_SEC),
-                "profiles": [],
-                "needs_profile_pick": False,
-                "error": "",
-                "_lines": [],
-            }
-            self._active_session_id = session_id
+        dws_cfg_dir = self.binary_manager.dws_cfg_dir
+        with self._login_lock():
+            with self._lock:
+                disk = _read_auth_state_unlocked(dws_cfg_dir)
+                old_proc = self._kill_active_locked()
+                old_pid = disk.get("active_pid")
+                old_pgid = disk.get("active_pgid")
+                if disk["state"] == "LOGIN_IN_PROGRESS":
+                    prev_state = str(disk["prev_state"])
+                    prev_revoked = list(disk["prev_revoked_profiles"])
+                else:
+                    prev_state = str(disk["state"])
+                    prev_revoked = list(disk["revoked_profiles"])
+                session_epoch = int(disk["auth_epoch"]) + 1
+                self._sessions[session_id] = {
+                    "session_id": session_id,
+                    "session_epoch": session_epoch,
+                    "stale_epoch": False,
+                    "mode_used": req_mode,
+                    "mode_forced": mode_forced,
+                    "intl": bool(intl),
+                    "state": "STARTING",
+                    "verification_uri": "",
+                    "user_code": "",
+                    "qr_svg_data_uri": "",
+                    "pat_auth_uri": "",
+                    "pat_user_code": "",
+                    "pat_message": "",
+                    "pat_qr_svg_data_uri": "",
+                    "expires_at": int(now + DEFAULT_LOGIN_EXPIRES_SEC),
+                    "profiles": [],
+                    "needs_profile_pick": False,
+                    "error": "",
+                    "_lines": [],
+                }
+                self._active_session_id = session_id
+                disk["auth_epoch"] = session_epoch
+                disk["state"] = "LOGIN_IN_PROGRESS"
+                disk["prev_state"] = prev_state
+                disk["prev_revoked_profiles"] = prev_revoked
+                disk["active_pid"] = None
+                disk["active_pgid"] = None
+                disk["active_session_id"] = session_id
+                disk["updated_at"] = now
+                _write_auth_state_unlocked(dws_cfg_dir, disk)
 
         if old_proc is not None:
             _terminate_process_group(old_proc)
+        if old_pid and (old_proc is None or getattr(old_proc, "pid", None) != old_pid):
+            _terminate_pid_group(old_pid, old_pgid)
 
         popen_kwargs: dict[str, Any] = {
             "stdout": subprocess.PIPE,
@@ -1046,23 +1388,45 @@ class DingTalkLoginManager:
         try:
             proc = self._popen_factory(cmd, **popen_kwargs)
         except OSError as exc:
-            with self._lock:
-                if session_id in self._sessions:
-                    self._sessions[session_id]["state"] = "FAILED"
-                    self._sessions[session_id]["error"] = apply_secret_scrub(f"启动登录进程失败: {exc}")
-                if self._active_session_id == session_id:
-                    self._active_session_id = ""
+            with self._login_lock():
+                with self._lock:
+                    if session_id in self._sessions:
+                        self._sessions[session_id]["state"] = "FAILED"
+                        self._sessions[session_id]["error"] = apply_secret_scrub(f"启动登录进程失败: {exc}")
+                    if self._active_session_id == session_id:
+                        self._active_session_id = ""
+                    disk = _read_auth_state_unlocked(dws_cfg_dir)
+                    if int(disk["auth_epoch"]) == session_epoch:
+                        disk["state"] = disk["prev_state"]
+                        disk["revoked_profiles"] = list(disk["prev_revoked_profiles"])
+                        disk["active_pid"] = None
+                        disk["active_pgid"] = None
+                        disk["active_session_id"] = ""
+                        disk["updated_at"] = time.time()
+                        _write_auth_state_unlocked(dws_cfg_dir, disk)
             raise DwsError(f"启动登录进程失败: {exc}", category="internal") from exc
 
+        proc_pid, proc_pgid = _extract_pid_pgid(proc)
         ready_evt = threading.Event()
-        with self._lock:
-            # Handle race where cancel/supersede happened during Popen
-            if self._active_session_id != session_id:
-                stale_proc = proc
-            else:
-                self._active_proc = proc
-                stale_proc = None
-                self._schedule_watchdog_locked(session_id, DEFAULT_LOGIN_EXPIRES_SEC)
+        with self._login_lock():
+            with self._lock:
+                disk = _read_auth_state_unlocked(dws_cfg_dir)
+                # Handle race where cancel/supersede/logout happened during Popen
+                if int(disk["auth_epoch"]) != session_epoch or self._active_session_id != session_id:
+                    stale_proc = proc
+                    sess = self._sessions.get(session_id)
+                    if sess is not None and sess.get("state") in {"STARTING", "WAITING_SCAN"}:
+                        sess["state"] = "CANCELLED"
+                        sess["stale_epoch"] = True
+                        sess["error"] = "登录会话已过期或被注销取消"
+                else:
+                    self._active_proc = proc
+                    stale_proc = None
+                    disk["active_pid"] = proc_pid
+                    disk["active_pgid"] = proc_pgid
+                    disk["updated_at"] = time.time()
+                    _write_auth_state_unlocked(dws_cfg_dir, disk)
+                    self._schedule_watchdog_locked(session_id, DEFAULT_LOGIN_EXPIRES_SEC, session_epoch=session_epoch)
 
         if stale_proc is not None:
             _terminate_process_group(stale_proc)
@@ -1074,7 +1438,7 @@ class DingTalkLoginManager:
                 return
             with self._lock:
                 sess = self._sessions.get(session_id)
-                if not sess or sess.get("state") in {"CANCELLED", "EXPIRED", "FAILED", "AUTHENTICATED"}:
+                if not sess or sess.get("state") in {"CANCELLED", "EXPIRED", "FAILED", "AUTHENTICATED", "PAT_PENDING"}:
                     return
                 sess["_lines"].append(clean)
                 uri, code, exp_sec = _extract_device_prompt(sess["_lines"])
@@ -1086,7 +1450,7 @@ class DingTalkLoginManager:
                     sess["user_code"] = code
                 if exp_sec and exp_sec != DEFAULT_LOGIN_EXPIRES_SEC:
                     sess["expires_at"] = int(time.time() + exp_sec)
-                    self._schedule_watchdog_locked(session_id, exp_sec)
+                    self._schedule_watchdog_locked(session_id, exp_sec, session_epoch=session_epoch)
                 if updated_uri:
                     try:
                         sess["qr_svg_data_uri"] = render_qr_svg_data_uri(uri, module_px=6, border=4)
@@ -1119,74 +1483,176 @@ class DingTalkLoginManager:
             rc = proc.wait()
             t_out.join(timeout=2.0)
             t_err.join(timeout=2.0)
-            with self._lock:
-                captured_lines = list(self._sessions.get(session_id, {}).get("_lines") or [])
+
+            # Fence BEFORE calling _fetch_profiles_safe()
+            try:
+                with self._login_lock():
+                    with self._lock:
+                        disk_pre = _read_auth_state_unlocked(dws_cfg_dir)
+                        pre_stale = (
+                            int(disk_pre["auth_epoch"]) != session_epoch
+                            or disk_pre["state"] == "LOGGED_OUT"
+                        )
+                        sess_pre = self._sessions.get(session_id)
+                        if pre_stale or (sess_pre is not None and sess_pre.get("state") in {"CANCELLED", "EXPIRED"}):
+                            if self._active_proc is proc:
+                                self._active_proc = None
+                                self._cancel_timer_locked()
+                            if self._active_session_id == session_id:
+                                self._active_session_id = ""
+                            if pre_stale and sess_pre is not None and sess_pre.get("state") in {"STARTING", "WAITING_SCAN"}:
+                                sess_pre["state"] = "CANCELLED"
+                                sess_pre["stale_epoch"] = True
+                                sess_pre["error"] = "登录会话已过期或被注销取消"
+                            ready_evt.set()
+                            return
+                        captured_lines = list(sess_pre.get("_lines") or []) if sess_pre else []
+            except OSError:
+                ready_evt.set()
+                return
+
             pat_info = _extract_pat_pending(captured_lines)
-            profiles: list[dict[str, Any]] = []
-            if rc == 0 or pat_info is not None:
-                profiles = self._fetch_profiles_safe()
-            elif not profiles:
-                profiles = self._fetch_profiles_safe()
-            with self._lock:
-                self._cancel_timer_locked()
-                if self._active_proc is proc:
-                    self._active_proc = None
-                sess = self._sessions.get(session_id)
-                if sess is not None and sess.get("state") in {"STARTING", "WAITING_SCAN"}:
-                    if pat_info is not None:
-                        pat_uri = str(pat_info.get("uri") or "")
-                        pat_qr = ""
-                        if pat_uri:
-                            try:
-                                pat_qr = render_qr_svg_data_uri(pat_uri, module_px=5, border=4)
-                            except ValueError:
-                                pat_qr = ""
-                        sess["state"] = "PAT_PENDING"
-                        sess["pat_auth_uri"] = pat_uri
-                        sess["pat_user_code"] = str(pat_info.get("user_code") or "")
-                        sess["pat_message"] = str(pat_info.get("message") or "账号已登录，请确认数据访问权限")
-                        sess["pat_qr_svg_data_uri"] = pat_qr
-                        sess["profiles"] = profiles
-                        sess["needs_profile_pick"] = compute_needs_profile_pick(profiles, active_profile_hint)
-                        sess["error"] = ""
-                    elif rc == 0:
-                        sess["state"] = "AUTHENTICATED"
-                        sess["profiles"] = profiles
-                        sess["needs_profile_pick"] = compute_needs_profile_pick(profiles, active_profile_hint)
-                    else:
-                        joined = " ".join(sess["_lines"][-3:])
-                        sess["state"] = "FAILED"
-                        if profiles:
+            profiles = self._fetch_profiles_safe()
+
+            # Fence again BEFORE committing final state
+            with self._login_lock():
+                with self._lock:
+                    if self._active_proc is proc:
+                        self._active_proc = None
+                        self._cancel_timer_locked()
+                    if self._active_session_id == session_id:
+                        self._active_session_id = ""
+                    disk = _read_auth_state_unlocked(dws_cfg_dir)
+                    sess = self._sessions.get(session_id)
+                    epoch_ok = (
+                        int(disk["auth_epoch"]) == session_epoch
+                        and disk["state"] != "LOGGED_OUT"
+                    )
+                    if not epoch_ok:
+                        if sess is not None and sess.get("state") in {"STARTING", "WAITING_SCAN"}:
+                            sess["state"] = "CANCELLED"
+                            sess["stale_epoch"] = True
+                            sess["error"] = "登录会话已过期或被注销取消"
+                        ready_evt.set()
+                        return
+                    if sess is not None and sess.get("state") in {"STARTING", "WAITING_SCAN"}:
+                        if disk["state"] != "LOGIN_IN_PROGRESS" or disk.get("active_session_id") not in {"", session_id}:
+                            sess["state"] = "CANCELLED"
+                            sess["stale_epoch"] = True
+                            sess["error"] = "登录会话已取消或被新请求替代"
+                            ready_evt.set()
+                            return
+                        if pat_info is not None:
+                            pat_uri = str(pat_info.get("uri") or "")
+                            pat_qr = ""
+                            if pat_uri:
+                                try:
+                                    pat_qr = render_qr_svg_data_uri(pat_uri, module_px=5, border=4)
+                                except ValueError:
+                                    pat_qr = ""
+                            sess["state"] = "PAT_PENDING"
+                            sess["pat_auth_uri"] = pat_uri
+                            sess["pat_user_code"] = str(pat_info.get("user_code") or "")
+                            sess["pat_message"] = str(pat_info.get("message") or "账号已登录，请确认数据访问权限")
+                            sess["pat_qr_svg_data_uri"] = pat_qr
                             sess["profiles"] = profiles
                             sess["needs_profile_pick"] = compute_needs_profile_pick(profiles, active_profile_hint)
-                            sess["error"] = apply_secret_scrub(
-                                "账号登录可能已完成，但后续授权步骤中断；请点击「刷新」确认状态。"
-                            )
+                            sess["error"] = ""
+                            reauthed = {
+                                str(p.get("profile") or "").strip()
+                                for p in profiles
+                                if bool(p.get("token_valid", True)) and str(p.get("profile") or "").strip()
+                            }
+                            new_revoked = [rp for rp in disk["revoked_profiles"] if rp not in reauthed]
+                            disk["state"] = "ACTIVE"
+                            disk["logged_out_all"] = False
+                            disk["revoked_profiles"] = new_revoked
+                            disk["prev_state"] = "ACTIVE"
+                            disk["prev_revoked_profiles"] = list(new_revoked)
+                            disk["active_pid"] = None
+                            disk["active_pgid"] = None
+                            disk["active_session_id"] = ""
+                            disk["updated_at"] = time.time()
+                            _write_auth_state_unlocked(dws_cfg_dir, disk)
+                        elif rc == 0:
+                            sess["state"] = "AUTHENTICATED"
+                            sess["profiles"] = profiles
+                            sess["needs_profile_pick"] = compute_needs_profile_pick(profiles, active_profile_hint)
+                            reauthed = {
+                                str(p.get("profile") or "").strip()
+                                for p in profiles
+                                if bool(p.get("token_valid", True)) and str(p.get("profile") or "").strip()
+                            }
+                            new_revoked = [rp for rp in disk["revoked_profiles"] if rp not in reauthed]
+                            disk["state"] = "ACTIVE"
+                            disk["logged_out_all"] = False
+                            disk["revoked_profiles"] = new_revoked
+                            disk["prev_state"] = "ACTIVE"
+                            disk["prev_revoked_profiles"] = list(new_revoked)
+                            disk["active_pid"] = None
+                            disk["active_pgid"] = None
+                            disk["active_session_id"] = ""
+                            disk["updated_at"] = time.time()
+                            _write_auth_state_unlocked(dws_cfg_dir, disk)
                         else:
-                            sess["error"] = apply_secret_scrub(joined or f"登录进程异常退出 (code={rc})")
+                            joined = " ".join(sess["_lines"][-3:])
+                            sess["state"] = "FAILED"
+                            if profiles:
+                                sess["profiles"] = profiles
+                                sess["needs_profile_pick"] = compute_needs_profile_pick(profiles, active_profile_hint)
+                                sess["error"] = apply_secret_scrub(
+                                    "账号登录可能已完成，但后续授权步骤中断；请点击「刷新」确认状态。"
+                                )
+                            else:
+                                sess["error"] = apply_secret_scrub(joined or f"登录进程异常退出 (code={rc})")
+                            disk["state"] = disk["prev_state"]
+                            disk["revoked_profiles"] = list(disk["prev_revoked_profiles"])
+                            disk["active_pid"] = None
+                            disk["active_pgid"] = None
+                            disk["active_session_id"] = ""
+                            disk["updated_at"] = time.time()
+                            _write_auth_state_unlocked(dws_cfg_dir, disk)
             ready_evt.set()
 
         threading.Thread(target=_monitor, name=f"wctx-dws-login-{session_id}", daemon=True).start()
         ready_evt.wait(timeout=3.0)
         return self.get_status(session_id)
 
-    def _schedule_watchdog_locked(self, session_id: str, expires_in: int) -> None:
+    def _schedule_watchdog_locked(self, session_id: str, expires_in: int, *, session_epoch: int) -> None:
         self._cancel_timer_locked()
         delay = min(max(30, int(expires_in) + 15), MAX_LOGIN_WATCHDOG_SEC)
+        dws_cfg_dir = self.binary_manager.dws_cfg_dir
 
         def _on_expire() -> None:
             proc_to_kill: Any = None
-            with self._lock:
-                sess = self._sessions.get(session_id)
-                if sess and sess.get("state") in {"STARTING", "WAITING_SCAN"}:
-                    sess["state"] = "EXPIRED"
-                    sess["error"] = "二维码已过期，请重新生成"
-                if self._active_session_id == session_id:
-                    proc_to_kill = self._active_proc
-                    self._active_proc = None
-                    self._active_session_id = ""
+            old_pid: int | None = None
+            old_pgid: int | None = None
+            with self._login_lock():
+                with self._lock:
+                    sess = self._sessions.get(session_id)
+                    if sess and sess.get("state") in {"STARTING", "WAITING_SCAN"}:
+                        sess["state"] = "EXPIRED"
+                        sess["error"] = "二维码已过期，请重新生成"
+                    if self._active_session_id == session_id:
+                        proc_to_kill = self._active_proc
+                        self._active_proc = None
+                        self._active_session_id = ""
+                    disk = _read_auth_state_unlocked(dws_cfg_dir)
+                    if int(disk["auth_epoch"]) == session_epoch and disk.get("active_session_id") in {"", session_id}:
+                        old_pid = disk.get("active_pid")
+                        old_pgid = disk.get("active_pgid")
+                        disk["active_pid"] = None
+                        disk["active_pgid"] = None
+                        disk["active_session_id"] = ""
+                        if disk["state"] == "LOGIN_IN_PROGRESS":
+                            disk["state"] = disk["prev_state"]
+                            disk["revoked_profiles"] = list(disk["prev_revoked_profiles"])
+                        disk["updated_at"] = time.time()
+                        _write_auth_state_unlocked(dws_cfg_dir, disk)
             if proc_to_kill is not None:
                 _terminate_process_group(proc_to_kill)
+            if old_pid and (proc_to_kill is None or getattr(proc_to_kill, "pid", None) != old_pid):
+                _terminate_pid_group(old_pid, old_pgid)
 
         timer = threading.Timer(delay, _on_expire)
         timer.daemon = True
@@ -1195,28 +1661,48 @@ class DingTalkLoginManager:
 
     def get_status(self, session_id: str) -> dict[str, Any]:
         sid = str(session_id or "").strip()
-        with self._lock:
-            sess = self._sessions.get(sid)
-            if sess is None:
-                raise KeyError(f"Login session not found: {sid}")
-            return {
-                "session_id": sess["session_id"],
-                "mode_used": sess["mode_used"],
-                "mode_forced": sess["mode_forced"],
-                "intl": sess["intl"],
-                "state": sess["state"],
-                "verification_uri": sess["verification_uri"],
-                "user_code": sess["user_code"],
-                "qr_svg_data_uri": sess["qr_svg_data_uri"],
-                "pat_auth_uri": sess["pat_auth_uri"],
-                "pat_user_code": sess["pat_user_code"],
-                "pat_message": sess["pat_message"],
-                "pat_qr_svg_data_uri": sess["pat_qr_svg_data_uri"],
-                "expires_at": sess["expires_at"],
-                "profiles": list(sess["profiles"]),
-                "needs_profile_pick": bool(sess["needs_profile_pick"]),
-                "error": sess["error"],
-            }
+        dws_cfg_dir = self.binary_manager.dws_cfg_dir
+        with self._login_lock():
+            with self._lock:
+                sess = self._sessions.get(sid)
+                if sess is None:
+                    raise KeyError(f"Login session not found: {sid}")
+                disk = _read_auth_state_unlocked(dws_cfg_dir)
+                sess_epoch = int(sess.get("session_epoch") or 0)
+                disk_epoch = int(disk.get("auth_epoch") or 0)
+                disk_state = str(disk.get("state") or "")
+                stale_epoch = bool(sess.get("stale_epoch", False))
+                state_out = str(sess["state"])
+                err_out = str(sess["error"])
+                profiles_out = list(sess["profiles"])
+                needs_pick = bool(sess["needs_profile_pick"])
+                if disk_epoch != sess_epoch or disk_state == "LOGGED_OUT":
+                    stale_epoch = True
+                    state_out = "CANCELLED"
+                    profiles_out = []
+                    needs_pick = False
+                    if not err_out:
+                        err_out = "登录会话已过期或被注销取消"
+                return {
+                    "session_id": sess["session_id"],
+                    "auth_epoch": sess_epoch,
+                    "stale_epoch": stale_epoch,
+                    "mode_used": sess["mode_used"],
+                    "mode_forced": sess["mode_forced"],
+                    "intl": sess["intl"],
+                    "state": state_out,
+                    "verification_uri": sess["verification_uri"],
+                    "user_code": sess["user_code"],
+                    "qr_svg_data_uri": sess["qr_svg_data_uri"],
+                    "pat_auth_uri": sess["pat_auth_uri"],
+                    "pat_user_code": sess["pat_user_code"],
+                    "pat_message": sess["pat_message"],
+                    "pat_qr_svg_data_uri": sess["pat_qr_svg_data_uri"],
+                    "expires_at": sess["expires_at"],
+                    "profiles": profiles_out,
+                    "needs_profile_pick": needs_pick,
+                    "error": err_out,
+                }
 
     def current_state(self) -> str:
         with self._lock:
@@ -1227,52 +1713,178 @@ class DingTalkLoginManager:
 
     def cancel_login(self, session_id: str) -> dict[str, Any]:
         sid = str(session_id or "").strip()
+        dws_cfg_dir = self.binary_manager.dws_cfg_dir
         proc_to_kill: Any = None
-        with self._lock:
-            sess = self._sessions.get(sid)
-            if sess is None:
-                raise KeyError(f"Login session not found: {sid}")
-            if sess.get("state") in {"STARTING", "WAITING_SCAN"}:
-                sess["state"] = "CANCELLED"
-                sess["error"] = "用户已取消登录"
-            if self._active_session_id == sid:
-                proc_to_kill = self._active_proc
-                self._active_proc = None
-                self._active_session_id = ""
-                self._cancel_timer_locked()
-            state_out = str(sess["state"])
+        old_pid: int | None = None
+        old_pgid: int | None = None
+        with self._login_lock():
+            with self._lock:
+                sess = self._sessions.get(sid)
+                if sess is None:
+                    raise KeyError(f"Login session not found: {sid}")
+                sess_epoch = int(sess.get("session_epoch") or 0)
+                if sess.get("state") in {"STARTING", "WAITING_SCAN"}:
+                    sess["state"] = "CANCELLED"
+                    sess["error"] = "用户已取消登录"
+                if self._active_session_id == sid:
+                    proc_to_kill = self._active_proc
+                    self._active_proc = None
+                    self._active_session_id = ""
+                    self._cancel_timer_locked()
+                disk = _read_auth_state_unlocked(dws_cfg_dir)
+                if int(disk["auth_epoch"]) == sess_epoch and disk.get("active_session_id") in {"", sid}:
+                    old_pid = disk.get("active_pid")
+                    old_pgid = disk.get("active_pgid")
+                    disk["active_pid"] = None
+                    disk["active_pgid"] = None
+                    disk["active_session_id"] = ""
+                    if disk["state"] == "LOGIN_IN_PROGRESS":
+                        disk["state"] = disk["prev_state"]
+                        disk["revoked_profiles"] = list(disk["prev_revoked_profiles"])
+                    disk["updated_at"] = time.time()
+                    _write_auth_state_unlocked(dws_cfg_dir, disk)
+                state_out = str(sess["state"])
         if proc_to_kill is not None:
             _terminate_process_group(proc_to_kill)
-        return {"ok": True, "session_id": sid, "state": state_out}
+        if old_pid and (proc_to_kill is None or getattr(proc_to_kill, "pid", None) != old_pid):
+            _terminate_pid_group(old_pid, old_pgid)
+        return {"ok": True, "session_id": sid, "state": state_out, "auth_epoch": sess_epoch}
 
     def logout(self, *, profile: str = "", all_accounts: bool = False) -> dict[str, Any]:
-        bin_path, _ = self.binary_manager.resolve_binary()
-        if not bin_path:
-            return {"ok": True, "profiles": []}
-        cmd = _build_dws_argv(bin_path, ["auth", "logout", "--format", "json"])
         prof = str(profile or "").strip()
-        if prof and not all_accounts:
-            cmd.extend(["--profile", prof])
-        try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=20,
-                cwd=str(self.binary_manager.dws_home),
-                env=self._build_env(),
-                stdin=subprocess.DEVNULL,
-                shell=False,
-                check=False,
+        is_logout_all = bool(all_accounts or not prof)
+        bin_path, _ = self.binary_manager.resolve_binary()
+        dws_cfg_dir = self.binary_manager.dws_cfg_dir
+        old_proc: Any = None
+        old_pid: int | None = None
+        old_pgid: int | None = None
+        with self._login_lock():
+            with self._lock:
+                disk = _read_auth_state_unlocked(dws_cfg_dir)
+                logout_epoch = int(disk["auth_epoch"]) + 1
+                old_proc = self._kill_active_locked()
+                self._active_session_id = ""
+                old_pid = disk.get("active_pid")
+                old_pgid = disk.get("active_pgid")
+                for sess in self._sessions.values():
+                    if int(sess.get("session_epoch") or 0) < logout_epoch:
+                        if sess.get("state") in {"STARTING", "WAITING_SCAN"}:
+                            sess["state"] = "CANCELLED"
+                            sess["error"] = "登录会话已取消或被注销"
+                        sess["stale_epoch"] = True
+                new_revoked = list(disk.get("revoked_profiles") or [])
+                if not is_logout_all and prof not in new_revoked:
+                    new_revoked.append(prof)
+                pre_state = "LOGGED_OUT" if is_logout_all else "LOGOUT_PARTIAL"
+                disk["auth_epoch"] = logout_epoch
+                disk["state"] = pre_state
+                disk["revoked_profiles"] = new_revoked
+                disk["logged_out_all"] = is_logout_all
+                disk["prev_state"] = pre_state
+                disk["prev_revoked_profiles"] = list(new_revoked)
+                disk["active_pid"] = None
+                disk["active_pgid"] = None
+                disk["active_session_id"] = ""
+                disk["updated_at"] = time.time()
+                _write_auth_state_unlocked(dws_cfg_dir, disk)
+
+        if old_proc is not None:
+            _terminate_process_group(old_proc)
+        if old_pid and (old_proc is None or getattr(old_proc, "pid", None) != old_pid):
+            _terminate_pid_group(old_pid, old_pgid)
+
+        if not bin_path:
+            final_state = pre_state
+            with self._login_lock():
+                disk = _read_auth_state_unlocked(dws_cfg_dir)
+                if int(disk["auth_epoch"]) == logout_epoch:
+                    final_state = "LOGGED_OUT"
+                    disk["state"] = "LOGGED_OUT"
+                    disk["logged_out_all"] = True
+                    disk["prev_state"] = "LOGGED_OUT"
+                    disk["updated_at"] = time.time()
+                    _write_auth_state_unlocked(dws_cfg_dir, disk)
+                else:
+                    final_state = str(disk["state"])
+            return {"ok": True, "auth_epoch": logout_epoch, "profiles": [], "state": final_state}
+
+        rem_profiles: list[dict[str, Any]] = []
+        profiles_ok = False
+        with self.runner._cmd_lock(20):
+            self.runner._exec_auth_logout_unlocked(
+                bin_path,
+                profile=prof,
+                all_accounts=is_logout_all,
+                timeout_sec=20,
             )
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise DwsError(f"退出钉钉登录失败: {exc}", category="internal") from exc
-        if proc.returncode != 0:
-            raise _parse_dws_error(proc.stderr or "", proc.stdout or "", int(proc.returncode))
-        return {"ok": True, "profiles": self._fetch_profiles_safe()}
+            try:
+                pl_payload = self.runner._exec_dws_unlocked("profile", "list", [], timeout_sec=15)
+                rem_profiles = _parse_profiles_payload(pl_payload)
+                profiles_ok = True
+            except Exception:
+                rem_profiles = []
+                profiles_ok = False
+
+        final_state = pre_state
+        with self._login_lock():
+            with self._lock:
+                disk = _read_auth_state_unlocked(dws_cfg_dir)
+                if int(disk["auth_epoch"]) == logout_epoch:
+                    disk_revoked = set(disk.get("revoked_profiles") or [])
+                    has_valid_rem = profiles_ok and any(
+                        bool(p.get("token_valid", True)) and str(p.get("profile") or "").strip() not in disk_revoked
+                        for p in rem_profiles
+                    )
+                    if is_logout_all or (profiles_ok and not has_valid_rem):
+                        final_state = "LOGGED_OUT"
+                        disk["state"] = "LOGGED_OUT"
+                        disk["logged_out_all"] = True
+                    elif has_valid_rem:
+                        final_state = "ACTIVE"
+                        disk["state"] = "ACTIVE"
+                        disk["logged_out_all"] = False
+                    else:
+                        final_state = "LOGOUT_PARTIAL"
+                        disk["state"] = "LOGOUT_PARTIAL"
+                        disk["logged_out_all"] = False
+                    disk["prev_state"] = final_state
+                    disk["prev_revoked_profiles"] = list(disk.get("revoked_profiles") or [])
+                    disk["updated_at"] = time.time()
+                    _write_auth_state_unlocked(dws_cfg_dir, disk)
+                else:
+                    final_state = str(disk["state"])
+
+        return {"ok": True, "auth_epoch": logout_epoch, "profiles": rem_profiles, "state": final_state}
 
     def shutdown(self) -> None:
-        with self._lock:
-            proc = self._kill_active_locked()
+        dws_cfg_dir = self.binary_manager.dws_cfg_dir
+        old_pid: int | None = None
+        old_pgid: int | None = None
+        try:
+            with self._login_lock():
+                with self._lock:
+                    sid = self._active_session_id
+                    sess_epoch = int(self._sessions.get(sid, {}).get("session_epoch") or 0) if sid else 0
+                    proc = self._kill_active_locked()
+                    self._active_session_id = ""
+                    if sid and sess_epoch:
+                        disk = _read_auth_state_unlocked(dws_cfg_dir)
+                        if int(disk["auth_epoch"]) == sess_epoch and disk.get("active_session_id") in {"", sid}:
+                            old_pid = disk.get("active_pid")
+                            old_pgid = disk.get("active_pgid")
+                            disk["active_pid"] = None
+                            disk["active_pgid"] = None
+                            disk["active_session_id"] = ""
+                            if disk["state"] == "LOGIN_IN_PROGRESS":
+                                disk["state"] = disk["prev_state"]
+                                disk["revoked_profiles"] = list(disk["prev_revoked_profiles"])
+                            disk["updated_at"] = time.time()
+                            _write_auth_state_unlocked(dws_cfg_dir, disk)
+        except Exception:
+            with self._lock:
+                proc = self._kill_active_locked()
+                self._active_session_id = ""
         if proc is not None:
             _terminate_process_group(proc)
+        if old_pid and (proc is None or getattr(proc, "pid", None) != old_pid):
+            _terminate_pid_group(old_pid, old_pgid)

@@ -13,6 +13,10 @@ from pathlib import Path
 from unittest import mock
 
 from wiki_context.dws_client import (
+    AUTH_STATES,
+    CMD_LOCK_FILENAME,
+    LOGIN_LOCK_FILENAME,
+    LOGIN_STATE_FILENAME,
     DingTalkLoginManager,
     DwsBinaryManager,
     DwsError,
@@ -21,9 +25,12 @@ from wiki_context.dws_client import (
     _build_dws_argv,
     _build_isolated_dws_env,
     _parse_profiles_payload,
+    _terminate_pid_group,
     compute_needs_profile_pick,
     is_remote_client,
+    read_auth_state,
 )
+from wiki_context.state_lock import file_lock
 from wiki_context.qr_svg import (
     _V_SPECS_M,
     _build_base_matrix,
@@ -130,6 +137,10 @@ class TestDwsClientSecurity(unittest.TestCase):
 
         runner = DwsReadOnlyRunner(self.bin_mgr, subprocess_run=_fake_run)
         blocked_cases = [
+            ("auth", "logout", []),
+            ("auth", "logout", ["--profile", "c1:u1"]),
+            ("chat", "message", ["send", "--text", "hi"]),
+            ("chat", "message", ["--start", "2026-12-01"]),
             ("chat", "+messages-send", ["--group", "test", "--text", "hi"]),
             ("chat", "+dm", ["--to", "alice", "--text", "hi"]),
             ("mail", "send", []),
@@ -154,8 +165,9 @@ class TestDwsClientSecurity(unittest.TestCase):
                 runner.run_json(svc, sub, args)
         self.assertEqual(called, [])
 
-        # Read-only sheet & aitable subcommands MUST be allowed
+        # Read-only chat/message list-all, sheet & aitable subcommands MUST be allowed
         allowed_cases = [
+            ("chat", "message", ["list-all", "--start", "2026-12-01T00:00:00+08:00", "--end", "2026-12-02T00:00:00+08:00"]),
             ("sheet", "list", ["--node", "n1"]),
             ("sheet", "info", ["--node", "n1", "--sheet-id", "s1"]),
             ("sheet", "range", ["read", "--node", "n1", "--sheet-id", "s1", "--range", "A1:C5"]),
@@ -443,6 +455,276 @@ class TestDwsClientSecurity(unittest.TestCase):
             self.assertEqual(st["verification_uri"], long_url)
         finally:
             mgr.shutdown()
+
+    def test_explicit_dws_home_ignores_env_and_keeps_guards(self) -> None:
+        custom_home = self.cfg_dir / "custom_dws_home"
+        other_env_dir = self.cfg_dir / "other_env_dir"
+        with mock.patch.dict(
+            os.environ,
+            {"DWS_CONFIG_DIR": str(other_env_dir), "DWS_ALLOW_SEND": "1"},
+            clear=False,
+        ):
+            mgr = DwsBinaryManager(self.cfg_dir, dws_home=custom_home, version_runner=lambda _c: (0, "v1.0.0", ""))
+            self.assertEqual(mgr.dws_home, custom_home.resolve())
+            self.assertEqual(mgr.dws_cfg_dir, custom_home.resolve() / ".dws")
+            captured: dict[str, object] = {}
+
+            def _fake_run(cmd, **kwargs):
+                captured["env"] = kwargs["env"]
+                return subprocess.CompletedProcess(cmd, 0, stdout="{}", stderr="")
+
+            runner = DwsReadOnlyRunner(mgr, subprocess_run=_fake_run)
+            runner.run_json("auth", "status", [])
+            env = captured["env"]
+            assert isinstance(env, dict)
+            self.assertEqual(env["DWS_CONFIG_DIR"], str(custom_home.resolve() / ".dws"))
+            self.assertNotEqual(env["DWS_CONFIG_DIR"], str(other_env_dir))
+            self.assertEqual(env["DWS_ALLOW_SEND"], "0")
+            self.assertTrue(env["DWS_GUARD_HOME"])
+
+    def test_single_layer_cmd_lock_no_deadlock_and_busy_translation(self) -> None:
+        enter_counts = {"cmd": 0}
+        timeouts: list[float] = []
+        orig_file_lock = file_lock
+
+        def _counting_lock(lp, *, blocking=True, timeout=15.0, busy_message="busy"):
+            if Path(lp).name == CMD_LOCK_FILENAME:
+                enter_counts["cmd"] += 1
+                timeouts.append(timeout)
+            return orig_file_lock(lp, blocking=blocking, timeout=timeout, busy_message=busy_message)
+
+        def _fake_run(cmd, **kwargs):
+            cwd = Path(kwargs["cwd"])
+            f = cwd / "pack" / "summary.md"
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text("ok", encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, stdout="{}", stderr="")
+
+        runner = DwsReadOnlyRunner(self.bin_mgr, subprocess_run=_fake_run)
+        with mock.patch("wiki_context.dws_client.file_lock", side_effect=_counting_lock):
+            _res, sdir, files = runner.run_in_stage_dir(
+                "minutes",
+                "+export-pack",
+                lambda rel: ["--id", "t1", "--output", rel],
+                rel_output="./pack",
+                timeout_sec=180,
+            )
+            try:
+                self.assertEqual(len(files), 1)
+                self.assertEqual(enter_counts["cmd"], 1)
+                self.assertEqual(timeouts, [220.0])  # max(60, 180 + 40)
+            finally:
+                import shutil
+                shutil.rmtree(sdir, ignore_errors=True)
+
+        # Short timeout contention translates RuntimeError -> retryable dws_busy DwsError
+        def _busy_lock(*_args, **_kwargs):
+            raise RuntimeError("lock busy")
+
+        with mock.patch("wiki_context.dws_client.file_lock", side_effect=_busy_lock):
+            with self.assertRaises(DwsError) as ctx:
+                runner.run_json("auth", "status", [])
+            self.assertEqual(ctx.exception.category, "api")
+            self.assertEqual(ctx.exception.reason, "dws_busy")
+            self.assertTrue(ctx.exception.retryable)
+
+        # DwsError inside subprocess must NOT be swallowed as dws_busy
+        def _err_run(cmd, **_kwargs):
+            return subprocess.CompletedProcess(
+                cmd, 1, stdout="", stderr=json.dumps({"error": {"code": 403, "category": "auth", "reason": "denied", "message": "forbidden"}})
+            )
+
+        err_runner = DwsReadOnlyRunner(self.bin_mgr, subprocess_run=_err_run)
+        with self.assertRaises(DwsError) as ctx2:
+            err_runner.run_json("auth", "status", [])
+        self.assertEqual(ctx2.exception.reason, "denied")
+
+    def test_logout_missing_bin_single_profile_and_fail_closed(self) -> None:
+        # 1. Missing binary still increments auth_epoch and transitions to LOGGED_OUT
+        empty_cfg = self.cfg_dir / "empty_cfg"
+        empty_mgr = DwsBinaryManager(empty_cfg, bin_locator=lambda _n: None)
+        empty_runner = DwsReadOnlyRunner(empty_mgr, subprocess_run=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("no run")))
+        empty_login = DingTalkLoginManager(empty_mgr, empty_runner, register_atexit=False)
+        res_missing = empty_login.logout(profile="c1:u1")
+        self.assertTrue(res_missing["ok"])
+        self.assertEqual(res_missing["auth_epoch"], 1)
+        self.assertEqual(res_missing["state"], "LOGGED_OUT")
+        disk_missing = read_auth_state(empty_mgr.dws_cfg_dir)
+        self.assertEqual(disk_missing["auth_epoch"], 1)
+        self.assertEqual(disk_missing["state"], "LOGGED_OUT")
+        self.assertTrue(disk_missing["logged_out_all"])
+
+        # 2. Single-profile logout keeps valid P2 ACTIVE while keeping P1 fenced in revoked_profiles
+        seen_cmds: list[list[str]] = []
+
+        def _two_prof_run(cmd, **_kwargs):
+            seen_cmds.append(list(cmd))
+            if "logout" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout="{}", stderr="")
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps(
+                    {
+                        "profiles": [
+                            {"corpId": "c1", "userId": "u1", "status": "active"},  # still listed!
+                            {"corpId": "c2", "userId": "u2", "status": "active"},
+                        ]
+                    }
+                ),
+                stderr="",
+            )
+
+        runner = DwsReadOnlyRunner(self.bin_mgr, subprocess_run=_two_prof_run)
+        mgr = DingTalkLoginManager(self.bin_mgr, runner, register_atexit=False)
+        res = mgr.logout(profile="c1:u1", all_accounts=False)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["state"], "ACTIVE")
+        self.assertEqual(res["auth_epoch"], 1)
+        self.assertEqual(len(seen_cmds), 2)
+        self.assertIn("logout", seen_cmds[0])
+        self.assertIn("profile", seen_cmds[1])
+        disk = read_auth_state(self.bin_mgr.dws_cfg_dir)
+        self.assertEqual(disk["state"], "ACTIVE")
+        self.assertFalse(disk["logged_out_all"])
+        self.assertIn("c1:u1", disk["revoked_profiles"])
+        self.assertNotIn("c2:u2", disk["revoked_profiles"])
+        # File permission on POSIX must be 0600
+        if os.name != "nt":
+            mode = (self.bin_mgr.dws_cfg_dir / LOGIN_STATE_FILENAME).stat().st_mode & 0o777
+            self.assertEqual(mode, 0o600)
+
+        # 3. Non-zero exit from auth logout remains fail-closed LOGOUT_PARTIAL with revoked_profiles updated
+        def _fail_logout_run(cmd, **_kwargs):
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="logout failed")
+
+        fail_runner = DwsReadOnlyRunner(self.bin_mgr, subprocess_run=_fail_logout_run)
+        fail_mgr = DingTalkLoginManager(self.bin_mgr, fail_runner, register_atexit=False)
+        with self.assertRaises(DwsError):
+            fail_mgr.logout(profile="c2:u2", all_accounts=False)
+        disk_fail = read_auth_state(self.bin_mgr.dws_cfg_dir)
+        self.assertEqual(disk_fail["state"], "LOGOUT_PARTIAL")
+        self.assertEqual(disk_fail["auth_epoch"], 2)
+        self.assertIn("c1:u1", disk_fail["revoked_profiles"])
+        self.assertIn("c2:u2", disk_fail["revoked_profiles"])
+
+        # 4. Logout all clears to LOGGED_OUT
+        res_all = mgr.logout(all_accounts=True)
+        self.assertEqual(res_all["state"], "LOGGED_OUT")
+        self.assertEqual(res_all["auth_epoch"], 3)
+        disk_all = read_auth_state(self.bin_mgr.dws_cfg_dir)
+        self.assertTrue(disk_all["logged_out_all"])
+
+    def test_auth_epoch_fencing_blocks_stale_login_and_relogin_only_clears_valid(self) -> None:
+        fetch_calls = 0
+        block = threading.Event()
+
+        def _run_profiles(cmd, **_kwargs):
+            nonlocal fetch_calls
+            if "logout" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout="{}", stderr="")
+            fetch_calls += 1
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps(
+                    {
+                        "profiles": [
+                            {"corpId": "c1", "userId": "u1", "status": "active"},
+                            {"corpId": "c2", "userId": "u2", "status": "expired"},
+                        ]
+                    }
+                ),
+                stderr="",
+            )
+
+        runner = DwsReadOnlyRunner(self.bin_mgr, subprocess_run=_run_profiles)
+        mgr = DingTalkLoginManager(
+            self.bin_mgr,
+            runner,
+            popen_factory=lambda _c, **_kw: _FakePopen(
+                [json.dumps({"verification_uri": "https://login.dingtalk.com/d?c=1", "user_code": "EP12-3456"})],
+                block_event=block,
+            ),
+            register_atexit=False,
+        )
+        # Seed revoked profiles c1:u1 and c2:u2
+        with mock.patch("wiki_context.dws_client._terminate_pid_group"):
+            mgr.logout(profile="c1:u1")
+            mgr.logout(profile="c2:u2")
+
+        # Start login -> monitor blocked on `block`
+        s1 = mgr.start_login(mode="device")
+        self.assertEqual(s1["state"], "WAITING_SCAN")
+        self.assertGreater(s1["auth_epoch"], 0)
+        # Logout all while s1 is waiting -> monitor MUST fence BEFORE _fetch_profiles_safe
+        mgr.logout(all_accounts=True)
+        after_logout_fetches = fetch_calls
+        block.set()
+        time.sleep(0.15)
+        self.assertEqual(fetch_calls, after_logout_fetches)
+        s1_after = mgr.get_status(s1["session_id"])
+        self.assertEqual(s1_after["state"], "CANCELLED")
+        self.assertTrue(s1_after["stale_epoch"])
+
+        # Re-login succeeds with c1:u1 valid and c2:u2 expired -> only c1:u1 removed from revoked_profiles
+        mgr2 = DingTalkLoginManager(
+            self.bin_mgr,
+            runner,
+            popen_factory=lambda _c, **_kw: _FakePopen([], exit_code=0),
+            register_atexit=False,
+        )
+        s2 = mgr2.start_login(mode="device")
+        for _ in range(30):
+            if s2["state"] == "AUTHENTICATED":
+                break
+            time.sleep(0.05)
+            s2 = mgr2.get_status(s2["session_id"])
+        self.assertEqual(s2["state"], "AUTHENTICATED")
+        disk = read_auth_state(self.bin_mgr.dws_cfg_dir)
+        self.assertEqual(disk["state"], "ACTIVE")
+        self.assertNotIn("c1:u1", disk["revoked_profiles"])
+        self.assertIn("c2:u2", disk["revoked_profiles"])
+        mgr.shutdown()
+        mgr2.shutdown()
+
+    def test_terminate_pid_group_refuses_self_and_init(self) -> None:
+        with mock.patch("os.killpg") as killpg_mock, mock.patch("os.kill") as kill_mock:
+            _terminate_pid_group(None, None)
+            _terminate_pid_group(0, 0)
+            _terminate_pid_group(1, 1)
+            _terminate_pid_group(os.getpid(), os.getpgrp())
+            killpg_mock.assert_not_called()
+            kill_mock.assert_not_called()
+
+    def test_cancel_login_clears_persisted_pid_and_pgid(self) -> None:
+        block = threading.Event()
+        runner = DwsReadOnlyRunner(
+            self.bin_mgr,
+            subprocess_run=lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, stdout='{"profiles":[]}', stderr=""),
+        )
+        mgr = DingTalkLoginManager(
+            self.bin_mgr,
+            runner,
+            popen_factory=lambda _c, **_kw: _FakePopen(
+                [json.dumps({"verification_uri": "https://login.dingtalk.com/d?c=1", "user_code": "CL12-3456"})],
+                block_event=block,
+            ),
+            register_atexit=False,
+        )
+        with mock.patch("wiki_context.dws_client._terminate_process_group"), mock.patch(
+            "wiki_context.dws_client._terminate_pid_group"
+        ):
+            st = mgr.start_login(mode="device")
+            disk_during = read_auth_state(self.bin_mgr.dws_cfg_dir)
+            self.assertEqual(disk_during["state"], "LOGIN_IN_PROGRESS")
+            self.assertIsNotNone(disk_during["active_pid"])
+            mgr.cancel_login(st["session_id"])
+            disk_after = read_auth_state(self.bin_mgr.dws_cfg_dir)
+            self.assertIsNone(disk_after["active_pid"])
+            self.assertIsNone(disk_after["active_pgid"])
+            self.assertEqual(disk_after["state"], "ACTIVE")
+        block.set()
 
 
 if __name__ == "__main__":

@@ -17,10 +17,14 @@ from wiki_context.console import ConsoleState, create_console_server
 from wiki_context.context import PrefixACLPolicy, Principal
 from wiki_context.dingtalk_sync import (
     SYNC_STATE_FILENAME,
+    _assemble_minutes_markdown,
+    _extract_list_and_completeness,
     _strip_inline_html_wrappers,
+    redact_sensitive_text,
     sync_dingtalk_minutes_to_vault,
     sync_dingtalk_wiki_to_vault,
 )
+from wiki_context.indexer import extract_doc_meta
 from wiki_context.dws_client import DwsBinaryManager, DwsError, DwsReadOnlyRunner
 from wiki_context.gateway import MultiVaultGateway, TokenRegistry
 from wiki_context.mcp_server import KBService
@@ -166,7 +170,9 @@ class TestDingTalkSync(unittest.TestCase):
                 skip_vault_index=True,
             )
             self.assertEqual(rep["stub_count"], 3)
-            self.assertEqual(rep["status"], "PARTIAL_SAVED")
+            # 0 synced, 0 skipped, non-empty list with download error -> honest FAILED terminal state
+            self.assertEqual(rep["status"], "FAILED")
+            self.assertFalse(rep["ok"])
             cfg = VaultConfig.load(vdir)
             md_files = list(cfg.sources_root.glob("*.md"))
             self.assertEqual(len(md_files), 3)
@@ -199,11 +205,15 @@ class TestDingTalkSync(unittest.TestCase):
             self.assertEqual(rep["synced_count"], 11)
             self.assertEqual(rep["pending_count"], 1)
             self.assertEqual(rep["status"], "PARTIAL_SAVED")
+            self.assertFalse(rep["ok"])
             cfg = VaultConfig.load(vdir)
-            sample = next(cfg.sources_root.glob("周会0*.md")).read_text(encoding="utf-8")
-            self.assertIn("offline_images_complete: false", sample)
+            matches = list(cfg.sources_root.glob("minutes/2026-12/2026-12-10_周会0__m_00.md"))
+            self.assertEqual(len(matches), 1)
+            sample = matches[0].read_text(encoding="utf-8")
+            self.assertIn("source_type: dingtalk_minutes", sample)
             self.assertIn("redaction_count: 2", sample)
             self.assertIn("讨论了 Q4 发布计划", sample)
+            self.assertIn("摘要内嵌图片未离线保存", sample)
 
     def test_nested_data_envelope_and_doc_scope_flag(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1179,6 +1189,313 @@ class TestDingTalkSync(unittest.TestCase):
             self.assertEqual(st["items"]["lnk1"]["status"], "synced")
             txt = (cfg.sources_root / st["items"]["lnk1"]["rel_path"]).read_text(encoding="utf-8")
             self.assertIn("郑州3号线", txt)
+
+    def test_extract_list_and_completeness_fail_closed(self) -> None:
+        self.assertEqual(_extract_list_and_completeness([{"id": "1"}], ("items",)), ([{"id": "1"}], False))
+        self.assertEqual(_extract_list_and_completeness({"items": [{"id": "1"}]}, ("items",)), ([{"id": "1"}], False))
+        self.assertEqual(
+            _extract_list_and_completeness(
+                {"data": {"items": [{"id": "1"}], "complete": True}, "meta": {"pagination": {"nextCursor": "c2"}}},
+                ("items",),
+            ),
+            ([{"id": "1"}], False),
+        )
+        self.assertEqual(
+            _extract_list_and_completeness(
+                {"complete": True, "data": {"items": [{"id": "1"}], "hasMore": True}},
+                ("items",),
+            ),
+            ([{"id": "1"}], False),
+        )
+        self.assertEqual(
+            _extract_list_and_completeness(
+                {"complete": True, "data": {"items": [{"id": "1"}], "truncated": True}},
+                ("items",),
+            ),
+            ([{"id": "1"}], False),
+        )
+        self.assertEqual(
+            _extract_list_and_completeness(
+                {"complete": True, "error": "partial_err", "items": [{"id": "1"}]},
+                ("items",),
+            ),
+            ([{"id": "1"}], False),
+        )
+        self.assertEqual(
+            _extract_list_and_completeness(
+                {"ok": True, "data": {"items": [{"id": "1"}], "autoPageComplete": True}},
+                ("items",),
+            ),
+            ([{"id": "1"}], True),
+        )
+
+    def test_redact_sensitive_text_targeted_and_idempotent(self) -> None:
+        raw = (
+            "api_key=sk-proj-1234567890abcdef123456\n"
+            "Authorization: Bearer mysecrettokenvalue12345\n"
+            "password: \"hunter2secret\"\n"
+            "url=https://example.com/cb?access_token=tok_abcdef1234567890\n"
+            "plain_b64=SGVsbG8gV29ybGQgdGhpcyBpcyBhIGJhc2U2NCBzdHJpbmc=\n"
+        )
+        red, count = redact_sensitive_text(raw)
+        self.assertGreaterEqual(count, 4)
+        self.assertNotIn("sk-proj-1234567890abcdef123456", red)
+        self.assertNotIn("mysecrettokenvalue12345", red)
+        self.assertNotIn("hunter2secret", red)
+        self.assertNotIn("tok_abcdef1234567890", red)
+        # Generic Base64 MUST remain untouched
+        self.assertIn("SGVsbG8gV29ybGQgdGhpcyBpcyBhIGJhc2U2NCBzdHJpbmc=", red)
+        # Idempotent
+        red2, count2 = redact_sensitive_text(red)
+        self.assertEqual(red2, red)
+        self.assertEqual(count2, 0)
+
+    def test_minutes_upgraded_layout_meta_todos_transcript_migration_and_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vdir = Path(tmp) / "vault_min_up"
+            init_vault(vdir, layout="zh", name="听记升级库")
+            cfg = VaultConfig.load(vdir)
+
+            # Seed legacy flat mirror file + state to test symlink-safe migration and window prune guard
+            old_flat = cfg.sources_root / "项目评审会__task123456.md"
+            old_flat.write_text("# Old flat\n", encoding="utf-8")
+            outside_old = cfg.sources_root / "窗口外旧会议__old99999.md"
+            outside_old.write_text("# Keep outside rolling window\n", encoding="utf-8")
+            (vdir / SYNC_STATE_FILENAME).write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "profile": "c1:u1",
+                        "source_type": "dingtalk_minutes",
+                        "target_id": "all:days-30",
+                        "items": {
+                            "task1234567890": {
+                                "rel_path": "项目评审会__task123456.md",
+                                "hash": "old",
+                                "updated_at": "100",
+                                "kind": "minutes",
+                                "status": "synced",
+                            },
+                            "old99999": {
+                                "rel_path": "窗口外旧会议__old99999.md",
+                                "hash": "old2",
+                                "updated_at": "50",
+                                "kind": "minutes",
+                                "status": "synced",
+                            },
+                        },
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+
+            long_transcript = "\n".join(
+                f"[00:{(i // 60):02d}:{(i % 60):02d}] 张三：第 {i} 句讨论内容。" for i in range(1, 260)
+            )
+            todos_json = json.dumps(
+                [{"content": "补齐联调文档", "owner": "张三", "deadline": "2026-12-25", "status": "待办"}],
+                ensure_ascii=False,
+            )
+            basic_json = json.dumps({"会议时长": "45分钟", "hostName": "李四主持"}, ensure_ascii=False)
+
+            class _UpgradedMinRunner:
+                def __init__(self):
+                    self.stage_attempts = 0
+
+                def run_json(self, svc: str, sub: str, _args=None, **_kw):
+                    if (svc, sub) == ("auth", "status"):
+                        return {"authenticated": True, "token_valid": True}
+                    return {
+                        "items": [
+                            {
+                                "taskUuid": "task1234567890",
+                                "title": "项目评审会",
+                                "startTime": "2026-12-18 14:00:00",
+                                "updatedAt": "2026-12-19 10:00:00",
+                                "status": "ready",
+                            }
+                        ],
+                        "complete": True,
+                    }
+
+                def run_in_stage_dir(self, svc, sub, args_builder, *, rel_output, **_kw):
+                    self.stage_attempts += 1
+                    if self.stage_attempts == 1:
+                        raise DwsError("busy", category="api", reason="dws_busy", retryable=True)
+                    args_builder(rel_output)
+                    sdir = Path(tempfile.mkdtemp(prefix="min-up-"))
+                    pack = sdir / "pack"
+                    pack.mkdir(parents=True, exist_ok=True)
+                    (pack / "basic.json").write_text(basic_json, encoding="utf-8")
+                    (pack / "summary.md").write_text("确认版本 v2.3.0 上线。api_key=sk-proj-1234567890abcdef123456", encoding="utf-8")
+                    (pack / "todos.json").write_text(todos_json, encoding="utf-8")
+                    (pack / "transcript.md").write_text(long_transcript, encoding="utf-8")
+                    return {"redactionCount": 0}, sdir, list(pack.iterdir())
+
+            runner = _UpgradedMinRunner()
+            # 1. Default sensitive=False -> secret stays verbatim; retries dws_busy; migrates legacy flat file; keeps outside_old
+            rep = sync_dingtalk_minutes_to_vault(
+                runner,  # type: ignore[arg-type]
+                profile="c1:u1",
+                scope="all",
+                days=30,
+                vault_name="算法部门听记空间",
+                vault_dir=vdir,
+                sensitive=False,
+                request_interval=0,
+                sleep_fn=lambda _s: None,
+                skip_vault_index=True,
+            )
+            self.assertEqual(rep["status"], "SUCCEEDED")
+            self.assertTrue(rep["ok"])
+            self.assertEqual(runner.stage_attempts, 2)
+            self.assertEqual(rep["deleted_count"], 0)
+            self.assertTrue(outside_old.is_file())
+            self.assertFalse(old_flat.exists())
+
+            new_rel = "minutes/2026-12/2026-12-18_项目评审会__task1234.md"
+            new_file = cfg.sources_root / new_rel
+            self.assertTrue(new_file.is_file())
+            raw_md = new_file.read_text(encoding="utf-8")
+            self.assertIn("sk-proj-1234567890abcdef123456", raw_md)
+            self.assertIn("redaction_count: 0", raw_md)
+            self.assertIn("## 会议基本信息", raw_md)
+            self.assertIn("| 序号 | 行动项 | 负责人 | 截止时间 | 状态 |", raw_md)
+            self.assertIn("补齐联调文档", raw_md)
+            self.assertNotIn("<!--", raw_md)
+            # Check inner YAML has exactly 5 keys and no colliding keys
+            fm = raw_md.splitlines()[1:6]
+            self.assertEqual(len(fm), 5)
+            for forbidden in ("title:", "source:", "date:", "author:", "version:", "source_hash:", "converter:"):
+                self.assertFalse(any(ln.startswith(forbidden) for ln in fm), f"Forbidden key {forbidden}")
+            # Check transcript H3 sub-chunks <= 130 lines each
+            t_part = raw_md.split("## 完整逐字稿", 1)[1]
+            sections = [s for s in t_part.split("\n### ") if s.strip()]
+            self.assertGreaterEqual(len(sections), 3)
+            for sec in sections:
+                self.assertLessEqual(len(sec.splitlines()) + 1, 130)
+
+            # Check extract_doc_meta() in both bare and outer-wrapped states
+            outer = (
+                '---\nsource: "史料/minutes/x.md"\nsource_hash: "abc"\nconverted_at: "2026-12-21T10:00:00+08:00"\nconverter: "passthrough"\n---\n\n'
+            )
+            for candidate in (raw_md, outer + raw_md):
+                meta = extract_doc_meta(candidate)
+                self.assertIsNotNone(meta)
+                assert meta is not None
+                ft = meta["fields_text"]
+                for k in ("Source=", "Published=", "Author=", "Standard="):
+                    self.assertIn(k, ft, f"Missing {k} in {meta}")
+                self.assertLessEqual(len(ft), 91)
+
+            # 2. sensitive=True scrubs credentials
+            rep_sens = sync_dingtalk_minutes_to_vault(
+                runner,  # type: ignore[arg-type]
+                profile="c1:u1",
+                scope="all",
+                days=30,
+                vault_name="算法部门听记空间",
+                vault_dir=vdir,
+                force=True,
+                sensitive=True,
+                request_interval=0,
+                sleep_fn=lambda _s: None,
+                skip_vault_index=True,
+            )
+            self.assertEqual(rep_sens["status"], "SUCCEEDED")
+            sens_md = new_file.read_text(encoding="utf-8")
+            self.assertNotIn("sk-proj-1234567890abcdef123456", sens_md)
+            self.assertIn("[REDACTED:API_KEY]", sens_md)
+
+            # 3. Epoch fence aborts without modifying file
+            (vdir / "vault.json").write_text(
+                json.dumps({**json.loads((vdir / "vault.json").read_text(encoding="utf-8")), "redaction_epoch": 2}),
+                encoding="utf-8",
+            )
+            rep_abort = sync_dingtalk_minutes_to_vault(
+                runner,  # type: ignore[arg-type]
+                profile="c1:u1",
+                scope="all",
+                days=30,
+                vault_dir=vdir,
+                force=True,
+                expected_redaction_epoch=1,
+                request_interval=0,
+                sleep_fn=lambda _s: None,
+                skip_vault_index=True,
+            )
+            self.assertFalse(rep_abort["ok"])
+            self.assertTrue(rep_abort["aborted"])
+            self.assertEqual(rep_abort["error_reason"], "redaction_epoch_changed")
+
+    def test_minutes_all_failed_returns_failed_not_partial_saved(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vdir = Path(tmp) / "vault_min_fail"
+            init_vault(vdir, layout="zh", name="全失败听记")
+
+            class _FailExportRunner:
+                def run_json(self, svc, sub, _args=None, **_kw):
+                    if (svc, sub) == ("auth", "status"):
+                        return {"authenticated": True, "token_valid": True}
+                    return {"items": [{"taskUuid": "m1", "title": "会议1", "status": "ready"}], "complete": True}
+
+                def run_in_stage_dir(self, *_a, **_kw):
+                    raise DwsError("boom", category="api")
+
+            rep = sync_dingtalk_minutes_to_vault(
+                _FailExportRunner(),  # type: ignore[arg-type]
+                profile="c1:u1",
+                days=30,
+                vault_dir=vdir,
+                request_interval=0,
+                sleep_fn=lambda _s: None,
+                skip_vault_index=True,
+            )
+            self.assertEqual(rep["status"], "FAILED")
+            self.assertFalse(rep["ok"])
+
+    def test_minutes_skip_prefers_updated_at_over_start_time(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vdir = Path(tmp) / "vault_min_upd"
+            init_vault(vdir, layout="zh", name="听记更新")
+            exports = 0
+            cur_updated = "2026-12-19 10:00:00"
+
+            class _UpdRunner:
+                def run_json(self, svc, sub, _args=None, **_kw):
+                    if (svc, sub) == ("auth", "status"):
+                        return {"authenticated": True, "token_valid": True}
+                    return {
+                        "items": [
+                            {
+                                "taskUuid": "mupd1234",
+                                "title": "复盘",
+                                "startTime": "2026-12-18 09:00:00",
+                                "updatedAt": cur_updated,
+                                "status": "ready",
+                            }
+                        ],
+                        "complete": True,
+                    }
+
+                def run_in_stage_dir(self, *_a, **_kw):
+                    nonlocal exports
+                    exports += 1
+                    sdir = Path(tempfile.mkdtemp(prefix="min-upd-"))
+                    p = sdir / "summary.md"
+                    p.write_text(f"export {exports}", encoding="utf-8")
+                    return {}, sdir, [p]
+
+            runner = _UpdRunner()
+            r1 = sync_dingtalk_minutes_to_vault(runner, profile="c1:u1", days=30, vault_dir=vdir, request_interval=0, sleep_fn=lambda _s: None, skip_vault_index=True)  # type: ignore[arg-type]
+            self.assertEqual(r1["synced_count"], 1)
+            r2 = sync_dingtalk_minutes_to_vault(runner, profile="c1:u1", days=30, vault_dir=vdir, request_interval=0, sleep_fn=lambda _s: None, skip_vault_index=True)  # type: ignore[arg-type]
+            self.assertEqual(r2["skipped_count"], 1)
+            cur_updated = "2026-12-19 12:00:00"
+            r3 = sync_dingtalk_minutes_to_vault(runner, profile="c1:u1", days=30, vault_dir=vdir, request_interval=0, sleep_fn=lambda _s: None, skip_vault_index=True)  # type: ignore[arg-type]
+            self.assertEqual(r3["synced_count"], 1)
+            self.assertEqual(exports, 2)
 
 
 if __name__ == "__main__":

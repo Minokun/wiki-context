@@ -23,10 +23,10 @@ from typing import Any, Callable
 
 from .config import VaultConfig
 from .dws_client import DwsError, DwsReadOnlyRunner
-from .state_lock import atomic_write_json
+from .state_lock import atomic_write_json, atomic_write_text
 from .sync import sync_vault
 from .telemetry import apply_secret_scrub
-from .time_utils import iso_shanghai
+from .time_utils import SHANGHAI_TZ, iso_shanghai, parse_iso_shanghai, today_shanghai
 
 SYNC_STATE_FILENAME = ".dingtalk_sync_state.json"
 DEFAULT_REQUEST_INTERVAL = 0.2
@@ -84,6 +84,148 @@ def _sha256_text(text: str) -> str:
 
 def _safe_yaml_str(val: Any) -> str:
     return json.dumps(apply_secret_scrub(str(val or "")), ensure_ascii=False)
+
+
+def _sanitize_meta_value(val: Any, *, max_len: int, fallback: str = "") -> str:
+    txt = str(val or "").replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    txt = txt.replace("</wiki_context>", "").replace("[S", "").replace(">", "")
+    txt = txt.strip().strip('"').strip("'").strip("*").strip("`").strip()
+    txt = re.sub(r"\s+", " ", txt).strip()
+    if not txt:
+        txt = fallback
+    if len(txt) > max_len:
+        txt = txt[:max_len].rstrip()
+    return txt or fallback
+
+
+_PRIVATE_KEY_BLOCK_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+)
+_AUTH_HEADER_RE = re.compile(
+    r"(?i)\b(Authorization\s*[:=]\s*)(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}"
+)
+_BEARER_TOKEN_RE = re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._\-]{16,}")
+_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")
+_API_KEY_PREFIX_RES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}\b"), "[REDACTED:API_KEY]"),
+    (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"), "[REDACTED:TOKEN]"),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"), "[REDACTED:TOKEN]"),
+    (re.compile(r"\bglpat-[A-Za-z0-9_-]{16,}\b"), "[REDACTED:TOKEN]"),
+    (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), "[REDACTED:AWS_KEY]"),
+    (re.compile(r"\bLTAI[A-Za-z0-9]{16,24}\b"), "[REDACTED:CLOUD_KEY]"),
+    (re.compile(r"\bAIza[0-9A-Za-z_-]{30,}\b"), "[REDACTED:API_KEY]"),
+    (re.compile(r"\bwctx1?_[A-Za-z0-9_-]{12,}\b"), "[REDACTED:TOKEN]"),
+    (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{16,}\b"), "[REDACTED:TOKEN]"),
+)
+_KV_SECRET_RE = re.compile(
+    r"(?i)\b(api[_-]?key|secret[_-]?key|access[_-]?key[_-]?secret|client[_-]?secret|"
+    r"access[_-]?token|refresh[_-]?token|auth[_-]?token|app[_-]?secret|"
+    r"password|passwd|pwd|private[_-]?key)\b(\s*[:=：]\s*)([\"']?)([^\s\"'`,;}\]]{6,})\3"
+)
+_URL_SECRET_PARAM_RE = re.compile(
+    r"(?i)([?&](?:access_token|refresh_token|api_key|apikey|token|secret|client_secret|signature|sig|key)=)"
+    r"([^&\s\"'>]{8,})"
+)
+
+
+def redact_sensitive_text(text: str) -> tuple[str, int]:
+    """Scrub credentials, tokens, private keys, and secret assignments.
+
+    Deliberately avoids generic Base64 regexes to prevent corrupting non-secret payloads.
+    Returns ``(redacted_text, replacement_count)`` and is idempotent.
+    """
+    if not text:
+        return "", 0
+    cur = str(text)
+    total = 0
+
+    cur, n = _PRIVATE_KEY_BLOCK_RE.subn("[REDACTED:PRIVATE_KEY]", cur)
+    total += n
+    cur, n = _AUTH_HEADER_RE.subn(r"\1[REDACTED:AUTH_HEADER]", cur)
+    total += n
+    cur, n = _BEARER_TOKEN_RE.subn(r"\1[REDACTED:TOKEN]", cur)
+    total += n
+    cur, n = _JWT_RE.subn("[REDACTED:JWT]", cur)
+    total += n
+    for pat, repl in _API_KEY_PREFIX_RES:
+        cur, n = pat.subn(repl, cur)
+        total += n
+
+    def _kv_sub(m: re.Match[str]) -> str:
+        nonlocal total
+        val = m.group(4)
+        if val.startswith("[REDACTED:"):
+            return m.group(0)
+        total += 1
+        return f"{m.group(1)}{m.group(2)}{m.group(3)}[REDACTED:SECRET]{m.group(3)}"
+
+    cur = _KV_SECRET_RE.sub(_kv_sub, cur)
+
+    def _url_sub(m: re.Match[str]) -> str:
+        nonlocal total
+        val = m.group(2)
+        if val.startswith("[REDACTED:"):
+            return m.group(0)
+        total += 1
+        return f"{m.group(1)}[REDACTED:TOKEN]"
+
+    cur = _URL_SECRET_PARAM_RE.sub(_url_sub, cur)
+    return cur, total
+
+
+def read_vault_redaction_epoch(vault_dir: Path | str) -> int | None:
+    """Read ``redaction_epoch`` from ``vault.json`` / ``.vault.json`` (0 if absent, None if unreadable)."""
+    root = Path(vault_dir).expanduser().resolve()
+    for cfg_name in ("vault.json", ".vault.json"):
+        p = root / cfg_name
+        if not p.exists():
+            continue
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(raw, dict):
+            return None
+        try:
+            return max(0, int(raw.get("redaction_epoch") or 0))
+        except (TypeError, ValueError):
+            return None
+    return 0
+
+
+def _check_redaction_epoch(vault_dir: Path, expected_redaction_epoch: int | None) -> bool:
+    if expected_redaction_epoch is None:
+        return True
+    cur = read_vault_redaction_epoch(vault_dir)
+    if cur is None:
+        return False
+    return cur == int(expected_redaction_epoch)
+
+
+def _aborted_epoch_report(source_type: str, target_key: str, *, expected_epoch: int) -> dict[str, Any]:
+    return {
+        "ok": False,
+        "aborted": True,
+        "status": "FAILED",
+        "error_category": "conflict",
+        "error_reason": "redaction_epoch_changed",
+        "retryable": False,
+        "source_type": source_type,
+        "target_id": target_key,
+        "synced_count": 0,
+        "skipped_count": 0,
+        "deleted_count": 0,
+        "stub_count": 0,
+        "pending_count": 0,
+        "errors": [
+            {
+                "node_id": target_key,
+                "error": f"知识库脱敏版本已变更（expected redaction_epoch={expected_epoch}），已中止写入。",
+            }
+        ],
+        "synced_at": iso_shanghai(),
+        "index_report": None,
+    }
 
 
 def _load_state(state_path: Path, *, profile: str, source_type: str, target_id: str) -> dict[str, Any]:
@@ -155,6 +297,46 @@ def _call_with_retry(
     raise last_exc
 
 
+def _call_stage_with_retry(
+    runner: DwsReadOnlyRunner,
+    service: str,
+    subcommand: str,
+    args_builder: Callable[[str], list[str]],
+    *,
+    rel_output: str,
+    profile: str,
+    timeout_sec: int = 180,
+    request_interval: float = DEFAULT_REQUEST_INTERVAL,
+    max_retries: int = DEFAULT_MAX_RETRIES,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> tuple[Any, Path, list[Path]]:
+    last_exc: Exception | None = None
+    for attempt in range(max_retries):
+        if request_interval > 0:
+            sleep_fn(request_interval)
+        try:
+            return runner.run_in_stage_dir(
+                service,
+                subcommand,
+                args_builder,
+                rel_output=rel_output,
+                profile=profile,
+                timeout_sec=timeout_sec,
+            )
+        except DwsError as exc:
+            last_exc = exc
+            if not exc.retryable or attempt + 1 >= max_retries:
+                raise
+            delay = (
+                float(exc.retry_after_seconds)
+                if exc.retry_after_seconds is not None and exc.retry_after_seconds > 0
+                else DEFAULT_RETRY_BASE_DELAY * (2**attempt)
+            )
+            sleep_fn(min(delay, 30.0))
+    assert last_exc is not None
+    raise last_exc
+
+
 def _auth_precheck(runner: DwsReadOnlyRunner, profile: str) -> None:
     if not profile:
         raise DwsError("尚未选定钉钉组织账号（profile）", category="auth", reason="profile_missing")
@@ -166,9 +348,13 @@ def _auth_precheck(runner: DwsReadOnlyRunner, profile: str) -> None:
         raise DwsError(f"钉钉登录态已失效：{hint}", category="auth", reason="auth_expired", hint=hint)
 
 
+_CURSOR_KEYS = ("next_token", "nextToken", "nextCursor", "next_cursor", "cursor")
+
+
 def _extract_list_and_completeness(payload: Any, list_keys: tuple[str, ...]) -> tuple[list[dict[str, Any]], bool]:
+    # Fail-closed: bare lists carry no pagination/completeness metadata.
     if isinstance(payload, list):
-        return [x for x in payload if isinstance(x, dict)], True
+        return [x for x in payload if isinstance(x, dict)], False
     if not isinstance(payload, dict):
         return [], False
     holders: list[dict[str, Any]] = [payload]
@@ -194,22 +380,50 @@ def _extract_list_and_completeness(payload: Any, list_keys: tuple[str, ...]) -> 
                 items = [x for x in sub if isinstance(x, dict)]
                 break
 
-    # Determine completeness conservatively
-    complete = True
-    for flag_holder in holders:
-        if "autoPageComplete" in flag_holder:
-            complete = complete and bool(flag_holder["autoPageComplete"])
-        if "complete" in flag_holder:
-            complete = complete and bool(flag_holder["complete"])
-        if flag_holder.get("hasMore") is True:
-            complete = False
-    meta = payload.get("meta") if isinstance(payload.get("meta"), dict) else {}
-    pag = meta.get("pagination") if isinstance(meta.get("pagination"), dict) else {}
-    if pag.get("has_more") is True or pag.get("hasMore") is True:
-        complete = False
-    if str(pag.get("next_token") or pag.get("nextCursor") or "").strip():
-        complete = False
-    return items, complete
+    # Fail-closed completeness check across ALL holders and their meta/pagination blocks.
+    inspect_objs: list[dict[str, Any]] = []
+    for holder in holders:
+        inspect_objs.append(holder)
+        meta = holder.get("meta")
+        if isinstance(meta, dict):
+            inspect_objs.append(meta)
+            pag = meta.get("pagination")
+            if isinstance(pag, dict):
+                inspect_objs.append(pag)
+        h_pag = holder.get("pagination")
+        if isinstance(h_pag, dict):
+            inspect_objs.append(h_pag)
+
+    explicit_complete = False
+    has_blocker = False
+    for obj in inspect_objs:
+        err_val = obj.get("error")
+        if err_val not in (None, False, "", {}, []):
+            has_blocker = True
+        errcode = obj.get("errcode")
+        if errcode not in (None, 0, "0", "", False):
+            has_blocker = True
+        if obj.get("ok") is False or obj.get("success") is False:
+            has_blocker = True
+        if obj.get("truncated") is True or obj.get("isTruncated") is True:
+            has_blocker = True
+        if obj.get("hasMore") is True or obj.get("has_more") is True:
+            has_blocker = True
+        for ck in _CURSOR_KEYS:
+            if str(obj.get(ck) or "").strip():
+                has_blocker = True
+        if "autoPageComplete" in obj:
+            if obj["autoPageComplete"] is True:
+                explicit_complete = True
+            else:
+                has_blocker = True
+        if "complete" in obj:
+            if obj["complete"] is True:
+                explicit_complete = True
+            else:
+                has_blocker = True
+
+    return items, (explicit_complete and not has_blocker)
 
 
 def _col_letter(col_idx: int) -> str:
@@ -605,8 +819,7 @@ def _write_stub_markdown(
     )
     if url and _URL_SCHEME_RE.match(url):
         body += f"\n原始链接：{apply_secret_scrub(url)}\n"
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(body, encoding="utf-8")
+    atomic_write_text(dest, body)
     return _sha256_text(body)
 
 
@@ -777,8 +990,11 @@ def _prune_deleted_mirrors(
         rec = state_items.get(key)
         rel_p = str((rec or {}).get("rel_path") or "").strip() if isinstance(rec, dict) else ""
         if rel_p:
-            target = (sources_root / rel_p).resolve()
+            raw_target = sources_root / rel_p
             try:
+                if raw_target.is_symlink():
+                    continue
+                target = raw_target.resolve()
                 target.relative_to(root_resolved)
                 if target.is_file():
                     target.unlink(missing_ok=True)
@@ -798,6 +1014,8 @@ def sync_dingtalk_wiki_to_vault(
     vault_dir: Path,
     config_dir: Path | None = None,
     force: bool = False,
+    sensitive: bool = False,
+    expected_redaction_epoch: int | None = None,
     request_interval: float = DEFAULT_REQUEST_INTERVAL,
     max_depth: int = DEFAULT_MAX_FOLDER_DEPTH,
     sleep_fn: Callable[[float], None] = time.sleep,
@@ -808,6 +1026,8 @@ def sync_dingtalk_wiki_to_vault(
     _auth_precheck(runner, profile)
 
     vdir = Path(vault_dir).expanduser().resolve()
+    if not _check_redaction_epoch(vdir, expected_redaction_epoch):
+        return _aborted_epoch_report("dingtalk_wiki", workspace_id, expected_epoch=int(expected_redaction_epoch or 0))
     cfg = VaultConfig.load(vdir)
     sources_root = cfg.sources_root
     sources_root.mkdir(parents=True, exist_ok=True)
@@ -819,6 +1039,10 @@ def sync_dingtalk_wiki_to_vault(
         target_id=workspace_id,
     )
     items_map: dict[str, Any] = state["items"]
+    had_prior_synced = any(
+        isinstance(v, dict) and v.get("status") == "synced" and v.get("rel_path")
+        for v in items_map.values()
+    )
     stub_items: list[dict[str, Any]] = []
     traversal_errors: list[dict[str, str]] = []
     traversal_complete = True
@@ -894,6 +1118,8 @@ def sync_dingtalk_wiki_to_vault(
     _emit({"phase": "fetching", "done": 0, "total": len(discovered_files), "synced": 0, "current": ""})
 
     for idx, (rel_dir, raw_node) in enumerate(discovered_files, start=1):
+        if not _check_redaction_epoch(vdir, expected_redaction_epoch):
+            return _aborted_epoch_report("dingtalk_wiki", workspace_id, expected_epoch=int(expected_redaction_epoch or 0))
         orig_nid = str(raw_node.get("nodeId") or raw_node.get("dentryUuid") or raw_node.get("id") or "").strip()
         seen_ids.add(orig_nid)
         title = str(raw_node.get("name") or raw_node.get("title") or orig_nid).strip()
@@ -1002,6 +1228,9 @@ def sync_dingtalk_wiki_to_vault(
                     )
                     md_body = apply_secret_scrub(_extract_doc_markdown(doc_payload)).strip()
                     safe_title = apply_secret_scrub(title)
+                    if sensitive:
+                        md_body, _ = redact_sensitive_text(md_body)
+                        safe_title, _ = redact_sensitive_text(safe_title)
                     if md_body:
                         rendered_body = md_body if md_body.startswith("# ") else f"# {safe_title}\n\n{md_body}"
                     else:
@@ -1009,7 +1238,7 @@ def sync_dingtalk_wiki_to_vault(
                     rel_path = f"{rel_dir}/{safe_base}.md" if rel_dir else f"{safe_base}.md"
                     full_md = (
                         "---\n"
-                        f"title: {_safe_yaml_str(title)}\n"
+                        f"title: {_safe_yaml_str(safe_title)}\n"
                         "source_type: dingtalk_wiki\n"
                         f"workspace_id: {_safe_yaml_str(workspace_id)}\n"
                         f"node_id: {_safe_yaml_str(orig_nid)}\n"
@@ -1019,7 +1248,11 @@ def sync_dingtalk_wiki_to_vault(
                         "---\n\n"
                         f"{rendered_body}\n"
                     )
-                    (sources_root / rel_path).write_text(full_md, encoding="utf-8")
+                    if not _check_redaction_epoch(vdir, expected_redaction_epoch):
+                        return _aborted_epoch_report(
+                            "dingtalk_wiki", workspace_id, expected_epoch=int(expected_redaction_epoch or 0)
+                        )
+                    atomic_write_text(sources_root / rel_path, full_md)
                     items_map[orig_nid] = {
                         "rel_path": rel_path,
                         "hash": _sha256_text(full_md),
@@ -1064,9 +1297,13 @@ def sync_dingtalk_wiki_to_vault(
                         request_interval=request_interval,
                         sleep_fn=sleep_fn,
                     )
+                    safe_sheet_title = title
+                    if sensitive:
+                        rendered_body, _ = redact_sensitive_text(rendered_body)
+                        safe_sheet_title, _ = redact_sensitive_text(safe_sheet_title)
                     full_md = (
                         "---\n"
-                        f"title: {_safe_yaml_str(title)}\n"
+                        f"title: {_safe_yaml_str(safe_sheet_title)}\n"
                         "source_type: dingtalk_sheet\n"
                         f"workspace_id: {_safe_yaml_str(workspace_id)}\n"
                         f"node_id: {_safe_yaml_str(orig_nid)}\n"
@@ -1078,8 +1315,11 @@ def sync_dingtalk_wiki_to_vault(
                         f"{rendered_body}\n"
                     )
                     dest_sheet = sources_root / rel_path
-                    dest_sheet.parent.mkdir(parents=True, exist_ok=True)
-                    dest_sheet.write_text(full_md, encoding="utf-8")
+                    if not _check_redaction_epoch(vdir, expected_redaction_epoch):
+                        return _aborted_epoch_report(
+                            "dingtalk_wiki", workspace_id, expected_epoch=int(expected_redaction_epoch or 0)
+                        )
+                    atomic_write_text(dest_sheet, full_md)
                     items_map[orig_nid] = {
                         "rel_path": rel_path,
                         "hash": _sha256_text(full_md),
@@ -1123,9 +1363,13 @@ def sync_dingtalk_wiki_to_vault(
                         request_interval=request_interval,
                         sleep_fn=sleep_fn,
                     )
+                    safe_tbl_title = title
+                    if sensitive:
+                        rendered_body, _ = redact_sensitive_text(rendered_body)
+                        safe_tbl_title, _ = redact_sensitive_text(safe_tbl_title)
                     full_md = (
                         "---\n"
-                        f"title: {_safe_yaml_str(title)}\n"
+                        f"title: {_safe_yaml_str(safe_tbl_title)}\n"
                         "source_type: dingtalk_aitable\n"
                         f"workspace_id: {_safe_yaml_str(workspace_id)}\n"
                         f"node_id: {_safe_yaml_str(orig_nid)}\n"
@@ -1137,8 +1381,11 @@ def sync_dingtalk_wiki_to_vault(
                         f"{rendered_body}\n"
                     )
                     dest_tbl = sources_root / rel_path
-                    dest_tbl.parent.mkdir(parents=True, exist_ok=True)
-                    dest_tbl.write_text(full_md, encoding="utf-8")
+                    if not _check_redaction_epoch(vdir, expected_redaction_epoch):
+                        return _aborted_epoch_report(
+                            "dingtalk_wiki", workspace_id, expected_epoch=int(expected_redaction_epoch or 0)
+                        )
+                    atomic_write_text(dest_tbl, full_md)
                     items_map[orig_nid] = {
                         "rel_path": rel_path,
                         "hash": _sha256_text(full_md),
@@ -1198,19 +1445,24 @@ def sync_dingtalk_wiki_to_vault(
                 rel_path = f"{rel_dir}/{safe_base}{use_ext}" if rel_dir else f"{safe_base}{use_ext}"
                 stage_dir: Path | None = None
                 try:
-                    if request_interval > 0:
-                        sleep_fn(request_interval)
                     dl_args_fn = lambda rel, _nid=t_nid: ["--node", _nid, "--output", rel]
-                    _res, stage_dir, files = runner.run_in_stage_dir(
+                    _res, stage_dir, files = _call_stage_with_retry(
+                        runner,
                         "drive",
                         "+download",
                         dl_args_fn,
                         rel_output=f"downloads/item{use_ext}",
                         profile=profile,
                         timeout_sec=180,
+                        request_interval=request_interval,
+                        sleep_fn=sleep_fn,
                     )
                     if not files:
                         raise DwsError("下载完成但未产生本地文件", category="internal")
+                    if not _check_redaction_epoch(vdir, expected_redaction_epoch):
+                        return _aborted_epoch_report(
+                            "dingtalk_wiki", workspace_id, expected_epoch=int(expected_redaction_epoch or 0)
+                        )
                     dest_file = sources_root / rel_path
                     dest_file.parent.mkdir(parents=True, exist_ok=True)
                     shutil.move(str(files[0]), str(dest_file))
@@ -1298,6 +1550,8 @@ def sync_dingtalk_wiki_to_vault(
     )
 
     deleted_count = 0
+    if not _check_redaction_epoch(vdir, expected_redaction_epoch):
+        return _aborted_epoch_report("dingtalk_wiki", workspace_id, expected_epoch=int(expected_redaction_epoch or 0))
     if traversal_complete and not traversal_errors:
         deleted_count = _prune_deleted_mirrors(sources_root, items_map, seen_ids)
 
@@ -1314,13 +1568,17 @@ def sync_dingtalk_wiki_to_vault(
     if not skip_vault_index:
         index_report = sync_vault(vdir, config_dir=config_dir, on_progress=on_progress)
 
-    status = (
-        "SUCCEEDED"
-        if (traversal_complete and not traversal_errors and not download_errors and not stub_items)
-        else ("PARTIAL_STALE" if (not traversal_complete or traversal_errors) else "PARTIAL_SAVED")
-    )
+    all_errors = traversal_errors + download_errors
+    if (discovered_files or traversal_errors) and synced_count == 0 and skipped_count == 0 and all_errors:
+        status = "PARTIAL_STALE" if had_prior_synced else "FAILED"
+    elif traversal_complete and not traversal_errors and not download_errors and not stub_items:
+        status = "SUCCEEDED"
+    elif not traversal_complete or traversal_errors:
+        status = "PARTIAL_STALE"
+    else:
+        status = "PARTIAL_SAVED"
     return {
-        "ok": True,
+        "ok": status == "SUCCEEDED",
         "status": status,
         "source_type": "dingtalk_wiki",
         "workspace_id": workspace_id,
@@ -1331,10 +1589,219 @@ def sync_dingtalk_wiki_to_vault(
         "stub_count": len(stub_items),
         "pending_count": 0,
         "traversal_complete": traversal_complete,
-        "errors": traversal_errors + download_errors,
+        "errors": all_errors,
         "synced_at": now_iso,
         "index_report": index_report,
     }
+
+
+def _parse_minutes_datetime(raw: Any) -> datetime | None:
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        if val <= 0:
+            return None
+        if val >= 1e12:
+            val /= 1000.0
+        try:
+            return datetime.fromtimestamp(val, tz=SHANGHAI_TZ)
+        except (OSError, OverflowError, ValueError):
+            return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    if re.fullmatch(r"\d+(?:\.\d+)?", s):
+        try:
+            val = float(s)
+            if val >= 1e12:
+                val /= 1000.0
+            if val > 0:
+                return datetime.fromtimestamp(val, tz=SHANGHAI_TZ)
+        except (OSError, OverflowError, ValueError):
+            return None
+    parsed = parse_iso_shanghai(s)
+    if parsed is not None:
+        return parsed
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(s, fmt).replace(tzinfo=SHANGHAI_TZ)
+        except ValueError:
+            continue
+    return None
+
+
+def _render_minutes_basic(raw_basic: str) -> str:
+    txt = (raw_basic or "").strip()
+    if not txt:
+        return ""
+    try:
+        parsed = json.loads(txt)
+    except ValueError:
+        return txt
+    if isinstance(parsed, dict):
+        lines: list[str] = []
+        for k, v in parsed.items():
+            if v is None or v == "":
+                continue
+            if isinstance(v, list):
+                vs = "、".join(str(x) for x in v if x is not None and str(x).strip())
+            elif isinstance(v, dict):
+                vs = json.dumps(v, ensure_ascii=False)
+            else:
+                vs = str(v)
+            if vs.strip():
+                lines.append(f"- **{k}**：{vs.strip()}")
+        return "\n".join(lines) if lines else txt
+    return txt
+
+
+def _render_minutes_todos_table(raw_todos: str) -> str:
+    txt = (raw_todos or "").strip()
+    if not txt:
+        return ""
+    rows: list[list[str]] = []
+    # Attempt JSON list / envelope first
+    try:
+        parsed = json.loads(txt)
+    except ValueError:
+        parsed = None
+    todo_items: list[Any] = []
+    if isinstance(parsed, list):
+        todo_items = parsed
+    elif isinstance(parsed, dict):
+        for k in ("todos", "actionItems", "action_items", "items", "list", "data"):
+            cand = parsed.get(k)
+            if isinstance(cand, list):
+                todo_items = cand
+                break
+    if todo_items:
+        for idx, item in enumerate(todo_items, start=1):
+            if isinstance(item, dict):
+                action = str(
+                    item.get("content") or item.get("title") or item.get("action") or item.get("text") or item.get("todo") or ""
+                ).strip()
+                owner = str(
+                    item.get("owner") or item.get("assignee") or item.get("executor") or item.get("responsible") or ""
+                ).strip()
+                if isinstance(item.get("owners"), list):
+                    owner = owner or "、".join(str(x) for x in item["owners"] if x)
+                due = str(
+                    item.get("deadline") or item.get("dueDate") or item.get("due") or item.get("endTime") or ""
+                ).strip()
+                status_val = str(item.get("status") or item.get("state") or ("已完成" if item.get("done") else "")).strip()
+                if action:
+                    rows.append([str(idx), _escape_md_cell(action), _escape_md_cell(owner or "-"), _escape_md_cell(due or "-"), _escape_md_cell(status_val or "待办")])
+            elif isinstance(item, str) and item.strip():
+                rows.append([str(idx), _escape_md_cell(item.strip()), "-", "-", "待办"])
+    else:
+        # Attempt structured Markdown / bullet lines
+        item_re = re.compile(r"^\s*(?:[-*•]|\d+[.)、])\s*(?:\[([ xX])\]\s*)?(.+?)\s*$")
+        for line in txt.splitlines():
+            m = item_re.match(line)
+            if not m:
+                continue
+            done_mark, content = m.group(1), m.group(2).strip()
+            if not content:
+                continue
+            owner = "-"
+            due = "-"
+            status_val = "已完成" if (done_mark and done_mark.lower() == "x") else "待办"
+            m_owner = re.search(r"(?:负责人|指派给|owner)\s*[:：]\s*([^|｜;；,，\s]+)", content, re.I)
+            if m_owner:
+                owner = m_owner.group(1).strip()
+            m_due = re.search(r"(?:截止|deadline|due)\s*[:：]\s*([^|｜;；,，]+)", content, re.I)
+            if m_due:
+                due = m_due.group(1).strip()
+            if "|" in content and not owner != "-":
+                parts = [p.strip() for p in content.split("|") if p.strip()]
+                if len(parts) >= 2:
+                    content = parts[0]
+                    owner = parts[1]
+                if len(parts) >= 3:
+                    due = parts[2]
+                if len(parts) >= 4:
+                    status_val = parts[3]
+            rows.append(
+                [
+                    str(len(rows) + 1),
+                    _escape_md_cell(content),
+                    _escape_md_cell(owner),
+                    _escape_md_cell(due),
+                    _escape_md_cell(status_val),
+                ]
+            )
+
+    if not rows:
+        return txt
+    header = [["序号", "行动项", "负责人", "截止时间", "状态"]]
+    return _render_gfm_table(header + rows)
+
+
+_TRANSCRIPT_TS_RE = re.compile(r"(?:\[(\d{1,2}:\d{2}(?::\d{2})?)\]|^(\d{1,2}:\d{2}(?::\d{2})?)\b)")
+_TRANSCRIPT_SPEAKER_RE = re.compile(r"^(?:\[\d{1,2}:\d{2}(?::\d{2})?\]\s*)?([^\s:：]{1,16})\s*[:：]")
+
+
+def _norm_hm(raw_ts: str) -> str:
+    parts = (raw_ts or "").strip().split(":")
+    if len(parts) == 3:
+        return f"{int(parts[0]):02d}:{int(parts[1]):02d}"
+    if len(parts) == 2:
+        return f"{int(parts[0]):02d}:{int(parts[1]):02d}"
+    return raw_ts
+
+
+def _chunk_transcript(raw_transcript: str, *, target_lines: int = 100, max_lines: int = 120) -> list[tuple[str, str]]:
+    """Split transcript into H3 sub-chunks of ~80-120 lines (strictly <= 130 incl. heading)."""
+    lines = raw_transcript.splitlines()
+    if not lines:
+        return []
+    chunks: list[list[str]] = []
+    cur: list[str] = []
+    for ln in lines:
+        cur.append(ln)
+        if len(cur) >= max_lines:
+            chunks.append(cur)
+            cur = []
+        elif len(cur) >= target_lines and (not ln.strip() or _TRANSCRIPT_SPEAKER_RE.match(ln.strip())):
+            chunks.append(cur)
+            cur = []
+    if cur:
+        # Avoid tiny trailing orphan chunk by merging only when total stays <= max_lines
+        if chunks and len(cur) < 15 and len(chunks[-1]) + len(cur) <= max_lines:
+            chunks[-1].extend(cur)
+        else:
+            chunks.append(cur)
+
+    result: list[tuple[str, str]] = []
+    for idx, ch_lines in enumerate(chunks, start=1):
+        start_hm = ""
+        end_hm = ""
+        speakers: list[str] = []
+        seen_spk: set[str] = set()
+        for ln in ch_lines:
+            s = ln.strip()
+            if not s:
+                continue
+            tm = _TRANSCRIPT_TS_RE.search(s)
+            if tm:
+                hm = _norm_hm(tm.group(1) or tm.group(2))
+                if not start_hm:
+                    start_hm = hm
+                end_hm = hm
+            sm = _TRANSCRIPT_SPEAKER_RE.match(s)
+            if sm:
+                spk = sm.group(1).strip()
+                if spk and not re.fullmatch(r"\d{1,2}", spk) and spk not in seen_spk:
+                    seen_spk.add(spk)
+                    speakers.append(spk)
+        range_label = f"{start_hm}–{end_hm}" if start_hm else f"00:00–00:00 第{idx}段"
+        spk_label = "、".join(speakers[:3])
+        if len(speakers) > 3:
+            spk_label += f" 等{len(speakers)}人"
+        heading = f"### {range_label} {spk_label}".strip() if spk_label else f"### {range_label}"
+        result.append((heading, "\n".join(ch_lines).strip()))
+    return result
 
 
 def _assemble_minutes_markdown(
@@ -1345,6 +1812,10 @@ def _assemble_minutes_markdown(
     recorded_at: str,
     pack_files: list[Path],
     redaction_count: int = 0,
+    source_mtime: str = "",
+    source_author: str = "",
+    vault_name: str = "",
+    sensitive: bool = False,
 ) -> str:
     sections: dict[str, str] = {}
     for fp in pack_files:
@@ -1368,29 +1839,77 @@ def _assemble_minutes_markdown(
         elif "basic" in stem:
             sections["basic"] = raw
 
+    total_redactions = int(redaction_count)
+    clean_title = apply_secret_scrub(title)
+    clean_author = apply_secret_scrub(source_author or "")
+    clean_sections: dict[str, str] = {}
+    for k, v in sections.items():
+        clean_sections[k] = apply_secret_scrub(v)
+
+    if sensitive:
+        clean_title, n_t = redact_sensitive_text(clean_title)
+        total_redactions += n_t
+        clean_author, n_a = redact_sensitive_text(clean_author)
+        total_redactions += n_a
+        for k, v in list(clean_sections.items()):
+            red_v, n_v = redact_sensitive_text(v)
+            clean_sections[k] = red_v
+            total_redactions += n_v
+
+    dt_start = _parse_minutes_datetime(recorded_at) or _parse_minutes_datetime(source_mtime)
+    date_str = dt_start.strftime("%Y-%m-%d") if dt_start is not None else today_shanghai()
+    dt_mtime = _parse_minutes_datetime(source_mtime) or dt_start
+    eff_mtime = iso_shanghai(dt_mtime) if dt_mtime is not None else iso_shanghai()
+
+    # Infer author from basic section if not passed explicitly
+    if not clean_author and clean_sections.get("basic"):
+        try:
+            bobj = json.loads(clean_sections["basic"])
+            if isinstance(bobj, dict):
+                for ak in ("hostName", "host", "creatorName", "creator", "ownerName", "organizer", "author"):
+                    av = str(bobj.get(ak) or "").strip()
+                    if av:
+                        clean_author = av
+                        break
+        except ValueError:
+            pass
+    eff_author = _sanitize_meta_value(clean_author, max_len=12, fallback="未知")
+    space_label = _sanitize_meta_value(vault_name or "听记", max_len=10, fallback="听记")
+    uuid10 = re.sub(r"[^A-Za-z0-9_-]", "", str(task_uuid or ""))[:10] or str(task_uuid or "")[:10]
+    h1_title = _sanitize_meta_value(clean_title, max_len=60, fallback="会议")
+
+    # 5-key / 7-line non-colliding inner YAML + blank + H1 + blank + 4-line hard-quota header = 14 lines (<= 15)
     parts = [
         "---",
-        f"title: {_safe_yaml_str(title)}",
         "source_type: dingtalk_minutes",
-        f"task_uuid: {_safe_yaml_str(task_uuid)}",
-        f"profile: {_safe_yaml_str(profile)}",
-        f"recorded_at: {_safe_yaml_str(recorded_at)}",
-        "offline_images_complete: false",
-        f"redaction_count: {int(redaction_count)}",
+        f"source_mtime: {json.dumps(eff_mtime, ensure_ascii=False)}",
+        f"source_author: {json.dumps(eff_author, ensure_ascii=False)}",
+        f"task_uuid: {json.dumps(str(task_uuid or ''), ensure_ascii=False)}",
+        f"redaction_count: {total_redactions}",
         "---",
         "",
-        f"# {apply_secret_scrub(title)}",
+        f"# {date_str} {h1_title} 会议纪要",
+        "",
+        f"- 来源: 钉钉AI听记·{space_label}",
+        f"- 日期: {date_str}",
+        f"- 作者: {eff_author}",
+        f"- 编号: {uuid10}",
         "",
         "> 说明：仅归档文本产物（摘要内嵌图片未离线保存）。",
     ]
-    if sections.get("keywords"):
-        parts.extend(["", "## 关键词", "", apply_secret_scrub(sections["keywords"])])
-    if sections.get("summary"):
-        parts.extend(["", "## 会议摘要", "", apply_secret_scrub(sections["summary"])])
-    if sections.get("todos"):
-        parts.extend(["", "## 行动项", "", apply_secret_scrub(sections["todos"])])
-    if sections.get("transcript"):
-        parts.extend(["", "## 完整逐字稿", "", apply_secret_scrub(sections["transcript"])])
+    if clean_sections.get("basic"):
+        parts.extend(["", "## 会议基本信息", "", _render_minutes_basic(clean_sections["basic"])])
+    if clean_sections.get("keywords"):
+        parts.extend(["", "## 关键词", "", clean_sections["keywords"]])
+    if clean_sections.get("summary"):
+        parts.extend(["", "## 会议摘要", "", clean_sections["summary"]])
+    if clean_sections.get("todos"):
+        parts.extend(["", "## 行动项", "", _render_minutes_todos_table(clean_sections["todos"])])
+    if clean_sections.get("transcript"):
+        chunks = _chunk_transcript(clean_sections["transcript"])
+        parts.extend(["", "## 完整逐字稿"])
+        for heading, chunk_body in chunks:
+            parts.extend(["", heading, "", chunk_body])
     return "\n".join(parts).rstrip() + "\n"
 
 
@@ -1405,6 +1924,8 @@ def sync_dingtalk_minutes_to_vault(
     vault_dir: Path,
     config_dir: Path | None = None,
     force: bool = False,
+    sensitive: bool = False,
+    expected_redaction_epoch: int | None = None,
     request_interval: float = DEFAULT_REQUEST_INTERVAL,
     sleep_fn: Callable[[float], None] = time.sleep,
     on_progress: Callable[[dict[str, Any]], None] | None = None,
@@ -1414,6 +1935,9 @@ def sync_dingtalk_minutes_to_vault(
     _auth_precheck(runner, profile)
 
     vdir = Path(vault_dir).expanduser().resolve()
+    if not _check_redaction_epoch(vdir, expected_redaction_epoch):
+        target_key = f"{scope}:{tag_id or f'days-{days}'}"
+        return _aborted_epoch_report("dingtalk_minutes", target_key, expected_epoch=int(expected_redaction_epoch or 0))
     cfg = VaultConfig.load(vdir)
     sources_root = cfg.sources_root
     sources_root.mkdir(parents=True, exist_ok=True)
@@ -1426,6 +1950,10 @@ def sync_dingtalk_minutes_to_vault(
         target_id=target_id,
     )
     items_map: dict[str, Any] = state["items"]
+    had_prior_synced = any(
+        isinstance(v, dict) and v.get("status") == "synced" and v.get("rel_path")
+        for v in items_map.values()
+    )
     pending_tasks: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
 
@@ -1471,8 +1999,11 @@ def sync_dingtalk_minutes_to_vault(
     synced_count = 0
     skipped_count = 0
     processed = 0
+    sources_resolved = sources_root.resolve()
 
     for idx, item in enumerate(minutes_list, start=1):
+        if not _check_redaction_epoch(vdir, expected_redaction_epoch):
+            return _aborted_epoch_report("dingtalk_minutes", target_id, expected_epoch=int(expected_redaction_epoch or 0))
         task_uuid = str(item.get("taskUuid") or item.get("task_uuid") or item.get("id") or "").strip()
         if not task_uuid:
             continue
@@ -1487,27 +2018,55 @@ def sync_dingtalk_minutes_to_vault(
                 "current": title,
             }
         )
-        recorded_at = str(
+        start_raw = str(
             item.get("startTime") or item.get("recordedAt") or item.get("createTime") or item.get("updatedAt") or ""
+        ).strip()
+        updated_raw = str(
+            item.get("updatedAt")
+            or item.get("modifiedAt")
+            or item.get("updateTime")
+            or item.get("modifiedTime")
+            or item.get("gmtModified")
+            or ""
+        ).strip()
+        version_key = updated_raw or start_raw
+        author_raw = str(
+            item.get("hostName")
+            or item.get("creatorName")
+            or item.get("ownerName")
+            or item.get("author")
+            or item.get("creator")
+            or ""
         ).strip()
         run_status = str(item.get("status") or item.get("state") or "").strip().lower()
         if run_status in {"transcribing", "processing", "running", "pending", "analyzing", "recording"}:
             pending_tasks.append({"task_uuid": task_uuid, "title": title, "status": run_status})
             continue
 
-        prev = items_map.get(task_uuid) if isinstance(items_map.get(task_uuid), dict) else None
-        if not force and prev and prev.get("updated_at") == recorded_at and recorded_at:
-            rel_prev = str(prev.get("rel_path") or "")
-            if rel_prev and (sources_root / rel_prev).is_file():
-                skipped_count += 1
-                continue
+        dt_start = _parse_minutes_datetime(start_raw) or _parse_minutes_datetime(updated_raw)
+        date_str = dt_start.strftime("%Y-%m-%d") if dt_start is not None else today_shanghai()
+        ym = date_str[:7]
+        title_slug = _sanitize_segment(title, fallback=task_uuid[:8], max_len=48)
+        uuid8 = re.sub(r"[^A-Za-z0-9_-]", "", task_uuid)[:8] or task_uuid[:8]
+        rel_path = f"minutes/{ym}/{date_str}_{title_slug}__{uuid8}.md"
 
-        safe_name = f"{_sanitize_segment(title, fallback=task_uuid[:10])}__{task_uuid[:10]}.md"
+        prev = items_map.get(task_uuid) if isinstance(items_map.get(task_uuid), dict) else None
+        rel_prev = str(prev.get("rel_path") or "").strip() if prev else ""
+        if (
+            not force
+            and prev
+            and prev.get("updated_at") == version_key
+            and version_key
+            and rel_prev == rel_path
+            and (sources_root / rel_prev).is_file()
+        ):
+            skipped_count += 1
+            continue
+
         stage_dir: Path | None = None
         try:
-            if request_interval > 0:
-                sleep_fn(request_interval)
-            pack_res, stage_dir, files = runner.run_in_stage_dir(
+            pack_res, stage_dir, files = _call_stage_with_retry(
+                runner,
                 "minutes",
                 "+export-pack",
                 lambda rel, _tid=task_uuid: [
@@ -1521,6 +2080,8 @@ def sync_dingtalk_minutes_to_vault(
                 rel_output="./pack",
                 profile=profile,
                 timeout_sec=180,
+                request_interval=request_interval,
+                sleep_fn=sleep_fn,
             )
             redaction_count = 0
             if isinstance(pack_res, dict):
@@ -1529,23 +2090,45 @@ def sync_dingtalk_minutes_to_vault(
                 task_uuid=task_uuid,
                 title=title,
                 profile=profile,
-                recorded_at=recorded_at,
+                recorded_at=start_raw or updated_raw,
                 pack_files=files,
                 redaction_count=redaction_count,
+                source_mtime=updated_raw or start_raw,
+                source_author=author_raw,
+                vault_name=vault_name,
+                sensitive=sensitive,
             )
-            dest = sources_root / safe_name
-            dest.write_text(md_text, encoding="utf-8")
+            if not _check_redaction_epoch(vdir, expected_redaction_epoch):
+                return _aborted_epoch_report(
+                    "dingtalk_minutes", target_id, expected_epoch=int(expected_redaction_epoch or 0)
+                )
+            dest = sources_root / rel_path
+            atomic_write_text(dest, md_text)
             items_map[task_uuid] = {
-                "rel_path": safe_name,
+                "rel_path": rel_path,
                 "hash": _sha256_text(md_text),
-                "updated_at": recorded_at,
+                "updated_at": version_key,
+                "recorded_at": start_raw,
                 "kind": "minutes",
                 "status": "synced",
             }
+            # Symlink-safe migration cleanup of legacy flat `<title>__<uuid10>.md` (or previous path)
+            if rel_prev and rel_prev != rel_path:
+                old_raw = sources_root / rel_prev
+                try:
+                    if not old_raw.is_symlink():
+                        old_resolved = old_raw.resolve()
+                        old_resolved.relative_to(sources_resolved)
+                        if old_resolved.is_file():
+                            old_resolved.unlink(missing_ok=True)
+                except (ValueError, OSError):
+                    pass
             synced_count += 1
         except DwsError as exc:
             msg_low = str(exc).lower()
-            if "transcri" in msg_low or "pending" in msg_low or "empty" in msg_low:
+            if exc.reason == "dws_busy":
+                errors.append({"task_uuid": task_uuid, "error": apply_secret_scrub(str(exc))})
+            elif "transcri" in msg_low or "pending" in msg_low or "empty" in msg_low:
                 pending_tasks.append({"task_uuid": task_uuid, "title": title, "status": "pending_transcript"})
             else:
                 errors.append({"task_uuid": task_uuid, "error": apply_secret_scrub(str(exc))})
@@ -1579,8 +2162,12 @@ def sync_dingtalk_minutes_to_vault(
         }
     )
 
+    if not _check_redaction_epoch(vdir, expected_redaction_epoch):
+        return _aborted_epoch_report("dingtalk_minutes", target_id, expected_epoch=int(expected_redaction_epoch or 0))
+
     deleted_count = 0
-    if listing_complete and not errors:
+    can_prune = listing_complete and not errors and (not tag_id) and (not days or int(days) <= 0)
+    if can_prune:
         deleted_count = _prune_deleted_mirrors(sources_root, items_map, seen_ids)
 
     now_iso = iso_shanghai()
@@ -1596,13 +2183,18 @@ def sync_dingtalk_minutes_to_vault(
     if not skip_vault_index:
         index_report = sync_vault(vdir, config_dir=config_dir, on_progress=on_progress)
 
-    status = (
-        "SUCCEEDED"
-        if (listing_complete and not errors and not pending_tasks)
-        else ("PARTIAL_STALE" if not listing_complete else "PARTIAL_SAVED")
-    )
+    if minutes_list and synced_count == 0 and skipped_count == 0 and errors:
+        status = "PARTIAL_STALE" if had_prior_synced else "FAILED"
+    elif not listing_complete and synced_count == 0 and skipped_count == 0 and errors:
+        status = "PARTIAL_STALE" if had_prior_synced else "FAILED"
+    elif listing_complete and not errors and not pending_tasks:
+        status = "SUCCEEDED"
+    elif not listing_complete:
+        status = "PARTIAL_STALE"
+    else:
+        status = "PARTIAL_SAVED"
     return {
-        "ok": True,
+        "ok": status == "SUCCEEDED",
         "status": status,
         "source_type": "dingtalk_minutes",
         "target_id": target_id,
