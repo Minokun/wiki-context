@@ -577,12 +577,14 @@ def is_private_vault(
     from .gateway import RESTRICTED_EGRESS, resolve_vault_llm_egress
     from .memory import is_vault_private
 
-    if bool(cfg.sensitive):
+    sensitive = bool(getattr(cfg, "sensitive", False))
+    if sensitive:
         return True
-    eff_egress = resolve_vault_llm_egress(cfg.llm_egress, vault_sensitive=bool(cfg.sensitive))
+    eff_egress = resolve_vault_llm_egress(getattr(cfg, "llm_egress", ""), vault_sensitive=sensitive)
     if eff_egress in RESTRICTED_EGRESS:
         return True
-    return bool(is_vault_private(vault_id, config_dir=config_dir, vault_path=str(cfg.root)))
+    raw_root = getattr(cfg, "root", "")
+    return bool(is_vault_private(vault_id, config_dir=config_dir, vault_path=str(raw_root) if raw_root else ""))
 
 
 def assert_vault_llm_allowed(

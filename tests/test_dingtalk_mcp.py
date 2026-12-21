@@ -27,6 +27,7 @@ from wiki_context.clients import (  # noqa: E402
 from wiki_context.dingtalk_mcp import (  # noqa: E402
     DINGTALK_TOOLS_SPEC,
     SERVER_NAME,
+    _classify_conversation_type,
     _make_binary_manager,
     handle_dingtalk_jsonrpc,
 )
@@ -344,7 +345,7 @@ class TestDingTalkMcpServer(unittest.TestCase):
                         {"id": "1", "text": "alpha 发布"},
                         {"id": "2", "text": "无关闲聊"},
                     ],
-                    "nextCursor": "c9",
+                    "nextPageToken": "c9",
                 }
             if (svc, sub) == ("chat", "+conversation-info"):
                 return {"conversationId": "cid-1", "title": "项目群", "memberCount": 12}
@@ -390,7 +391,7 @@ class TestDingTalkMcpServer(unittest.TestCase):
         c_args = runner.calls[0][2]
         self.assertIn("--start", c_args)
         self.assertIn("--end", c_args)
-        self.assertIn("--cursor", c_args)
+        self.assertIn("--page-token", c_args)
 
         # conversation_info
         r_info = handle_dingtalk_jsonrpc(
@@ -472,6 +473,46 @@ class TestDingTalkMcpServer(unittest.TestCase):
         mgr = _make_binary_manager(self.cfg_dir, dws_home=custom_dws)
         self.assertEqual(mgr.dws_home.resolve(), custom_dws.resolve())
         self.assertEqual(mgr.config_dir.resolve(), self.cfg_dir.resolve())
+
+    def test_real_dws_type_classification_and_mixed_my_groups(self) -> None:
+        self.assertEqual(_classify_conversation_type({"type": "COOPERATIVE_GROUP"}), "group")
+        self.assertEqual(_classify_conversation_type({"type": "NORMAL_GROUP"}), "group")
+        self.assertEqual(_classify_conversation_type({"singleChat": False}), "group")
+        self.assertEqual(_classify_conversation_type({"singleChat": True}), "dm")
+        self.assertEqual(_classify_conversation_type({"type": "UNKNOWN_TYPE"}), "")
+
+        self._write_console_profile("corp:u1")
+
+        def _handler(svc, sub, args, _prof):
+            if (svc, sub) == ("chat", "+my-groups"):
+                return {
+                    "hasMore": False,
+                    "nextCursor": "0",
+                    "groups": [
+                        {"conversationId": "g1", "name": "普通群", "type": "NORMAL_GROUP"},
+                        {"conversationId": "g2", "name": "未知类型群", "type": "UNKNOWN_TYPE"},
+                        {"conversationId": "d1", "name": "单聊", "singleChat": True},
+                    ],
+                }
+            return {}
+
+        runner = _MockRunner(_handler)
+        resp = handle_dingtalk_jsonrpc(
+            runner,
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "dingtalk_search", "arguments": {"scope": "groups"}},
+            },
+            config_dir=self.cfg_dir,
+        )
+        assert resp is not None
+        out = json.loads(resp["result"]["content"][0]["text"])
+        self.assertFalse(out["unfiltered_fallback"])
+        self.assertFalse(out["has_more"])
+        self.assertEqual(out["next_cursor"], "")
+        self.assertEqual([g["conversationId"] for g in out["items"]], ["g1", "g2"])
 
 
 class TestClientsDingTalkMcpWiring(unittest.TestCase):

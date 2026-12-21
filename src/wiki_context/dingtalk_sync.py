@@ -348,7 +348,15 @@ def _auth_precheck(runner: DwsReadOnlyRunner, profile: str) -> None:
         raise DwsError(f"钉钉登录态已失效：{hint}", category="auth", reason="auth_expired", hint=hint)
 
 
-_CURSOR_KEYS = ("next_token", "nextToken", "nextCursor", "next_cursor", "cursor")
+_CURSOR_KEYS = (
+    "next_token",
+    "nextToken",
+    "nextCursor",
+    "next_cursor",
+    "nextPageToken",
+    "next_page_token",
+    "cursor",
+)
 
 
 def _extract_list_and_completeness(payload: Any, list_keys: tuple[str, ...]) -> tuple[list[dict[str, Any]], bool]:
@@ -410,7 +418,11 @@ def _extract_list_and_completeness(payload: Any, list_keys: tuple[str, ...]) -> 
         if obj.get("hasMore") is True or obj.get("has_more") is True:
             has_blocker = True
         for ck in _CURSOR_KEYS:
-            if str(obj.get(ck) or "").strip():
+            raw_ck = obj.get(ck)
+            if raw_ck is None or isinstance(raw_ck, bool):
+                continue
+            s_ck = str(raw_ck).strip()
+            if s_ck and s_ck != "0":
                 has_blocker = True
         if "autoPageComplete" in obj:
             if obj["autoPageComplete"] is True:

@@ -219,7 +219,7 @@ class TestDomainProfileAndFocus(unittest.TestCase):
             raw_cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
             raw_cfg["sensitive"] = True
             cfg_p.write_text(json.dumps(raw_cfg, ensure_ascii=False, indent=2), encoding="utf-8")
-            with self.assertRaises(ValueError):
+            with self.assertRaises(PermissionError):
                 generate_domain_profile(
                     v,
                     llm_cfg={"base_url": "https://api.openai.com/v1", "model": "gpt-4o-mini"},

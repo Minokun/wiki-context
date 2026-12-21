@@ -51,8 +51,19 @@ _CONV_TYPE_KEYS = (
     "chat_type",
     "convType",
     "sessionType",
+    "groupType",
+    "type",
 )
-_CURSOR_KEYS = ("nextCursor", "next_cursor", "nextToken", "next_token", "cursor")
+_SINGLE_CHAT_KEYS = ("singleChat", "single_chat", "isSingleChat")
+_CURSOR_KEYS = (
+    "nextCursor",
+    "next_cursor",
+    "nextPageToken",
+    "next_page_token",
+    "nextToken",
+    "next_token",
+    "cursor",
+)
 
 _READ_ONLY_ANNOTATIONS: dict[str, bool] = {
     "readOnlyHint": True,
@@ -246,7 +257,7 @@ def _extract_items_and_cursor(
             cval = obj.get(ckey)
             if cval is not None and not isinstance(cval, bool):
                 sval = str(cval).strip()
-                if sval:
+                if sval and sval != "0":
                     next_cursor = sval
                     break
         if next_cursor:
@@ -271,12 +282,15 @@ def _classify_conversation_type(row: dict[str, Any]) -> str:
     if isinstance(conv, dict):
         candidates.append(conv)
     for obj in candidates:
+        for skey in _SINGLE_CHAT_KEYS:
+            if skey in obj and isinstance(obj[skey], bool):
+                return "dm" if obj[skey] else "group"
         for key in _CONV_TYPE_KEYS:
             raw = obj.get(key)
             if raw is None or raw == "":
                 continue
             norm = str(raw).strip().lower()
-            if norm in _GROUP_TYPE_TOKENS:
+            if norm in _GROUP_TYPE_TOKENS or norm.endswith("_group"):
                 return "group"
             if norm in _DM_TYPE_TOKENS:
                 return "dm"
@@ -387,7 +401,15 @@ def _dispatch_search(
             rows, next_cursor, has_more = _extract_items_and_cursor(
                 raw, ("groups", "chats", "conversations", "items", "list")
             )
-            filtered, fallback = _filter_by_conversation_type(rows, "group", limit)
+            if not rows:
+                filtered, fallback = [], False
+            else:
+                classified = [_classify_conversation_type(row) for row in rows]
+                if all(kind == "" for kind in classified):
+                    filtered, fallback = rows[:limit], True
+                else:
+                    filtered = [row for row, kind in zip(rows, classified) if kind != "dm"][:limit]
+                    fallback = False
         return {
             "scope": scope,
             "items": filtered,
@@ -567,7 +589,7 @@ def _dispatch_read(
         if end:
             c_args.extend(["--end", end])
         if cursor:
-            c_args.extend(["--cursor", cursor])
+            c_args.extend(["--page-token", cursor])
         raw = runner.run_json("chat", "+chat-messages", c_args, profile=profile)
         rows, next_cursor, has_more = _extract_items_and_cursor(
             raw, ("messages", "items", "results", "list")

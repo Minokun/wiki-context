@@ -32,6 +32,7 @@ from typing import Any, Callable
 from .config import VaultConfig
 from .dingtalk_sync import (
     DEFAULT_REQUEST_INTERVAL,
+    _CURSOR_KEYS,
     _aborted_epoch_report,
     _auth_precheck,
     _call_with_retry,
@@ -59,7 +60,11 @@ BURST_MERGE_MS = 120 * 1000  # 120 seconds
 LOOKBACK_INTERVAL_SEC = 86400.0  # 1 day
 MAX_TOPIC_BODY_LINES = 108  # keeps H3 heading + body <= 110 (well under TARGET_CHUNK_LINES=130)
 MAX_CURSOR_PAGES = 50
-_ALLOWED_GROUP_TYPES = frozenset({"group", "GROUP"})
+_GROUP_TYPE_TOKENS = frozenset({"group", "groupchat", "group_chat", "2"})
+_DM_TYPE_TOKENS = frozenset(
+    {"dm", "direct", "single", "singlechat", "single_chat", "p2p", "one_to_one", "private", "1"}
+)
+_SINGLE_CHAT_KEYS = ("singleChat", "single_chat", "isSingleChat")
 _ENTITLEMENT_KEYWORDS = (
     "permission",
     "entitle",
@@ -232,9 +237,12 @@ def _extract_next_cursor(payload: Any) -> str:
                 if isinstance(pag, dict):
                     holders.append(pag)
     for h in holders:
-        for k in ("nextCursor", "next_cursor", "next_token", "nextToken", "cursor"):
-            val = str(h.get(k) or "").strip()
-            if val:
+        for k in ("nextCursor", "next_cursor", "nextPageToken", "next_page_token", "next_token", "nextToken", "cursor"):
+            raw_val = h.get(k)
+            if raw_val is None or isinstance(raw_val, bool):
+                continue
+            val = str(raw_val).strip()
+            if val and val != "0":
                 return val
     return ""
 
@@ -253,15 +261,25 @@ def _is_entitlement_error(exc: Exception) -> bool:
 
 
 def _extract_conv_type(obj: dict[str, Any]) -> str:
-    for k in ("conversationType", "conversation_type", "chatType", "convType", "type"):
+    for skey in _SINGLE_CHAT_KEYS:
+        if skey in obj and isinstance(obj[skey], bool):
+            return "dm" if obj[skey] else "group"
+    for k in ("conversationType", "conversation_type", "chatType", "chat_type", "convType", "groupType", "type"):
         val = obj.get(k)
         if isinstance(val, str) and val.strip():
             return val.strip()
     return ""
 
 
+def _is_explicit_dm_type(raw_type: str) -> bool:
+    return raw_type.strip().lower() in _DM_TYPE_TOKENS
+
+
 def _is_group_type(raw_type: str) -> bool:
-    return raw_type.strip() in _ALLOWED_GROUP_TYPES
+    norm = raw_type.strip().lower()
+    if not norm or norm in _DM_TYPE_TOKENS:
+        return False
+    return norm in _GROUP_TYPE_TOKENS or norm.endswith("_group")
 
 
 def list_dingtalk_groups(
@@ -306,7 +324,9 @@ def list_dingtalk_groups(
             if not cid or cid in seen:
                 continue
             raw_type = _extract_conv_type(item)
-            if raw_type and not _is_group_type(raw_type):
+            if _is_explicit_dm_type(raw_type):
+                continue
+            if raw_type and not _is_group_type(raw_type) and raw_type.upper() != "UNKNOWN_TYPE":
                 continue
             seen.add(cid)
             name = str(
@@ -320,6 +340,8 @@ def list_dingtalk_groups(
                 "name": name,
                 "conversation_type": "group",
             }
+            if not _is_group_type(raw_type):
+                entry["type_verified"] = False
             if mc_raw is not None:
                 try:
                     entry["member_count"] = max(0, int(mc_raw))
@@ -359,9 +381,13 @@ def _extract_body(item: dict[str, Any]) -> str:
     msg_type = str(item.get("msgType") or item.get("messageType") or "").strip().lower()
     raw = item.get("body")
     if raw is None:
-        raw = item.get("content")
-    if raw is None:
-        raw = item.get("text")
+        txt_val = item.get("text")
+        if isinstance(txt_val, str) and txt_val.strip():
+            raw = txt_val
+        elif item.get("content") is not None:
+            raw = item.get("content")
+        else:
+            raw = txt_val
     if isinstance(raw, dict):
         for k in ("text", "markdown", "content", "title"):
             v = raw.get(k)
@@ -752,22 +778,130 @@ def _resolve_group_type(
             runner,
             "chat",
             "+conversation-info",
-            ["--conversation-id", conversation_id],
+            ["--group", conversation_id],
             profile=profile,
             request_interval=request_interval,
             sleep_fn=sleep_fn,
         )
         obj = _unwrap_dict_payload(info_payload)
-        conv_obj = obj.get("conversation") if isinstance(obj.get("conversation"), dict) else obj
+        if isinstance(obj.get("conversationInfo"), dict):
+            conv_obj = obj["conversationInfo"]
+        elif isinstance(obj.get("conversation"), dict):
+            conv_obj = obj["conversation"]
+        else:
+            conv_obj = obj
         ctype = _extract_conv_type(conv_obj)
         cname = str(
-            conv_obj.get("name") or conv_obj.get("title") or conv_obj.get("conversationName") or ""
+            conv_obj.get("title") or conv_obj.get("name") or conv_obj.get("conversationName") or ""
         ).strip()
         if ctype:
             cached_types[conversation_id] = ctype
         return ctype, cname
     except Exception:
         return "", ""
+
+
+def _extract_list_all_messages_and_completeness(payload: Any) -> tuple[list[dict[str, Any]], bool]:
+    if not isinstance(payload, dict):
+        return _extract_list_and_completeness(payload, ("messages", "items", "list", "records"))
+    holders: list[dict[str, Any]] = [payload]
+    for container_key in ("data", "result"):
+        sub = payload.get(container_key)
+        if isinstance(sub, dict):
+            holders.append(sub)
+    conv_list: list[Any] | None = None
+    for holder in holders:
+        cand = holder.get("conversationMessagesList")
+        if isinstance(cand, list):
+            conv_list = cand
+            break
+    if conv_list is None:
+        return _extract_list_and_completeness(payload, ("messages", "items", "list", "records"))
+
+    items: list[dict[str, Any]] = []
+    for conv in conv_list:
+        if not isinstance(conv, dict):
+            continue
+        parent_cid = str(
+            conv.get("openConversationId") or conv.get("conversationId") or conv.get("conversation_id") or ""
+        ).strip()
+        parent_title = str(
+            conv.get("title") or conv.get("conversationTitle") or conv.get("conversationName") or conv.get("name") or ""
+        ).strip()
+        parent_single: bool | None = None
+        for skey in _SINGLE_CHAT_KEYS:
+            if skey in conv and isinstance(conv[skey], bool):
+                parent_single = conv[skey]
+                break
+        msgs = conv.get("messages")
+        if not isinstance(msgs, list):
+            continue
+        for msg in msgs:
+            if not isinstance(msg, dict):
+                continue
+            enriched = dict(msg)
+            if parent_cid:
+                if not str(enriched.get("openConversationId") or "").strip():
+                    enriched["openConversationId"] = parent_cid
+                if not str(enriched.get("conversationId") or "").strip():
+                    enriched["conversationId"] = parent_cid
+            if parent_title and not str(enriched.get("conversationTitle") or "").strip():
+                enriched["conversationTitle"] = parent_title
+            if parent_single is not None and not any(
+                k in enriched and isinstance(enriched[k], bool) for k in _SINGLE_CHAT_KEYS
+            ):
+                enriched["singleChat"] = parent_single
+            items.append(enriched)
+
+    inspect_objs: list[dict[str, Any]] = []
+    for holder in holders:
+        inspect_objs.append(holder)
+        meta = holder.get("meta")
+        if isinstance(meta, dict):
+            inspect_objs.append(meta)
+            pag = meta.get("pagination")
+            if isinstance(pag, dict):
+                inspect_objs.append(pag)
+        h_pag = holder.get("pagination")
+        if isinstance(h_pag, dict):
+            inspect_objs.append(h_pag)
+
+    explicit_complete = False
+    has_blocker = False
+    for obj in inspect_objs:
+        err_val = obj.get("error")
+        if err_val not in (None, False, "", {}, []):
+            has_blocker = True
+        errcode = obj.get("errcode")
+        if errcode not in (None, 0, "0", "", False):
+            has_blocker = True
+        if obj.get("ok") is False or obj.get("success") is False:
+            has_blocker = True
+        if obj.get("truncated") is True or obj.get("isTruncated") is True:
+            has_blocker = True
+        if obj.get("hasMore") is True or obj.get("has_more") is True:
+            has_blocker = True
+        elif obj.get("hasMore") is False or obj.get("has_more") is False:
+            explicit_complete = True
+        for ck in _CURSOR_KEYS:
+            raw_ck = obj.get(ck)
+            if raw_ck is None or isinstance(raw_ck, bool):
+                continue
+            s_ck = str(raw_ck).strip()
+            if s_ck and s_ck != "0":
+                has_blocker = True
+        if "autoPageComplete" in obj:
+            if obj["autoPageComplete"] is True:
+                explicit_complete = True
+            else:
+                has_blocker = True
+        if "complete" in obj:
+            if obj["complete"] is True:
+                explicit_complete = True
+            else:
+                has_blocker = True
+
+    return items, (explicit_complete and not has_blocker)
 
 
 def _fetch_messages_list_all(
@@ -796,7 +930,7 @@ def _fetch_messages_list_all(
             request_interval=request_interval,
             sleep_fn=sleep_fn,
         )
-        batch, comp = _extract_list_and_completeness(payload, ("messages", "items", "list", "records"))
+        batch, comp = _extract_list_all_messages_and_completeness(payload)
         items.extend(batch)
         nxt = _extract_next_cursor(payload)
         if comp and not nxt:
@@ -824,9 +958,24 @@ def _fetch_messages_for_group(
     cursor = ""
     complete_all = False
     for _page in range(MAX_CURSOR_PAGES):
-        args = ["--conversation-id", conversation_id, "--start", start_iso, "--end", end_iso, "--limit", "100"]
         if cursor:
-            args.extend(["--cursor", cursor])
+            args = [
+                "--group", conversation_id,
+                "--start", start_iso,
+                "--end", end_iso,
+                "--limit", "100",
+                "--page-token", cursor,
+                "--no-reactions",
+            ]
+        else:
+            args = [
+                "--group", conversation_id,
+                "--start", start_iso,
+                "--end", end_iso,
+                "--limit", "100",
+                "--page-all",
+                "--no-reactions",
+            ]
         payload = _call_with_retry(
             runner,
             "chat",
@@ -976,7 +1125,7 @@ def sync_dingtalk_chat_to_vault(
                             continue
                         g_type = _extract_conv_type(grp)
                         g_name = str(grp.get("name") or conv_names.get(cid) or "").strip()
-                        if not g_type:
+                        if grp.get("type_verified") is False or not g_type or g_type.upper() == "UNKNOWN_TYPE":
                             g_type, looked_name = _resolve_group_type(
                                 runner,
                                 profile=profile,
@@ -985,7 +1134,8 @@ def sync_dingtalk_chat_to_vault(
                                 request_interval=request_interval,
                                 sleep_fn=sleep_fn,
                             )
-                            g_name = g_name or looked_name
+                            if looked_name and (not g_name or g_name == cid[-8:]):
+                                g_name = looked_name
                         if not _is_group_type(g_type):
                             dm_skipped_count += 1
                             continue
@@ -1051,7 +1201,7 @@ def sync_dingtalk_chat_to_vault(
                 continue
 
             raw_type = _extract_conv_type(item)
-            if not raw_type:
+            if not raw_type or raw_type.upper() == "UNKNOWN_TYPE":
                 raw_type, looked_name = _resolve_group_type(
                     runner,
                     profile=profile,

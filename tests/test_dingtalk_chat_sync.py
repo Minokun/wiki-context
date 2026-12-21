@@ -59,11 +59,24 @@ class _MockChatRunner:
         if (service, subcommand) == ("chat", "+my-groups"):
             return self.groups_payload
         if (service, subcommand) == ("chat", "+conversation-info"):
-            cid = extra[extra.index("--conversation-id") + 1]
+            flag = "--group" if "--group" in extra else "--conversation-id"
+            cid = extra[extra.index(flag) + 1]
             return self.conv_info_map.get(cid, {})
         if (service, subcommand) == ("chat", "+chat-messages"):
-            cid = extra[extra.index("--conversation-id") + 1]
-            return self.group_messages_map.get(cid, {"messages": [], "complete": True})
+            flag = "--group" if "--group" in extra else "--conversation-id"
+            cid = extra[extra.index(flag) + 1]
+            val = self.group_messages_map.get(cid, {"messages": [], "complete": True})
+            if isinstance(val, list):
+                if "--page-token" in extra:
+                    tok = extra[extra.index("--page-token") + 1]
+                    idx = int(tok.lstrip("t"))
+                    return val[idx]
+                if "--cursor" in extra:
+                    tok = extra[extra.index("--cursor") + 1]
+                    idx = int(tok.lstrip("p"))
+                    return val[idx]
+                return val[0] if val else {"messages": [], "complete": True}
+            return val
         raise AssertionError(f"Unexpected call: {service} {subcommand} {extra}")
 
 
@@ -511,6 +524,216 @@ class TestDingTalkChatSync(unittest.TestCase):
             self.assertFalse(rep_ab["ok"])
             self.assertTrue(rep_ab["aborted"])
             self.assertEqual(rep_ab["error_reason"], "redaction_epoch_changed")
+
+    def test_real_dws_payload_shapes_groups_list_all_and_conv_info(self) -> None:
+        class _PagedGroupsRunner(_MockChatRunner):
+            def __init__(self, pages: list[dict]) -> None:
+                super().__init__()
+                self._pages = pages
+
+            def run_json(self, service: str, subcommand: str, args: list[str] | None = None, **_kw):
+                extra = list(args or [])
+                self.calls.append((service, subcommand, extra))
+                if (service, subcommand) == ("auth", "status"):
+                    return {"authenticated": True, "token_valid": True}
+                if (service, subcommand) == ("chat", "+my-groups"):
+                    if "--cursor" in extra:
+                        cur = extra[extra.index("--cursor") + 1]
+                        if cur == "1740622095164":
+                            return self._pages[1]
+                    return self._pages[0]
+                return super().run_json(service, subcommand, args, **_kw)
+
+        g_runner = _PagedGroupsRunner(
+            [
+                {
+                    "complete": False,
+                    "hasMore": True,
+                    "nextCursor": 1740622095164,
+                    "groups": [
+                        {"conversationId": "g_norm", "name": "普通群", "type": "NORMAL_GROUP", "memberCount": 802},
+                        {"conversationId": "g_int", "name": "内部群", "type": "INTERNAL_GROUP", "memberCount": 12},
+                        {"conversationId": "dm_explicit", "name": "单聊", "type": "SINGLE_CHAT", "singleChat": True},
+                    ],
+                },
+                {
+                    "complete": True,
+                    "hasMore": False,
+                    "nextCursor": "0",
+                    "groups": [
+                        {"conversationId": "g_coop", "name": "协作群", "type": "COOPERATIVE_GROUP", "memberCount": 6},
+                        {"conversationId": "g_unk", "name": "通知群", "type": "UNKNOWN_TYPE", "memberCount": 4},
+                    ],
+                },
+            ]
+        )
+        g_res = list_dingtalk_groups(g_runner, profile="c1:u1", request_interval=0, sleep_fn=lambda _s: None)  # type: ignore[arg-type]
+        self.assertTrue(g_res["complete"])
+        self.assertEqual(
+            [g["conversation_id"] for g in g_res["groups"]],
+            ["g_norm", "g_int", "g_coop", "g_unk"],
+        )
+        self.assertEqual(g_runner.calls[2][2], ["--cursor", "1740622095164"])
+
+        # Real nested result.conversationMessagesList payload from `dws chat message list-all`
+        list_all_real = {
+            "arguments": [],
+            "success": True,
+            "result": {
+                "hasMore": False,
+                "nextCursor": "",
+                "conversationMessagesList": [
+                    {
+                        "openConversationId": "cid_real_grp",
+                        "singleChat": False,
+                        "title": "宁波弓网项目群",
+                        "messages": [
+                            {
+                                "messageId": "m_real_1",
+                                "messageType": "text",
+                                "createTime": "2026-12-21 16:48:59",
+                                "sender": "工控助手",
+                                "text": "磨耗报警已恢复",
+                                "content": '{"rawJson":"should_not_win"}',
+                            }
+                        ],
+                    },
+                    {
+                        "openConversationId": "cid_real_dm",
+                        "singleChat": True,
+                        "title": "私聊窗口",
+                        "messages": [
+                            {
+                                "messageId": "m_real_dm",
+                                "messageType": "text",
+                                "createTime": "2026-12-21 16:50:00",
+                                "sender": "某人",
+                                "text": "私聊内容禁止入库",
+                                "content": "私聊内容禁止入库",
+                            }
+                        ],
+                    },
+                ],
+            },
+        }
+        la_runner = _MockChatRunner(list_all_pages=[list_all_real])
+        with tempfile.TemporaryDirectory() as tmp:
+            vdir = Path(tmp) / "vault_real_la"
+            init_vault(vdir, layout="zh", name="真实格式测试")
+            rep = sync_dingtalk_chat_to_vault(
+                la_runner,  # type: ignore[arg-type]
+                profile="c1:u1",
+                vault_dir=vdir,
+                chat_scope_mode="all_groups",
+                request_interval=0,
+                sleep_fn=lambda _s: None,
+                skip_vault_index=True,
+            )
+            self.assertEqual(rep["status"], "SUCCEEDED")
+            self.assertTrue(rep["ok"])
+            self.assertEqual(rep["synced_count"], 1)
+            self.assertEqual(rep["dm_skipped_count"], 1)
+            md = next((VaultConfig.load(vdir).sources_root / "groups").rglob("*.md")).read_text(encoding="utf-8")
+            self.assertIn("磨耗报警已恢复", md)
+            self.assertNotIn("should_not_win", md)
+            self.assertNotIn("私聊内容禁止入库", md)
+            con = sqlite3.connect(str(vdir / WAL_DB_FILENAME))
+            try:
+                hw = con.execute("SELECT high_water_ms FROM cursors WHERE scope_key = 'all_groups'").fetchone()
+                self.assertIsNotNone(hw)
+                self.assertEqual(hw[0], _ms("2026-12-21T16:48:59"))
+            finally:
+                con.close()
+
+        # Fallback: +conversation-info (--group, result.conversationInfo.singleChat) + +chat-messages (--page-token)
+        fb_runner = _MockChatRunner(
+            list_all_error=DwsError("permission denied for list-all", category="auth", reason="forbidden"),
+            groups_payload={
+                "groups": [
+                    {"conversationId": "cid_unk_grp", "name": "", "type": "UNKNOWN_TYPE"},
+                    {"conversationId": "cid_unk_dm", "name": "秘密", "type": "UNKNOWN_TYPE"},
+                ],
+                "complete": True,
+            },
+            conv_info_map={
+                "cid_unk_grp": {
+                    "success": True,
+                    "result": {
+                        "conversationInfo": {
+                            "openConversationId": "cid_unk_grp",
+                            "singleChat": False,
+                            "title": "核验后的真实群",
+                        }
+                    },
+                },
+                "cid_unk_dm": {
+                    "success": True,
+                    "result": {
+                        "conversationInfo": {
+                            "openConversationId": "cid_unk_dm",
+                            "singleChat": True,
+                            "title": "核验后的私聊",
+                        }
+                    },
+                },
+            },
+            group_messages_map={
+                "cid_unk_grp": [
+                    {
+                        "messages": [
+                            {
+                                "messageId": "fb_p1",
+                                "createTime": "2026-12-21 10:00:00",
+                                "sender": "Alice",
+                                "text": "第一页消息",
+                            }
+                        ],
+                        "complete": False,
+                        "hasMore": True,
+                        "nextPageToken": "t1",
+                    },
+                    {
+                        "messages": [
+                            {
+                                "messageId": "fb_p2",
+                                "createTime": "2026-12-21 10:05:00",
+                                "sender": "Bob",
+                                "text": "第二页消息",
+                            }
+                        ],
+                        "complete": True,
+                        "hasMore": False,
+                        "nextPageToken": "",
+                    },
+                ]
+            },
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            vdir = Path(tmp) / "vault_real_fb"
+            init_vault(vdir, layout="zh", name="真实回退测试")
+            rep_fb = sync_dingtalk_chat_to_vault(
+                fb_runner,  # type: ignore[arg-type]
+                profile="c1:u1",
+                vault_dir=vdir,
+                chat_scope_mode="all_groups",
+                request_interval=0,
+                sleep_fn=lambda _s: None,
+                skip_vault_index=True,
+            )
+            self.assertEqual(rep_fb["fetch_mode"], "per_group_fallback")
+            self.assertEqual(rep_fb["status"], "SUCCEEDED")
+            self.assertEqual(rep_fb["synced_count"], 2)
+            self.assertEqual(rep_fb["dm_skipped_count"], 1)
+            info_calls = [args for svc, sub, args in fb_runner.calls if (svc, sub) == ("chat", "+conversation-info")]
+            self.assertTrue(all("--group" in args for args in info_calls))
+            cm_calls = [args for svc, sub, args in fb_runner.calls if (svc, sub) == ("chat", "+chat-messages")]
+            self.assertIn("--page-all", cm_calls[0])
+            self.assertIn("--no-reactions", cm_calls[0])
+            self.assertEqual(cm_calls[1][cm_calls[1].index("--page-token") + 1], "t1")
+            md_fb = next((VaultConfig.load(vdir).sources_root / "groups").rglob("*.md")).read_text(encoding="utf-8")
+            self.assertIn("第一页消息", md_fb)
+            self.assertIn("第二页消息", md_fb)
+            self.assertIn("核验后的真实群", md_fb)
 
 
 if __name__ == "__main__":

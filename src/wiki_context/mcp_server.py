@@ -1175,7 +1175,7 @@ class KBService:
 
         eff_vid = str(vault_id or self.telemetry_vault_id or "")
         eff_omit = bool(args.get("omit_query")) or is_private_vault(
-            self.cfg, vault_id=eff_vid, config_dir=self.config_dir
+            self.cfg, vault_id=eff_vid, config_dir=getattr(self, "config_dir", None)
         )
         return engine.build(
             snap,
@@ -2361,7 +2361,7 @@ class KBService:
         if self.telemetry is None:
             return
         omit_q = (
-            is_private_vault(self.cfg, vault_id=self.telemetry_vault_id, config_dir=self.config_dir)
+            is_private_vault(self.cfg, vault_id=self.telemetry_vault_id, config_dir=getattr(self, "config_dir", None))
             or bool(args.get("omit_query"))
             or bool(force_omit_query)
         )
@@ -2429,7 +2429,7 @@ class KBService:
         if not self._audit_log:
             return
         omit_q = (
-            is_private_vault(self.cfg, vault_id=self.telemetry_vault_id, config_dir=self.config_dir)
+            is_private_vault(self.cfg, vault_id=self.telemetry_vault_id, config_dir=getattr(self, "config_dir", None))
             or bool(args.get("omit_query"))
             or bool(omit_query)
         )
