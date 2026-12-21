@@ -168,7 +168,7 @@ export interface VaultInfo {
   sensitive?: boolean;
   llm_egress?: LlmEgressPolicy | "undeclared";
   manual_description?: string;
-  source_type?: "local" | "ima" | "dingtalk_wiki" | "dingtalk_minutes" | string;
+  source_type?: "local" | "ima" | "dingtalk_wiki" | "dingtalk_minutes" | "dingtalk_chat" | string;
   ima_kb_id?: string;
   ima_last_synced_at?: string;
   ima_stub_count?: number;
@@ -1068,12 +1068,72 @@ export interface DingTalkProfile {
   region: string;
 }
 
+export type DingTalkTab = "account" | "wiki" | "minutes" | "chat";
+
+export type DingTalkPrivacyMode = "off" | "only_local" | "forbid";
+
 export interface DingTalkConnectedVault {
   vault_id: string;
   name: string;
-  source_type: string;
+  source_type: "dingtalk_wiki" | "dingtalk_minutes" | "dingtalk_chat" | string;
   target_id: string;
   last_synced_at?: string;
+  dm_skipped_count?: number;
+  fetch_mode?: string;
+  last_partial_at?: string;
+  redaction_state?: string;
+  sensitive?: boolean;
+  llm_egress?: LlmEgressPolicy | string;
+  last_status?: string;
+  sync_status?: string;
+  error?: string;
+}
+
+export interface DingTalkGroupItem {
+  conversation_id: string;
+  name: string;
+  member_count?: number;
+  conversation_type?: string;
+}
+
+export interface DingTalkGroupsResponse {
+  groups: DingTalkGroupItem[];
+  complete: boolean;
+}
+
+export interface DingTalkConnectFilter {
+  scope?: "mine" | "shared" | "all";
+  days?: number;
+  tag_id?: string;
+  chat_scope_mode?: "allowlist" | "all_groups";
+  conversation_ids?: string[];
+}
+
+export interface DingTalkConnectPayload {
+  source_type: "dingtalk_wiki" | "dingtalk_minutes" | "dingtalk_chat";
+  target_id?: string;
+  name?: string;
+  filter?: DingTalkConnectFilter;
+  sync_now?: boolean;
+  async?: boolean;
+  sensitive?: boolean;
+  llm_egress?: LlmEgressPolicy;
+}
+
+export interface DingTalkPrivacyPayload {
+  vault_id: string;
+  sensitive?: boolean;
+  llm_egress?: LlmEgressPolicy;
+}
+
+export interface DingTalkPrivacyResponse {
+  ok: boolean;
+  vault_id?: string;
+  sensitive?: boolean;
+  llm_egress?: LlmEgressPolicy | string;
+  redaction_state?: string;
+  redaction_epoch?: number;
+  status?: DingTalkStatusResponse;
 }
 
 export type DingTalkSyncInterval = "off" | "1h" | "1d" | "1w" | "1m";

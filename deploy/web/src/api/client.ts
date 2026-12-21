@@ -13,8 +13,12 @@ import type {
   CitationReadResponse,
   ClientMcpTopology,
   DevicePairRequestsResponse,
+  DingTalkConnectPayload,
+  DingTalkGroupsResponse,
   DingTalkLoginStatusResponse,
   DingTalkMinutesPreviewResponse,
+  DingTalkPrivacyPayload,
+  DingTalkPrivacyResponse,
   DingTalkStatusResponse,
   DingTalkSyncInterval,
   DingTalkWikiSpace,
@@ -923,6 +927,8 @@ export const api = {
     requestJson<{ spaces: DingTalkWikiSpace[]; complete: boolean; connected_map: Record<string, string> }>(
       `/api/integrations/dingtalk/wikis?scope=${encodeURIComponent(scope)}`,
     ),
+  listDingTalkGroups: () =>
+    requestJson<DingTalkGroupsResponse>("/api/integrations/dingtalk/groups"),
   previewDingTalkMinutes: (params: { scope?: "mine" | "shared" | "all"; days?: number; tag_id?: string }) => {
     const qs = new URLSearchParams();
     if (params.scope) qs.set("scope", params.scope);
@@ -932,14 +938,7 @@ export const api = {
       `/api/integrations/dingtalk/minutes/preview?${qs.toString()}`,
     );
   },
-  connectDingTalkSource: (payload: {
-    source_type: "dingtalk_wiki" | "dingtalk_minutes";
-    target_id: string;
-    name?: string;
-    filter?: { scope?: string; days?: number; tag_id?: string };
-    sync_now?: boolean;
-    async?: boolean;
-  }) =>
+  connectDingTalkSource: (payload: DingTalkConnectPayload) =>
     requestJson<{
       ok: boolean;
       created: boolean;
@@ -949,6 +948,8 @@ export const api = {
       name: string;
       job?: AsyncJobRecord | null;
     }>("/api/integrations/dingtalk/connect", payload),
+  setDingTalkVaultPrivacy: (payload: DingTalkPrivacyPayload) =>
+    requestJson<DingTalkPrivacyResponse>("/api/integrations/dingtalk/privacy", payload),
   syncDingTalkVault: (vault_id: string, force = false) =>
     requestJson<AsyncJobRecord>("/api/integrations/dingtalk/sync", { vault_id, force }),
   setDingTalkSchedule: (interval: DingTalkSyncInterval) =>

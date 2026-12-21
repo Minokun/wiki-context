@@ -7,21 +7,39 @@ import {
   Copy,
   ExternalLink,
   Loader2,
+  Lock,
   LogOut,
+  MessageSquare,
   Mic,
   QrCode,
   RefreshCw,
+  Search,
   ShieldCheck,
   X,
 } from "lucide-react";
 import { api } from "../api/client";
 import { copyToClipboard } from "../platform/adapter";
+import {
+  DINGTALK_MINUTES_RETENTION_NOTE,
+  DINGTALK_MODAL_TABS,
+  DINGTALK_PRIVACY_LABEL,
+  buildChatConnectPayload,
+  buildMinutesConnectPayload,
+  filterDingTalkGroups,
+  getDingTalkBadgeLabel,
+  getDingTalkVaultStatusBadges,
+  getPrivacyBadgeMeta,
+  type DingTalkStatusBadge,
+} from "../utils/dingtalk";
 import type {
   AsyncJobRecord,
+  DingTalkConnectedVault,
+  DingTalkGroupItem,
   DingTalkLoginStatusResponse,
   DingTalkMinutesPreviewResponse,
   DingTalkStatusResponse,
   DingTalkSyncInterval,
+  DingTalkTab,
   DingTalkWikiSpace,
 } from "../types";
 
@@ -41,9 +59,29 @@ function formatSyncTime(iso?: string): string {
   return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+function statusBadgeToneClass(tone: DingTalkStatusBadge["tone"]): string {
+  switch (tone) {
+    case "rose":
+      return "border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-800 dark:bg-rose-950/50 dark:text-rose-300";
+    case "amber":
+      return "border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-300";
+    case "cyan":
+      return "border-cyan-200 bg-cyan-50 text-cyan-800 dark:border-cyan-800 dark:bg-cyan-950/50 dark:text-cyan-300";
+    default:
+      return "border-slate-200 bg-slate-100 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300";
+  }
+}
+
+const TAB_ICONS: Record<DingTalkTab, React.ComponentType<{ className?: string }>> = {
+  account: QrCode,
+  wiki: BookOpen,
+  minutes: Mic,
+  chat: MessageSquare,
+};
+
 interface DingTalkConnectModalProps {
   open: boolean;
-  initialTab?: "account" | "wiki" | "minutes";
+  initialTab?: DingTalkTab;
   onClose: () => void;
   onConnected?: (vaultId: string, syncJob?: AsyncJobRecord | null) => void;
   onAuthChanged?: () => void;
@@ -62,8 +100,9 @@ export const DingTalkConnectModal: React.FC<DingTalkConnectModalProps> = ({
   const pollRef = useRef<number | null>(null);
   const activeSessionRef = useRef<string>("");
   const wikiLoadedForOpenRef = useRef(false);
+  const groupsLoadedForOpenRef = useRef(false);
 
-  const [tab, setTab] = useState<"account" | "wiki" | "minutes">(initialTab);
+  const [tab, setTab] = useState<DingTalkTab>(initialTab);
   const [status, setStatus] = useState<DingTalkStatusResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [installing, setInstalling] = useState(false);
@@ -82,9 +121,23 @@ export const DingTalkConnectModal: React.FC<DingTalkConnectModalProps> = ({
   const [minDays, setMinDays] = useState(30);
   const [minTagId, setMinTagId] = useState("");
   const [minName, setMinName] = useState("");
+  const [minPrivacyEnabled, setMinPrivacyEnabled] = useState(false);
+  const [minForbidLlm, setMinForbidLlm] = useState(false);
   const [minPreview, setMinPreview] = useState<DingTalkMinutesPreviewResponse | null>(null);
   const [loadingMin, setLoadingMin] = useState(false);
   const [connectingMin, setConnectingMin] = useState(false);
+
+  const [chatScopeMode, setChatScopeMode] = useState<"allowlist" | "all_groups">("allowlist");
+  const [groups, setGroups] = useState<DingTalkGroupItem[]>([]);
+  const [groupsComplete, setGroupsComplete] = useState(true);
+  const [loadingGroups, setLoadingGroups] = useState(false);
+  const [groupSearch, setGroupSearch] = useState("");
+  const [selectedGroupIds, setSelectedGroupIds] = useState<string[]>([]);
+  const [chatName, setChatName] = useState("");
+  const [chatPrivacyEnabled, setChatPrivacyEnabled] = useState(false);
+  const [chatForbidLlm, setChatForbidLlm] = useState(false);
+  const [connectingChat, setConnectingChat] = useState(false);
+
   const [savingSchedule, setSavingSchedule] = useState(false);
   const [triggeringAll, setTriggeringAll] = useState(false);
 
@@ -161,27 +214,52 @@ export const DingTalkConnectModal: React.FC<DingTalkConnectModalProps> = ({
     [onToast],
   );
 
+  const loadGroups = useCallback(async () => {
+    setLoadingGroups(true);
+    try {
+      const res = await api.listDingTalkGroups();
+      setGroups(res.groups || []);
+      setGroupsComplete(res.complete !== false);
+      groupsLoadedForOpenRef.current = true;
+    } catch (err) {
+      onToast("error", `读取钉钉群聊列表失败：${(err as Error).message}`);
+    } finally {
+      setLoadingGroups(false);
+    }
+  }, [onToast]);
+
   useEffect(() => {
     const dlg = dlgRef.current;
     if (!dlg) return;
     if (open) {
       wikiLoadedForOpenRef.current = false;
+      groupsLoadedForOpenRef.current = false;
       setMinPreview(null);
+      setMinPrivacyEnabled(false);
+      setMinForbidLlm(false);
+      setChatScopeMode("allowlist");
+      setGroupSearch("");
+      setSelectedGroupIds([]);
+      setChatName("");
+      setChatPrivacyEnabled(false);
+      setChatForbidLlm(false);
       setTab(initialTab);
       if (!dlg.open) dlg.showModal();
       void loadStatus().then((st) => {
         if (st?.authenticated && st.active_profile) {
           if (initialTab === "wiki") void loadWikis("all");
           if (initialTab === "minutes") void loadMinutesPreview("all", 30, "");
+          if (initialTab === "chat") void loadGroups();
         }
       });
     } else {
       wikiLoadedForOpenRef.current = false;
+      groupsLoadedForOpenRef.current = false;
       cancelActiveSession();
       setLoginSess(null);
       if (dlg.open) dlg.close();
     }
-  }, [open, initialTab, loadStatus, loadWikis, loadMinutesPreview, cancelActiveSession]);
+  }, [open, initialTab, loadStatus, loadWikis, loadMinutesPreview, loadGroups, cancelActiveSession]);
 
   useEffect(() => {
     return () => {
@@ -260,6 +338,9 @@ export const DingTalkConnectModal: React.FC<DingTalkConnectModalProps> = ({
       await api.logoutDingTalk({ all: true });
       setLoginSess(null);
       setWikis([]);
+      setGroups([]);
+      setSelectedGroupIds([]);
+      groupsLoadedForOpenRef.current = false;
       setMinPreview(null);
       onToast("info", "已退出钉钉登录");
       await loadStatus();
@@ -425,16 +506,16 @@ export const DingTalkConnectModal: React.FC<DingTalkConnectModalProps> = ({
   const handleConnectMinutes = async () => {
     setConnectingMin(true);
     try {
-      const tid = `${minScope}:${minTagId || `days-${minDays}`}`;
-      const label = minName.trim() || `钉钉听记（近${minDays}天）`;
-      const res = await api.connectDingTalkSource({
-        source_type: "dingtalk_minutes",
-        target_id: tid,
-        name: label,
-        filter: { scope: minScope, days: minDays, tag_id: minTagId },
-        sync_now: true,
-        async: true,
+      const payload = buildMinutesConnectPayload({
+        scope: minScope,
+        days: minDays,
+        tagId: minTagId,
+        name: minName,
+        privacyEnabled: minPrivacyEnabled,
+        forbidLlm: minForbidLlm,
+        syncNow: true,
       });
+      const res = await api.connectDingTalkSource(payload);
       onToast("success", `已创建「${res.name}」，正在后台拉取文本纪要`);
       onConnected?.(res.vault_id, res.job || null);
       onClose();
@@ -445,13 +526,172 @@ export const DingTalkConnectModal: React.FC<DingTalkConnectModalProps> = ({
     }
   };
 
-  const switchTab = (next: "account" | "wiki" | "minutes") => {
+  const handleConnectChat = async () => {
+    let payload;
+    try {
+      payload = buildChatConnectPayload({
+        chatScopeMode,
+        conversationIds: selectedGroupIds,
+        name: chatName,
+        privacyEnabled: chatPrivacyEnabled,
+        forbidLlm: chatForbidLlm,
+        syncNow: true,
+      });
+    } catch (err) {
+      onToast("error", (err as Error).message);
+      return;
+    }
+    setConnectingChat(true);
+    try {
+      const res = await api.connectDingTalkSource(payload);
+      onToast("success", `已创建「${res.name}」，正在后台同步群聊记录`);
+      onConnected?.(res.vault_id, res.job || null);
+      onClose();
+    } catch (err) {
+      onToast("error", `创建群聊同步库失败：${(err as Error).message}`);
+    } finally {
+      setConnectingChat(false);
+    }
+  };
+
+  const toggleGroupSelection = (conversationId: string) => {
+    setSelectedGroupIds((prev) =>
+      prev.includes(conversationId)
+        ? prev.filter((id) => id !== conversationId)
+        : [...prev, conversationId],
+    );
+  };
+
+  const switchTab = (next: DingTalkTab) => {
     setTab(next);
     if (status?.authenticated && status.active_profile) {
       if (next === "wiki" && !wikiLoadedForOpenRef.current) void loadWikis(wikiScope);
       if (next === "minutes" && !minPreview) void loadMinutesPreview(minScope, minDays, minTagId);
+      if (next === "chat" && !groupsLoadedForOpenRef.current) void loadGroups();
     }
   };
+
+  const renderPrivacyOption = (
+    enabled: boolean,
+    setEnabled: (v: boolean) => void,
+    forbid: boolean,
+    setForbid: (v: boolean) => void,
+    idPrefix: string,
+  ) => (
+    <div className="space-y-2 rounded-xl border border-[var(--border-default)] bg-[var(--bg-subtle)] px-3 py-2.5">
+      <label
+        htmlFor={`${idPrefix}-privacy`}
+        className="flex cursor-pointer items-start gap-2 text-[11px] text-[var(--ink-secondary)]"
+      >
+        <input
+          id={`${idPrefix}-privacy`}
+          type="checkbox"
+          checked={enabled}
+          onChange={(e) => {
+            const next = e.target.checked;
+            setEnabled(next);
+            if (!next) setForbid(false);
+          }}
+          className="mt-0.5 shrink-0"
+        />
+        <span className="leading-relaxed">
+          <Lock className="mr-1 inline h-3 w-3 align-[-2px] text-[var(--ink-muted)]" />
+          {DINGTALK_PRIVACY_LABEL}
+        </span>
+      </label>
+      {enabled && (
+        <label
+          htmlFor={`${idPrefix}-forbid`}
+          className="ml-5 flex cursor-pointer items-center gap-2 text-[11px] text-rose-700 dark:text-rose-300"
+        >
+          <input
+            id={`${idPrefix}-forbid`}
+            type="checkbox"
+            checked={forbid}
+            onChange={(e) => setForbid(e.target.checked)}
+          />
+          <span>进一步禁止所有模型读取（forbid，含本地模型）</span>
+        </label>
+      )}
+    </div>
+  );
+
+  const renderVaultStatusBadges = (vault?: Partial<DingTalkConnectedVault> | null) => {
+    const badges = getDingTalkVaultStatusBadges(vault);
+    if (badges.length === 0) return null;
+    return (
+      <span className="inline-flex flex-wrap items-center gap-1">
+        {badges.map((b) => (
+          <span
+            key={b.key}
+            className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${statusBadgeToneClass(b.tone)}`}
+          >
+            {b.label}
+          </span>
+        ))}
+      </span>
+    );
+  };
+
+  const renderConnectedVaultList = (title: string, items: DingTalkConnectedVault[]) => {
+    if (items.length === 0) return null;
+    return (
+      <div className="space-y-1.5 pt-1">
+        <div className="font-semibold text-[var(--ink-secondary)]">{title}</div>
+        <div className="space-y-1.5">
+          {items.map((cv) => {
+            const pMeta = getPrivacyBadgeMeta(cv.sensitive, cv.llm_egress);
+            return (
+              <div
+                key={cv.vault_id}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-default)] bg-[var(--bg-subtle)] px-3 py-2 text-[11px]"
+              >
+                <div className="min-w-0 space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="truncate font-semibold text-[var(--ink-primary)]">{cv.name || cv.vault_id}</span>
+                    <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] text-[var(--ink-muted)]">
+                      {getDingTalkBadgeLabel(cv.source_type)}
+                    </span>
+                    <span
+                      className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                        pMeta.mode === "forbid"
+                          ? "bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300"
+                          : pMeta.mode === "only_local"
+                            ? "bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300"
+                            : "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300"
+                      }`}
+                    >
+                      {pMeta.mode === "off" ? "隐私限制：OFF" : pMeta.label}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-[var(--ink-muted)]">
+                    <span>最近同步：{formatSyncTime(cv.last_synced_at)}</span>
+                    {cv.last_partial_at && <span>部分成功：{formatSyncTime(cv.last_partial_at)}</span>}
+                    {cv.error && <span className="text-rose-600 dark:text-rose-400">{cv.error}</span>}
+                  </div>
+                </div>
+                {renderVaultStatusBadges(cv)}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    );
+  };
+
+  const connectedById = new Map<string, DingTalkConnectedVault>();
+  for (const cv of status?.connected_vaults || []) {
+    if (cv.vault_id) connectedById.set(cv.vault_id, cv);
+  }
+  const connectedMinutesVaults = (status?.connected_vaults || []).filter(
+    (v) => v.source_type === "dingtalk_minutes",
+  );
+  const connectedChatVaults = (status?.connected_vaults || []).filter(
+    (v) => v.source_type === "dingtalk_chat",
+  );
+  const filteredGroups = filterDingTalkGroups(groups, groupSearch);
+  const allFilteredSelected =
+    filteredGroups.length > 0 && filteredGroups.every((g) => selectedGroupIds.includes(g.conversation_id));
 
   return (
     <dialog
@@ -468,7 +708,7 @@ export const DingTalkConnectModal: React.FC<DingTalkConnectModalProps> = ({
           <div>
             <h3 className="text-sm font-bold">连接钉钉（只读）</h3>
             <p className="text-[11px] text-[var(--ink-muted)]">
-              扫码后支持问答页实时查消息，以及将钉钉知识库与 AI 听记增量同步为敏感本地库
+              扫码后支持问答页实时查消息，以及将钉钉知识库、AI 听记与群聊增量同步为本地知识库
             </p>
           </div>
         </div>
@@ -482,27 +722,24 @@ export const DingTalkConnectModal: React.FC<DingTalkConnectModalProps> = ({
       </div>
 
       <div className="flex gap-1 border-b border-[var(--border-default)] px-5 pt-2">
-        {(
-          [
-            { id: "account", label: "账号连接", icon: QrCode },
-            { id: "wiki", label: "同步知识库", icon: BookOpen },
-            { id: "minutes", label: "同步 AI 听记", icon: Mic },
-          ] as const
-        ).map(({ id, label, icon: Icon }) => (
-          <button
-            key={id}
-            type="button"
-            onClick={() => switchTab(id)}
-            className={`inline-flex items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-semibold transition-colors ${
-              tab === id
-                ? "border-[var(--accent)] text-[var(--accent)]"
-                : "border-transparent text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
-            }`}
-          >
-            <Icon className="h-3.5 w-3.5" />
-            {label}
-          </button>
-        ))}
+        {DINGTALK_MODAL_TABS.map(({ id, label }) => {
+          const Icon = TAB_ICONS[id];
+          return (
+            <button
+              key={id}
+              type="button"
+              onClick={() => switchTab(id)}
+              className={`inline-flex items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-semibold transition-colors ${
+                tab === id
+                  ? "border-[var(--accent)] text-[var(--accent)]"
+                  : "border-transparent text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+              }`}
+            >
+              <Icon className="h-3.5 w-3.5" />
+              {label}
+            </button>
+          );
+        })}
       </div>
 
       <div className="max-h-[68vh] overflow-y-auto p-5 text-xs">
@@ -567,6 +804,8 @@ export const DingTalkConnectModal: React.FC<DingTalkConnectModalProps> = ({
                 </div>
 
                 {renderScheduleCard(false)}
+
+                {renderConnectedVaultList("已接入的钉钉同步库", status.connected_vaults || [])}
 
                 {status.profiles.length > 0 && (
                   <div className="space-y-1.5">
@@ -805,10 +1044,11 @@ export const DingTalkConnectModal: React.FC<DingTalkConnectModalProps> = ({
                       key={sp.workspace_id}
                       className="flex items-center justify-between gap-3 rounded-xl border border-[var(--border-default)] bg-[var(--bg-subtle)] px-3.5 py-2.5"
                     >
-                      <div className="min-w-0">
+                      <div className="min-w-0 space-y-1">
                         <div className="truncate font-semibold">{sp.name}</div>
-                        <div className="truncate text-[11px] text-[var(--ink-muted)]">
-                          {sp.space_type} · 同步为只读本地知识库
+                        <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--ink-muted)]">
+                          <span className="truncate">{sp.space_type} · 同步为只读本地知识库</span>
+                          {connectedVid && renderVaultStatusBadges(connectedById.get(connectedVid))}
                         </div>
                       </div>
                       {connectedVid ? (
@@ -847,8 +1087,9 @@ export const DingTalkConnectModal: React.FC<DingTalkConnectModalProps> = ({
               </div>
             )}
           </div>
-        ) : (
+        ) : tab === "minutes" ? (
           <div className="space-y-3">
+            {renderScheduleCard(true)}
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
               <label className="space-y-1">
                 <span className="text-[11px] text-[var(--ink-muted)]">听记范围</span>
@@ -919,8 +1160,16 @@ export const DingTalkConnectModal: React.FC<DingTalkConnectModalProps> = ({
               </button>
             </div>
 
+            {renderPrivacyOption(
+              minPrivacyEnabled,
+              setMinPrivacyEnabled,
+              minForbidLlm,
+              setMinForbidLlm,
+              "minutes",
+            )}
+
             <div className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-subtle)] p-3 text-[11px] text-[var(--ink-muted)]">
-              仅拉取文本产物（基础信息、摘要、关键词、行动项、完整逐字稿），不下载音视频原文件，摘要图片不会离线保存。
+              {DINGTALK_MINUTES_RETENTION_NOTE}
             </div>
 
             {minPreview && (
@@ -939,6 +1188,185 @@ export const DingTalkConnectModal: React.FC<DingTalkConnectModalProps> = ({
                 ))}
               </div>
             )}
+
+            {renderConnectedVaultList("已接入的 AI 听记库", connectedMinutesVaults)}
+          </div>
+        ) : (
+          <div className="space-y-3">
+            {renderScheduleCard(true)}
+
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <button
+                type="button"
+                onClick={() => setChatScopeMode("allowlist")}
+                className={`rounded-xl border px-3 py-2.5 text-left transition-colors ${
+                  chatScopeMode === "allowlist"
+                    ? "border-[var(--accent)] bg-[var(--accent-soft)]"
+                    : "border-[var(--border-default)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)]"
+                }`}
+              >
+                <div className="font-semibold text-[var(--ink-primary)]">手动勾选群白名单</div>
+                <div className="mt-0.5 text-[11px] text-[var(--ink-muted)]">
+                  仅同步所选群聊的历史与增量消息
+                </div>
+              </button>
+              <button
+                type="button"
+                onClick={() => setChatScopeMode("all_groups")}
+                className={`rounded-xl border px-3 py-2.5 text-left transition-colors ${
+                  chatScopeMode === "all_groups"
+                    ? "border-[var(--accent)] bg-[var(--accent-soft)]"
+                    : "border-[var(--border-default)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)]"
+                }`}
+              >
+                <div className="font-semibold text-[var(--ink-primary)]">全部群聊</div>
+                <div className="mt-0.5 text-[11px] text-[var(--ink-muted)]">
+                  仅群聊，不含私聊
+                </div>
+              </button>
+            </div>
+
+            {chatScopeMode === "allowlist" ? (
+              <div className="space-y-2 rounded-xl border border-[var(--border-default)] bg-[var(--bg-subtle)] p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="relative min-w-[180px] flex-1">
+                    <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[var(--ink-muted)]" />
+                    <input
+                      type="text"
+                      value={groupSearch}
+                      onChange={(e) => setGroupSearch(e.target.value)}
+                      placeholder="搜索群名称或会话 ID..."
+                      className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] py-1.5 pr-2.5 pl-8 text-xs"
+                    />
+                  </div>
+                  <div className="flex items-center gap-1.5 text-[11px]">
+                    <span className="text-[var(--ink-muted)]">已选 {selectedGroupIds.length} 个</span>
+                    <button
+                      type="button"
+                      disabled={filteredGroups.length === 0}
+                      onClick={() => {
+                        if (allFilteredSelected) {
+                          const filteredSet = new Set(filteredGroups.map((g) => g.conversation_id));
+                          setSelectedGroupIds((prev) => prev.filter((id) => !filteredSet.has(id)));
+                        } else {
+                          const next = new Set(selectedGroupIds);
+                          for (const g of filteredGroups) next.add(g.conversation_id);
+                          setSelectedGroupIds(Array.from(next));
+                        }
+                      }}
+                      className="rounded border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-1 hover:border-[var(--accent)] disabled:opacity-50"
+                    >
+                      {allFilteredSelected ? "取消全选" : "全选筛选"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={loadingGroups}
+                      onClick={() => void loadGroups()}
+                      className="inline-flex items-center gap-1 rounded border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-1 hover:border-[var(--accent)] disabled:opacity-50"
+                    >
+                      <RefreshCw className={`h-3 w-3 ${loadingGroups ? "animate-spin" : ""}`} />
+                      刷新
+                    </button>
+                  </div>
+                </div>
+
+                {!groupsComplete && (
+                  <div className="rounded-lg border border-amber-200 bg-amber-50/70 px-2.5 py-1.5 text-[11px] text-amber-800 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-300">
+                    群聊列表可能未完整拉取，可点击刷新重试或改用「全部群聊」模式。
+                  </div>
+                )}
+
+                {loadingGroups ? (
+                  <div className="flex items-center justify-center gap-2 py-6 text-[var(--ink-muted)]">
+                    <Loader2 className="h-4 w-4 animate-spin" /> 正在拉取群聊列表...
+                  </div>
+                ) : filteredGroups.length === 0 ? (
+                  <div className="py-6 text-center text-[var(--ink-muted)]">
+                    {groups.length === 0 ? "未发现可同步的钉钉群聊。" : "没有匹配的群聊。"}
+                  </div>
+                ) : (
+                  <div className="max-h-52 space-y-1 overflow-y-auto pr-1">
+                    {filteredGroups.map((g) => {
+                      const checked = selectedGroupIds.includes(g.conversation_id);
+                      return (
+                        <label
+                          key={g.conversation_id}
+                          className={`flex cursor-pointer items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 transition-colors ${
+                            checked
+                              ? "border-[var(--accent)]/60 bg-[var(--accent-soft)]/50"
+                              : "border-[var(--border-default)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)]"
+                          }`}
+                        >
+                          <div className="flex min-w-0 items-center gap-2">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => toggleGroupSelection(g.conversation_id)}
+                            />
+                            <div className="min-w-0">
+                              <div className="truncate font-medium text-[var(--ink-primary)]">
+                                {g.name || g.conversation_id}
+                              </div>
+                              <div className="truncate font-mono text-[10px] text-[var(--ink-muted)]">
+                                {g.conversation_id}
+                              </div>
+                            </div>
+                          </div>
+                          {typeof g.member_count === "number" && (
+                            <span className="shrink-0 text-[10px] text-[var(--ink-muted)]">
+                              {g.member_count} 人
+                            </span>
+                          )}
+                        </label>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-subtle)] px-3 py-2.5 text-[11px] text-[var(--ink-muted)]">
+                将自动同步当前账号可访问的所有群聊消息，严格过滤私聊（仅群聊，不含私聊）。
+              </div>
+            )}
+
+            <div className="flex items-end gap-2">
+              <label className="flex-1 space-y-1">
+                <span className="text-[11px] text-[var(--ink-muted)]">本地知识库名称（可选）</span>
+                <input
+                  type="text"
+                  value={chatName}
+                  onChange={(e) => setChatName(e.target.value)}
+                  placeholder={
+                    chatScopeMode === "all_groups"
+                      ? "钉钉全部群聊"
+                      : selectedGroupIds.length > 0
+                        ? `钉钉群聊（${selectedGroupIds.length}个群）`
+                        : "钉钉群聊"
+                  }
+                  className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs"
+                />
+              </label>
+              <button
+                type="button"
+                disabled={
+                  connectingChat || (chatScopeMode === "allowlist" && selectedGroupIds.length === 0)
+                }
+                onClick={() => void handleConnectChat()}
+                className="rounded-lg bg-[var(--accent)] px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
+              >
+                {connectingChat ? "创建中..." : "创建并同步"}
+              </button>
+            </div>
+
+            {renderPrivacyOption(
+              chatPrivacyEnabled,
+              setChatPrivacyEnabled,
+              chatForbidLlm,
+              setChatForbidLlm,
+              "chat",
+            )}
+
+            {renderConnectedVaultList("已接入的群聊库", connectedChatVaults)}
           </div>
         )}
       </div>

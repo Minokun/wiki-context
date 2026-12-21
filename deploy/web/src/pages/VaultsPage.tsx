@@ -45,6 +45,18 @@ import { FolderPickerModal } from "../components/FolderPickerModal";
 import { DingTalkConnectModal } from "../components/DingTalkConnectModal";
 import { ImaConnectModal } from "../components/ImaConnectModal";
 import {
+  DINGTALK_PRIVACY_MODES,
+  applyVaultPrivacyUpdate,
+  buildPrivacyPayload,
+  getDingTalkBadgeLabel,
+  getDingTalkSyncLabel,
+  getDingTalkTabForSourceType,
+  getDingTalkVaultStatusBadges,
+  getPrivacyBadgeMeta,
+  isDingTalkSourceType,
+  resolvePrivacyMode,
+} from "../utils/dingtalk";
+import {
   copyToClipboard,
   isTauriRuntime,
   openNativeDirectory,
@@ -53,7 +65,10 @@ import {
 } from "../platform/adapter";
 import type {
   AsyncJobRecord,
+  DingTalkConnectedVault,
+  DingTalkPrivacyMode,
   DingTalkStatusResponse,
+  DingTalkTab,
   ImaStatusResponse,
   ImportContentResponse,
   LlmCompilerStatus,
@@ -209,8 +224,41 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
   const [imaStubsExpanded, setImaStubsExpanded] = useState(false);
   const [imaModalOpen, setImaModalOpen] = useState(false);
   const [dingtalkModalOpen, setDingtalkModalOpen] = useState(false);
+  const [dingtalkInitialTab, setDingtalkInitialTab] = useState<DingTalkTab>("account");
+  const [savingPrivacyVaultId, setSavingPrivacyVaultId] = useState("");
   const [imaStatus, setImaStatus] = useState<ImaStatusResponse | null>(null);
   const [dingtalkStatus, setDingtalkStatus] = useState<DingTalkStatusResponse | null>(null);
+
+  const dingtalkConnectedMap = useMemo(() => {
+    const map = new Map<string, DingTalkConnectedVault>();
+    for (const item of dingtalkStatus?.connected_vaults || []) {
+      if (item.vault_id) map.set(item.vault_id, item);
+    }
+    return map;
+  }, [dingtalkStatus]);
+
+  const handleSetDingTalkPrivacy = async (vaultId: string, mode: DingTalkPrivacyMode) => {
+    if (savingPrivacyVaultId === vaultId) return;
+    setSavingPrivacyVaultId(vaultId);
+    try {
+      const payload = buildPrivacyPayload(vaultId, mode);
+      const res = await api.setDingTalkVaultPrivacy(payload);
+      setDingtalkStatus((prev) => applyVaultPrivacyUpdate(prev, vaultId, payload, res));
+      onToast(
+        "success",
+        mode === "forbid"
+          ? "已设为禁止所有模型读取（含本地模型）并启用凭据脱敏"
+          : mode === "only_local"
+            ? "已开启私有库限制：仅本机访问、仅本地模型并启用凭据脱敏"
+            : "已关闭私有库限制（不限制云端模型与远端共享）",
+      );
+      await onRefresh();
+    } catch (e) {
+      onToast("error", `更新隐私限制失败：${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setSavingPrivacyVaultId((cur) => (cur === vaultId ? "" : cur));
+    }
+  };
 
   const refreshIntegrationsStatus = () => {
     void Promise.all([
@@ -222,12 +270,7 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
   const integrationVaultSig = useMemo(
     () =>
       vaults
-        .filter(
-          (v) =>
-            v.source_type === "ima" ||
-            v.source_type === "dingtalk_wiki" ||
-            v.source_type === "dingtalk_minutes",
-        )
+        .filter((v) => v.source_type === "ima" || isDingTalkSourceType(v.source_type))
         .map((v) => v.id)
         .sort()
         .join(","),
@@ -1371,7 +1414,10 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                 return (
                   <button
                     type="button"
-                    onClick={() => setDingtalkModalOpen(true)}
+                    onClick={() => {
+                      setDingtalkInitialTab("account");
+                      setDingtalkModalOpen(true);
+                    }}
                     title={dtTitle}
                     className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
                       dtConnected
@@ -1634,16 +1680,35 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                                   ima 只读同步
                                 </span>
                               )}
-                              {v.kind === "local" && (v.source_type === "dingtalk_wiki" || v.source_type === "dingtalk_minutes") && (
-                                <span className="shrink-0 whitespace-nowrap rounded bg-cyan-500/15 px-1.5 py-0.5 text-[11px] font-semibold text-cyan-700 dark:text-cyan-300">
-                                  {v.source_type === "dingtalk_wiki" ? "钉钉知识库" : "钉钉听记"}
-                                </span>
-                              )}
+                              {v.kind === "local" && isDingTalkSourceType(v.source_type) && (() => {
+                                const dtConn = dingtalkConnectedMap.get(v.id);
+                                const pMeta = getPrivacyBadgeMeta(
+                                  dtConn?.sensitive ?? v.sensitive,
+                                  dtConn?.llm_egress ?? v.llm_egress,
+                                );
+                                return (
+                                  <>
+                                    <span className="shrink-0 whitespace-nowrap rounded bg-cyan-500/15 px-1.5 py-0.5 text-[11px] font-semibold text-cyan-700 dark:text-cyan-300">
+                                      {getDingTalkBadgeLabel(v.source_type)}
+                                    </span>
+                                    {pMeta.mode !== "off" && (
+                                      <span
+                                        className={`shrink-0 whitespace-nowrap rounded px-1.5 py-0.5 text-[10.5px] font-semibold ${
+                                          pMeta.mode === "forbid"
+                                            ? "bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300"
+                                            : "bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300"
+                                        }`}
+                                      >
+                                        {pMeta.shortLabel}
+                                      </span>
+                                    )}
+                                  </>
+                                );
+                              })()}
                               {v.kind === "local" &&
                                 v.storage_mode === "managed" &&
                                 v.source_type !== "ima" &&
-                                v.source_type !== "dingtalk_wiki" &&
-                                v.source_type !== "dingtalk_minutes" && (
+                                !isDingTalkSourceType(v.source_type) && (
                                 <span className="shrink-0 whitespace-nowrap rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--accent)]">
                                   原目录只读
                                 </span>
@@ -2578,41 +2643,113 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                           ? "就绪"
                           : "正在建立索引"}
                 </span>
-                {activeVault.kind === "local" && (
-                  <span
-                    className={`rounded-md px-1.5 py-0.5 text-[11px] font-medium ${
-                      activeVault.source_type === "ima"
-                        ? "bg-sky-500/15 text-sky-700 dark:text-sky-300"
-                        : activeVault.source_type === "dingtalk_wiki" || activeVault.source_type === "dingtalk_minutes"
-                          ? "bg-cyan-500/15 text-cyan-700 dark:text-cyan-300"
-                          : activeVault.storage_mode === "managed"
-                            ? "bg-[var(--accent-soft)] text-[var(--accent)]"
-                            : "bg-[var(--bg-muted)] text-[var(--ink-secondary)]"
-                    }`}
-                  >
-                    {activeVault.source_type === "ima"
-                      ? "腾讯 ima 只读同步"
-                      : activeVault.source_type === "dingtalk_wiki"
-                        ? activeVault.sensitive
-                          ? "钉钉知识库 · 敏感只读"
-                          : "钉钉知识库 · 只读同步"
-                        : activeVault.source_type === "dingtalk_minutes"
-                          ? activeVault.sensitive
-                            ? "钉钉 AI 听记 · 敏感只读"
-                            : "钉钉 AI 听记 · 只读同步"
+                {activeVault.kind === "local" && (() => {
+                  const dtConn = dingtalkConnectedMap.get(activeVault.id);
+                  const effSensitive = dtConn?.sensitive ?? activeVault.sensitive;
+                  const effEgress = dtConn?.llm_egress ?? activeVault.llm_egress;
+                  return (
+                    <span
+                      className={`rounded-md px-1.5 py-0.5 text-[11px] font-medium ${
+                        activeVault.source_type === "ima"
+                          ? "bg-sky-500/15 text-sky-700 dark:text-sky-300"
+                          : isDingTalkSourceType(activeVault.source_type)
+                            ? "bg-cyan-500/15 text-cyan-700 dark:text-cyan-300"
+                            : activeVault.storage_mode === "managed"
+                              ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                              : "bg-[var(--bg-muted)] text-[var(--ink-secondary)]"
+                      }`}
+                    >
+                      {activeVault.source_type === "ima"
+                        ? "腾讯 ima 只读同步"
+                        : isDingTalkSourceType(activeVault.source_type)
+                          ? getDingTalkSyncLabel(activeVault.source_type, effSensitive, effEgress)
                           : activeVault.storage_mode === "managed"
                             ? "原目录只读"
                             : "原地自包含"}
-                  </span>
-                )}
-                {(activeVault.source_type === "dingtalk_wiki" || activeVault.source_type === "dingtalk_minutes") &&
-                  ((activeVault.dingtalk_stub_count ?? 0) > 0 || (activeVault.dingtalk_pending_count ?? 0) > 0) && (
-                    <span className="rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
-                      {(activeVault.dingtalk_stub_count ?? 0) > 0 ? `占位 ${activeVault.dingtalk_stub_count}` : ""}
-                      {(activeVault.dingtalk_stub_count ?? 0) > 0 && (activeVault.dingtalk_pending_count ?? 0) > 0 ? " · " : ""}
-                      {(activeVault.dingtalk_pending_count ?? 0) > 0 ? `待转写 ${activeVault.dingtalk_pending_count}` : ""}
                     </span>
-                  )}
+                  );
+                })()}
+                {isDingTalkSourceType(activeVault.source_type) && (() => {
+                  const dtConn = dingtalkConnectedMap.get(activeVault.id);
+                  const badges = getDingTalkVaultStatusBadges(dtConn);
+                  const curMode = resolvePrivacyMode(
+                    dtConn?.sensitive ?? activeVault.sensitive,
+                    dtConn?.llm_egress ?? activeVault.llm_egress,
+                  );
+                  const privacyBusy = savingPrivacyVaultId === activeVault.id;
+                  return (
+                    <>
+                      {((activeVault.dingtalk_stub_count ?? 0) > 0 || (activeVault.dingtalk_pending_count ?? 0) > 0) && (
+                        <span className="rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                          {(activeVault.dingtalk_stub_count ?? 0) > 0 ? `占位 ${activeVault.dingtalk_stub_count}` : ""}
+                          {(activeVault.dingtalk_stub_count ?? 0) > 0 && (activeVault.dingtalk_pending_count ?? 0) > 0 ? " · " : ""}
+                          {(activeVault.dingtalk_pending_count ?? 0) > 0 ? `待转写 ${activeVault.dingtalk_pending_count}` : ""}
+                        </span>
+                      )}
+                      {badges.map((b) => (
+                        <span
+                          key={b.key}
+                          className={`rounded-md px-1.5 py-0.5 text-[11px] font-medium ${
+                            b.tone === "rose"
+                              ? "bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300"
+                              : b.tone === "amber"
+                                ? "bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300"
+                                : b.tone === "cyan"
+                                  ? "bg-cyan-100 text-cyan-800 dark:bg-cyan-950/60 dark:text-cyan-300"
+                                  : "bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                          }`}
+                        >
+                          {b.label}
+                        </span>
+                      ))}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDingtalkInitialTab(getDingTalkTabForSourceType(activeVault.source_type));
+                          setDingtalkModalOpen(true);
+                        }}
+                        className="rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                      >
+                        管理同步
+                      </button>
+                      <div className="flex w-full flex-wrap items-center gap-1.5 pt-0.5 text-[11px]">
+                        <span className="inline-flex items-center gap-1 text-[var(--ink-muted)]">
+                          <Lock className="h-3 w-3" /> 隐私限制
+                        </span>
+                        <div className="inline-flex overflow-hidden rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)]">
+                          {DINGTALK_PRIVACY_MODES.map((opt) => {
+                            const active = curMode === opt.id;
+                            return (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                disabled={privacyBusy}
+                                title={opt.label}
+                                onClick={() => {
+                                  if (!active) {
+                                    void handleSetDingTalkPrivacy(activeVault.id, opt.id);
+                                  }
+                                }}
+                                className={`px-2 py-0.5 text-[10.5px] font-medium transition-colors disabled:opacity-50 ${
+                                  active
+                                    ? opt.id === "forbid"
+                                      ? "bg-rose-600 text-white"
+                                      : opt.id === "only_local"
+                                        ? "bg-amber-500 text-white"
+                                        : "bg-[var(--bg-muted)] text-[var(--ink-primary)]"
+                                    : "text-[var(--ink-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+                                }`}
+                              >
+                                {opt.shortLabel}
+                              </button>
+                            );
+                          })}
+                        </div>
+                        {privacyBusy && <Loader2 className="h-3 w-3 animate-spin text-[var(--ink-muted)]" />}
+                      </div>
+                    </>
+                  );
+                })()}
               </div>
               <div className="flex items-center gap-1.5 font-mono text-[11px] text-[var(--ink-muted)]">
                 <span className="min-w-0 flex-1 truncate" title={activeVault.kind === "remote" ? activeVault.gateway_url || activeVault.mcp_url : activeVault.sources_path || activeVault.path}>
@@ -3573,6 +3710,7 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
 
       <DingTalkConnectModal
         open={dingtalkModalOpen}
+        initialTab={dingtalkInitialTab}
         onClose={() => {
           setDingtalkModalOpen(false);
           refreshIntegrationsStatus();
