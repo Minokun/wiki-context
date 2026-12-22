@@ -105,7 +105,7 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
   const [newTokenAllowAll, setNewTokenAllowAll] = useState<boolean>(true);
   const [newTokenVaults, setNewTokenVaults] = useState<string[]>([]);
   const [newTokenGroups, setNewTokenGroups] = useState<string[]>(["reader"]);
-  const [newTokenLlmEgress, setNewTokenLlmEgress] = useState<LlmEgressPolicy>("only_local");
+  const [newTokenLlmEgress, setNewTokenLlmEgress] = useState<LlmEgressPolicy>("allow");
   const [creatingToken, setCreatingToken] = useState<boolean>(false);
   const [customShareUrls, setCustomShareUrls] = useState<string[]>(() => loadSavedCustomShareUrls());
   const [customUrlInput, setCustomUrlInput] = useState("");
@@ -1817,13 +1817,13 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
                         </div>
                       </div>
                       <div>
-                        <div className="mb-1 text-[11px] font-medium text-[var(--ink-secondary)]">模型外发</div>
+                        <div className="mb-1 text-[11px] font-medium text-[var(--ink-secondary)]">云端大模型访问</div>
                         <div className="flex flex-wrap gap-1.5">
                           {(
                             [
-                              { id: "allow", label: "允许外发" },
+                              { id: "allow", label: "允许云端大模型" },
                               { id: "only_local", label: "仅本机模型" },
-                              { id: "forbid", label: "禁止外发" },
+                              { id: "forbid", label: "禁止大模型访问" },
                             ] as { id: LlmEgressPolicy; label: string }[]
                           ).map((opt) => (
                             <button

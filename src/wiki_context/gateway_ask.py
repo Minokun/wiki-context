@@ -1217,8 +1217,8 @@ class GatewayAskManager:
             if m["llm_egress"] == "forbid" or m.get("vault_llm_egress") == "forbid":
                 return 403, {
                     "code": "EGRESS_FORBIDDEN",
-                    "error": f"知识库 '{m['id']}' 策略禁止模型外发 (forbid)",
-                    "spoken_hint": "该知识库禁止模型外发，无法回答。",
+                    "error": f"知识库 '{m['id']}' 策略禁止大模型访问 (forbid)",
+                    "spoken_hint": "该知识库禁止大模型访问，无法回答。",
                     "llm_egress": "forbid",
                     "force_omit_query": True,
                     "sensitive": True,
@@ -1237,7 +1237,7 @@ class GatewayAskManager:
         if session_sensitive and not is_local_model:
             return 403, {
                 "code": "EGRESS_FORBIDDEN",
-                "error": "敏感或仅本机外发知识库仅允许本机回环大模型回答",
+                "error": "敏感或仅本机知识库仅允许本机回环大模型回答",
                 "spoken_hint": "敏感知识库仅允许本地模型回答，当前模型配置不可用。",
             }
 

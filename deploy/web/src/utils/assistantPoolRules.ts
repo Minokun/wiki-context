@@ -193,7 +193,7 @@ export function computeVaultSelectionState(
 
     if (!isVaultPoolSelectable(v)) {
       disabled = true;
-      disabledReason = v.llm_egress === "forbid" ? "提供方禁止外发 (forbid)" : "未授权开启";
+      disabledReason = v.llm_egress === "forbid" ? "提供方禁止大模型访问 (forbid)" : "未授权开启";
     } else if (isPersisted && sensPool) {
       disabled = true;
       disabledReason = "已保存的普通对话不可混入敏感/仅本机库，请新建无痕对话";

@@ -1703,7 +1703,7 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
                           </button>
                         ) : info.llm_egress === "forbid" ? (
                           <span className="rounded bg-rose-500/10 px-2 py-0.5 text-[11px] font-semibold text-rose-600">
-                            提供方禁止外发
+                            提供方禁止大模型访问
                           </span>
                         ) : info.needs_undeclared_confirm && !info.blocked_reason?.includes("回环") ? (
                           <button
@@ -1719,7 +1719,7 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
                             }
                             className="rounded-lg bg-[var(--accent)] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[var(--accent-hover)]"
                           >
-                            确认外发并启用
+                            确认并启用云端访问
                           </button>
                         ) : !info.blocked_reason || info.needs_reconfirm ? (
                           <button

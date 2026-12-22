@@ -128,12 +128,12 @@ export const RemoteConfirmModal: React.FC<RemoteConfirmModalProps> = ({
         <div className="space-y-3 px-5 py-4 text-xs">
           {mode === "confirm" && (
             <div className="space-y-1.5 rounded-xl border border-amber-200 bg-amber-50/80 p-3 text-amber-900 dark:border-amber-800/80 dark:bg-amber-950/35 dark:text-amber-200">
-              <div className="font-semibold">提供方网关尚未声明大模型外发策略（undeclared）</div>
+              <div className="font-semibold">提供方网关尚未声明云端大模型访问策略（undeclared）</div>
               <p className="leading-relaxed opacity-90">
                 开启后，智能问答检索到的片段将发送给当前模型{" "}
                 <code className="font-mono font-semibold">{gatewayModelName || "未指定"}</code>（
                 <code className="font-mono">{gatewayModelBase || "-"}</code>
-                ）。如提供方后续将其收紧为仅本机或禁止外发，本次确认将自动失效。
+                ）。如提供方后续将其收紧为仅本机模型或禁止大模型访问，本次确认将自动失效。
               </p>
             </div>
           )}

@@ -1685,7 +1685,7 @@ def reconcile_remote_gateways_in_config(
                 cur_base = str(acfg.get("base_url") or "").strip().rstrip("/")
                 cur_model = str(acfg.get("model") or "").strip()
             else:
-                lcfg = cdata.get("llm") if isinstance(cdata.get("llm"), dict) else {}
+                lcfg = cdata.get("llm") if isinstance(cdata.get("llm"), dict) and cdata.get("llm") else (cdata.get("llm_compiler") if isinstance(cdata.get("llm_compiler"), dict) else {})
                 cur_base = str(lcfg.get("base_url") or "").strip().rstrip("/")
                 cur_model = str(lcfg.get("model") or "").strip()
         cur_local = bool(cur_base and is_local_llm_url(cur_base))
@@ -1718,9 +1718,26 @@ def reconcile_remote_gateways_in_config(
                     "cached_generated_at": str(rv.get("generated_at") or ""),
                 }
                 if existing_entry is not None:
+                    old_sens = bool(existing_entry.get("cached_sensitive") is True)
+                    old_egress = str(existing_entry.get("cached_llm_egress") or "undeclared").strip().lower()
+                    new_sens = bool(rv.get("sensitive") is True)
+                    new_egress = resolve_effective_llm_egress(
+                        str(rv.get("llm_egress") or ""),
+                        vault_sensitive=new_sens,
+                    )
                     if any(existing_entry.get(mk) != mv for mk, mv in meta_patch.items()):
                         existing_entry.update(meta_patch)
                         updated_ids.append(str(existing_entry.get("id") or rvid))
+                        tx.save_console = True
+                    if (old_egress != new_egress or old_sens != new_sens) and (
+                        (new_egress == "allow" and not new_sens) or (new_egress == "only_local" and cur_local)
+                    ):
+                        _enable_vault_in_tx(
+                            tx,
+                            str(existing_entry.get("id") or rvid),
+                            base_url=cur_base,
+                            model=cur_model,
+                        )
                         tx.save_console = True
                     continue
                 if rvid in ignored_rvids:
@@ -7701,11 +7718,11 @@ class ConsoleState:
                         local_egress = "forbid"
                 blocked_reason = ""
                 if local_egress == "forbid":
-                    blocked_reason = "该知识库策略禁止模型外发 (forbid)"
+                    blocked_reason = "该知识库策略禁止大模型访问 (forbid)"
                 elif (sensitive or local_egress == "only_local") and cur_base and not cur_local:
-                    blocked_reason = "敏感/仅本机外发库仅允许本机回环地址的模型（127.0.0.1 / localhost）"
+                    blocked_reason = "敏感/仅本机库仅允许本机回环地址的模型（127.0.0.1 / localhost）"
                 elif (sensitive or local_egress == "only_local") and not cur_base:
-                    blocked_reason = "敏感/仅本机外发库需配置本机回环地址模型后方可启用"
+                    blocked_reason = "敏感/仅本机库需配置本机回环地址模型后方可启用"
                 local_auth = bool(raw_enabled and not blocked_reason and llm_ready)
                 vaults_out[vid] = {
                     "kind": "local",
@@ -7792,14 +7809,14 @@ class ConsoleState:
             )
             blocked_reason = ""
             if eff_egress == "forbid":
-                blocked_reason = "远端提供方已禁止内置问答外发 (forbid)"
+                blocked_reason = "远端提供方已禁止大模型访问 (forbid)"
             elif is_sens or eff_egress == "only_local":
                 if cur_base and not cur_local:
                     blocked_reason = "该远端库策略仅允许本机回环地址的模型（127.0.0.1 / localhost）"
                 elif not cur_base:
                     blocked_reason = "该远端库需配置本机回环地址模型后方可启用"
             elif eff_egress == "undeclared" and not confirmed:
-                blocked_reason = "该远端库未声明外发策略 (undeclared)，开启前需确认数据外发风险"
+                blocked_reason = "该远端库未声明云端大模型访问策略 (undeclared)，开启前需确认数据访问风险"
             elif online is False:
                 blocked_reason = online_err
 
@@ -7922,7 +7939,7 @@ class ConsoleState:
             raise ValueError("缺少知识库 ID")
         rec = self.get_vault_record(vid)
         if rec.get("kind") != "remote":
-            raise ValueError("仅远端挂载库支持未声明外发策略确认")
+            raise ValueError("仅远端挂载库支持未声明云端大模型访问策略确认")
 
         if not confirmed:
             def _mut_unconfirm(tx: _StateTx) -> None:
@@ -7963,7 +7980,7 @@ class ConsoleState:
         if is_sens:
             raise PermissionError("该远端库标记为敏感库，受安全铁律保护，禁止通过安全确认放行非回环模型")
         if eff_egress == "forbid":
-            raise PermissionError("远端提供方已禁止内置问答外发 (forbid)，无法确认启用")
+            raise PermissionError("远端提供方已禁止大模型访问 (forbid)，无法确认启用")
         if eff_egress == "only_local":
             raise PermissionError("远端提供方已声明仅允许本机模型 (only_local)，无法通过未声明确认放行")
 
@@ -8048,7 +8065,7 @@ class ConsoleState:
 
                 self._mutate_state(_prune_remote_conf)
             if eff_egress == "forbid":
-                raise PermissionError("远端提供方已禁止内置问答外发 (forbid)")
+                raise PermissionError("远端提供方已禁止大模型访问 (forbid)")
             if (is_sens or eff_egress == "only_local") and not is_local_llm_url(cur_base):
                 raise PermissionError("该远端库策略仅允许本机回环地址的模型（127.0.0.1 / localhost）")
             if eff_egress == "undeclared":
@@ -8068,7 +8085,7 @@ class ConsoleState:
                     base_url=cur_base,
                     model=cur_model,
                 ):
-                    raise PermissionError("该远端库未声明外发策略 (undeclared)，请先完成安全确认")
+                    raise PermissionError("该远端库未声明云端大模型访问策略 (undeclared)，请先完成安全确认")
 
         def _mut_enable(tx: _StateTx) -> None:
             asst = dict(tx.console.get("assistant")) if isinstance(tx.console.get("assistant"), dict) else {}
@@ -8587,7 +8604,7 @@ class ConsoleState:
         is_sens = bool(matched.get("sensitive") is True)
         eff_egress = resolve_effective_llm_egress(str(matched.get("llm_egress") or ""), vault_sensitive=is_sens)
         if eff_egress == "forbid":
-            return 403, {"status": "blocked", "error": "远端提供方已禁止内置问答外发 (forbid)"}
+            return 403, {"status": "blocked", "error": "远端提供方已禁止大模型访问 (forbid)"}
         if (is_sens or eff_egress == "only_local") and not cur_local:
             return 403, {"status": "blocked", "error": "该远端库策略仅允许本机回环地址的模型（127.0.0.1 / localhost）"}
         if eff_egress == "undeclared":
@@ -8604,7 +8621,7 @@ class ConsoleState:
                 base_url=cur_base,
                 model=cur_model,
             ):
-                return 403, {"status": "unauthorized", "error": "该远端库未声明外发策略 (undeclared)，请先完成安全确认"}
+                return 403, {"status": "unauthorized", "error": "该远端库未声明云端大模型访问策略 (undeclared)，请先完成安全确认"}
 
         omit_q = bool(is_sens or eff_egress == "only_local")
         payload: dict[str, Any] = {"vault": rvid, "source": src, "mode": clean_mode}
@@ -11411,7 +11428,7 @@ def create_console_server(
                                     cm.pop(sv, None)
                         state._mutate_state(_prune_1)
                     _cleanup_early()
-                    self._send_json(403, {"error": f"远端库 '{v_label}' 已被提供方声明为禁止外发 (forbid)"})
+                    self._send_json(403, {"error": f"远端库 '{v_label}' 已被提供方声明为禁止大模型访问 (forbid)"})
                     return None
 
                 if (is_sens or eff_egress == "only_local") and not cur_local:
@@ -11435,7 +11452,7 @@ def create_console_server(
                     model=cur_model,
                 ):
                     _cleanup_early()
-                    self._send_json(403, {"error": f"远端库 '{v_label}' 未声明外发策略 (undeclared)，请先完成安全确认"})
+                    self._send_json(403, {"error": f"远端库 '{v_label}' 未声明云端大模型访问策略 (undeclared)，请先完成安全确认"})
                     return None
 
                 rem_supports_search = bool(matched.get("supports_search") is True)
@@ -14091,11 +14108,13 @@ def create_console_server(
                 if path == "/api/network/pairing-code":
                     raw_urls = body.get("urls")
                     urls_ovr = [str(u) for u in raw_urls] if isinstance(raw_urls, list) else None
+                    bound_tid = str(body.get("token_id") or "").strip() or None
+                    req_egress = str(body.get("llm_egress_policy") or "").strip() or ("" if bound_tid else "allow")
                     res = state.create_pairing_ticket(
-                        token_id=str(body.get("token_id") or "").strip() or None,
+                        token_id=bound_tid,
                         allowed_vaults=body.get("allowed_vaults"),
                         groups=body.get("groups"),
-                        llm_egress_policy=str(body.get("llm_egress_policy") or ""),
+                        llm_egress_policy=req_egress,
                         scopes=body.get("scopes"),
                         ttl_sec=int(body.get("ttl_sec") or 300),
                         auto_start_gateway=bool(body.get("auto_start_gateway", True)),
@@ -14122,7 +14141,7 @@ def create_console_server(
                         req_id,
                         allowed_vaults=body.get("allowed_vaults"),
                         scopes=body.get("scopes"),
-                        llm_egress_policy=str(body.get("llm_egress_policy") or ""),
+                        llm_egress_policy=str(body.get("llm_egress_policy") or "").strip() or "allow",
                     )
                     self._send_json(200, res)
                     return
@@ -14171,7 +14190,7 @@ def create_console_server(
                         groups=body.get("groups"),
                         allowed_vaults=body.get("allowed_vaults"),
                         expires_at=str(body.get("expires_at") or ""),
-                        llm_egress_policy=str(body.get("llm_egress_policy") or ""),
+                        llm_egress_policy=str(body.get("llm_egress_policy") or "").strip() or "allow",
                         scopes=body.get("scopes"),
                     )
                     self._send_json(200, res)

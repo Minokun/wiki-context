@@ -504,6 +504,56 @@ class TestRemoteAutoDiscoveryAndSync(unittest.TestCase):
         finally:
             hub.close()
 
+    def test_reconcile_auto_enables_on_egress_upgrade_only_once(self) -> None:
+        self.state_b.connect_remote_gateway(gateway_url=self.srv_url, token=self.tok, sync_clients=False)
+        # Seed cached_llm_egress='undeclared' and llm_compiler model, with v1 disabled
+        cpath = self.cli_cfg / "console.json"
+        cdata = json.loads(cpath.read_text(encoding="utf-8"))
+        cdata["llm_compiler"] = {"base_url": "https://api.example.com/v1", "model": "test-model"}
+        for v in cdata["vaults"]:
+            if v["id"] == "v1":
+                v["cached_llm_egress"] = "undeclared"
+                v["cached_vault_llm_egress"] = "undeclared"
+        cdata.setdefault("assistant", {})["enabled_vaults"] = {}
+        cpath.write_text(json.dumps(cdata, ensure_ascii=False), encoding="utf-8")
+
+        probe_allow = {
+            (self.srv_url, self.tok): (
+                {
+                    "uid": "u1",
+                    "groups": ["all"],
+                    "vaults": [
+                        {
+                            "remote_vault_id": "v1",
+                            "name": "一号库",
+                            "layout": "zh",
+                            "docs": 1,
+                            "sections": 1,
+                            "sensitive": False,
+                            "llm_egress": "allow",
+                            "vault_llm_egress": "allow",
+                            "domain_profile": {},
+                            "supports_search": True,
+                            "generated_at": "",
+                        }
+                    ],
+                },
+                "",
+            )
+        }
+        reconcile_remote_gateways_in_config(self.cli_cfg, pre_probed=probe_allow)
+        after_up = json.loads(cpath.read_text(encoding="utf-8"))
+        ev = after_up["assistant"]["enabled_vaults"]
+        self.assertIn("v1", ev)
+        self.assertEqual(ev["v1"]["model"], "test-model")
+
+        # User manually disables v1 while it stays 'allow' -> subsequent reconcile must NOT resurrect it
+        ev.pop("v1", None)
+        cpath.write_text(json.dumps(after_up, ensure_ascii=False), encoding="utf-8")
+        reconcile_remote_gateways_in_config(self.cli_cfg, pre_probed=probe_allow)
+        after_stay = json.loads(cpath.read_text(encoding="utf-8"))
+        self.assertNotIn("v1", after_stay["assistant"]["enabled_vaults"])
+
 
 if __name__ == "__main__":
     unittest.main()

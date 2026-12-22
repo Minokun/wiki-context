@@ -176,7 +176,7 @@ export const AnswerPane: React.FC<AnswerPaneProps> = ({
             <div className="flex items-start gap-2 text-rose-700 dark:text-rose-300">
               <Lock className="mt-0.5 h-4 w-4 shrink-0" />
               <div>
-                <div className="font-semibold">当前模型不符合该敏感库的外发限制</div>
+                <div className="font-semibold">当前模型不符合该敏感库的云端大模型访问限制</div>
                 <p className="mt-0.5 text-[var(--ink-secondary)]">{blockedReason}</p>
               </div>
             </div>
@@ -218,7 +218,7 @@ export const AnswerPane: React.FC<AnswerPaneProps> = ({
                   模型名称：<code className="font-mono text-[var(--ink-primary)]">{assistantConfig?.model}</code>
                 </div>
                 <p className="text-[11px] text-amber-700 dark:text-amber-300">
-                  提示：即使填写本机地址，若该地址为本地转发代理，仍可能向外部转发数据；确认仅在显式提问时外发所选视角的检索片段。
+                  提示：即使填写本机地址，若该地址为本地转发代理，仍可能向外部转发数据；确认仅在显式提问时向模型发送所选视角的检索片段。
                 </p>
               </div>
               <div className="flex items-center justify-end gap-2">

@@ -113,9 +113,9 @@ function formatLlmEgressLabel(policy?: LlmEgressPolicy): {
 } {
   if (policy === "allow") {
     return {
-      text: "允许模型外发",
+      text: "允许云端大模型",
       tone: "ok",
-      title: "允许内置问答使用云端或本机模型（敏感库仍强制仅本机模型）",
+      title: "允许内置问答使用云端或本机大模型（敏感库仍强制仅本机模型）",
     };
   }
   if (policy === "only_local") {
@@ -127,15 +127,15 @@ function formatLlmEgressLabel(policy?: LlmEgressPolicy): {
   }
   if (policy === "forbid") {
     return {
-      text: "禁止模型外发",
+      text: "禁止大模型访问",
       tone: "bad",
-      title: "禁止在客户端内置问答中将该令牌内容发送给模型",
+      title: "禁止在客户端内置问答中将该令牌内容发送给任何大模型",
     };
   }
   return {
-    text: "外发未声明",
+    text: "未声明",
     tone: "muted",
-    title: "旧版令牌未声明外发意愿（敏感库将强制限制为仅本机模型）",
+    title: "旧版令牌未声明云端大模型访问策略（敏感库将强制限制为仅本机模型）",
   };
 }
 
@@ -259,7 +259,7 @@ export const AccessPage: React.FC<AccessPageProps> = ({
   const [selectedVaults, setSelectedVaults] = useState<string[]>(["*"]);
   const [createExpiryPreset, setCreateExpiryPreset] = useState<ExpiryPreset>("never");
   const [createExpiryCustom, setCreateExpiryCustom] = useState("");
-  const [createLlmEgress, setCreateLlmEgress] = useState<LlmEgressPolicy>("only_local");
+  const [createLlmEgress, setCreateLlmEgress] = useState<LlmEgressPolicy>("allow");
   const [shareConfig, setShareConfig] = useState<ShareConfigState | null>(null);
   const [shareFormat, setShareFormat] = useState<McpClientFormat>("cursor");
   const [shareBaseUrl, setShareBaseUrl] = useState<string>(() =>
@@ -412,7 +412,7 @@ export const AccessPage: React.FC<AccessPageProps> = ({
       setLabel("");
       setCreateExpiryPreset("never");
       setCreateExpiryCustom("");
-      setCreateLlmEgress("only_local");
+      setCreateLlmEgress("allow");
       onToast("success", "访问密钥已生成，可直接复制配置发给同事");
       onRefresh();
     } catch (e) {
@@ -1775,14 +1775,14 @@ export const AccessPage: React.FC<AccessPageProps> = ({
             </div>
             <div>
               <label className="mb-1.5 block font-medium text-[var(--ink-secondary)]">
-                内置问答模型外发开关
+                云端大模型访问
               </label>
               <div className="flex flex-wrap gap-1.5">
                 {(
                   [
-                    { id: "allow", label: "允许外发" },
+                    { id: "allow", label: "允许云端大模型" },
                     { id: "only_local", label: "仅本机模型" },
-                    { id: "forbid", label: "禁止外发" },
+                    { id: "forbid", label: "禁止大模型访问" },
                   ] as { id: LlmEgressPolicy; label: string }[]
                 ).map((opt) => (
                   <button
@@ -2060,14 +2060,14 @@ export const AccessPage: React.FC<AccessPageProps> = ({
 
               <div>
                 <label className="mb-1.5 block font-medium text-[var(--ink-secondary)]">
-                  内置问答模型外发开关
+                  云端大模型访问
                 </label>
                 <div className="flex flex-wrap items-center gap-1.5">
                   {(
                     [
-                      { id: "allow", label: "允许外发" },
+                      { id: "allow", label: "允许云端大模型" },
                       { id: "only_local", label: "仅本机模型" },
-                      { id: "forbid", label: "禁止外发" },
+                      { id: "forbid", label: "禁止大模型访问" },
                     ] as { id: LlmEgressPolicy; label: string }[]
                   ).map((opt) => (
                     <button

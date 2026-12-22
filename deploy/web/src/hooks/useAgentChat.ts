@@ -472,7 +472,7 @@ export function useAgentChat(options: {
             isPersistedConversation: isPersistedConv,
           }).validSelectedIds;
         });
-        onToast("success", "已确认外发策略并启用远端知识库");
+        onToast("success", "已确认云端大模型访问策略并启用远端知识库");
       } catch (e) {
         onToast("error", e instanceof Error ? e.message : String(e));
         throw e;

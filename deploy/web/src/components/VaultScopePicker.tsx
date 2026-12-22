@@ -355,7 +355,7 @@ export const VaultScopePicker: React.FC<VaultScopePickerProps> = ({
             >
               <span>{info.name || id}</span>
               {isForbid ? (
-                <span className="text-[10px] text-rose-500">禁止外发</span>
+                <span className="text-[10px] text-rose-500">禁止大模型</span>
               ) : canConfirm ? (
                 <button
                   type="button"
@@ -697,7 +697,7 @@ export const VaultScopePicker: React.FC<VaultScopePickerProps> = ({
                         </div>
                         {isForbid ? (
                           <span className="shrink-0 text-[10.5px] font-medium text-rose-500">
-                            禁止外发
+                            禁止大模型
                           </span>
                         ) : canConfirm ? (
                           <button

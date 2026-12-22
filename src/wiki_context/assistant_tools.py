@@ -127,7 +127,7 @@ def validate_sensitive_pool_selection(selected_vaults: list[dict[str, Any]]) -> 
         return {
             "allowed": False,
             "code": 403,
-            "error": "包含敏感或仅本机/禁止外发本地库时不可与任何远端库混问",
+            "error": "包含敏感或仅本机/禁止大模型访问的本地库时不可与任何远端库混问",
             "session_is_sensitive": True,
             "force_omit_query": True,
             "llm_egress": top_egress if top_egress in RESTRICTED_EGRESS else "only_local",
@@ -136,7 +136,7 @@ def validate_sensitive_pool_selection(selected_vaults: list[dict[str, Any]]) -> 
         return {
             "allowed": False,
             "code": 403,
-            "error": "包含仅本机/禁止外发/敏感远端库时不可与其他远端库或敏感库混问",
+            "error": "包含仅本机/禁止大模型访问/敏感远端库时不可与其他远端库或敏感库混问",
             "session_is_sensitive": True,
             "force_omit_query": True,
             "llm_egress": top_egress if top_egress in RESTRICTED_EGRESS else "only_local",
@@ -1850,8 +1850,8 @@ class AgentToolExecutor:
         if is_sens and (not eff_vlm_url or not is_local_llm_url(eff_vlm_url)):
             return {
                 "direct_result": {
-                    "tool_text": "Error (403): 敏感会话/敏感知识库禁止将图片外发至非本机回环大模型。",
-                    "error": "敏感库禁止外发图片至非本机模型 (403)",
+                    "tool_text": "Error (403): 敏感会话/敏感知识库禁止将图片发送至非本机回环大模型。",
+                    "error": "敏感库禁止向非本机模型发送图片 (403)",
                     "code": 403,
                     "hits_count": 0,
                 }
