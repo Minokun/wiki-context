@@ -693,6 +693,7 @@ def main(argv: list[str] | None = None) -> int:
                 pair_request_manager=gw_ctx["pair_request_manager"],
                 memory_engine=gw_ctx["memory_engine"],
                 config_dir=args.config_dir,
+                watch_console_file=(not bool(args.vault)),
             )
             gw.ask_manager = GatewayAskManager(
                 gw,

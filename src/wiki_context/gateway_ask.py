@@ -678,6 +678,9 @@ class GatewayAskManager:
         is_direct_loopback: bool = True,
     ) -> list[dict[str, Any]]:
         visible: list[dict[str, Any]] = []
+        reload_fn = getattr(self.gateway, "reload_vaults_if_needed", None)
+        if callable(reload_fn):
+            reload_fn()
         with self.gateway._lock:
             local_items = list(self.gateway.services.items())
 
@@ -757,6 +760,9 @@ class GatewayAskManager:
         has_remote_scope: bool,
         is_direct_loopback: bool = True,
     ) -> tuple[int, dict[str, Any] | list[dict[str, Any]]]:
+        reload_fn = getattr(self.gateway, "reload_vaults_if_needed", None)
+        if callable(reload_fn):
+            reload_fn()
         with self.gateway._lock:
             local_map = dict(self.gateway.services)
         remote_map = self._get_remote_vaults_raw()

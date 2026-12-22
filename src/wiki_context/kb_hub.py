@@ -358,6 +358,8 @@ class KBHubService:
         sqlite_budget: GlobalSQLiteBudget | None = None,
         remote_client: Any = None,
         start_reaper: bool = True,
+        auto_discover_remotes: bool = True,
+        remote_discover_ttl_sec: float = 60.0,
     ):
         self.config_dir = _default_hub_config_dir(config_dir)
         self.registry = VaultRegistry(self.config_dir)
@@ -372,11 +374,16 @@ class KBHubService:
             open_cap=self.sqlite_budget.errata_open_cap,
             scrub_fn=scrub_secrets,
         )
+        self._custom_remote_client = remote_client is not None
         self._remote_client = (
             remote_client
             if remote_client is not None
             else RemoteVaultClient(self.config_dir, socket_cap=self.sqlite_budget.remote_socket_cap)
         )
+        self._auto_discover_remotes = bool(auto_discover_remotes)
+        self._remote_discover_ttl_sec = max(1.0, float(remote_discover_ttl_sec))
+        self._remote_discover_lock = threading.Lock()
+        self._last_remote_discover_ts: float = 0.0
         self._executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="wctx-hub")
 
         self._handle_lock = threading.Lock()
@@ -676,7 +683,70 @@ class KBHubService:
             return cfg, v_egress, is_sens, "ACL_GROUPS_REQUIRED", "Explicit principal groups required for ACL vault"
         return cfg, v_egress, is_sens, "", ""
 
+    def _maybe_autodiscover_remotes(self, *, force: bool = False) -> bool:
+        if not self._auto_discover_remotes:
+            return False
+        entries, _ = self.registry.reload_if_needed()
+        remote_entries = [e for e in entries.values() if e.kind == "remote" and e.gateway_url]
+        if not remote_entries:
+            return False
+        now = time.monotonic()
+        with self._remote_discover_lock:
+            min_gap = min(5.0, self._remote_discover_ttl_sec) if force else self._remote_discover_ttl_sec
+            if self._last_remote_discover_ts > 0.0 and (now - self._last_remote_discover_ts) < min_gap:
+                return False
+            self._last_remote_discover_ts = now
+        try:
+            from .console import reconcile_remote_gateways_in_config
+
+            pre_probed: dict[tuple[str, str], tuple[dict[str, Any] | None, str]] | None = None
+            if self._custom_remote_client and self._remote_client is not None:
+                rem_file = self.config_dir / "remotes.json"
+                creds: dict[str, Any] = {}
+                if rem_file.is_file():
+                    try:
+                        rdata = json.loads(rem_file.read_text(encoding="utf-8"))
+                        if isinstance(rdata, dict) and isinstance(rdata.get("credentials"), dict):
+                            creds = rdata["credentials"]
+                    except (OSError, ValueError):
+                        creds = {}
+                probe_fn = getattr(self._remote_client, "probe_vaults", None)
+                if callable(probe_fn):
+                    pre_probed = {}
+                    for re_ent in remote_entries:
+                        tok_row = creds.get(re_ent.vault_id) if isinstance(creds.get(re_ent.vault_id), dict) else {}
+                        tok = str((tok_row or {}).get("token") or "").strip()
+                        if not tok or (re_ent.gateway_url, tok) in pre_probed:
+                            continue
+                        try:
+                            vmap = probe_fn(re_ent.gateway_url, tok, force=force)
+                            vrows = [
+                                {
+                                    **dict(v),
+                                    "remote_vault_id": str(v.get("remote_vault_id") or v.get("id") or vid),
+                                    "name": str(v.get("name") or vid),
+                                    "layout": str(v.get("layout") or "zh"),
+                                    "docs": int(v.get("docs") or 0),
+                                    "sections": int(v.get("sections") or 0),
+                                }
+                                for vid, v in (vmap or {}).items()
+                                if isinstance(v, dict)
+                            ]
+                            pre_probed[(re_ent.gateway_url, tok)] = ({"uid": "", "groups": [], "vaults": vrows}, "")
+                        except Exception as exc:
+                            pre_probed[(re_ent.gateway_url, tok)] = (None, str(exc))
+
+            res = reconcile_remote_gateways_in_config(
+                self.config_dir,
+                pre_probed=pre_probed,
+                timeout=2.0,
+            )
+            return bool(res.get("added"))
+        except Exception:
+            return False
+
     def tool_discover(self, args: dict[str, Any]) -> dict[str, Any]:
+        self._maybe_autodiscover_remotes()
         entries, reg_warn = self.registry.reload_if_needed()
         query = str(args.get("query") or "").strip()
         kind_f = str(args.get("kind") or "all").strip().lower()
@@ -790,6 +860,7 @@ class KBHubService:
         if not question:
             return {"error": "question must not be empty"}
 
+        self._maybe_autodiscover_remotes()
         entries, reg_warn = self.registry.reload_if_needed()
         raw_vaults = args.get("vaults")
         explicit_mode = isinstance(raw_vaults, list) and len(raw_vaults) > 0 and not (
@@ -801,8 +872,14 @@ class KBHubService:
             if len(raw_vaults) > MAX_CONTEXT_VAULTS:
                 return {"error": f"At most {MAX_CONTEXT_VAULTS} vaults may be queried per call", "code": "TOO_MANY_VAULTS"}
             seen_vids: set[str] = set()
+            did_force_discover = False
             for rv in raw_vaults:
                 ent, cands, code = self._resolve_explicit_vault(str(rv), entries)
+                if ent is None and code == "VAULT_NOT_FOUND" and not did_force_discover:
+                    did_force_discover = True
+                    if self._maybe_autodiscover_remotes(force=True):
+                        entries, reg_warn = self.registry.reload_if_needed()
+                        ent, cands, code = self._resolve_explicit_vault(str(rv), entries)
                 if ent is None:
                     return {
                         "error": f"Cannot resolve vault '{rv}' ({code})",
@@ -1016,6 +1093,10 @@ class KBHubService:
             return {"error": "vault is required"}, True
         entries, _ = self.registry.reload_if_needed()
         ent, cands, code = self._resolve_explicit_vault(vid, entries)
+        if ent is None and code == "VAULT_NOT_FOUND":
+            if self._maybe_autodiscover_remotes(force=True):
+                entries, _ = self.registry.reload_if_needed()
+                ent, cands, code = self._resolve_explicit_vault(vid, entries)
         if ent is None:
             return {"error": f"Cannot resolve vault '{vid}' ({code})", "code": code, **({"candidates": cands} if cands else {})}, True
         if ent.kind == "remote":

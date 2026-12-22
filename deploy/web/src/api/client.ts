@@ -1009,10 +1009,12 @@ export const api = {
   networkDiscover: (refresh = false) =>
     requestJson<NetworkDiscoveryResponse>(`/api/network/discover?refresh=${refresh ? "1" : "0"}`),
   createPairingCode: (payload: {
-    allowed_vaults: string[];
-    groups: string[];
+    token_id?: string;
+    allowed_vaults?: string[];
+    groups?: string[];
     llm_egress_policy?: LlmEgressPolicy;
     ttl_sec?: number;
+    urls?: string[];
   }) =>
     requestJson<{
       code: string;
@@ -1022,6 +1024,9 @@ export const api = {
       urls: string[];
       instance_id: string;
       fp: string;
+      token_id?: string;
+      token_label?: string;
+      allowed_vaults?: string[];
     }>("/api/network/pairing-code", payload),
   connectWithPairingCode: (payload: { code: string; client_label?: string; sync_clients?: boolean }) =>
     requestJson<{

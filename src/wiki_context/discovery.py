@@ -188,6 +188,8 @@ class PairingManager:
         groups: list[str],
         llm_egress_policy: str = "",
         scopes: list[str] | None = None,
+        token_id: str = "",
+        token_sha256: str = "",
         ttl_sec: int = DEFAULT_PAIRING_TTL_SEC,
         allow_loopback: bool = False,
     ) -> dict[str, Any]:
@@ -196,12 +198,16 @@ class PairingManager:
         otp_id = f"otp_{secrets.token_hex(4)}"
         otp_secret = secrets.token_urlsafe(18)
         exp = int(time.time()) + ttl
+        clean_token_id = str(token_id or "").strip()
+        clean_token_sha = str(token_sha256 or "").strip()
         if allowed_vaults is None:
             allowed_list = ["*"]
         else:
             allowed_list = [str(x).strip() for x in allowed_vaults if str(x).strip()]
-            if not allowed_list:
+            if not allowed_list and not clean_token_id:
                 raise ValueError("allowed_vaults 不能为空，请至少选择一个授权知识库")
+            if not allowed_list:
+                allowed_list = ["*"]
         groups_list = list(groups) or ["reader"]
         norm_egress = str(llm_egress_policy or "").strip().lower()
         if norm_egress not in {"allow", "only_local", "forbid"}:
@@ -229,6 +235,8 @@ class PairingManager:
                         "groups": groups_list,
                         "llm_egress_policy": norm_egress,
                         "scopes": scopes_list,
+                        "token_id": clean_token_id,
+                        "token_sha256": clean_token_sha,
                         "attempts": 0,
                     }
                     self._save_file_tickets_locked(tickets)
@@ -241,6 +249,8 @@ class PairingManager:
                     "groups": groups_list,
                     "llm_egress_policy": norm_egress,
                     "scopes": scopes_list,
+                    "token_id": clean_token_id,
+                    "token_sha256": clean_token_sha,
                     "attempts": 0,
                 }
 
@@ -292,6 +302,8 @@ class PairingManager:
                     "groups": list(mem_rec["groups"]),
                     "llm_egress_policy": str(mem_rec.get("llm_egress_policy") or ""),
                     "scopes": list(mem_rec.get("scopes") or ["kb:context"]),
+                    "token_id": str(mem_rec.get("token_id") or ""),
+                    "token_sha256": str(mem_rec.get("token_sha256") or ""),
                 }
 
             self._storage_path.parent.mkdir(parents=True, exist_ok=True)
@@ -322,6 +334,8 @@ class PairingManager:
                     "groups": list(rec.get("groups") or ["reader"]),
                     "llm_egress_policy": str(rec.get("llm_egress_policy") or ""),
                     "scopes": list(rec.get("scopes") or ["kb:context"]),
+                    "token_id": str(rec.get("token_id") or ""),
+                    "token_sha256": str(rec.get("token_sha256") or ""),
                 }
 
 

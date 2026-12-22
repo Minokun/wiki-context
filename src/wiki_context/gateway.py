@@ -22,6 +22,8 @@ import socket
 import sqlite3
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
@@ -585,6 +587,7 @@ class MultiVaultGateway:
         memory_engine: Any = None,
         enforce_sensitive_env: bool = True,
         config_dir: Path | str | None = None,
+        watch_console_file: bool = False,
     ):
         if not vault_map and not allow_empty_vaults:
             raise ValueError("At least one vault must be configured for MultiVaultGateway")
@@ -598,13 +601,20 @@ class MultiVaultGateway:
         self.memory_engine = memory_engine
         self._enforce_sensitive_env = bool(enforce_sensitive_env)
         self.config_dir: Path | None = Path(config_dir).expanduser().resolve() if config_dir else None
+        self._watch_console_file = bool(watch_console_file and self.config_dir is not None)
+        self._console_sig: tuple[int, int, int] | None = None
+        self._console_retry_after: float = 0.0
         self._visual_sem = threading.BoundedSemaphore(2)
         self._lock = threading.RLock()
         self.services: dict[str, KBService] = {}
         self._policy_keys: dict[str, tuple[int, int, int, str]] = {}
+        self._in_flight: dict[int, int] = {}
+        self._pending_close: dict[int, KBService] = {}
         self.default_vault_id: str = ""
         for vid, vpath in vault_map.items():
             self.upsert_vault(vid, vpath)
+        if self._watch_console_file and self.config_dir is not None:
+            self._console_sig = self._stat_console_sig(self.config_dir / "console.json")
 
     def get_effective_vault_config(self, vault_id: str, svc: KBService) -> VaultConfig:
         del vault_id
@@ -636,6 +646,88 @@ class MultiVaultGateway:
 
         return PrefixACLPolicy(_rules, allow_when_unconfigured=True)
 
+    @staticmethod
+    def _stat_console_sig(console_file: Path) -> tuple[int, int, int] | None:
+        try:
+            st = os.lstat(console_file)
+            return (int(st.st_mtime_ns), int(st.st_size), int(st.st_ino))
+        except OSError:
+            return None
+
+    def _retire_service_locked(self, old: KBService | None) -> KBService | None:
+        if old is None:
+            return None
+        oid = id(old)
+        if self._in_flight.get(oid, 0) > 0:
+            self._pending_close[oid] = old
+            return None
+        self._pending_close.pop(oid, None)
+        return old
+
+    def reload_vaults_if_needed(self) -> bool:
+        """Hot-reload registered local vaults from `console.json` when watching is enabled."""
+        if not self._watch_console_file or self.config_dir is None:
+            return False
+        console_file = self.config_dir / "console.json"
+        sig = self._stat_console_sig(console_file)
+        if sig is None:
+            return False
+        now = time.monotonic()
+        if sig == self._console_sig and (self._console_retry_after == 0.0 or now < self._console_retry_after):
+            return False
+        with self._lock:
+            now = time.monotonic()
+            sig = self._stat_console_sig(console_file)
+            if sig is None:
+                return False
+            if sig == self._console_sig and (self._console_retry_after == 0.0 or now < self._console_retry_after):
+                return False
+            try:
+                data = json.loads(console_file.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    return False
+                raw_vaults = data.get("vaults") or []
+                if not isinstance(raw_vaults, list):
+                    return False
+            except (OSError, ValueError):
+                # Keep LKG services intact on transient read / half-written / invalid JSON
+                return False
+
+            desired: dict[str, Path] = {}
+            for item in raw_vaults:
+                if not isinstance(item, dict) or item.get("kind") == "remote":
+                    continue
+                vid = str(item.get("id") or "").strip().strip("/")
+                raw_p = str(item.get("path") or "").strip()
+                if not vid or not raw_p:
+                    continue
+                try:
+                    vpath = Path(raw_p).expanduser().resolve()
+                except OSError:
+                    continue
+                if vpath.is_dir():
+                    desired[vid] = vpath
+
+            changed = False
+            had_error = False
+            for vid, vpath in desired.items():
+                try:
+                    old_svc = self.services.get(vid)
+                    new_svc = self.upsert_vault(vid, vpath)
+                    if new_svc is not old_svc:
+                        changed = True
+                except Exception:
+                    had_error = True
+
+            for vid in list(self.services.keys()):
+                if vid not in desired:
+                    if self.remove_vault(vid):
+                        changed = True
+
+            self._console_sig = sig
+            self._console_retry_after = (time.monotonic() + 2.0) if had_error else 0.0
+            return changed
+
     def upsert_vault(self, vault_id: str, vault_path: Path | str) -> KBService:
         clean_id = vault_id.strip().strip("/")
         if not clean_id:
@@ -662,27 +754,61 @@ class MultiVaultGateway:
             enforce_sensitive_env=self._enforce_sensitive_env,
             config_dir=self.config_dir,
         )
+        to_close: KBService | None = None
         with self._lock:
             old = self.services.get(clean_id)
             self.services[clean_id] = svc
             self._policy_keys[clean_id] = pkey
             if not self.default_vault_id or self.default_vault_id not in self.services:
                 self.default_vault_id = clean_id
-        if old is not None:
-            old.close()
+            to_close = self._retire_service_locked(old)
+        if to_close is not None:
+            to_close.close()
         return svc
 
     def remove_vault(self, vault_id: str) -> bool:
         clean_id = vault_id.strip().strip("/")
+        to_close: KBService | None = None
+        removed = False
         with self._lock:
             old = self.services.pop(clean_id, None)
             self._policy_keys.pop(clean_id, None)
             if self.default_vault_id == clean_id:
                 self.default_vault_id = next(iter(self.services), "")
-        if old is not None:
-            old.close()
-            return True
-        return False
+            if old is not None:
+                removed = True
+                to_close = self._retire_service_locked(old)
+        if to_close is not None:
+            to_close.close()
+        return removed
+
+    @contextmanager
+    def checkout_service(self, vault_id: str | None) -> Iterator[tuple[str, KBService | None]]:
+        """Resolve a vault service and pin it against concurrent hot-reload close until exit."""
+        self.reload_vaults_if_needed()
+        with self._lock:
+            vid = vault_id if vault_id else self.default_vault_id
+            if not vid:
+                svc = None
+            else:
+                svc = self.services.get(vid)
+            oid = id(svc) if svc is not None else 0
+            if svc is not None:
+                self._in_flight[oid] = self._in_flight.get(oid, 0) + 1
+        try:
+            yield (vid if vid else ""), svc
+        finally:
+            if svc is not None:
+                to_close: KBService | None = None
+                with self._lock:
+                    rem = self._in_flight.get(oid, 1) - 1
+                    if rem <= 0:
+                        self._in_flight.pop(oid, None)
+                        to_close = self._pending_close.pop(oid, None)
+                    else:
+                        self._in_flight[oid] = rem
+                if to_close is not None:
+                    to_close.close()
 
     def close(self) -> None:
         if self.ask_manager is not None:
@@ -692,11 +818,20 @@ class MultiVaultGateway:
                 pass
         with self._lock:
             svcs = list(self.services.values())
+            pending = list(self._pending_close.values())
             self.services.clear()
-        for svc in svcs:
+            self._pending_close.clear()
+            self._in_flight.clear()
+        seen_ids: set[int] = set()
+        for svc in (*svcs, *pending):
+            sid = id(svc)
+            if sid in seen_ids:
+                continue
+            seen_ids.add(sid)
             svc.close()
 
     def resolve_vault_and_service(self, vault_id: str | None) -> tuple[str, KBService | None]:
+        self.reload_vaults_if_needed()
         with self._lock:
             vid = vault_id if vault_id else self.default_vault_id
             if not vid:
@@ -941,6 +1076,7 @@ class GatewayRoutesMixin:
     def try_gateway_get(self, path: str) -> bool:
         direct_loopback = self._is_direct_loopback_request()
         if path == "/healthz":
+            self.gateway.reload_vaults_if_needed()
             auth_hdr = self.headers.get("Authorization") or ""
             user = self.gateway.tokens.authenticate(auth_hdr) if auth_hdr else None
             vaults_stat = {}
@@ -1020,6 +1156,7 @@ class GatewayRoutesMixin:
             return True
 
         if path == "/v1/vaults":
+            self.gateway.reload_vaults_if_needed()
             user = self._require_auth(path=path)
             if user is None:
                 return True
@@ -1074,6 +1211,7 @@ class GatewayRoutesMixin:
             return True
 
         if path == "/v1/capabilities":
+            self.gateway.reload_vaults_if_needed()
             user = self._require_auth(path=path)
             if user is None:
                 return True
@@ -1736,46 +1874,48 @@ class GatewayRoutesMixin:
             return True
 
         if is_mcp:
-            if mcp_svc is None:
-                self._send_json(404, {"error": f"Unknown vault in MCP route: {path}"})
+            req_vid = None if path == "/mcp" else path[len("/mcp/"):].strip("/")
+            with self.gateway.checkout_service(req_vid) as (pinned_vid, pinned_svc):
+                if pinned_svc is None:
+                    self._send_json(404, {"error": f"Unknown vault in MCP route: {path}"})
+                    return True
+                if not user.can_access_vault(pinned_vid):
+                    self._send_json(403, {"error": f"Access denied to vault '{pinned_vid}'"})
+                    return True
+                if not direct_loopback and self.gateway.is_service_private(pinned_vid, pinned_svc):
+                    self._send_json(
+                        403,
+                        {
+                            "code": "PRIVATE_LOCAL_ONLY",
+                            "error": f"Vault '{pinned_vid}' is restricted to direct loopback access",
+                        },
+                    )
+                    return True
+                body, err = self._read_json_body()
+                if err is not None:
+                    status = 413 if "exceeds" in err else 400
+                    self._send_json(status, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": err}})
+                    return True
+                if isinstance(body, list):
+                    responses = []
+                    for item in body:
+                        r = handle_jsonrpc_message(pinned_svc, item, principal=user, slim_remote=True, client_ip=client_ip)
+                        if r is not None:
+                            responses.append(r)
+                    if not responses:
+                        self._send_empty(202)
+                    else:
+                        self._send_json(200, responses)
+                    return True
+                if isinstance(body, dict):
+                    resp = handle_jsonrpc_message(pinned_svc, body, principal=user, slim_remote=True, client_ip=client_ip)
+                    if resp is None:
+                        self._send_empty(202)
+                    else:
+                        self._send_json(200, resp)
+                    return True
+                self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}})
                 return True
-            if not user.can_access_vault(mcp_vid):
-                self._send_json(403, {"error": f"Access denied to vault '{mcp_vid}'"})
-                return True
-            if not direct_loopback and self.gateway.is_service_private(mcp_vid, mcp_svc):
-                self._send_json(
-                    403,
-                    {
-                        "code": "PRIVATE_LOCAL_ONLY",
-                        "error": f"Vault '{mcp_vid}' is restricted to direct loopback access",
-                    },
-                )
-                return True
-            body, err = self._read_json_body()
-            if err is not None:
-                status = 413 if "exceeds" in err else 400
-                self._send_json(status, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": err}})
-                return True
-            if isinstance(body, list):
-                responses = []
-                for item in body:
-                    r = handle_jsonrpc_message(mcp_svc, item, principal=user, slim_remote=True, client_ip=client_ip)
-                    if r is not None:
-                        responses.append(r)
-                if not responses:
-                    self._send_empty(202)
-                else:
-                    self._send_json(200, responses)
-                return True
-            if isinstance(body, dict):
-                resp = handle_jsonrpc_message(mcp_svc, body, principal=user, slim_remote=True, client_ip=client_ip)
-                if resp is None:
-                    self._send_empty(202)
-                else:
-                    self._send_json(200, resp)
-                return True
-            self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}})
-            return True
 
         # /v1/context, /v1/read, /v1/search, /v1/list, or /v1/visual
         body, err = self._read_json_body()
@@ -1835,7 +1975,36 @@ class GatewayRoutesMixin:
             return True
 
         req_vid = str(body.pop("vault", "") or "").strip() or None
-        vid, svc = self.gateway.resolve_vault_and_service(req_vid)
+        with self.gateway.checkout_service(req_vid) as (vid, svc):
+            return self._handle_v1_vault_request(
+                path=path,
+                body=body,
+                req_vid=req_vid,
+                vid=vid,
+                svc=svc,
+                user=user,
+                tok_pol=tok_pol,
+                has_remote=has_remote,
+                mgr=mgr,
+                direct_loopback=direct_loopback,
+                client_ip=client_ip,
+            )
+
+    def _handle_v1_vault_request(
+        self,
+        *,
+        path: str,
+        body: dict[str, Any],
+        req_vid: str | None,
+        vid: str,
+        svc: KBService | None,
+        user: Principal,
+        tok_pol: str,
+        has_remote: bool,
+        mgr: Any,
+        direct_loopback: bool,
+        client_ip: str,
+    ) -> bool:
         if svc is None and path == "/v1/context" and req_vid and mgr is not None:
             t_call0 = time.perf_counter()
             status, out = mgr.proxy_remote_context(

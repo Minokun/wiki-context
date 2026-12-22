@@ -2351,8 +2351,12 @@ def sync_client_mcp_config(
             str(s.get("mode") or "").strip().lower() in {"http", "bridge"}
             for s in desired_servers
         )
-        if desired_servers and not remove_unlisted_wctx and not pure_remote:
-            # Partial update (e.g. single remote vault token refresh): preserve full catalog in rules/skills.
+        has_console_catalog = bool(
+            config_dir and (Path(config_dir).expanduser() / "console.json").is_file()
+        )
+        if desired_servers and not remove_unlisted_wctx and (not pure_remote or has_console_catalog):
+            # Partial update (e.g. single remote vault token refresh or auto-discovered vault):
+            # preserve full catalog in rules/skills whenever console.json is present.
             trig_res = sync_client_triggers(
                 spec.id,
                 desired_servers,

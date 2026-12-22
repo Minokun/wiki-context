@@ -1490,6 +1490,280 @@ def _mint_token_into_file(
     }
 
 
+def _resolve_bound_pairing_token_locked(
+    cfg_dir: Path,
+    tok_path: Path,
+    token_id: str,
+    *,
+    expected_sha256: str = "",
+) -> tuple[str, dict[str, Any]]:
+    """Validate and resolve a bound token's raw secret under state lock (never mints a duplicate)."""
+    clean_tid = str(token_id or "").strip()
+    if not clean_tid:
+        raise ValueError("绑定的令牌 ID 不能为空")
+    if not tok_path.is_file():
+        raise ValueError("绑定的令牌已被删除，无法完成配对")
+    try:
+        tdata = json.loads(tok_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"无法读取令牌配置：{exc}") from exc
+    rows = tdata.get("tokens") if isinstance(tdata, dict) else None
+    if not isinstance(rows, list):
+        raise ValueError("绑定的令牌已被删除，无法完成配对")
+
+    matched: dict[str, Any] | None = None
+    for i, row in enumerate(rows):
+        if not isinstance(row, dict):
+            continue
+        rid = str(row.get("id") or f"tok_{i}")
+        if rid == clean_tid:
+            matched = dict(row)
+            matched["id"] = rid
+            break
+    if matched is None:
+        raise ValueError("绑定的令牌已被删除，无法完成配对")
+    if matched.get("disabled"):
+        raise ValueError("绑定的令牌已被禁用，无法完成配对")
+    if is_token_expired(matched.get("expires_at")):
+        raise ValueError("绑定的令牌已过期，无法完成配对")
+
+    cur_sha = str(matched.get("token_sha256") or "").strip()
+    exp_sha = str(expected_sha256 or "").strip()
+    if exp_sha and (not cur_sha or not hmac.compare_digest(cur_sha, exp_sha)):
+        raise ValueError("绑定的令牌密钥已变更，请重新生成配对码")
+
+    secrets_map = _load_token_secrets(cfg_dir)
+    raw_secret = secrets_map.get(clean_tid) or str(matched.get("token") or "").strip()
+    if not raw_secret:
+        raise ValueError("绑定的令牌未保存密钥原文，请先重置密钥或新建令牌")
+    if cur_sha:
+        raw_sha = hashlib.sha256(raw_secret.encode("utf-8")).hexdigest()
+        if not hmac.compare_digest(raw_sha, cur_sha):
+            raise ValueError("绑定的令牌未保存密钥原文，请先重置密钥或新建令牌")
+
+    pub_rec = {k: v for k, v in matched.items() if k not in {"token", "token_sha256"}}
+    return raw_secret, pub_rec
+
+
+def reconcile_remote_gateways_in_config(
+    config_dir: Path | str,
+    *,
+    pre_probed: dict[tuple[str, str], tuple[dict[str, Any] | None, str]] | None = None,
+    timeout: float = 3.0,
+    assistant_runtime: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Probe registered remote gateways and auto-mount newly authorized vaults atomically.
+
+    Never deletes existing local entries when a gateway is unreachable/errored, never resurrects
+    vaults recorded in `ignored_remote_vaults`, and never resurrects a disconnected gateway.
+    """
+    cfg_dir = Path(config_dir).expanduser().resolve()
+    console_file = cfg_dir / "console.json"
+    remotes_file = cfg_dir / "remotes.json"
+    lock_file = cfg_dir / ".state.lock"
+    if not console_file.is_file():
+        return {"added": [], "updated": [], "probed": {}}
+
+    try:
+        init_cdata = json.loads(console_file.read_text(encoding="utf-8"))
+        if not isinstance(init_cdata, dict):
+            return {"added": [], "updated": [], "probed": {}}
+    except (OSError, ValueError):
+        return {"added": [], "updated": [], "probed": {}}
+
+    init_rem: dict[str, Any] = {}
+    if remotes_file.is_file():
+        try:
+            loaded_rem = json.loads(remotes_file.read_text(encoding="utf-8"))
+            if isinstance(loaded_rem, dict):
+                init_rem = loaded_rem
+        except (OSError, ValueError):
+            init_rem = {}
+
+    init_creds = init_rem.get("credentials") if isinstance(init_rem.get("credentials"), dict) else {}
+    pairs_to_probe: list[tuple[str, str]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    probed_map: dict[tuple[str, str], tuple[dict[str, Any] | None, str]] = {}
+
+    for item in init_cdata.get("vaults") or ():
+        if not isinstance(item, dict) or item.get("kind") != "remote":
+            continue
+        vid = str(item.get("id") or "").strip()
+        gw = str(item.get("gateway_url") or "").strip().rstrip("/")
+        tok_row = init_creds.get(vid) if isinstance(init_creds.get(vid), dict) else {}
+        tok = str((tok_row or {}).get("token") or "").strip()
+        if not gw or not tok:
+            continue
+        key = (gw, tok)
+        if key in seen_pairs:
+            continue
+        seen_pairs.add(key)
+        if pre_probed is not None and key in pre_probed:
+            probed_map[key] = pre_probed[key]
+        else:
+            pairs_to_probe.append(key)
+
+    if not seen_pairs:
+        return {"added": [], "updated": [], "probed": {}}
+
+    if pairs_to_probe:
+        def _probe_one(k: tuple[str, str]) -> tuple[tuple[str, str], dict[str, Any] | None, str]:
+            gw_u, tok_u = k
+            try:
+                return k, probe_remote_gateway(gw_u, tok_u, timeout=timeout), ""
+            except Exception as exc:
+                return k, None, str(exc)
+
+        with ThreadPoolExecutor(max_workers=min(4, len(pairs_to_probe))) as pool:
+            for k, res_p, err_s in pool.map(_probe_one, pairs_to_probe):
+                probed_map[k] = (res_p, err_s)
+
+    ok_probes = {k: v[0] for k, v in probed_map.items() if isinstance(v[0], dict)}
+    if not ok_probes:
+        return {"added": [], "updated": [], "probed": probed_map}
+
+    added_ids: list[str] = []
+    updated_ids: list[str] = []
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    with file_lock(lock_file, blocking=True):
+        try:
+            cdata = json.loads(console_file.read_text(encoding="utf-8"))
+            if not isinstance(cdata, dict):
+                return {"added": [], "updated": [], "probed": probed_map}
+        except (OSError, ValueError):
+            return {"added": [], "updated": [], "probed": probed_map}
+
+        rem_doc: dict[str, Any] = {"version": 2, "credentials": {}, "nodes": {}}
+        if remotes_file.is_file():
+            try:
+                loaded = json.loads(remotes_file.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    rem_doc = loaded
+            except (OSError, ValueError):
+                return {"added": [], "updated": [], "probed": probed_map}
+
+        vaults = list(cdata.get("vaults") or [])
+        creds = dict(rem_doc.get("credentials") or {})
+        ignored_raw = rem_doc.get("ignored_remote_vaults")
+        ignored_map: dict[str, list[str]] = (
+            {str(k).rstrip("/"): [str(x).strip() for x in (v or []) if str(x).strip()] for k, v in ignored_raw.items() if isinstance(v, list)}
+            if isinstance(ignored_raw, dict)
+            else {}
+        )
+
+        # Build live map of active (gw, tok) pairs and sibling instance_ids under lock
+        active_pairs: set[tuple[str, str]] = set()
+        gw_existing_by_rvid: dict[tuple[str, str], dict[str, Any]] = {}
+        gw_instance_id: dict[str, str] = {}
+        existing_ids: set[str] = set()
+        for v in vaults:
+            if not isinstance(v, dict):
+                continue
+            vid = str(v.get("id") or "").strip()
+            if vid:
+                existing_ids.add(vid)
+            if v.get("kind") != "remote":
+                continue
+            gw = str(v.get("gateway_url") or "").strip().rstrip("/")
+            rvid = str(v.get("remote_vault_id") or vid).strip()
+            tok_row = creds.get(vid) if isinstance(creds.get(vid), dict) else {}
+            tok = str((tok_row or {}).get("token") or "").strip()
+            if gw and tok:
+                active_pairs.add((gw, tok))
+            if gw and rvid:
+                gw_existing_by_rvid[(gw, rvid)] = v
+            if gw and v.get("instance_id") and gw not in gw_instance_id:
+                gw_instance_id[gw] = str(v.get("instance_id")).strip()
+
+        if isinstance(assistant_runtime, dict):
+            cur_base = str(assistant_runtime.get("base_url") or "").strip().rstrip("/")
+            cur_model = str(assistant_runtime.get("model") or "").strip()
+        else:
+            asst_obj = cdata.get("assistant") if isinstance(cdata.get("assistant"), dict) else {}
+            acfg = asst_obj.get("llm") if isinstance(asst_obj.get("llm"), dict) else {}
+            if str(acfg.get("mode") or "inherit").strip().lower() == "custom":
+                cur_base = str(acfg.get("base_url") or "").strip().rstrip("/")
+                cur_model = str(acfg.get("model") or "").strip()
+            else:
+                lcfg = cdata.get("llm") if isinstance(cdata.get("llm"), dict) else {}
+                cur_base = str(lcfg.get("base_url") or "").strip().rstrip("/")
+                cur_model = str(lcfg.get("model") or "").strip()
+        cur_local = bool(cur_base and is_local_llm_url(cur_base))
+
+        tx = _StateTx(console=cdata, remotes=rem_doc, tokens={}, save_console=False, save_remotes=False)
+        for (gw, tok), probed in ok_probes.items():
+            # Never resurrect a gateway that was disconnected while probing
+            if (gw, tok) not in active_pairs:
+                continue
+            ignored_rvids = set(ignored_map.get(gw) or [])
+            for rv in probed.get("vaults") or ():
+                if not isinstance(rv, dict):
+                    continue
+                rvid = str(rv.get("remote_vault_id") or rv.get("id") or "").strip()
+                if not rvid:
+                    continue
+                existing_entry = gw_existing_by_rvid.get((gw, rvid))
+                meta_patch = {
+                    "name": rv["name"],
+                    "layout": rv["layout"],
+                    "remote_uid": probed.get("uid") or (existing_entry.get("remote_uid", "") if existing_entry else ""),
+                    "remote_groups": list(probed.get("groups") or (existing_entry.get("remote_groups") if existing_entry else []) or []),
+                    "cached_docs": rv["docs"],
+                    "cached_sections": rv["sections"],
+                    "cached_sensitive": bool(rv.get("sensitive") is True),
+                    "cached_vault_llm_egress": str(rv.get("vault_llm_egress") or rv.get("llm_egress") or "undeclared"),
+                    "cached_llm_egress": str(rv.get("llm_egress") or "undeclared"),
+                    "cached_domain_profile": dict(rv.get("domain_profile") or {}),
+                    "cached_supports_search": bool(rv.get("supports_search") is True),
+                    "cached_generated_at": str(rv.get("generated_at") or ""),
+                }
+                if existing_entry is not None:
+                    if any(existing_entry.get(mk) != mv for mk, mv in meta_patch.items()):
+                        existing_entry.update(meta_patch)
+                        updated_ids.append(str(existing_entry.get("id") or rvid))
+                        tx.save_console = True
+                    continue
+                if rvid in ignored_rvids:
+                    continue
+                if rvid not in existing_ids:
+                    local_id = rvid
+                else:
+                    local_id = _slugify_vault_id(f"{rvid}-remote", existing_ids)
+                existing_ids.add(local_id)
+                new_entry: dict[str, Any] = {
+                    "id": local_id,
+                    "kind": "remote",
+                    "remote_vault_id": rvid,
+                    "gateway_url": gw,
+                    **meta_patch,
+                    "added_at": _now_iso(),
+                }
+                if gw in gw_instance_id:
+                    new_entry["instance_id"] = gw_instance_id[gw]
+                vaults.append(new_entry)
+                gw_existing_by_rvid[(gw, rvid)] = new_entry
+                creds[local_id] = {"token": tok, "updated_at": _now_iso()}
+                is_sens = bool(rv.get("sensitive") is True)
+                eff_egress = resolve_effective_llm_egress(
+                    str(rv.get("llm_egress") or ""),
+                    vault_sensitive=is_sens,
+                )
+                if (eff_egress == "allow" and not is_sens) or (eff_egress == "only_local" and cur_local):
+                    _enable_vault_in_tx(tx, local_id, base_url=cur_base, model=cur_model)
+                added_ids.append(local_id)
+                tx.save_console = True
+                tx.save_remotes = True
+
+        if tx.save_console:
+            tx.console["vaults"] = vaults
+            _atomic_write_json(console_file, tx.console)
+        if tx.save_remotes:
+            rem_doc["credentials"] = creds
+            _atomic_write_json(remotes_file, rem_doc, private_mode=True)
+
+    return {"added": added_ids, "updated": updated_ids, "probed": probed_map}
+
+
 def build_standalone_gateway_context(
     config_dir: Path | str | None = None,
     *,
@@ -1534,6 +1808,23 @@ def build_standalone_gateway_context(
     def _redeem_fn(otp_id: str, otp_secret: str, client_label: str = "Paired Device") -> dict[str, Any]:
         try:
             grant = pairing_mgr.redeem_otp(otp_id, otp_secret)
+            bound_tid = str(grant.get("token_id") or "").strip()
+            if bound_tid:
+                with file_lock(lock_path, blocking=True):
+                    raw_tok, pub_rec = _resolve_bound_pairing_token_locked(
+                        cfg_dir,
+                        tok_path,
+                        bound_tid,
+                        expected_sha256=str(grant.get("token_sha256") or ""),
+                    )
+                if registry is not None:
+                    registry.force_reload()
+                return {
+                    "token": raw_tok,
+                    "record": pub_rec,
+                    "instance_id": instance_id,
+                    "fp": fp,
+                }
             clean_lbl = (client_label or "Paired Device").strip()[:48]
             uid_slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", clean_lbl.lower()).strip("-") or "peer"
             tok_res = _mint_token_into_file(
@@ -1712,6 +2003,7 @@ class ConsoleState:
         defer_vault_hydration: bool = False,
         dingtalk_sched_tick_sec: float = 60.0,
         dingtalk_sched_startup_delay_sec: float = 45.0,
+        remote_sync_interval_sec: float = 60.0,
     ):
         base = config_dir or os.environ.get("WCTX_HOME") or (Path.home() / ".wiki-context")
         self.config_dir = Path(base).expanduser().resolve()
@@ -1763,6 +2055,9 @@ class ConsoleState:
         self._dt_sched_tick_sec = max(0.05, float(dingtalk_sched_tick_sec))
         self._dt_sched_startup_delay_sec = max(0.0, float(dingtalk_sched_startup_delay_sec))
         self._dt_sched_thread: threading.Thread | None = None
+        self._remote_sync_stop = threading.Event()
+        self._remote_sync_interval_sec = max(0.05, float(remote_sync_interval_sec))
+        self._remote_sync_thread: threading.Thread | None = None
         self._assistant_stream_timeout = DEFAULT_STREAM_READ_TIMEOUT
         self._assistant_plain_timeout = DEFAULT_PLAIN_READ_TIMEOUT
         self._assistant_total_timeout = DEFAULT_TOTAL_TIMEOUT
@@ -1863,6 +2158,7 @@ class ConsoleState:
                     if enable_watcher:
                         self._watcher.start()
                         self._start_dingtalk_scheduler()
+                        self._start_remote_sync_loop()
                         self._trigger_startup_profile_backfill([vid for vid, _ in local_specs])
                 except Exception:
                     pass
@@ -1873,6 +2169,7 @@ class ConsoleState:
             if enable_watcher:
                 self._watcher.start()
                 self._start_dingtalk_scheduler()
+                self._start_remote_sync_loop()
                 self._trigger_startup_profile_backfill([vid for vid, _ in local_specs])
 
         lan_cfg = init_data.get("lan_gateway")
@@ -1889,9 +2186,13 @@ class ConsoleState:
     def close(self) -> None:
         self._dt_sched_stop.set()
         self._dt_sched_wake.set()
+        self._remote_sync_stop.set()
         sched_thread = self._dt_sched_thread
         if sched_thread is not None and sched_thread.is_alive() and sched_thread is not threading.current_thread():
             sched_thread.join(timeout=3.0)
+        rem_thread = self._remote_sync_thread
+        if rem_thread is not None and rem_thread.is_alive() and rem_thread is not threading.current_thread():
+            rem_thread.join(timeout=3.0)
         self._watcher.stop()
         with self._job_lock:
             self._closed = True
@@ -3201,6 +3502,17 @@ class ConsoleState:
                 for k, res_p, err_s in pool.map(_do_probe, list(pending_probes.keys())):
                     probe_cache[k] = (res_p, err_s)
                     self._remote_probe_cache[k] = (time.monotonic(), res_p, err_s)
+
+            try:
+                sync_res = self.sync_remote_gateways(pre_probed=probe_cache, sync_clients=True)
+                if sync_res.get("added"):
+                    with self._lock:
+                        cdata = self._load_console_data()
+                        rows = list(cdata.get("vaults") or [])
+                        watched_set = {str(x) for x in (cdata.get("watched_vaults") or []) if str(x).strip()}
+                        creds = dict(self._load_remotes_doc().get("credentials") or {})
+            except Exception:
+                pass
 
         rt_once = self._resolve_llm_runtime()
         out: list[dict[str, Any]] = []
@@ -5959,6 +6271,103 @@ class ConsoleState:
         vpath = self.get_vault_path(vault_id)
         return lint_vault(vpath)
 
+    def _start_remote_sync_loop(self) -> None:
+        with self._job_lock:
+            if self._closed or (self._remote_sync_thread is not None and self._remote_sync_thread.is_alive()):
+                return
+
+            def _remote_sync_loop() -> None:
+                while not self._remote_sync_stop.wait(self._remote_sync_interval_sec):
+                    if self._closed:
+                        return
+                    try:
+                        self.sync_remote_gateways(sync_clients=True, timeout=3.0)
+                    except Exception:
+                        pass
+
+            t = threading.Thread(
+                target=_remote_sync_loop,
+                name="wctx-remote-sync",
+                daemon=True,
+            )
+            self._remote_sync_thread = t
+            t.start()
+
+    def _auto_sync_clients_for_discovered_remotes(self, added_vault_ids: list[str]) -> list[dict[str, Any]]:
+        if not added_vault_ids:
+            return []
+        results: list[dict[str, Any]] = []
+        try:
+            connected = [
+                c
+                for c in inspect_all_clients(home=self.client_home)
+                if c.get("installed") and c.get("configured_servers")
+            ]
+        except Exception:
+            return []
+        for c in connected:
+            cid = str(c.get("id") or "").strip()
+            cfg_srvs = c.get("configured_servers") or {}
+            if not cid or not isinstance(cfg_srvs, dict):
+                continue
+            try:
+                if "wiki-kb" in cfg_srvs:
+                    desired = self.build_desired_client_servers(mode="auto", topology="hub")
+                else:
+                    uses_bridge = any(
+                        isinstance(info, dict) and str(info.get("mode") or "").lower() == "bridge"
+                        for info in cfg_srvs.values()
+                    )
+                    eff_mode = "bridge" if uses_bridge else "auto"
+                    desired = self.build_desired_client_servers(
+                        vault_ids=list(added_vault_ids),
+                        mode=eff_mode,
+                        include_memory=False,
+                        topology="legacy",
+                    )
+                res = sync_client_mcp_config(
+                    cid,
+                    desired,
+                    remove_unlisted_wctx=False,
+                    home=self.client_home,
+                    config_dir=self.config_dir,
+                )
+                results.append(res)
+            except Exception:
+                pass
+        return results
+
+    def sync_remote_gateways(
+        self,
+        *,
+        pre_probed: dict[tuple[str, str], tuple[dict[str, Any] | None, str]] | None = None,
+        sync_clients: bool = True,
+        timeout: float = 3.0,
+    ) -> dict[str, Any]:
+        """Reconcile connected remote gateways and auto-sync newly discovered vaults to connected AI clients."""
+        rt_asst = self._resolve_assistant_llm_runtime()
+        res = reconcile_remote_gateways_in_config(
+            self.config_dir,
+            pre_probed=pre_probed,
+            timeout=timeout,
+            assistant_runtime={
+                "base_url": str(rt_asst.get("base_url") or ""),
+                "model": str(rt_asst.get("model") or ""),
+            },
+        )
+        now_m = time.monotonic()
+        for k, val in (res.get("probed") or {}).items():
+            self._remote_probe_cache[k] = (now_m, val[0], val[1])
+        added = list(res.get("added") or [])
+        client_sync: list[dict[str, Any]] = []
+        if added and sync_clients:
+            client_sync = self._auto_sync_clients_for_discovered_remotes(added)
+        return {
+            "added": added,
+            "updated": list(res.get("updated") or []),
+            "client_sync": client_sync,
+        }
+
     def connect_remote_gateway(
         self,
         *,
@@ -6065,6 +6474,19 @@ class ConsoleState:
 
             data["vaults"] = vaults
             rem_doc["credentials"] = creds
+            if isinstance(rem_doc.get("ignored_remote_vaults"), dict) and base in rem_doc["ignored_remote_vaults"]:
+                connected_rvids = {str(c.get("remote_vault_id") or "") for c in out_conn}
+                left = [
+                    str(x).strip()
+                    for x in (rem_doc["ignored_remote_vaults"].get(base) or [])
+                    if str(x).strip() and str(x).strip() not in connected_rvids
+                ]
+                if left:
+                    rem_doc["ignored_remote_vaults"][base] = left
+                else:
+                    rem_doc["ignored_remote_vaults"].pop(base, None)
+                    if not rem_doc["ignored_remote_vaults"]:
+                        rem_doc.pop("ignored_remote_vaults", None)
             tx.remotes = rem_doc
             tx.save_remotes = True
             return out_conn
@@ -6370,7 +6792,7 @@ class ConsoleState:
         topology: str | None = None,
     ) -> list[dict[str, Any]]:
         """Build client MCP server specs supporting local, remote, hybrid, and unified hub setups cleanly."""
-        all_vaults = {v["id"]: v for v in self.list_vaults_detailed()}
+        all_vaults = {v["id"]: v for v in self.list_vaults_detailed(skip_remote_probe=True)}
         target_ids = vault_ids if vault_ids is not None else list(all_vaults.keys())
         gw_override = gateway_url.strip().rstrip("/")
         tok_override = token.strip()
@@ -6477,11 +6899,37 @@ class ConsoleState:
             rem_gw = ""
             rem_tok = ""
             rem_doc = tx.remotes
-            if isinstance(rem_doc, dict) and vault_id in (rem_doc.get("credentials") or {}):
-                rem_gw = str(removed.get("gateway_url") or "").strip().rstrip("/")
-                rem_tok = str((rem_doc["credentials"].get(vault_id) or {}).get("token") or "").strip()
-                rem_doc["credentials"].pop(vault_id, None)
-                tx.save_remotes = True
+            if isinstance(rem_doc, dict):
+                if vault_id in (rem_doc.get("credentials") or {}):
+                    rem_gw = str(removed.get("gateway_url") or "").strip().rstrip("/")
+                    rem_tok = str((rem_doc["credentials"].get(vault_id) or {}).get("token") or "").strip()
+                    rem_doc["credentials"].pop(vault_id, None)
+                    tx.save_remotes = True
+                if removed.get("kind") == "remote":
+                    gw_norm = str(removed.get("gateway_url") or "").strip().rstrip("/")
+                    rvid_norm = str(removed.get("remote_vault_id") or vault_id).strip()
+                    if gw_norm:
+                        has_sibling = any(
+                            isinstance(v, dict)
+                            and v.get("kind") == "remote"
+                            and str(v.get("gateway_url") or "").strip().rstrip("/") == gw_norm
+                            for v in after
+                        )
+                        ignored_map = dict(rem_doc.get("ignored_remote_vaults") or {}) if isinstance(rem_doc.get("ignored_remote_vaults"), dict) else {}
+                        if has_sibling:
+                            cur_list = [str(x).strip() for x in (ignored_map.get(gw_norm) or []) if str(x).strip()]
+                            if rvid_norm and rvid_norm not in cur_list:
+                                cur_list.append(rvid_norm)
+                            ignored_map[gw_norm] = cur_list
+                            rem_doc["ignored_remote_vaults"] = ignored_map
+                            tx.save_remotes = True
+                        elif gw_norm in ignored_map:
+                            ignored_map.pop(gw_norm, None)
+                            if ignored_map:
+                                rem_doc["ignored_remote_vaults"] = ignored_map
+                            else:
+                                rem_doc.pop("ignored_remote_vaults", None)
+                            tx.save_remotes = True
             return removed, rem_gw, rem_tok
 
         removed_rec, removed_gw, removed_tok = self._mutate_state(_mut_remove, touch_remotes=True)
@@ -9086,6 +9534,7 @@ class ConsoleState:
     def create_pairing_ticket(
         self,
         *,
+        token_id: str | None = None,
         allowed_vaults: list[str] | None = None,
         groups: list[str] | None = None,
         llm_egress_policy: str = "",
@@ -9093,6 +9542,7 @@ class ConsoleState:
         ttl_sec: int = 300,
         auto_start_gateway: bool = True,
         allow_loopback: bool = False,
+        urls_override: list[str] | None = None,
     ) -> dict[str, Any]:
         status = self.get_lan_gateway_status()
         if not status["running"] and auto_start_gateway:
@@ -9102,43 +9552,98 @@ class ConsoleState:
         bind_host = str(status.get("bind_host") or "").strip().lower()
         is_loopback_bind = bind_host in {"127.0.0.1", "localhost", "::1"}
         urls: list[str] = []
-        if is_loopback_bind:
-            if allow_loopback:
-                urls.append(f"http://127.0.0.1:{port}")
-        else:
-            urls.extend(status.get("lan_urls") or [])
-            ts = discover_tailscale_peers()
-            for tip in ts.get("self_ips") or []:
-                u = f"http://{tip}:{port}"
-                if u not in urls:
-                    urls.append(u)
-            if allow_loopback and f"http://127.0.0.1:{port}" not in urls:
-                urls.append(f"http://127.0.0.1:{port}")
+        if isinstance(urls_override, list):
+            for raw_u in urls_override:
+                clean_u = str(raw_u or "").strip().rstrip("/")
+                if clean_u and clean_u not in urls:
+                    urls.append(clean_u)
+        if not urls:
+            if is_loopback_bind:
+                if allow_loopback:
+                    urls.append(f"http://127.0.0.1:{port}")
+            else:
+                urls.extend(status.get("lan_urls") or [])
+                ts = discover_tailscale_peers()
+                for tip in ts.get("self_ips") or []:
+                    u = f"http://{tip}:{port}"
+                    if u not in urls:
+                        urls.append(u)
+                if allow_loopback and f"http://127.0.0.1:{port}" not in urls:
+                    urls.append(f"http://127.0.0.1:{port}")
         if not urls:
             raise ValueError("未检测到可用的局域网或 Tailscale IP 地址，无法生成配对码")
 
-        if allowed_vaults is None:
-            av = ["*"]
+        clean_tid = str(token_id or "").strip()
+        bound_label = ""
+        bound_sha = ""
+        if clean_tid:
+            with self._lock:
+                with file_lock(self.state_lock_file, blocking=True):
+                    _raw_tok, pub_rec = _resolve_bound_pairing_token_locked(
+                        self.config_dir,
+                        self.tokens_file,
+                        clean_tid,
+                    )
+                    tdata = self._load_tokens_doc()
+                    for i, row in enumerate(tdata.get("tokens") or []):
+                        if isinstance(row, dict) and str(row.get("id") or f"tok_{i}") == clean_tid:
+                            bound_sha = str(row.get("token_sha256") or "").strip()
+                            break
+            av = list(pub_rec.get("allowed_vaults") or ["*"])
+            grps = [str(x).strip() for x in (pub_rec.get("groups") or ["reader"]) if str(x).strip()] or ["reader"]
+            eff_egress = normalize_llm_egress_policy(str(pub_rec.get("llm_egress_policy") or ""))
+            eff_scopes = list(pub_rec.get("scopes") or ["kb:context"])
+            bound_label = str(pub_rec.get("label") or pub_rec.get("uid") or clean_tid)
         else:
-            av = [str(x).strip() for x in allowed_vaults if str(x).strip()]
-            if not av:
-                raise ValueError("至少需要指定一个授权知识库")
-        grps = [str(x).strip() for x in (groups or ["reader"]) if str(x).strip()] or ["reader"]
-        return self.pairing.create_pairing_code(
+            if allowed_vaults is None:
+                av = ["*"]
+            else:
+                av = [str(x).strip() for x in allowed_vaults if str(x).strip()]
+                if not av:
+                    raise ValueError("至少需要指定一个授权知识库")
+            grps = [str(x).strip() for x in (groups or ["reader"]) if str(x).strip()] or ["reader"]
+            eff_egress = normalize_llm_egress_policy(llm_egress_policy)
+            eff_scopes = scopes
+
+        res = self.pairing.create_pairing_code(
             host_label=socket.gethostname(),
             instance_id=self.instance_id,
             fp=self.fp,
             urls=urls,
             allowed_vaults=av,
             groups=grps,
-            llm_egress_policy=normalize_llm_egress_policy(llm_egress_policy),
-            scopes=scopes,
+            llm_egress_policy=eff_egress,
+            scopes=eff_scopes,
+            token_id=clean_tid,
+            token_sha256=bound_sha,
             ttl_sec=ttl_sec,
             allow_loopback=allow_loopback,
         )
+        if clean_tid:
+            res["token_id"] = clean_tid
+            res["token_label"] = bound_label
+            res["allowed_vaults"] = av
+        return res
 
     def redeem_pairing_ticket(self, otp_id: str, otp_secret: str, client_label: str = "Paired Device") -> dict[str, Any]:
         grant = self.pairing.redeem_otp(otp_id, otp_secret)
+        bound_tid = str(grant.get("token_id") or "").strip()
+        if bound_tid:
+            with self._lock:
+                with file_lock(self.state_lock_file, blocking=True):
+                    raw_tok, pub_rec = _resolve_bound_pairing_token_locked(
+                        self.config_dir,
+                        self.tokens_file,
+                        bound_tid,
+                        expected_sha256=str(grant.get("token_sha256") or ""),
+                    )
+            self.token_registry.force_reload()
+            return {
+                "token": raw_tok,
+                "record": pub_rec,
+                "instance_id": self.instance_id,
+                "fp": self.fp,
+            }
         clean_lbl = (client_label or "Paired Device").strip()[:48]
         uid_slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", clean_lbl.lower()).strip("-") or "peer"
         tok_res = self.create_token(
@@ -13584,7 +14089,10 @@ def create_console_server(
                     return
 
                 if path == "/api/network/pairing-code":
+                    raw_urls = body.get("urls")
+                    urls_ovr = [str(u) for u in raw_urls] if isinstance(raw_urls, list) else None
                     res = state.create_pairing_ticket(
+                        token_id=str(body.get("token_id") or "").strip() or None,
                         allowed_vaults=body.get("allowed_vaults"),
                         groups=body.get("groups"),
                         llm_egress_policy=str(body.get("llm_egress_policy") or ""),
@@ -13592,6 +14100,7 @@ def create_console_server(
                         ttl_sec=int(body.get("ttl_sec") or 300),
                         auto_start_gateway=bool(body.get("auto_start_gateway", True)),
                         allow_loopback=bool(body.get("allow_loopback", False)),
+                        urls_override=urls_ovr,
                     )
                     self._send_json(200, res)
                     return
