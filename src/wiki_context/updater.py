@@ -39,8 +39,10 @@ WHEEL_URL_TEMPLATE = (
 )
 GIT_INSTALL_TEMPLATE = f"git+https://github.com/{GITHUB_REPO}.git@v{{version}}"
 DEFAULT_GITHUB_MIRRORS: tuple[str, ...] = (
+    "https://edgeone.gh-proxy.org/",
+    "https://hk.gh-proxy.org/",
+    "https://gh-proxy.org/",
     "https://gh-proxy.com/",
-    "https://ghfast.top/",
 )
 MAX_WHEEL_BYTES = 50 * 1024 * 1024
 
@@ -64,6 +66,18 @@ def _apply_github_prefix(url: str, prefix: str) -> str:
     if not prefix or not url.startswith("https://github.com/"):
         return url
     return f"{prefix}{url}"
+
+
+def _wheel_candidate_urls(base_wheel_url: str, preferred_url: str = "") -> list[str]:
+    """Build a deduplicated ordered list of wheel download URLs for mirror failover."""
+    candidates: list[str] = []
+    if preferred_url:
+        candidates.append(preferred_url)
+    for pfx in _github_mirror_prefixes():
+        cand = _apply_github_prefix(base_wheel_url, pfx)
+        if cand and cand not in candidates:
+            candidates.append(cand)
+    return candidates
 
 
 def normalize_version(raw: str) -> str:
@@ -396,7 +410,7 @@ def fetch_latest_release(
     working_prefix = ""
     errors: list[str] = []
     prefixes = _github_mirror_prefixes()
-    per_try_timeout = min(timeout, 6.0)
+    per_try_timeout = min(timeout, 4.0)
 
     seen_latest_urls: set[str] = set()
     for pfx in prefixes:
@@ -443,7 +457,7 @@ def fetch_latest_release(
             if cand_wheel in seen_wheel_urls:
                 continue
             seen_wheel_urls.add(cand_wheel)
-            found_url, found_size = _probe_wheel_url(cand_wheel, timeout=min(6.0, timeout))
+            found_url, found_size = _probe_wheel_url(cand_wheel, timeout=min(4.0, timeout))
             if found_url:
                 wheel_url = found_url
                 wheel_size = found_size
@@ -715,7 +729,14 @@ class WebUpdateManager:
             for key, val in kwargs.items():
                 setattr(self, f"_{key}", val)
 
-    def _download_wheel(self, url: str, dest_dir: Path, version: str) -> Path:
+    def _download_wheel(
+        self,
+        url: str,
+        dest_dir: Path,
+        version: str,
+        *,
+        timeout: float = 20.0,
+    ) -> Path:
         filename = f"wiki_context-{version}-py3-none-any.whl"
         dest_path = dest_dir / filename
         req = urllib.request.Request(
@@ -726,7 +747,7 @@ class WebUpdateManager:
         downloaded = 0
         total = 0
         try:
-            with _open_url(req, timeout=60.0) as resp:
+            with _open_url(req, timeout=timeout) as resp:
                 cl = resp.headers.get("Content-Length")
                 try:
                     total = int(cl) if cl else 0
@@ -746,12 +767,15 @@ class WebUpdateManager:
                         fh.write(chunk)
                         pct = min(99, int(downloaded * 100 / total)) if total > 0 else None
                         self._set_state(downloaded=downloaded, total=total, percent=pct)
-        except urllib.error.HTTPError as exc:
-            with exc:
-                raise
+            if downloaded <= 0 or not zipfile.is_zipfile(dest_path):
+                raise RuntimeError("下载的安装包已损坏或不是有效的 wheel 文件")
+        except Exception as exc:
+            dest_path.unlink(missing_ok=True)
+            if isinstance(exc, urllib.error.HTTPError):
+                with exc:
+                    raise
+            raise
 
-        if downloaded <= 0 or not zipfile.is_zipfile(dest_path):
-            raise RuntimeError("下载的安装包已损坏或不是有效的 wheel 文件")
         self._set_state(downloaded=downloaded, total=total or downloaded, percent=100)
         return dest_path
 
@@ -805,8 +829,32 @@ class WebUpdateManager:
                 installer_cmd = list(env["installer_cmd"])
                 if wheel_url:
                     self._set_state(phase="downloading", percent=0, message="正在下载预编译安装包...")
+                    candidates = (
+                        _wheel_candidate_urls(
+                            self._wheel_url_template.format(version=version),
+                            preferred_url=wheel_url,
+                        )
+                        if self._wheel_url_template
+                        else [wheel_url]
+                    )
                     with tempfile.TemporaryDirectory(prefix="wctx-update-") as td:
-                        whl_path = self._download_wheel(wheel_url, Path(td), version)
+                        whl_path: Path | None = None
+                        dl_errors: list[str] = []
+                        for idx, cand_url in enumerate(candidates):
+                            try:
+                                whl_path = self._download_wheel(cand_url, Path(td), version)
+                                break
+                            except Exception as exc:
+                                dl_errors.append(_scrub_error(str(exc), 160))
+                                if idx + 1 < len(candidates):
+                                    self._set_state(
+                                        phase="downloading",
+                                        downloaded=0,
+                                        percent=0,
+                                        message="当前线路下载超时或失败，正在切换备用镜像重试...",
+                                    )
+                        if whl_path is None:
+                            raise RuntimeError("安装包下载失败：" + "; ".join(dl_errors))
                         self._set_state(phase="installing", percent=100, message="正在安装新版本并准备重启服务...")
                         self._run_cmd([*installer_cmd, str(whl_path)], timeout=180.0)
                 else:

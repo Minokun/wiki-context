@@ -26,6 +26,7 @@ from wiki_context.updater import (  # noqa: E402
     WebUpdateManager,
     _apply_github_prefix,
     _github_mirror_prefixes,
+    _wheel_candidate_urls,
     build_restart_argv,
     detect_install_environment,
     fetch_latest_release,
@@ -185,6 +186,20 @@ class TestVersionAndRestartHelpers(unittest.TestCase):
         self.assertEqual(_apply_github_prefix(local_url, "https://gh-proxy.com/"), local_url)
         api_url = "https://api.github.com/repos/Minokun/wiki-context/releases/latest"
         self.assertEqual(_apply_github_prefix(api_url, "https://gh-proxy.com/"), api_url)
+
+    def test_wheel_candidate_urls_deduplicated_and_ordered(self) -> None:
+        gh_wheel = "https://github.com/Minokun/wiki-context/releases/download/v0.9.0/wiki_context-0.9.0-py3-none-any.whl"
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("WCTX_GITHUB_MIRROR", None)
+            preferred = f"https://hk.gh-proxy.org/{gh_wheel}"
+            cands = _wheel_candidate_urls(gh_wheel, preferred_url=preferred)
+            self.assertEqual(cands[0], preferred)
+            self.assertIn(gh_wheel, cands)
+            self.assertEqual(len(cands), len(set(cands)))
+            self.assertEqual(len(cands), 1 + len(DEFAULT_GITHUB_MIRRORS))
+
+        local_wheel = "http://127.0.0.1:9999/v0.9.0/wiki_context-0.9.0-py3-none-any.whl"
+        self.assertEqual(_wheel_candidate_urls(local_wheel, preferred_url=local_wheel), [local_wheel])
 
 
 class TestEnvironmentDetection(unittest.TestCase):
@@ -433,6 +448,128 @@ class TestReleaseFetchAndManager(unittest.TestCase):
             mgr_win.join(timeout=5.0)
         self.assertFalse(restart_called.is_set())
         self.assertEqual(mgr_win.get_status()["phase"], "installed_restart_required")
+
+    def test_manager_wheel_download_failover_across_mirrors(self) -> None:
+        good_wheel = _make_dummy_wheel_bytes()
+        srv_corrupt = self._spawn_server(wheel_status=200, wheel_bytes=b"not-a-zip")
+        srv_good = self._spawn_server(wheel_status=200, wheel_bytes=good_wheel)
+        restart_event = threading.Event()
+        captured_cmds: list[list[str]] = []
+        attempted_urls: list[str] = []
+
+        bad_url_1 = "https://mirror1.invalid/wiki_context-0.9.0-py3-none-any.whl"
+        bad_url_2 = f"{srv_corrupt.base_url}/v0.9.0/wiki_context-0.9.0-py3-none-any.whl"
+        good_url = f"{srv_good.base_url}/v0.9.0/wiki_context-0.9.0-py3-none-any.whl"
+        gh_tpl = "https://github.com/Minokun/wiki-context/releases/download/v{version}/wiki_context-{version}-py3-none-any.whl"
+
+        def fake_env(*, sidecar: bool = False):
+            return {
+                "supported": True,
+                "method": "venv",
+                "can_auto_install": True,
+                "can_restart": True,
+                "reason": "",
+                "manual_command": "",
+                "repo_root": "",
+                "installer_cmd": ["/opt/venv/bin/python3", "-m", "pip", "install", "--upgrade"],
+            }
+
+        def fake_run(cmd, **kwargs):
+            captured_cmds.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+        mgr = WebUpdateManager(
+            current_version="0.8.3",
+            on_request_restart=restart_event.set,
+            latest_json_url=f"{srv_good.base_url}/latest.json",
+            release_api_url=f"{srv_good.base_url}/api/releases/latest",
+            wheel_url_template=gh_tpl,
+            restart_delay_sec=0.0,
+            env_detector=fake_env,
+        )
+        # Seed cached release pointing to bad_url_1 first.
+        mgr._cached_release = {
+            "version": "0.9.0",
+            "date": "2026-12-22T00:00:00Z",
+            "notes": "",
+            "wheel_url": bad_url_1,
+            "wheel_size": len(good_wheel),
+            "mirror_prefix": "",
+        }
+        mgr._cached_at = 1e18
+
+        orig_download = mgr._download_wheel
+
+        def spy_download(url, dest_dir, version, *, timeout=20.0):
+            attempted_urls.append(url)
+            if url == bad_url_1:
+                raise TimeoutError("The read operation timed out")
+            return orig_download(url, dest_dir, version, timeout=timeout)
+
+        with (
+            mock.patch(
+                "wiki_context.updater._wheel_candidate_urls",
+                return_value=[bad_url_1, bad_url_2, good_url],
+            ),
+            mock.patch.object(mgr, "_download_wheel", side_effect=spy_download),
+            mock.patch("wiki_context.updater.subprocess.run", side_effect=fake_run),
+        ):
+            code, payload = mgr.start_install(target_version="0.9.0")
+            self.assertEqual(code, 202)
+            self.assertTrue(payload["ok"])
+            mgr.join(timeout=5.0)
+
+        self.assertEqual(attempted_urls, [bad_url_1, bad_url_2, good_url])
+        self.assertTrue(restart_event.is_set())
+        self.assertEqual(mgr.get_status()["phase"], "restarting")
+        self.assertEqual(len(captured_cmds), 1)
+        self.assertTrue(captured_cmds[0][-1].endswith("wiki_context-0.9.0-py3-none-any.whl"))
+
+    def test_manager_wheel_download_all_mirrors_fail(self) -> None:
+        restart_event = threading.Event()
+        gh_tpl = "https://github.com/Minokun/wiki-context/releases/download/v{version}/wiki_context-{version}-py3-none-any.whl"
+
+        mgr = WebUpdateManager(
+            current_version="0.8.3",
+            on_request_restart=restart_event.set,
+            wheel_url_template=gh_tpl,
+            restart_delay_sec=0.0,
+            env_detector=lambda **_: {
+                "supported": True,
+                "method": "venv",
+                "can_auto_install": True,
+                "can_restart": True,
+                "reason": "",
+                "manual_command": "",
+                "repo_root": "",
+                "installer_cmd": ["/opt/venv/bin/python3", "-m", "pip", "install", "--upgrade"],
+            },
+        )
+        mgr._cached_release = {
+            "version": "0.9.0",
+            "date": "2026-12-22T00:00:00Z",
+            "notes": "",
+            "wheel_url": "https://mirror1.invalid/a.whl",
+            "wheel_size": 100,
+            "mirror_prefix": "",
+        }
+        mgr._cached_at = 1e18
+
+        with (
+            mock.patch(
+                "wiki_context.updater._wheel_candidate_urls",
+                return_value=["https://mirror1.invalid/a.whl", "https://mirror2.invalid/b.whl"],
+            ),
+            mock.patch.object(mgr, "_download_wheel", side_effect=TimeoutError("timed out")),
+        ):
+            code, _ = mgr.start_install(target_version="0.9.0")
+            self.assertEqual(code, 202)
+            mgr.join(timeout=5.0)
+
+        self.assertFalse(restart_event.is_set())
+        st = mgr.get_status()
+        self.assertEqual(st["phase"], "failed")
+        self.assertIn("安装包下载失败", st["error"])
 
 
 class TestConsoleUpdateRoutes(unittest.TestCase):
