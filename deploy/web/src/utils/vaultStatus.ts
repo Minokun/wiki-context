@@ -98,6 +98,10 @@ export function formatSyncPhase(phase?: string): string {
   switch (phase) {
     case "starting":
       return "准备同步";
+    case "scanning":
+      return "正在扫描文件";
+    case "checking":
+      return "正在校验变更";
     case "listing":
       return "正在扫描远端目录";
     case "fetching":
@@ -122,6 +126,10 @@ export function formatSyncProgressLabel(
   const done = Math.max(0, prog?.done ?? prog?.processed ?? 0);
   const total = Math.max(0, prog?.total ?? 0);
   switch (phase) {
+    case "scanning":
+      return done > 0 ? `扫描中 (${done})` : "扫描文件中";
+    case "checking":
+      return total > 0 ? `校验 ${done}/${total}` : "校验中";
     case "listing":
       return done > 0 ? `扫描中 (${done})` : "扫描目录中";
     case "fetching":
@@ -132,10 +140,31 @@ export function formatSyncProgressLabel(
     case "extracting_visual":
       return total > 0 ? `解析图表 ${done}/${total}` : "解析图表中";
     case "rebuilding_index":
-      return "建索引中";
+      return total > 0 && done > 0 && done < total
+        ? `建索引 ${done}/${total}`
+        : "建索引中";
     default:
       return "正在同步";
   }
+}
+
+export function formatElapsedDuration(
+  startedAt?: string | null,
+  nowMs: number = Date.now(),
+): string {
+  if (!startedAt) return "";
+  const startMs = Date.parse(startedAt);
+  if (Number.isNaN(startMs)) return "";
+  const sec = Math.max(0, Math.floor((nowMs - startMs) / 1000));
+  if (sec < 60) return `${sec}秒`;
+  if (sec < 3600) {
+    const mins = Math.floor(sec / 60);
+    const remSec = String(sec % 60).padStart(2, "0");
+    return `${mins}分${remSec}秒`;
+  }
+  const hours = Math.floor(sec / 3600);
+  const remMins = String(Math.floor((sec % 3600) / 60)).padStart(2, "0");
+  return `${hours}小时${remMins}分`;
 }
 
 /**

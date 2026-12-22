@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   buildVaultCallDistribution,
   computeGlobalVaultTotals,
+  formatElapsedDuration,
   formatSyncPhase,
   formatSyncProgressLabel,
   formatUnsyncedTooltip,
@@ -152,6 +153,8 @@ describe("vaultStatus helpers", () => {
 
   it("formats sync phases, labels, and sidebar syncing status", () => {
     assert.equal(formatSyncPhase("starting"), "准备同步");
+    assert.equal(formatSyncPhase("scanning"), "正在扫描文件");
+    assert.equal(formatSyncPhase("checking"), "正在校验变更");
     assert.equal(formatSyncPhase("listing"), "正在扫描远端目录");
     assert.equal(formatSyncPhase("fetching"), "正在拉取远端文档");
     assert.equal(formatSyncPhase("syncing"), "正在拉取远端文档");
@@ -160,6 +163,22 @@ describe("vaultStatus helpers", () => {
     assert.equal(formatSyncPhase("rebuilding_index"), "正在建立搜索索引");
     assert.equal(formatSyncPhase(undefined), "正在同步");
 
+    assert.equal(
+      formatSyncProgressLabel({ status: "running", progress: { phase: "scanning", done: 120, total: 0 } }),
+      "扫描中 (120)",
+    );
+    assert.equal(
+      formatSyncProgressLabel({ status: "running", progress: { phase: "scanning", done: 0, total: 0 } }),
+      "扫描文件中",
+    );
+    assert.equal(
+      formatSyncProgressLabel({ status: "running", progress: { phase: "checking", done: 45, total: 200 } }),
+      "校验 45/200",
+    );
+    assert.equal(
+      formatSyncProgressLabel({ status: "running", progress: { phase: "checking", done: 0, total: 0 } }),
+      "校验中",
+    );
     assert.equal(
       formatSyncProgressLabel({ status: "running", progress: { phase: "listing", done: 12, total: 0 } }),
       "扫描中 (12)",
@@ -181,9 +200,20 @@ describe("vaultStatus helpers", () => {
       "解析图表 1/4",
     );
     assert.equal(
+      formatSyncProgressLabel({ status: "running", progress: { phase: "rebuilding_index", done: 120, total: 500 } }),
+      "建索引 120/500",
+    );
+    assert.equal(
       formatSyncProgressLabel({ status: "running", progress: { phase: "rebuilding_index", done: 4, total: 4 } }),
       "建索引中",
     );
+
+    const base = Date.parse("2026-12-22T14:00:00+08:00");
+    assert.equal(formatElapsedDuration("", base), "");
+    assert.equal(formatElapsedDuration("not-a-date", base), "");
+    assert.equal(formatElapsedDuration("2026-12-22T14:00:00+08:00", base + 12_000), "12秒");
+    assert.equal(formatElapsedDuration("2026-12-22T14:00:00+08:00", base + 125_000), "2分05秒");
+    assert.equal(formatElapsedDuration("2026-12-22T14:00:00+08:00", base + 3_720_000), "1小时02分");
 
     const syncingStatus = getVaultSidebarStatus(
       makeLocalVault({ unsynced_count: 15, uncompiled_count: 3 }),

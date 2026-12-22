@@ -357,7 +357,9 @@ export const AppShell: React.FC<AppShellProps> = ({
                 ? `${formatSyncPhase(selectedSyncJob?.progress?.phase)}${
                     (selectedSyncJob?.progress?.total ?? 0) > 0
                       ? ` · ${selectedSyncJob?.progress?.done ?? 0}/${selectedSyncJob?.progress?.total}`
-                      : ""
+                      : (selectedSyncJob?.progress?.done ?? 0) > 0
+                        ? ` · 已扫描 ${selectedSyncJob?.progress?.done}`
+                        : ""
                   }`
                 : selectedVault
                   ? selectedVault.kind === "remote"

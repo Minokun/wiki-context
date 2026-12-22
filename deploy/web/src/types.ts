@@ -109,6 +109,8 @@ export interface AsyncJobRecord {
   kind?: "sync" | "compile" | string;
   vault_id: string;
   status: "running" | "done" | "failed" | "skipped" | "cancelled";
+  started_at?: string;
+  finished_at?: string;
   progress?: CompileJobProgress;
   result?: Record<string, unknown>;
   error?: string;

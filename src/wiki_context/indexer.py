@@ -16,7 +16,9 @@ import secrets
 import shutil
 import sqlite3
 import stat
+import time
 from pathlib import Path, PurePosixPath
+from typing import Any, Callable
 
 from .config import VaultConfig
 from .edges import extract_doc_links, extract_doc_targets
@@ -789,8 +791,30 @@ def _sweep_trashed_generations(index_root: Path, active_gen: str) -> list[str]:
     return remaining
 
 
-def rebuild_index(vault: Path | str, *, force: bool = False) -> dict:
+def rebuild_index(
+    vault: Path | str,
+    *,
+    force: bool = False,
+    on_progress: Callable[[dict[str, Any]], None] | None = None,
+) -> dict:
     """Build immutable `gen-<id>/bm25.sqlite` + JSONL snapshot and atomically swap `current.json`."""
+    last_emit_phase = ""
+    last_emit_ts = 0.0
+
+    def _emit_idx(phase: str, done: int, total: int, current: str = "", *, force: bool = False) -> None:
+        nonlocal last_emit_phase, last_emit_ts
+        if on_progress is None:
+            return
+        now = time.monotonic()
+        if not force and phase == last_emit_phase and (now - last_emit_ts) < 0.25:
+            return
+        last_emit_phase = phase
+        last_emit_ts = now
+        try:
+            on_progress({"phase": phase, "done": done, "total": total, "current": current})
+        except Exception:
+            pass
+
     cfg = VaultConfig.load(vault)
     cfg.index_root.mkdir(parents=True, exist_ok=True)
 
@@ -846,6 +870,7 @@ def rebuild_index(vault: Path | str, *, force: bool = False) -> dict:
                             if d_row.get("source") and d_row.get("source_hash"):
                                 indexed_hashes[d_row["source"]] = d_row["source_hash"]
                     prev_summary = json.loads((prev_gen_dir / "summary.json").read_text(encoding="utf-8"))
+                    _emit_idx("rebuilding_index", 0, 1, "正在刷新整理页索引...", force=True)
                     wiki_sections, wiki_doc_count = _collect_wiki_sections(cfg, indexed_hashes)
                     exclude_pats = load_exclude_patterns(cfg.root)
                     wiki_fts_rows = [
@@ -908,6 +933,7 @@ def rebuild_index(vault: Path | str, *, force: bool = False) -> dict:
                     _atomic_write_text(cur_path, json.dumps(current_payload, ensure_ascii=False, indent=2) + "\n")
                     _write_managed_marker(cfg.index_root)
                     _prune_old_generations(cfg.index_root, gen_id)
+                    _emit_idx("rebuilding_index", 1, 1, "整理页索引已刷新", force=True)
                     return {**summary, "wiki_only_refresh": True}
                 except (OSError, ValueError, KeyError, sqlite3.Error):
                     # Clean up any partial fast-path generation dir and fall back cleanly to full rebuild
@@ -1079,9 +1105,23 @@ def rebuild_index(vault: Path | str, *, force: bool = False) -> dict:
             pages_by_src[source_str] = page_rows
             secs_by_src[source_str] = sec_rows
 
-        for src_rel, entry in sorted(manifest.items()):
-            if not isinstance(entry, dict):
-                continue
+        manifest_items = [
+            (src_rel, entry)
+            for src_rel, entry in sorted(manifest.items())
+            if isinstance(entry, dict)
+        ]
+        total_mirrors = len(manifest_items)
+        _emit_idx("rebuilding_index", 0, total_mirrors, "正在读取文档镜像...", force=True)
+        for idx, (src_rel, entry) in enumerate(manifest_items, start=1):
+            src_norm = src_rel.replace("\\", "/")
+            label = f"{src_norm.split('/', 1)[0]} / {Path(src_norm).name}" if "/" in src_norm else Path(src_norm).name
+            _emit_idx(
+                "rebuilding_index",
+                idx,
+                total_mirrors,
+                label,
+                force=(idx == 1 or idx == total_mirrors or idx % 100 == 0),
+            )
             m_rel = str(entry.get("mirror") or f"{src_rel}.md").lstrip("/")
             seen_mirrors.add(m_rel)
             ingest_one_mirror(m_rel, entry, is_orphan=False)
@@ -1219,6 +1259,7 @@ def rebuild_index(vault: Path | str, *, force: bool = False) -> dict:
             if src not in duplicate_sources and not is_excluded_source(src, exclude_pats)
             for row in doc_links_by_src[src]
         ]
+        _emit_idx("rebuilding_index", total_mirrors, max(1, total_mirrors), "正在写入全文检索库...", force=True)
         build_fts_sqlite(
             gen_dir / "bm25.sqlite",
             l2_fts_rows,

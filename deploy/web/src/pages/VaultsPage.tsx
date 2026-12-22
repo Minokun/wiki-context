@@ -36,6 +36,7 @@ import { formatShanghaiDateTime } from "../utils/time";
 import {
   buildVaultCallDistribution,
   computeGlobalVaultTotals,
+  formatElapsedDuration,
   formatSyncPhase,
   formatSyncProgressLabel,
   formatUnsyncedTooltip,
@@ -230,6 +231,19 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
   const [savingPrivacyVaultId, setSavingPrivacyVaultId] = useState("");
   const [imaStatus, setImaStatus] = useState<ImaStatusResponse | null>(null);
   const [dingtalkStatus, setDingtalkStatus] = useState<DingTalkStatusResponse | null>(null);
+  const [syncNowMs, setSyncNowMs] = useState(() => Date.now());
+  const hasAnyRunningSync = useMemo(
+    () =>
+      Object.values(syncJobs).some((j) => j?.status === "running") ||
+      vaults.some((v) => v.sync_job?.status === "running"),
+    [syncJobs, vaults],
+  );
+  useEffect(() => {
+    if (!hasAnyRunningSync) return;
+    setSyncNowMs(Date.now());
+    const iv = window.setInterval(() => setSyncNowMs(Date.now()), 1000);
+    return () => window.clearInterval(iv);
+  }, [hasAnyRunningSync]);
 
   const dingtalkConnectedMap = useMemo(() => {
     const map = new Map<string, DingTalkConnectedVault>();
@@ -1787,43 +1801,44 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                           </span>
                         </div>
 
-                        {isSyncing && vSyncJob && (
-                          <div className="mt-2.5 space-y-1">
-                            <div className="flex items-center justify-between gap-2 text-[11px] text-cyan-800 dark:text-cyan-200">
-                              <span className="min-w-0 truncate">
-                                {formatSyncPhase(vSyncJob.progress?.phase)}
-                                {vSyncJob.progress?.current ? `：${vSyncJob.progress.current}` : ""}
-                              </span>
-                              {(vSyncJob.progress?.total ?? 0) > 0 && (
-                                <span className="shrink-0 font-mono font-semibold">
-                                  {vSyncJob.progress?.done ?? 0}/{vSyncJob.progress?.total}
+                        {isSyncing && vSyncJob && (() => {
+                          const sDone = Math.max(0, vSyncJob.progress?.done ?? 0);
+                          const sTotal = Math.max(0, vSyncJob.progress?.total ?? 0);
+                          const sPct = sTotal > 0 ? Math.min(100, Math.round((sDone / Math.max(1, sTotal)) * 100)) : 0;
+                          const sElapsed = formatElapsedDuration(vSyncJob.started_at, syncNowMs);
+                          const sLeftText = `${formatSyncPhase(vSyncJob.progress?.phase)}${
+                            vSyncJob.progress?.current ? `：${vSyncJob.progress.current}` : ""
+                          }`;
+                          const sRightBase =
+                            sTotal > 0
+                              ? `${sDone}/${sTotal} (${sPct}%)`
+                              : sDone > 0
+                                ? `已扫描 ${sDone} 项`
+                                : "处理中...";
+                          return (
+                            <div className="mt-2.5 space-y-1">
+                              <div className="flex items-center justify-between gap-2 text-[11px] text-cyan-800 dark:text-cyan-200">
+                                <span className="min-w-0 truncate" title={sLeftText}>
+                                  {sLeftText}
                                 </span>
-                              )}
+                                <span className="shrink-0 whitespace-nowrap font-mono font-semibold">
+                                  {sRightBase}
+                                  {sElapsed ? ` · 已用 ${sElapsed}` : ""}
+                                </span>
+                              </div>
+                              <div className="h-1.5 w-full overflow-hidden rounded-full bg-cyan-200/70 dark:bg-cyan-900/60">
+                                {sTotal > 0 ? (
+                                  <div
+                                    className="h-full rounded-full bg-cyan-500 transition-all duration-300"
+                                    style={{ width: `${Math.min(100, Math.max(4, sPct))}%` }}
+                                  />
+                                ) : (
+                                  <div className="h-full w-2/5 animate-pulse rounded-full bg-cyan-500" />
+                                )}
+                              </div>
                             </div>
-                            <div className="h-1.5 w-full overflow-hidden rounded-full bg-cyan-200/70 dark:bg-cyan-900/60">
-                              {(vSyncJob.progress?.total ?? 0) > 0 ? (
-                                <div
-                                  className="h-full rounded-full bg-cyan-500 transition-all duration-300"
-                                  style={{
-                                    width: `${Math.min(
-                                      100,
-                                      Math.max(
-                                        8,
-                                        Math.round(
-                                          ((vSyncJob.progress?.done ?? 0) /
-                                            Math.max(1, vSyncJob.progress?.total ?? 1)) *
-                                            100,
-                                        ),
-                                      ),
-                                    )}%`,
-                                  }}
-                                />
-                              ) : (
-                                <div className="h-full w-2/5 animate-pulse rounded-full bg-cyan-500" />
-                              )}
-                            </div>
-                          </div>
-                        )}
+                          );
+                        })()}
 
                         <div className="mt-2.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-[var(--ink-muted)]">
                           <span
@@ -2864,50 +2879,47 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                 </div>
 
                 {/* Live Sync Progress Banner */}
-                {isActiveSyncing && activeSyncJob && (
-                  <div className="border-b border-cyan-300/60 bg-cyan-50/85 px-3 py-2 text-[11px] dark:border-cyan-700/50 dark:bg-cyan-950/40">
-                    <div className="flex flex-wrap items-center justify-between gap-1.5">
-                      <span className="flex min-w-0 items-center gap-1.5 font-semibold text-cyan-800 dark:text-cyan-200">
-                        <Loader2 className="h-3 w-3 shrink-0 animate-spin text-cyan-600 dark:text-cyan-400" />
-                        <span className="shrink-0">{formatSyncPhase(activeSyncJob.progress?.phase)}</span>
-                      </span>
-                      <span className="shrink-0 font-mono font-semibold text-cyan-800 dark:text-cyan-200">
-                        {(activeSyncJob.progress?.total ?? 0) > 0
-                          ? `${activeSyncJob.progress?.done ?? 0} / ${activeSyncJob.progress?.total}`
-                          : (activeSyncJob.progress?.done ?? 0) > 0
-                            ? `已发现 ${activeSyncJob.progress?.done} 项`
-                            : "后台处理中..."}
-                      </span>
-                    </div>
-                    {activeSyncJob.progress?.current && (
-                      <div className="mt-0.5 truncate text-[10.5px] text-cyan-700 dark:text-cyan-300">
-                        {activeSyncJob.progress.current}
+                {isActiveSyncing && activeSyncJob && (() => {
+                  const aDone = Math.max(0, activeSyncJob.progress?.done ?? 0);
+                  const aTotal = Math.max(0, activeSyncJob.progress?.total ?? 0);
+                  const aPct = aTotal > 0 ? Math.min(100, Math.round((aDone / Math.max(1, aTotal)) * 100)) : 0;
+                  const aElapsed = formatElapsedDuration(activeSyncJob.started_at, syncNowMs);
+                  const aRightBase =
+                    aTotal > 0
+                      ? `${aDone} / ${aTotal} (${aPct}%)`
+                      : aDone > 0
+                        ? `已发现 ${aDone} 项`
+                        : "后台处理中...";
+                  return (
+                    <div className="border-b border-cyan-300/60 bg-cyan-50/85 px-3 py-2 text-[11px] dark:border-cyan-700/50 dark:bg-cyan-950/40">
+                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                        <span className="flex min-w-0 items-center gap-1.5 font-semibold text-cyan-800 dark:text-cyan-200">
+                          <Loader2 className="h-3 w-3 shrink-0 animate-spin text-cyan-600 dark:text-cyan-400" />
+                          <span className="shrink-0">{formatSyncPhase(activeSyncJob.progress?.phase)}</span>
+                        </span>
+                        <span className="shrink-0 whitespace-nowrap font-mono font-semibold text-cyan-800 dark:text-cyan-200">
+                          {aRightBase}
+                          {aElapsed ? ` · 已用 ${aElapsed}` : ""}
+                        </span>
                       </div>
-                    )}
-                    <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-cyan-200/70 dark:bg-cyan-900/60">
-                      {(activeSyncJob.progress?.total ?? 0) > 0 ? (
-                        <div
-                          className="h-full rounded-full bg-cyan-500 transition-all duration-300"
-                          style={{
-                            width: `${Math.min(
-                              100,
-                              Math.max(
-                                8,
-                                Math.round(
-                                  ((activeSyncJob.progress?.done ?? 0) /
-                                    Math.max(1, activeSyncJob.progress?.total ?? 1)) *
-                                    100,
-                                ),
-                              ),
-                            )}%`,
-                          }}
-                        />
-                      ) : (
-                        <div className="h-full w-2/5 animate-pulse rounded-full bg-cyan-500" />
+                      {activeSyncJob.progress?.current && (
+                        <div className="mt-0.5 truncate text-[10.5px] text-cyan-700 dark:text-cyan-300">
+                          {activeSyncJob.progress.current}
+                        </div>
                       )}
+                      <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-cyan-200/70 dark:bg-cyan-900/60">
+                        {aTotal > 0 ? (
+                          <div
+                            className="h-full rounded-full bg-cyan-500 transition-all duration-300"
+                            style={{ width: `${Math.min(100, Math.max(4, aPct))}%` }}
+                          />
+                        ) : (
+                          <div className="h-full w-2/5 animate-pulse rounded-full bg-cyan-500" />
+                        )}
+                      </div>
                     </div>
-                  </div>
-                )}
+                  );
+                })()}
 
                 {/* Live AI Compiler Progress Banner */}
                 {activeCompileJob && activeCompileJob.status === "running" && (

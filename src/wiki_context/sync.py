@@ -19,6 +19,7 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+import time
 import urllib.request
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Protocol
@@ -516,6 +517,16 @@ def _matches_recorded_failure(p: Path, st: os.stat_result, f_entry: Any) -> bool
     return False
 
 
+def _progress_label(rel: str) -> str:
+    norm = str(rel).replace("\\", "/").strip("/")
+    if not norm:
+        return ""
+    parts = [p for p in norm.split("/") if p]
+    if len(parts) >= 2:
+        return f"{parts[0]} / {parts[-1]}"
+    return parts[0]
+
+
 def sync_vault(
     vault: Path | str,
     *,
@@ -532,9 +543,18 @@ def sync_vault(
     on_progress: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict:
     """Incrementally convert new/modified sources into ``mirrors/`` + ``mirrors/.assets/`` and rebuild index."""
-    def _emit(phase: str, done: int, total: int, current: str = "") -> None:
+    last_emit_phase = ""
+    last_emit_ts = 0.0
+
+    def _emit(phase: str, done: int, total: int, current: str = "", *, force: bool = True) -> None:
+        nonlocal last_emit_phase, last_emit_ts
         if on_progress is None:
             return
+        now = time.monotonic()
+        if not force and phase == last_emit_phase and (now - last_emit_ts) < 0.25:
+            return
+        last_emit_phase = phase
+        last_emit_ts = now
         try:
             on_progress({"phase": phase, "done": done, "total": total, "current": current})
         except Exception:
@@ -612,36 +632,73 @@ def sync_vault(
                 raise ValueError(f"Source file rejected by policy ({reason}): {source}")
             candidates.append((target, rel, True))
         else:
+            _emit("scanning", 0, 0, "")
             for mount_name, sroot in cfg.iter_source_roots():
                 if not sroot.is_dir():
                     if mount_name:
                         offline_mounts.append({"name": mount_name, "path": str(sroot)})
                     continue
                 online_roots.add(mount_name)
-                for p in sorted(sroot.rglob("*")):
-                    if p.is_symlink() or not p.is_file():
-                        continue
-                    sub_rel = p.relative_to(sroot).as_posix()
-                    rel = f"{mount_name}/{sub_rel}" if mount_name else sub_rel
-                    reason = source_skip_reason(
-                        p, rel, cfg=cfg, explicit=False, include_all_images=include_all_images, has_asr=(asr is not None)
+                mount_label = mount_name or sroot.name
+                _emit("scanning", len(candidates), 0, mount_label, force=True)
+                for dirpath, dirs, files in os.walk(sroot, topdown=True, followlinks=False):
+                    dp = Path(dirpath)
+                    dirs[:] = sorted(d for d in dirs if not (dp / d).is_symlink())
+                    dir_rel = dp.relative_to(sroot).as_posix()
+                    cur_dir_label = (
+                        (f"{mount_name}/{dir_rel}" if dir_rel != "." else mount_name)
+                        if mount_name
+                        else (dir_rel if dir_rel != "." else sroot.name)
                     )
-                    if reason is not None:
-                        if reason == "image-skipped-by-default":
-                            parent_rel = str(PurePosixPath(rel).parent)
-                            src_dir = (
-                                f"{cfg.source_prefix}{parent_rel}"
-                                if parent_rel and parent_rel != "."
-                                else cfg.source_prefix.rstrip("/")
-                            )
-                            skipped_image_dirs[src_dir] = skipped_image_dirs.get(src_dir, 0) + 1
-                        continue
-                    candidates.append((p, rel, False))
-                    root_candidate_counts[mount_name] = root_candidate_counts.get(mount_name, 0) + 1
+                    _emit(
+                        "scanning",
+                        len(candidates),
+                        0,
+                        cur_dir_label,
+                        force=(dir_rel == "." or "/" not in dir_rel),
+                    )
+                    for fname in sorted(files):
+                        p = dp / fname
+                        if p.is_symlink() or not p.is_file():
+                            continue
+                        sub_rel = p.relative_to(sroot).as_posix()
+                        rel = f"{mount_name}/{sub_rel}" if mount_name else sub_rel
+                        reason = source_skip_reason(
+                            p, rel, cfg=cfg, explicit=False, include_all_images=include_all_images, has_asr=(asr is not None)
+                        )
+                        if reason is not None:
+                            if reason == "image-skipped-by-default":
+                                parent_rel = str(PurePosixPath(rel).parent)
+                                src_dir = (
+                                    f"{cfg.source_prefix}{parent_rel}"
+                                    if parent_rel and parent_rel != "."
+                                    else cfg.source_prefix.rstrip("/")
+                                )
+                                skipped_image_dirs[src_dir] = skipped_image_dirs.get(src_dir, 0) + 1
+                            continue
+                        candidates.append((p, rel, False))
+                        root_candidate_counts[mount_name] = root_candidate_counts.get(mount_name, 0) + 1
+                        _emit(
+                            "scanning",
+                            len(candidates),
+                            0,
+                            _progress_label(rel),
+                            force=(len(candidates) == 1 or len(candidates) % 200 == 0),
+                        )
+            candidates.sort(key=lambda item: item[1])
 
         pending: list[tuple[Path, str, str, bool]] = []
         up_to_date = 0
-        for p, rel, is_explicit in candidates:
+        if candidates:
+            _emit("checking", 0, len(candidates), _progress_label(candidates[0][1]))
+        for idx, (p, rel, is_explicit) in enumerate(candidates, start=1):
+            _emit(
+                "checking",
+                idx,
+                len(candidates),
+                _progress_label(rel),
+                force=(idx == 1 or idx == len(candidates) or idx % 50 == 0),
+            )
             digest = sha256_file(p)
             prev = manifest.get(rel)
             mirror_rel = f"{rel}.md"
@@ -682,10 +739,10 @@ def sync_vault(
         failed_now = 0
 
         if pending:
-            _emit("extracting", 0, len(pending), Path(pending[0][1]).name)
+            _emit("extracting", 0, len(pending), _progress_label(pending[0][1]))
 
         for idx, (p, rel, pre_hash, is_explicit) in enumerate(pending, start=1):
-            _emit("extracting", idx - 1, len(pending), Path(rel).name)
+            _emit("extracting", idx - 1, len(pending), _progress_label(rel))
             ext = p.suffix.lower()
             doc: ExtractedDocument | None = None
             asset_dir = cfg.mirrors_root / ".assets" / rel
@@ -763,7 +820,7 @@ def sync_vault(
                             "extracting_visual",
                             idx - 1,
                             len(pending),
-                            f"{Path(rel).name}（视觉解析 {a_idx}/{fig_total}）",
+                            f"{_progress_label(rel)}（视觉解析 {a_idx}/{fig_total}）",
                         )
                         aid = a_item.get("asset_id") or ""
                         a_file = asset_dir / aid
@@ -1049,9 +1106,9 @@ def sync_vault(
 
         index_summary = None
         if rebuild:
-            _emit("rebuilding_index", len(pending), max(1, len(pending)), "正在重建搜索索引...")
+            _emit("rebuilding_index", 0, 0, "正在准备重建索引...")
             from .indexer import rebuild_index
-            index_summary = rebuild_index(cfg.root)
+            index_summary = rebuild_index(cfg.root, on_progress=on_progress)
 
         out = {
             "vault": cfg.name,
