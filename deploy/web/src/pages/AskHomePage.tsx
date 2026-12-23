@@ -691,6 +691,7 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
         (x) =>
           x.info.kind === "remote" &&
           !x.info.disconnected &&
+          !x.info.access_revoked &&
           (x.info.online === false || Boolean(x.info.online_error) || Boolean(x.info.blocked_reason)),
       ) || null,
     [setupNeededVaultItems],
@@ -1697,6 +1698,10 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
                         {info.kind === "remote" && info.disconnected ? (
                           <span className="rounded bg-slate-200 px-2 py-0.5 text-[11px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-400">
                             已断开
+                          </span>
+                        ) : info.kind === "remote" && info.access_revoked ? (
+                          <span className="rounded bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
+                            权限已收回
                           </span>
                         ) : info.kind === "remote" && info.online === false ? (
                           <button

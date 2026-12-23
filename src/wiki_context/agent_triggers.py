@@ -93,7 +93,7 @@ def _vault_summary_from_console_rec(rec: dict[str, Any]) -> dict[str, str] | Non
         if vpath:
             return _vault_summary_from_local(vid, vpath, fallback_name=str(rec.get("name") or vid))
         return None
-    if bool(rec.get("disconnected")):
+    if bool(rec.get("disconnected")) or bool(rec.get("access_revoked")):
         return None
     name = str(rec.get("name") or rec.get("remote_vault_id") or vid).strip()
     prof = normalize_domain_profile(rec.get("domain_profile"), preserve_meta=False)
@@ -143,7 +143,7 @@ def _collect_catalog_counts(config_dir: Path | str | None = None) -> dict[str, i
             continue
         kind = str(item.get("kind") or "local").strip().lower()
         if kind == "remote":
-            if bool(item.get("disconnected")):
+            if bool(item.get("disconnected")) or bool(item.get("access_revoked")):
                 continue
             remote_cnt += 1
             eg = str(item.get("cached_vault_llm_egress") or item.get("cached_llm_egress") or "").strip().lower()
@@ -219,7 +219,7 @@ def collect_vault_summaries(
                 continue
             rec = console_by_id.get(sid)
             if rec is not None:
-                if rec.get("kind") == "remote" and bool(rec.get("disconnected")):
+                if rec.get("kind") == "remote" and (bool(rec.get("disconnected")) or bool(rec.get("access_revoked"))):
                     continue
                 summary = _vault_summary_from_console_rec(rec)
                 if summary is not None:

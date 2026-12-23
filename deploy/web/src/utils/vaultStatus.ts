@@ -50,6 +50,8 @@ export type VaultSidebarInput = Pick<
   | "kind"
   | "ready"
   | "disconnected"
+  | "access_revoked"
+  | "access_revoked_reason"
   | "remote_uid"
   | "source_available"
   | "wiki_docs"
@@ -187,6 +189,16 @@ export function getVaultSidebarStatus(
       return {
         subtitle: "共享 · 已断开",
         title: "已手动断开，可随时一键重连",
+        hasUnsynced: false,
+        isError: false,
+        unsyncedCount: 0,
+        pendingCount: 0,
+      };
+    }
+    if (v.access_revoked) {
+      return {
+        subtitle: "共享 · 权限已收回",
+        title: v.access_revoked_reason || v.online_error || "服务端已收回该知识库访问权限",
         hasUnsynced: false,
         isError: false,
         unsyncedCount: 0,

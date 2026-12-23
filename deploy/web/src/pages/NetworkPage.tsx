@@ -145,12 +145,16 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
 
   // Connected remote wiki-context management
   const activeVaults = useMemo(
-    () => vaults.filter((v) => !(v.kind === "remote" && v.disconnected)),
+    () => vaults.filter((v) => !(v.kind === "remote" && (v.disconnected || v.access_revoked))),
     [vaults],
   );
   const remoteVaults = useMemo(() => vaults.filter((v) => v.kind === "remote"), [vaults]);
   const disconnectedRemoteCount = useMemo(
     () => remoteVaults.filter((v) => Boolean(v.disconnected)).length,
+    [remoteVaults],
+  );
+  const revokedRemoteCount = useMemo(
+    () => remoteVaults.filter((v) => !v.disconnected && Boolean(v.access_revoked)).length,
     [remoteVaults],
   );
   const [editingRemoteId, setEditingRemoteId] = useState<string | null>(null);
@@ -1525,8 +1529,8 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
                     已连接的远程 wiki-context
                   </h2>
                   <p className="text-xs text-[var(--ink-muted)]">
-                    {disconnectedRemoteCount > 0
-                      ? `共登记 ${remoteVaults.length} 个远程共享知识库（${remoteVaults.length - disconnectedRemoteCount} 个已连接 · ${disconnectedRemoteCount} 个已断开，可随时一键重连）`
+                    {disconnectedRemoteCount > 0 || revokedRemoteCount > 0
+                      ? `共登记 ${remoteVaults.length} 个远程共享知识库（${remoteVaults.length - disconnectedRemoteCount - revokedRemoteCount} 个已连接${revokedRemoteCount > 0 ? ` · ${revokedRemoteCount} 个权限已收回` : ""}${disconnectedRemoteCount > 0 ? ` · ${disconnectedRemoteCount} 个已断开，可随时一键重连` : ""}）`
                       : `共接入 ${remoteVaults.length} 个远程共享知识库，可在此直接更新访问密钥、修改地址、测试连通或断开连接`}
                   </p>
                 </div>
@@ -1537,6 +1541,7 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
                   const busyKind = remoteBusy[rv.id] || "";
                   const isEditing = editingRemoteId === rv.id;
                   const isDisconnected = Boolean(rv.disconnected);
+                  const isAccessRevoked = !isDisconnected && Boolean(rv.access_revoked);
                   const isConfirmingDisconnect = confirmDisconnectId === rv.id;
                   const isConfirmingRemove = confirmRemoveId === rv.id;
                   return (
@@ -1545,9 +1550,11 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
                       className={`rounded-xl border p-4 text-xs transition-colors ${
                         isDisconnected
                           ? "border-[var(--border-default)] bg-[var(--bg-muted)]/60 opacity-75"
-                          : rv.ready
-                            ? "border-[var(--border-default)] bg-[var(--bg-subtle)]"
-                            : "border-rose-300 bg-rose-50/40 dark:border-rose-800 dark:bg-rose-950/20"
+                          : isAccessRevoked
+                            ? "border-amber-300 bg-amber-50/40 dark:border-amber-800 dark:bg-amber-950/20"
+                            : rv.ready
+                              ? "border-[var(--border-default)] bg-[var(--bg-subtle)]"
+                              : "border-rose-300 bg-rose-50/40 dark:border-rose-800 dark:bg-rose-950/20"
                       }`}
                     >
                       <div className="flex flex-wrap items-start justify-between gap-3">
@@ -1572,12 +1579,14 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
                               className={`rounded-md px-2 py-0.5 text-[11px] font-semibold ${
                                 isDisconnected
                                   ? "bg-slate-200 text-slate-600 dark:bg-slate-800 dark:text-slate-400"
-                                  : rv.ready
-                                    ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300"
-                                    : "bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300"
+                                  : isAccessRevoked
+                                    ? "bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300"
+                                    : rv.ready
+                                      ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300"
+                                      : "bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300"
                               }`}
                             >
-                              {isDisconnected ? "已断开" : rv.ready ? "已连接" : "连接异常"}
+                              {isDisconnected ? "已断开" : isAccessRevoked ? "权限已收回" : rv.ready ? "已连接" : "连接异常"}
                             </span>
                           </div>
                           <div className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[11px] text-[var(--ink-muted)]">
@@ -1598,7 +1607,15 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
                               已手动断开并从本机 AI 工具暂时摘除，已保留地址与密钥，点击右侧「一键重连」即可恢复。
                             </div>
                           )}
-                          {!isDisconnected && !rv.ready && rv.online_error && (
+                          {isAccessRevoked && (
+                            <div className="mt-2 flex items-start gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-800 dark:border-amber-800/80 dark:bg-amber-950/50 dark:text-amber-300">
+                              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                              <span>
+                                {rv.access_revoked_reason || "服务端令牌已收回该知识库的访问权限"}。已自动从本机 AI 工具与内置问答摘除；若服务端重新授权将自动恢复。
+                              </span>
+                            </div>
+                          )}
+                          {!isDisconnected && !isAccessRevoked && !rv.ready && rv.online_error && (
                             <div className="mt-2 flex items-start gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-800 dark:border-rose-800/80 dark:bg-rose-950/50 dark:text-rose-300">
                               <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                               <span>{rv.online_error}（如服务端已重置密钥，请点击右侧「更新密钥 / 地址」）</span>
@@ -1607,7 +1624,7 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
                         </div>
 
                         <div className="flex flex-wrap items-center gap-1.5">
-                          {isDisconnected ? (
+                          {isDisconnected || isAccessRevoked ? (
                             <>
                               <button
                                 type="button"
@@ -1617,10 +1634,18 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
                               >
                                 {busyKind === "reconnect" ? (
                                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                ) : isAccessRevoked ? (
+                                  <RefreshCw className="h-3.5 w-3.5" />
                                 ) : (
                                   <Link2 className="h-3.5 w-3.5" />
                                 )}
-                                {busyKind === "reconnect" ? "重连中..." : "一键重连"}
+                                {busyKind === "reconnect"
+                                  ? isAccessRevoked
+                                    ? "检测中..."
+                                    : "重连中..."
+                                  : isAccessRevoked
+                                    ? "重新检测"
+                                    : "一键重连"}
                               </button>
                               <button
                                 type="button"

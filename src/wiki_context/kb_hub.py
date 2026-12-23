@@ -237,7 +237,13 @@ class VaultRegistry:
         self._lock = threading.Lock()
         self._last_sig: tuple[tuple[int, int, int], tuple[int, int, int]] | None = None
         self._entries: dict[str, VaultRegistryEntry] = {}
+        self._probeable_remotes: list[VaultRegistryEntry] = []
         self._warning: str = ""
+
+    def probeable_remotes(self) -> list[VaultRegistryEntry]:
+        self.reload_if_needed()
+        with self._lock:
+            return list(self._probeable_remotes)
 
     def reload_if_needed(self) -> tuple[dict[str, VaultRegistryEntry], str]:
         console_p = self.config_dir / "console.json"
@@ -248,6 +254,7 @@ class VaultRegistry:
                 return dict(self._entries), self._warning
 
         entries: dict[str, VaultRegistryEntry] = {}
+        probeable_remotes: list[VaultRegistryEntry] = []
         warning = ""
         if console_p.is_file():
             try:
@@ -269,7 +276,7 @@ class VaultRegistry:
                             continue
                         egress = str(raw.get("cached_vault_llm_egress") or raw.get("cached_llm_egress") or raw.get("llm_egress") or "undeclared").strip().lower()
                         sup_s = raw.get("cached_supports_search")
-                        entries[vid] = VaultRegistryEntry(
+                        rem_entry = VaultRegistryEntry(
                             vault_id=vid,
                             name=name,
                             kind="remote",
@@ -282,6 +289,10 @@ class VaultRegistry:
                             manual_description=manual_desc,
                             status=str(raw.get("status") or "online"),
                         )
+                        probeable_remotes.append(rem_entry)
+                        if bool(raw.get("access_revoked")):
+                            continue
+                        entries[vid] = rem_entry
                     else:
                         vpath_s = str(raw.get("path") or "").strip()
                         if not vpath_s:
@@ -305,6 +316,7 @@ class VaultRegistry:
         with self._lock:
             self._last_sig = sig
             self._entries = entries
+            self._probeable_remotes = probeable_remotes
             self._warning = warning
             return dict(entries), warning
 
@@ -688,8 +700,7 @@ class KBHubService:
     def _maybe_autodiscover_remotes(self, *, force: bool = False) -> bool:
         if not self._auto_discover_remotes:
             return False
-        entries, _ = self.registry.reload_if_needed()
-        remote_entries = [e for e in entries.values() if e.kind == "remote" and e.gateway_url]
+        remote_entries = [e for e in self.registry.probeable_remotes() if e.gateway_url]
         if not remote_entries:
             return False
         now = time.monotonic()
@@ -743,7 +754,7 @@ class KBHubService:
                 pre_probed=pre_probed,
                 timeout=2.0,
             )
-            return bool(res.get("added"))
+            return bool(res.get("added") or res.get("revoked") or res.get("restored"))
         except Exception:
             return False
 

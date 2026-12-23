@@ -387,6 +387,13 @@ export const VaultScopePicker: React.FC<VaultScopePickerProps> = ({
                 >
                   已断开
                 </span>
+              ) : info.kind === "remote" && info.access_revoked ? (
+                <span
+                  className="text-[10px] font-semibold text-amber-700 dark:text-amber-300"
+                  title={info.online_error || info.blocked_reason || "服务端已收回访问权限"}
+                >
+                  权限已收回
+                </span>
               ) : (
                 <span
                   className={`text-[10px] ${info.kind === "remote" && info.online === false ? "font-semibold text-rose-500" : ""}`}
@@ -737,6 +744,13 @@ export const VaultScopePicker: React.FC<VaultScopePickerProps> = ({
                             title={info.blocked_reason || "远程知识库已手动断开"}
                           >
                             已断开
+                          </span>
+                        ) : info.kind === "remote" && info.access_revoked ? (
+                          <span
+                            className="shrink-0 text-[10.5px] font-semibold text-amber-700 dark:text-amber-300"
+                            title={info.online_error || info.blocked_reason || "服务端已收回访问权限"}
+                          >
+                            权限已收回
                           </span>
                         ) : (
                           <span

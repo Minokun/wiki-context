@@ -1550,6 +1550,19 @@ def _is_remote_disconnected(rec: dict[str, Any]) -> bool:
     return isinstance(rec, dict) and rec.get("kind") == "remote" and bool(rec.get("disconnected"))
 
 
+def _is_remote_access_revoked(rec: dict[str, Any]) -> bool:
+    return (
+        isinstance(rec, dict)
+        and rec.get("kind") == "remote"
+        and not bool(rec.get("disconnected"))
+        and bool(rec.get("access_revoked"))
+    )
+
+
+def _is_remote_inactive(rec: dict[str, Any]) -> bool:
+    return _is_remote_disconnected(rec) or _is_remote_access_revoked(rec)
+
+
 def reconcile_remote_gateways_in_config(
     config_dir: Path | str,
     *,
@@ -1567,14 +1580,14 @@ def reconcile_remote_gateways_in_config(
     remotes_file = cfg_dir / "remotes.json"
     lock_file = cfg_dir / ".state.lock"
     if not console_file.is_file():
-        return {"added": [], "updated": [], "probed": {}}
+        return {"added": [], "updated": [], "revoked": [], "restored": [], "probed": {}}
 
     try:
         init_cdata = json.loads(console_file.read_text(encoding="utf-8"))
         if not isinstance(init_cdata, dict):
-            return {"added": [], "updated": [], "probed": {}}
+            return {"added": [], "updated": [], "revoked": [], "restored": [], "probed": {}}
     except (OSError, ValueError):
-        return {"added": [], "updated": [], "probed": {}}
+        return {"added": [], "updated": [], "revoked": [], "restored": [], "probed": {}}
 
     init_rem: dict[str, Any] = {}
     if remotes_file.is_file():
@@ -1611,7 +1624,7 @@ def reconcile_remote_gateways_in_config(
             pairs_to_probe.append(key)
 
     if not seen_pairs:
-        return {"added": [], "updated": [], "probed": {}}
+        return {"added": [], "updated": [], "revoked": [], "restored": [], "probed": {}}
 
     if pairs_to_probe:
         def _probe_one(k: tuple[str, str]) -> tuple[tuple[str, str], dict[str, Any] | None, str]:
@@ -1627,18 +1640,20 @@ def reconcile_remote_gateways_in_config(
 
     ok_probes = {k: v[0] for k, v in probed_map.items() if isinstance(v[0], dict)}
     if not ok_probes:
-        return {"added": [], "updated": [], "probed": probed_map}
+        return {"added": [], "updated": [], "revoked": [], "restored": [], "probed": probed_map}
 
     added_ids: list[str] = []
     updated_ids: list[str] = []
+    revoked_ids: list[str] = []
+    restored_ids: list[str] = []
     cfg_dir.mkdir(parents=True, exist_ok=True)
     with file_lock(lock_file, blocking=True):
         try:
             cdata = json.loads(console_file.read_text(encoding="utf-8"))
             if not isinstance(cdata, dict):
-                return {"added": [], "updated": [], "probed": probed_map}
+                return {"added": [], "updated": [], "revoked": [], "restored": [], "probed": probed_map}
         except (OSError, ValueError):
-            return {"added": [], "updated": [], "probed": probed_map}
+            return {"added": [], "updated": [], "revoked": [], "restored": [], "probed": probed_map}
 
         rem_doc: dict[str, Any] = {"version": 2, "credentials": {}, "nodes": {}}
         if remotes_file.is_file():
@@ -1647,7 +1662,7 @@ def reconcile_remote_gateways_in_config(
                 if isinstance(loaded, dict):
                     rem_doc = loaded
             except (OSError, ValueError):
-                return {"added": [], "updated": [], "probed": probed_map}
+                return {"added": [], "updated": [], "revoked": [], "restored": [], "probed": probed_map}
 
         vaults = list(cdata.get("vaults") or [])
         creds = dict(rem_doc.get("credentials") or {})
@@ -1660,6 +1675,7 @@ def reconcile_remote_gateways_in_config(
 
         # Build live map of active (gw, tok) pairs and sibling instance_ids under lock
         active_pairs: set[tuple[str, str]] = set()
+        pair_existing_vaults: dict[tuple[str, str], list[dict[str, Any]]] = {}
         gw_existing_by_rvid: dict[tuple[str, str], dict[str, Any]] = {}
         gw_instance_id: dict[str, str] = {}
         existing_ids: set[str] = set()
@@ -1683,6 +1699,7 @@ def reconcile_remote_gateways_in_config(
             tok = str((tok_row or {}).get("token") or "").strip()
             if gw and tok:
                 active_pairs.add((gw, tok))
+                pair_existing_vaults.setdefault((gw, tok), []).append(v)
 
         if isinstance(assistant_runtime, dict):
             cur_base = str(assistant_runtime.get("base_url") or "").strip().rstrip("/")
@@ -1705,12 +1722,14 @@ def reconcile_remote_gateways_in_config(
             if (gw, tok) not in active_pairs:
                 continue
             ignored_rvids = set(ignored_map.get(gw) or [])
+            probed_rvids: set[str] = set()
             for rv in probed.get("vaults") or ():
                 if not isinstance(rv, dict):
                     continue
                 rvid = str(rv.get("remote_vault_id") or rv.get("id") or "").strip()
                 if not rvid:
                     continue
+                probed_rvids.add(rvid)
                 existing_entry = gw_existing_by_rvid.get((gw, rvid))
                 meta_patch = {
                     "name": rv["name"],
@@ -1729,6 +1748,7 @@ def reconcile_remote_gateways_in_config(
                 if existing_entry is not None:
                     if bool(existing_entry.get("disconnected")):
                         continue
+                    was_revoked = bool(existing_entry.get("access_revoked"))
                     old_sens = bool(existing_entry.get("cached_sensitive") is True)
                     old_egress = str(existing_entry.get("cached_llm_egress") or "undeclared").strip().lower()
                     new_sens = bool(rv.get("sensitive") is True)
@@ -1736,16 +1756,27 @@ def reconcile_remote_gateways_in_config(
                         str(rv.get("llm_egress") or ""),
                         vault_sensitive=new_sens,
                     )
+                    evid = str(existing_entry.get("id") or rvid)
+                    if was_revoked:
+                        existing_entry.pop("access_revoked", None)
+                        existing_entry.pop("access_revoked_at", None)
+                        existing_entry.pop("access_revoked_reason", None)
+                        existing_entry.update(meta_patch)
+                        if (new_egress == "allow" and not new_sens) or (new_egress == "only_local" and cur_local):
+                            _enable_vault_in_tx(tx, evid, base_url=cur_base, model=cur_model)
+                        restored_ids.append(evid)
+                        tx.save_console = True
+                        continue
                     if any(existing_entry.get(mk) != mv for mk, mv in meta_patch.items()):
                         existing_entry.update(meta_patch)
-                        updated_ids.append(str(existing_entry.get("id") or rvid))
+                        updated_ids.append(evid)
                         tx.save_console = True
                     if (old_egress != new_egress or old_sens != new_sens) and (
                         (new_egress == "allow" and not new_sens) or (new_egress == "only_local" and cur_local)
                     ):
                         _enable_vault_in_tx(
                             tx,
-                            str(existing_entry.get("id") or rvid),
+                            evid,
                             base_url=cur_base,
                             model=cur_model,
                         )
@@ -1782,6 +1813,32 @@ def reconcile_remote_gateways_in_config(
                 tx.save_console = True
                 tx.save_remotes = True
 
+            raw_av = probed.get("allowed_vaults")
+            av_list = [str(x).strip() for x in raw_av if str(x).strip()] if isinstance(raw_av, list) else []
+            for existing_v in pair_existing_vaults.get((gw, tok), []):
+                if bool(existing_v.get("disconnected")):
+                    continue
+                ervid = str(existing_v.get("remote_vault_id") or existing_v.get("id") or "").strip()
+                if ervid in probed_rvids:
+                    continue
+                if av_list and "*" not in av_list and ervid not in av_list:
+                    reason = "服务端令牌已收回该知识库的访问权限"
+                else:
+                    reason = f"远端网关未授权或已停止共享知识库 '{ervid}'"
+                evid = str(existing_v.get("id") or ervid).strip()
+                if not bool(existing_v.get("access_revoked")):
+                    existing_v["access_revoked"] = True
+                    existing_v["access_revoked_at"] = _now_iso()
+                    existing_v["access_revoked_reason"] = reason
+                    asst_obj_mut = tx.console.get("assistant")
+                    if isinstance(asst_obj_mut, dict) and isinstance(asst_obj_mut.get("enabled_vaults"), dict):
+                        asst_obj_mut["enabled_vaults"].pop(evid, None)
+                    revoked_ids.append(evid)
+                    tx.save_console = True
+                elif str(existing_v.get("access_revoked_reason") or "") != reason:
+                    existing_v["access_revoked_reason"] = reason
+                    tx.save_console = True
+
         if tx.save_console:
             tx.console["vaults"] = vaults
             _atomic_write_json(console_file, tx.console)
@@ -1789,7 +1846,13 @@ def reconcile_remote_gateways_in_config(
             rem_doc["credentials"] = creds
             _atomic_write_json(remotes_file, rem_doc, private_mode=True)
 
-    return {"added": added_ids, "updated": updated_ids, "probed": probed_map}
+    return {
+        "added": added_ids,
+        "updated": updated_ids,
+        "revoked": revoked_ids,
+        "restored": restored_ids,
+        "probed": probed_map,
+    }
 
 
 def build_standalone_gateway_context(
@@ -1983,7 +2046,7 @@ def build_standalone_gateway_context(
         for item in cdata.get("vaults") or []:
             if not isinstance(item, dict) or item.get("kind") != "remote":
                 continue
-            if bool(item.get("disconnected")):
+            if _is_remote_inactive(item):
                 continue
             vid = str(item.get("id") or "").strip()
             if not vid:
@@ -2473,7 +2536,7 @@ class ConsoleState:
         for item in cdata.get("vaults") or []:
             if not isinstance(item, dict) or item.get("kind") != "remote":
                 continue
-            if bool(item.get("disconnected")):
+            if _is_remote_inactive(item):
                 continue
             vid = str(item.get("id") or "").strip()
             if not vid:
@@ -3539,7 +3602,7 @@ class ConsoleState:
 
             try:
                 sync_res = self.sync_remote_gateways(pre_probed=probe_cache, sync_clients=True)
-                if sync_res.get("added"):
+                if sync_res.get("added") or sync_res.get("revoked") or sync_res.get("restored"):
                     with self._lock:
                         cdata = self._load_console_data()
                         rows = list(cdata.get("vaults") or [])
@@ -3563,6 +3626,9 @@ class ConsoleState:
                 tok = str((creds.get(vid) or {}).get("token") or "").strip()
                 is_disconnected = bool(item.get("disconnected"))
                 disconnected_at = str(item.get("disconnected_at") or "") if is_disconnected else ""
+                is_access_revoked = (not is_disconnected) and bool(item.get("access_revoked"))
+                access_revoked_at = str(item.get("access_revoked_at") or "") if is_access_revoked else ""
+                access_revoked_reason = str(item.get("access_revoked_reason") or "") if is_access_revoked else ""
                 probe_pending = False
                 matched_remote: dict[str, Any] | None = None
                 if is_disconnected:
@@ -3575,7 +3641,7 @@ class ConsoleState:
                         probed, err_msg = probe_cache[(gw, tok)]
                     elif skip_remote_probe:
                         probed, err_msg = None, ""
-                        probe_pending = True
+                        probe_pending = not is_access_revoked
                     else:
                         probed, err_msg = None, "未指定网关地址"
                     if probed is not None:
@@ -3585,7 +3651,12 @@ class ConsoleState:
                         )
                         if matched_remote is None and not err_msg:
                             err_msg = f"远端网关未授权或不存在知识库 '{rvid}'"
-                    ready = matched_remote is not None
+                    if is_access_revoked:
+                        ready = False
+                        probe_pending = False
+                        err_msg = access_revoked_reason or err_msg or f"服务端已收回知识库 '{rvid}' 的访问权限"
+                    else:
+                        ready = matched_remote is not None
                 created_at = _resolve_vault_created_at(item)
                 rem_gen_id = str((matched_remote or {}).get("generation_id") or "")
                 rem_updated = _resolve_vault_updated_at(
@@ -3616,6 +3687,9 @@ class ConsoleState:
                     "ready": ready,
                     "disconnected": is_disconnected,
                     "disconnected_at": disconnected_at,
+                    "access_revoked": is_access_revoked,
+                    "access_revoked_at": access_revoked_at,
+                    "access_revoked_reason": access_revoked_reason,
                     "probe_pending": probe_pending,
                     "online_error": "" if (ready or probe_pending or is_disconnected) else err_msg,
                     "generation_id": rem_gen_id,
@@ -6400,12 +6474,26 @@ class ConsoleState:
         for k, val in (res.get("probed") or {}).items():
             self._remote_probe_cache[k] = (now_m, val[0], val[1])
         added = list(res.get("added") or [])
+        revoked = list(res.get("revoked") or [])
+        restored = list(res.get("restored") or [])
         client_sync: list[dict[str, Any]] = []
-        if added and sync_clients:
-            client_sync = self._auto_sync_clients_for_discovered_remotes(added)
+        if sync_clients:
+            for vid in revoked:
+                client_sync.extend(
+                    remove_vault_from_configured_clients(
+                        vid,
+                        home=self.client_home,
+                        config_dir=self.config_dir,
+                    )
+                )
+            to_sync = list(dict.fromkeys([*added, *restored]))
+            if to_sync:
+                client_sync.extend(self._auto_sync_clients_for_discovered_remotes(to_sync))
         return {
             "added": added,
             "updated": list(res.get("updated") or []),
+            "revoked": revoked,
+            "restored": restored,
             "client_sync": client_sync,
         }
 
@@ -6460,6 +6548,9 @@ class ConsoleState:
                     local_id = str(existing_entry["id"])
                     existing_entry.pop("disconnected", None)
                     existing_entry.pop("disconnected_at", None)
+                    existing_entry.pop("access_revoked", None)
+                    existing_entry.pop("access_revoked_at", None)
+                    existing_entry.pop("access_revoked_reason", None)
                     existing_entry.update({
                         "name": rv["name"],
                         "layout": rv["layout"],
@@ -6596,6 +6687,9 @@ class ConsoleState:
                 if isinstance(v, dict) and str(v.get("id")) == vault_id:
                     v.pop("disconnected", None)
                     v.pop("disconnected_at", None)
+                    v.pop("access_revoked", None)
+                    v.pop("access_revoked_at", None)
+                    v.pop("access_revoked_reason", None)
                     v.update({
                         "gateway_url": new_base,
                         "name": matched["name"],
@@ -6697,19 +6791,35 @@ class ConsoleState:
 
         matched = next((rv for rv in probed.get("vaults", []) if rv.get("remote_vault_id") == rvid), None)
         if matched is None:
+            try:
+                self.sync_remote_gateways(pre_probed={(gw, tok): (probed, "")}, sync_clients=True)
+            except Exception:
+                pass
+            raw_av = probed.get("allowed_vaults")
+            av_list = [str(x).strip() for x in raw_av if str(x).strip()] if isinstance(raw_av, list) else []
+            if av_list and "*" not in av_list and rvid not in av_list:
+                err_txt = "服务端令牌已收回该知识库的访问权限"
+            else:
+                err_txt = f"远端网关未授权或不存在知识库 '{rvid}'"
             return {
                 "ok": False,
                 "vault_id": vault_id,
                 "gateway_url": gw,
                 "uid": probed.get("uid", ""),
                 "latency_ms": latency_ms,
-                "error": f"远端网关未授权或不存在知识库 '{rvid}'",
+                "error": err_txt,
             }
 
-        def _mut_test_remote(tx: _StateTx) -> None:
+        def _mut_test_remote(tx: _StateTx) -> bool:
             changed = False
+            was_revoked = False
             for v in tx.console.get("vaults") or []:
                 if isinstance(v, dict) and str(v.get("id")) == vault_id:
+                    if bool(v.get("access_revoked")):
+                        v.pop("access_revoked", None)
+                        v.pop("access_revoked_at", None)
+                        v.pop("access_revoked_reason", None)
+                        was_revoked = True
                     v.update({
                         "name": matched["name"],
                         "layout": matched["layout"],
@@ -6725,8 +6835,14 @@ class ConsoleState:
                     })
                     changed = True
             tx.save_console = changed
+            return was_revoked
 
-        self._mutate_state(_mut_test_remote)
+        was_revoked_now_ok = self._mutate_state(_mut_test_remote)
+        if was_revoked_now_ok:
+            try:
+                self._auto_sync_clients_for_discovered_remotes([vault_id])
+            except Exception:
+                pass
 
         return {
             "ok": True,
@@ -6763,6 +6879,9 @@ class ConsoleState:
                 raise ValueError(f"'{vault_id}' 不是远程知识库")
             target["disconnected"] = True
             target["disconnected_at"] = disconnected_at
+            target.pop("access_revoked", None)
+            target.pop("access_revoked_at", None)
+            target.pop("access_revoked_reason", None)
             asst = tx.console.get("assistant")
             if isinstance(asst, dict):
                 ev = asst.get("enabled_vaults")
@@ -6826,6 +6945,9 @@ class ConsoleState:
                 raise KeyError(f"Unknown vault '{vault_id}'")
             target.pop("disconnected", None)
             target.pop("disconnected_at", None)
+            target.pop("access_revoked", None)
+            target.pop("access_revoked_at", None)
+            target.pop("access_revoked_reason", None)
             target.update({
                 "name": matched["name"],
                 "layout": matched["layout"],
@@ -7087,7 +7209,7 @@ class ConsoleState:
         all_vaults = {
             v["id"]: v
             for v in self.list_vaults_detailed(skip_remote_probe=True)
-            if not (v.get("kind") == "remote" and v.get("disconnected"))
+            if not (v.get("kind") == "remote" and (v.get("disconnected") or v.get("access_revoked")))
         }
         target_ids = vault_ids if vault_ids is not None else list(all_vaults.keys())
         gw_override = gateway_url.strip().rstrip("/")
@@ -7151,6 +7273,8 @@ class ConsoleState:
         rec = self.get_vault_record(vault_id)
         if _is_remote_disconnected(rec):
             raise ValueError(f"远程知识库 '{vault_id}' 已断开连接，请先一键重连")
+        if _is_remote_access_revoked(rec):
+            raise ValueError(f"远程知识库 '{vault_id}' 权限已被服务端收回，恢复授权后将自动重连")
         if rec.get("kind") == "remote":
             gw = str(rec.get("gateway_url") or "").rstrip("/")
             rvid = str(rec.get("remote_vault_id") or vault_id)
@@ -8060,12 +8184,15 @@ class ConsoleState:
                     "online_error": "",
                     "probe_pending": False,
                     "disconnected": True,
+                    "access_revoked": False,
                     "boot_eligible": False,
                     "blocked_reason": "远程知识库已手动断开，请前往「设备与客户端」或知识库详情一键重连",
                     "authorized_base_url": auth_base,
                     "authorized_model": auth_model,
                 }
                 continue
+            is_access_revoked = bool(item.get("access_revoked"))
+            revoked_reason = str(item.get("access_revoked_reason") or "").strip() or f"服务端已收回知识库 '{rvid}' 的访问权限"
             online: bool | None = False
             online_err = ""
             probe_pending = False
@@ -8074,9 +8201,14 @@ class ConsoleState:
                 online = False
                 online_err = "缺少远端网关地址或访问令牌"
             elif skip_remote_probe:
-                online = None
-                probe_pending = True
-                online_err = ""
+                if is_access_revoked:
+                    online = False
+                    probe_pending = False
+                    online_err = revoked_reason
+                else:
+                    online = None
+                    probe_pending = True
+                    online_err = ""
             else:
                 vmap, probe_err = live_remote_cache.get((gw, tok), (None, "未检测远端网关"))
                 if vmap is not None:
@@ -8084,9 +8216,42 @@ class ConsoleState:
                     if matched_rv is not None:
                         online = True
                     else:
-                        online_err = f"远端网关未授权或不存在知识库 '{rvid}'"
+                        online_err = revoked_reason if is_access_revoked else f"远端网关未授权或不存在知识库 '{rvid}'"
                 else:
-                    online_err = probe_err
+                    online_err = revoked_reason if is_access_revoked else probe_err
+
+            if is_access_revoked and (skip_remote_probe or matched_rv is None):
+                is_sens = bool(item.get("cached_sensitive") is True)
+                eff_egress = resolve_effective_llm_egress(
+                    str(item.get("cached_llm_egress") or ""),
+                    vault_sensitive=is_sens,
+                )
+                dp_rem = dict(item.get("cached_domain_profile") or {}) if isinstance(item.get("cached_domain_profile"), dict) else {}
+                vname = str(item.get("name") or rvid)
+                vaults_out[vid] = {
+                    "kind": "remote",
+                    "name": vname,
+                    "enabled": False,
+                    "authorized": False,
+                    "needs_reconfirm": False,
+                    "sensitive": is_sens,
+                    "llm_egress": eff_egress,
+                    "domain_profile": dp_rem,
+                    "manual_description": manual_desc,
+                    "supports_search": False,
+                    "undeclared_confirmed": eff_egress != "undeclared",
+                    "needs_undeclared_confirm": False,
+                    "online": False,
+                    "online_error": revoked_reason,
+                    "probe_pending": False,
+                    "disconnected": False,
+                    "access_revoked": True,
+                    "boot_eligible": False,
+                    "blocked_reason": revoked_reason,
+                    "authorized_base_url": auth_base,
+                    "authorized_model": auth_model,
+                }
+                continue
 
             if matched_rv is not None:
                 is_sens = bool(matched_rv.get("sensitive") is True)
@@ -8152,6 +8317,7 @@ class ConsoleState:
                 "online_error": online_err,
                 "probe_pending": probe_pending,
                 "disconnected": False,
+                "access_revoked": False,
                 "boot_eligible": boot_eligible,
                 "blocked_reason": blocked_reason,
                 "authorized_base_url": auth_base,
@@ -11577,6 +11743,9 @@ def create_console_server(
                     if bool(vrec.get("disconnected")):
                         self._send_json(403, {"error": f"远程知识库 '{vid}' 已断开连接，请先一键重连"})
                         return None
+                    if bool(vrec.get("access_revoked")):
+                        self._send_json(403, {"error": f"远程知识库 '{vid}' 权限已被服务端收回，无法用于问答"})
+                        return None
                     gw = str(vrec.get("gateway_url") or "").strip().rstrip("/")
                     rvid = str(vrec.get("remote_vault_id") or vid).strip()
                     tok = str((creds.get(vid) or {}).get("token") or "").strip()
@@ -12830,7 +12999,7 @@ def create_console_server(
         ) -> list[dict[str, Any]]:
             vault_list = vaults if vaults is not None else state.list_vaults_detailed()
             active_vaults = [
-                v for v in vault_list if not (v.get("kind") == "remote" and v.get("disconnected"))
+                v for v in vault_list if not (v.get("kind") == "remote" and (v.get("disconnected") or v.get("access_revoked")))
             ]
             vault_by_id = {v["id"]: v for v in active_vaults}
             cur_topo = state.get_client_mcp_topology()

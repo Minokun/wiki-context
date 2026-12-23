@@ -171,6 +171,9 @@ export interface VaultInfo {
   probe_pending?: boolean;
   disconnected?: boolean;
   disconnected_at?: string;
+  access_revoked?: boolean;
+  access_revoked_at?: string;
+  access_revoked_reason?: string;
   instance_id?: string;
   sensitive?: boolean;
   llm_egress?: LlmEgressPolicy | "undeclared";
@@ -599,6 +602,7 @@ export interface AssistantVaultAuth {
   online_error?: string;
   probe_pending?: boolean;
   disconnected?: boolean;
+  access_revoked?: boolean;
   boot_eligible?: boolean;
   blocked_reason: string;
   authorized_base_url: string;

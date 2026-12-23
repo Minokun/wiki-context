@@ -1703,6 +1703,8 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                         : undefined;
                     const selected = v.id === activeVault?.id;
                     const isRemoteDisconnected = v.kind === "remote" && Boolean(v.disconnected);
+                    const isRemoteRevoked =
+                      v.kind === "remote" && !v.disconnected && Boolean(v.access_revoked);
                     const { createdAt, updatedAt } = resolveVaultTimestamps(v);
                     return (
                       <div
@@ -1716,7 +1718,7 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                             : selected
                               ? "border-[var(--accent)] bg-[var(--accent-soft)]/45"
                               : "border-[var(--border-default)] bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-surface)]"
-                        } ${isRemoteDisconnected ? "opacity-65" : ""}`}
+                        } ${isRemoteDisconnected || isRemoteRevoked ? "opacity-75" : ""}`}
                       >
                         <div className="flex items-start justify-between gap-2">
                           <div className="min-w-0">
@@ -1811,9 +1813,11 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                             title={
                               v.kind === "remote" && v.disconnected
                                 ? "已手动断开，可随时一键重连"
-                                : v.kind === "remote" && !v.ready
-                                  ? v.online_error || "连接异常"
-                                  : undefined
+                                : v.kind === "remote" && v.access_revoked
+                                  ? v.access_revoked_reason || v.online_error || "服务端已收回访问权限"
+                                  : v.kind === "remote" && !v.ready
+                                    ? v.online_error || "连接异常"
+                                    : undefined
                             }
                             className={`shrink-0 rounded-md px-2 py-0.5 text-xs font-medium ${
                               isSyncing
@@ -1821,9 +1825,11 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                                 : v.kind === "remote"
                                   ? v.disconnected
                                     ? "bg-slate-100 text-slate-600 dark:bg-slate-800/80 dark:text-slate-400"
-                                    : v.ready
-                                      ? "bg-[var(--accent-soft)] text-[var(--accent)]"
-                                      : "bg-rose-50 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300"
+                                    : v.access_revoked
+                                      ? "bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300"
+                                      : v.ready
+                                        ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                                        : "bg-rose-50 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300"
                                   : v.ready
                                     ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300"
                                     : "bg-amber-50 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300"
@@ -1836,9 +1842,11 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                               : v.kind === "remote"
                                 ? v.disconnected
                                   ? "已断开"
-                                  : v.ready
-                                    ? `共享库 · ${v.docs} 篇`
-                                    : "连接异常"
+                                  : v.access_revoked
+                                    ? "权限已收回"
+                                    : v.ready
+                                      ? `共享库 · ${v.docs} 篇`
+                                      : "连接异常"
                                 : `${v.docs} 篇文档 · ${v.wiki_docs} 篇整理`}
                           </span>
                         </div>
@@ -2712,9 +2720,11 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                       : activeVault.kind === "remote"
                         ? activeVault.disconnected
                           ? "bg-slate-200 text-slate-600 dark:bg-slate-800 dark:text-slate-400"
-                          : activeVault.ready
-                            ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300"
-                            : "bg-rose-50 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300"
+                          : activeVault.access_revoked
+                            ? "bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300"
+                            : activeVault.ready
+                              ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300"
+                              : "bg-rose-50 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300"
                         : activeVault.source_available === false
                           ? "bg-rose-50 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300"
                           : activeVault.ready
@@ -2728,9 +2738,11 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                     : activeVault.kind === "remote"
                       ? activeVault.disconnected
                         ? "共享 · 已断开"
-                        : activeVault.ready
-                          ? "共享 · 已连接"
-                          : "共享 · 连接异常"
+                        : activeVault.access_revoked
+                          ? "共享 · 权限已收回"
+                          : activeVault.ready
+                            ? "共享 · 已连接"
+                            : "共享 · 连接异常"
                       : activeVault.source_available === false
                         ? "源目录离线"
                         : activeVault.ready
@@ -3429,6 +3441,8 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
               {activeVault.kind === "remote" && (() => {
                 const egressBadge = formatRemoteEgressBadge(activeVault.llm_egress);
                 const descInputId = `remote-desc-${activeVault.id}`;
+                const isActiveAccessRevoked =
+                  !activeVault.disconnected && Boolean(activeVault.access_revoked);
                 return (
                 <div className="space-y-3 rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-3.5">
                   <div className="flex items-center justify-between gap-2">
@@ -3440,12 +3454,14 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                       className={`rounded-md px-2 py-0.5 text-[11px] font-semibold ${
                         activeVault.disconnected
                           ? "bg-slate-200 text-slate-600 dark:bg-slate-800 dark:text-slate-400"
-                          : activeVault.ready
-                            ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300"
-                            : "bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300"
+                          : isActiveAccessRevoked
+                            ? "bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300"
+                            : activeVault.ready
+                              ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300"
+                              : "bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300"
                       }`}
                     >
-                      {activeVault.disconnected ? "已断开" : activeVault.ready ? "已连接" : "连接异常"}
+                      {activeVault.disconnected ? "已断开" : isActiveAccessRevoked ? "权限已收回" : activeVault.ready ? "已连接" : "连接异常"}
                     </span>
                   </div>
 
@@ -3464,6 +3480,13 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                   {activeVault.disconnected ? (
                     <div className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-muted)]/60 px-2.5 py-2 text-[11px] leading-relaxed text-[var(--ink-muted)]">
                       该远程知识库已手动断开，当前不可用于问答与 AI 工具；已保留网关地址与密钥，可随时一键重连。
+                    </div>
+                  ) : isActiveAccessRevoked ? (
+                    <div className="flex items-start gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 text-[11px] leading-relaxed text-amber-800 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-300">
+                      <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                      <span>
+                        {activeVault.access_revoked_reason || "服务端令牌已收回该知识库的访问权限"}。已自动从 AI 工具与内置问答摘除；恢复授权后将自动重连。
+                      </span>
                     </div>
                   ) : (
                     !activeVault.ready &&
@@ -3514,7 +3537,7 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                     )}
                   </div>
 
-                  {activeVault.disconnected ? (
+                  {activeVault.disconnected || isActiveAccessRevoked ? (
                     <div className="grid grid-cols-2 gap-2">
                       <button
                         type="button"
@@ -3524,10 +3547,18 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                       >
                         {remoteBusy === "reconnect" ? (
                           <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : isActiveAccessRevoked ? (
+                          <RefreshCw className="h-3.5 w-3.5" />
                         ) : (
                           <Link2 className="h-3.5 w-3.5" />
                         )}
-                        {remoteBusy === "reconnect" ? "重连中..." : "一键重连"}
+                        {remoteBusy === "reconnect"
+                          ? isActiveAccessRevoked
+                            ? "检测中..."
+                            : "重连中..."
+                          : isActiveAccessRevoked
+                            ? "重新检测"
+                            : "一键重连"}
                       </button>
                       <button
                         type="button"

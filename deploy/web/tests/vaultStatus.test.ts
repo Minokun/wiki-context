@@ -395,4 +395,27 @@ describe("vaultStatus helpers", () => {
       pendingCount: 0,
     });
   });
+
+  it("shows access revoked state for remote vaults whose server token lost permission", () => {
+    const status = getVaultSidebarStatus({
+      id: "market",
+      kind: "remote",
+      ready: false,
+      disconnected: false,
+      access_revoked: true,
+      access_revoked_reason: "服务端令牌已收回该知识库的访问权限",
+      remote_uid: "wxk",
+      wiki_docs: 0,
+      gateway_url: "http://100.64.195.4:8090",
+      path: "http://100.64.195.4:8090/mcp/market",
+    });
+    assert.deepEqual(status, {
+      subtitle: "共享 · 权限已收回",
+      title: "服务端令牌已收回该知识库的访问权限",
+      hasUnsynced: false,
+      isError: false,
+      unsyncedCount: 0,
+      pendingCount: 0,
+    });
+  });
 });
