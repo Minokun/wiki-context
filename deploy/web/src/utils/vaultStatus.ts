@@ -49,6 +49,7 @@ export type VaultSidebarInput = Pick<
   | "id"
   | "kind"
   | "ready"
+  | "disconnected"
   | "remote_uid"
   | "source_available"
   | "wiki_docs"
@@ -182,6 +183,16 @@ export function getVaultSidebarStatus(
     : undefined;
 
   if (isRemote) {
+    if (v.disconnected) {
+      return {
+        subtitle: "共享 · 已断开",
+        title: "已手动断开，可随时一键重连",
+        hasUnsynced: false,
+        isError: false,
+        unsyncedCount: 0,
+        pendingCount: 0,
+      };
+    }
     const subtitle = v.ready
       ? v.remote_uid
         ? `共享 · ${v.remote_uid}`

@@ -380,6 +380,13 @@ export const VaultScopePicker: React.FC<VaultScopePickerProps> = ({
                 >
                   {togglingVid === id ? "..." : "开启"}
                 </button>
+              ) : info.kind === "remote" && info.disconnected ? (
+                <span
+                  className="text-[10px] font-medium text-slate-500 dark:text-slate-400"
+                  title={info.blocked_reason || "远程知识库已手动断开"}
+                >
+                  已断开
+                </span>
               ) : (
                 <span
                   className={`text-[10px] ${info.kind === "remote" && info.online === false ? "font-semibold text-rose-500" : ""}`}
@@ -724,6 +731,13 @@ export const VaultScopePicker: React.FC<VaultScopePickerProps> = ({
                           >
                             {togglingVid === id ? "..." : "开启"}
                           </button>
+                        ) : info.kind === "remote" && info.disconnected ? (
+                          <span
+                            className="shrink-0 text-[10.5px] font-medium text-slate-500 dark:text-slate-400"
+                            title={info.blocked_reason || "远程知识库已手动断开"}
+                          >
+                            已断开
+                          </span>
                         ) : (
                           <span
                             className={`shrink-0 text-[10.5px] ${

@@ -19,6 +19,7 @@ import {
   ScanSearch,
   Server,
   Smartphone,
+  Trash2,
   Unlink,
   Wifi,
   X,
@@ -143,14 +144,25 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
   const [manualToken, setManualToken] = useState("");
 
   // Connected remote wiki-context management
+  const activeVaults = useMemo(
+    () => vaults.filter((v) => !(v.kind === "remote" && v.disconnected)),
+    [vaults],
+  );
   const remoteVaults = useMemo(() => vaults.filter((v) => v.kind === "remote"), [vaults]);
+  const disconnectedRemoteCount = useMemo(
+    () => remoteVaults.filter((v) => Boolean(v.disconnected)).length,
+    [remoteVaults],
+  );
   const [editingRemoteId, setEditingRemoteId] = useState<string | null>(null);
   const [editRemoteUrl, setEditRemoteUrl] = useState("");
   const [editRemoteToken, setEditRemoteToken] = useState("");
   const [editRemoteShowToken, setEditRemoteShowToken] = useState(false);
   const [editRemoteSyncClients, setEditRemoteSyncClients] = useState(true);
-  const [remoteBusy, setRemoteBusy] = useState<Record<string, "test" | "update" | "remove" | "">>({});
+  const [remoteBusy, setRemoteBusy] = useState<
+    Record<string, "test" | "update" | "disconnect" | "reconnect" | "remove" | "">
+  >({});
   const [confirmDisconnectId, setConfirmDisconnectId] = useState<string | null>(null);
+  const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
 
   // AI Clients Auto-Discovery & Sync state
   const [selectedClients, setSelectedClients] = useState<string[]>([]);
@@ -255,13 +267,18 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
   }, [mcpTopology, includeMemory, syncMode, selectedSyncVaults]);
 
   useEffect(() => {
+    const activeIds = new Set(activeVaults.map((v) => v.id));
     if (localVaults.length > 0 && newTokenVaults.length === 0) {
       setNewTokenVaults(localVaults.map((v) => v.id));
     }
-    if (vaults.length > 0 && selectedSyncVaults.length === 0) {
-      setSelectedSyncVaults(vaults.map((v) => v.id));
-    }
-  }, [vaults]);
+    setSelectedSyncVaults((prev) => {
+      const cleaned = prev.filter((id) => activeIds.has(id));
+      if (cleaned.length > 0) {
+        return cleaned.length === prev.length ? prev : cleaned;
+      }
+      return activeVaults.map((v) => v.id);
+    });
+  }, [vaults, activeVaults]);
 
   useEffect(() => {
     if (clients.length > 0 && !didInitSelection.current) {
@@ -648,6 +665,7 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
     setEditRemoteShowToken(false);
     setEditRemoteSyncClients(true);
     setConfirmDisconnectId(null);
+    setConfirmRemoveId(null);
   };
 
   const handleTestRemote = async (v: VaultInfo) => {
@@ -700,14 +718,49 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
   };
 
   const handleDisconnectRemote = async (v: VaultInfo) => {
-    setRemoteBusy((prev) => ({ ...prev, [v.id]: "remove" }));
+    setRemoteBusy((prev) => ({ ...prev, [v.id]: "disconnect" }));
     try {
-      await api.removeVault(v.id, false);
+      await api.disconnectRemote({ vault_id: v.id, sync_clients: true });
       setConfirmDisconnectId(null);
       if (editingRemoteId === v.id) {
         setEditingRemoteId(null);
       }
-      onToast("info", `已断开远程共享库「${v.name}」`);
+      onToast("info", `已断开远程共享库「${v.name}」，状态已置灰，可随时一键重连`);
+      onRefresh();
+    } catch (e) {
+      onToast("error", e instanceof Error ? e.message : String(e));
+    } finally {
+      setRemoteBusy((prev) => ({ ...prev, [v.id]: "" }));
+    }
+  };
+
+  const handleReconnectRemote = async (v: VaultInfo) => {
+    setRemoteBusy((prev) => ({ ...prev, [v.id]: "reconnect" }));
+    try {
+      const res = await api.reconnectRemote({ vault_id: v.id, sync_clients: true });
+      setConfirmDisconnectId(null);
+      setConfirmRemoveId(null);
+      onToast(
+        "success",
+        `已重新连接「${v.name}」（${res.uid} · ${res.docs} 篇文档），并已同步本机 AI 工具`,
+      );
+      onRefresh();
+    } catch (e) {
+      onToast("error", e instanceof Error ? e.message : String(e));
+    } finally {
+      setRemoteBusy((prev) => ({ ...prev, [v.id]: "" }));
+    }
+  };
+
+  const handleRemoveRemote = async (v: VaultInfo) => {
+    setRemoteBusy((prev) => ({ ...prev, [v.id]: "remove" }));
+    try {
+      await api.removeVault(v.id, false);
+      setConfirmRemoveId(null);
+      if (editingRemoteId === v.id) {
+        setEditingRemoteId(null);
+      }
+      onToast("info", `已彻底移除远程共享库「${v.name}」`);
       onRefresh();
     } catch (e) {
       onToast("error", e instanceof Error ? e.message : String(e));
@@ -1123,10 +1176,10 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
                 </button>
                 {hubEffective ? (
                   <span className="rounded-md border border-[var(--accent)] bg-[var(--accent-soft)] px-2.5 py-0.5 font-semibold text-[var(--accent)]">
-                    ✓ 统一知识库中枢 (wiki-kb · 覆盖全部 {vaults.length} 个库)
+                    ✓ 统一知识库中枢 (wiki-kb · 覆盖全部 {activeVaults.length} 个库)
                   </span>
                 ) : (
-                  vaults.map((v) => {
+                  activeVaults.map((v) => {
                     const on = selectedSyncVaults.includes(v.id);
                     return (
                       <button
@@ -1472,7 +1525,9 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
                     已连接的远程 wiki-context
                   </h2>
                   <p className="text-xs text-[var(--ink-muted)]">
-                    共接入 {remoteVaults.length} 个远程共享知识库，可在此直接更新访问密钥、修改地址、测试连通或断开连接
+                    {disconnectedRemoteCount > 0
+                      ? `共登记 ${remoteVaults.length} 个远程共享知识库（${remoteVaults.length - disconnectedRemoteCount} 个已连接 · ${disconnectedRemoteCount} 个已断开，可随时一键重连）`
+                      : `共接入 ${remoteVaults.length} 个远程共享知识库，可在此直接更新访问密钥、修改地址、测试连通或断开连接`}
                   </p>
                 </div>
               </div>
@@ -1481,20 +1536,30 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
                 {remoteVaults.map((rv) => {
                   const busyKind = remoteBusy[rv.id] || "";
                   const isEditing = editingRemoteId === rv.id;
+                  const isDisconnected = Boolean(rv.disconnected);
                   const isConfirmingDisconnect = confirmDisconnectId === rv.id;
+                  const isConfirmingRemove = confirmRemoveId === rv.id;
                   return (
                     <div
                       key={rv.id}
-                      className={`rounded-xl border p-4 text-xs ${
-                        rv.ready
-                          ? "border-[var(--border-default)] bg-[var(--bg-subtle)]"
-                          : "border-rose-300 bg-rose-50/40 dark:border-rose-800 dark:bg-rose-950/20"
+                      className={`rounded-xl border p-4 text-xs transition-colors ${
+                        isDisconnected
+                          ? "border-[var(--border-default)] bg-[var(--bg-muted)]/60 opacity-75"
+                          : rv.ready
+                            ? "border-[var(--border-default)] bg-[var(--bg-subtle)]"
+                            : "border-rose-300 bg-rose-50/40 dark:border-rose-800 dark:bg-rose-950/20"
                       }`}
                     >
                       <div className="flex flex-wrap items-start justify-between gap-3">
                         <div className="min-w-0 flex-1">
                           <div className="flex flex-wrap items-center gap-2">
-                            <span className="text-[13px] font-bold text-[var(--ink-primary)]">
+                            <span
+                              className={`text-[13px] font-bold ${
+                                isDisconnected
+                                  ? "text-[var(--ink-muted)]"
+                                  : "text-[var(--ink-primary)]"
+                              }`}
+                            >
                               {rv.name}
                             </span>
                             <span className="rounded bg-[var(--bg-muted)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--ink-secondary)]">
@@ -1505,12 +1570,14 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
                             </span>
                             <span
                               className={`rounded-md px-2 py-0.5 text-[11px] font-semibold ${
-                                rv.ready
-                                  ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300"
-                                  : "bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300"
+                                isDisconnected
+                                  ? "bg-slate-200 text-slate-600 dark:bg-slate-800 dark:text-slate-400"
+                                  : rv.ready
+                                    ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300"
+                                    : "bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300"
                               }`}
                             >
-                              {rv.ready ? "已连接" : "连接异常"}
+                              {isDisconnected ? "已断开" : rv.ready ? "已连接" : "连接异常"}
                             </span>
                           </div>
                           <div className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[11px] text-[var(--ink-muted)]">
@@ -1526,7 +1593,12 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
                             <span>密钥：{rv.token_masked || "未配置"}</span>
                             <span>{rv.docs} 篇文档</span>
                           </div>
-                          {!rv.ready && rv.online_error && (
+                          {isDisconnected && (
+                            <div className="mt-1.5 text-[11px] text-[var(--ink-muted)]">
+                              已手动断开并从本机 AI 工具暂时摘除，已保留地址与密钥，点击右侧「一键重连」即可恢复。
+                            </div>
+                          )}
+                          {!isDisconnected && !rv.ready && rv.online_error && (
                             <div className="mt-2 flex items-start gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-800 dark:border-rose-800/80 dark:bg-rose-950/50 dark:text-rose-300">
                               <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                               <span>{rv.online_error}（如服务端已重置密钥，请点击右侧「更新密钥 / 地址」）</span>
@@ -1535,61 +1607,130 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
                         </div>
 
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <button
-                            type="button"
-                            disabled={Boolean(busyKind)}
-                            onClick={() => void handleTestRemote(rv)}
-                            className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-medium text-[var(--ink-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--ink-primary)] disabled:opacity-50"
-                          >
-                            {busyKind === "test" ? (
-                              <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
-                            ) : (
-                              <RefreshCw className="h-3.5 w-3.5 text-[var(--accent)]" />
-                            )}
-                            测试连接
-                          </button>
-                          <button
-                            type="button"
-                            disabled={Boolean(busyKind)}
-                            onClick={() => startEditRemote(rv)}
-                            className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 font-semibold disabled:opacity-50 ${
-                              isEditing
-                                ? "border border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
-                                : "bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)]"
-                            }`}
-                          >
-                            <KeyRound className="h-3.5 w-3.5" />
-                            {isEditing ? "收起编辑" : "更新密钥 / 地址"}
-                          </button>
-                          {isConfirmingDisconnect ? (
-                            <div className="inline-flex items-center gap-1">
+                          {isDisconnected ? (
+                            <>
                               <button
                                 type="button"
                                 disabled={Boolean(busyKind)}
-                                onClick={() => void handleDisconnectRemote(rv)}
-                                className="rounded-lg bg-rose-600 px-2.5 py-1.5 font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+                                onClick={() => void handleReconnectRemote(rv)}
+                                className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent)] px-3 py-1.5 font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
                               >
-                                {busyKind === "remove" ? "断开中..." : "确认断开"}
+                                {busyKind === "reconnect" ? (
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                ) : (
+                                  <Link2 className="h-3.5 w-3.5" />
+                                )}
+                                {busyKind === "reconnect" ? "重连中..." : "一键重连"}
                               </button>
                               <button
                                 type="button"
                                 disabled={Boolean(busyKind)}
-                                onClick={() => setConfirmDisconnectId(null)}
-                                className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-1.5 text-[var(--ink-secondary)] hover:bg-[var(--bg-muted)]"
+                                onClick={() => startEditRemote(rv)}
+                                className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 font-medium disabled:opacity-50 ${
+                                  isEditing
+                                    ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                                    : "border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--ink-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--ink-primary)]"
+                                }`}
                               >
-                                取消
+                                <KeyRound className="h-3.5 w-3.5" />
+                                {isEditing ? "收起编辑" : "更新密钥 / 地址"}
                               </button>
-                            </div>
+                              {isConfirmingRemove ? (
+                                <div className="inline-flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    disabled={Boolean(busyKind)}
+                                    onClick={() => void handleRemoveRemote(rv)}
+                                    className="rounded-lg bg-rose-600 px-2.5 py-1.5 font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+                                  >
+                                    {busyKind === "remove" ? "移除中..." : "确认移除"}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={Boolean(busyKind)}
+                                    onClick={() => setConfirmRemoveId(null)}
+                                    className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-1.5 text-[var(--ink-secondary)] hover:bg-[var(--bg-muted)]"
+                                  >
+                                    取消
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={Boolean(busyKind)}
+                                  onClick={() => {
+                                    setConfirmRemoveId(rv.id);
+                                    setConfirmDisconnectId(null);
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-medium text-[var(--ink-muted)] hover:border-rose-300 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/40 dark:hover:text-rose-400 disabled:opacity-50"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                  彻底移除
+                                </button>
+                              )}
+                            </>
                           ) : (
-                            <button
-                              type="button"
-                              disabled={Boolean(busyKind)}
-                              onClick={() => setConfirmDisconnectId(rv.id)}
-                              className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-medium text-rose-600 hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-950/40 disabled:opacity-50"
-                            >
-                              <Unlink className="h-3.5 w-3.5" />
-                              断开
-                            </button>
+                            <>
+                              <button
+                                type="button"
+                                disabled={Boolean(busyKind)}
+                                onClick={() => void handleTestRemote(rv)}
+                                className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-medium text-[var(--ink-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--ink-primary)] disabled:opacity-50"
+                              >
+                                {busyKind === "test" ? (
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
+                                ) : (
+                                  <RefreshCw className="h-3.5 w-3.5 text-[var(--accent)]" />
+                                )}
+                                测试连接
+                              </button>
+                              <button
+                                type="button"
+                                disabled={Boolean(busyKind)}
+                                onClick={() => startEditRemote(rv)}
+                                className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 font-semibold disabled:opacity-50 ${
+                                  isEditing
+                                    ? "border border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                                    : "bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)]"
+                                }`}
+                              >
+                                <KeyRound className="h-3.5 w-3.5" />
+                                {isEditing ? "收起编辑" : "更新密钥 / 地址"}
+                              </button>
+                              {isConfirmingDisconnect ? (
+                                <div className="inline-flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    disabled={Boolean(busyKind)}
+                                    onClick={() => void handleDisconnectRemote(rv)}
+                                    className="rounded-lg bg-slate-700 px-2.5 py-1.5 font-semibold text-white hover:bg-slate-800 dark:bg-slate-600 dark:hover:bg-slate-500 disabled:opacity-50"
+                                  >
+                                    {busyKind === "disconnect" ? "断开中..." : "确认断开"}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={Boolean(busyKind)}
+                                    onClick={() => setConfirmDisconnectId(null)}
+                                    className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-1.5 text-[var(--ink-secondary)] hover:bg-[var(--bg-muted)]"
+                                  >
+                                    取消
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={Boolean(busyKind)}
+                                  onClick={() => {
+                                    setConfirmDisconnectId(rv.id);
+                                    setConfirmRemoveId(null);
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-medium text-rose-600 hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-950/40 disabled:opacity-50"
+                                >
+                                  <Unlink className="h-3.5 w-3.5" />
+                                  断开
+                                </button>
+                              )}
+                            </>
                           )}
                         </div>
                       </div>

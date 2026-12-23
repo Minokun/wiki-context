@@ -20,6 +20,8 @@ import queue
 import re
 import shutil
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -126,6 +128,13 @@ _ALPHA_NUM_SPLIT_RE = re.compile(r"^([a-z]{1,8})(\d{1,6})$", re.I)
 
 NUM_MEASURE_RE = re.compile(
     r"(\d{1,6})\s*(号线|车|期|标段|批次|号|段|站|页|章|节|条|款|项|天|日|月|年|倍|次|个|台|套|万|亿)"
+)
+_NUM_UNIT_SPACE_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(\d+(?:\.\d+)?)\s+"
+    r"(mm|cm|km|ms|us|ns|min|hr|hz|khz|mhz|ghz|gb|mb|kb|tb|"
+    r"kv|mv|vdc|vac|ka|ma|ua|kw|mw|kn|mn|mpa|kpa|pa|bar|kg|mg|db|fps|rps|qps|v|a|w|m|s|g|n|c|h)"
+    r"(?![A-Za-z0-9_])",
+    re.I,
 )
 CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]{1,}")
 
@@ -291,6 +300,8 @@ def tokenize(text: str) -> list[str]:
         out.extend(_expand_latin_token(m.group(0)))
     for m in NUM_MEASURE_RE.finditer(low):
         out.append(m.group(1) + m.group(2))
+    for m in _NUM_UNIT_SPACE_RE.finditer(low):
+        out.append(m.group(1) + m.group(2))
     for run in CJK_RUN_RE.findall(low):
         if len(run) == 1:
             if run not in CJK_STOP_CHARS:
@@ -320,6 +331,12 @@ def tokenize_query(query: str) -> tuple[list[str], list[set[str]]]:
         comp = m.group(1) + m.group(2)
         out.append(comp)
         groups.append({comp})
+    for m in _NUM_UNIT_SPACE_RE.finditer(low):
+        num_s, unit_s = m.group(1), m.group(2)
+        comp = num_s + unit_s
+        if comp not in out:
+            out.append(comp)
+        groups.append({comp, num_s, unit_s})
 
     cleaned = _MODAL_PARTICLE_SUFFIX_RE.sub(" ", low)
     cleaned = _STOP_QUERY_PHRASE_RE.sub(" ", cleaned)
@@ -670,7 +687,16 @@ def _dedup_per_source(
 # -- SQLite FTS5 Builder ---------------------------------------------------- #
 
 
-_WIKI_SCHEMA_SQL = """
+def _supports_contentless_delete() -> bool:
+    """Return True when SQLite >= 3.43 supports FTS5 `content='', contentless_delete=1`."""
+    if sqlite3.sqlite_version_info < (3, 43, 0):
+        return False
+    return os.environ.get("WCTX_FTS5_CONTENTLESS", "1").strip().lower() not in {"0", "false", "no", "off"}
+
+
+def _wiki_schema_sql(contentless: bool = False) -> str:
+    fts_opts = "tokenize='ascii', content='', contentless_delete=1" if contentless else "tokenize='ascii'"
+    return f"""
 CREATE TABLE wiki_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE wiki_vocab (tok TEXT PRIMARY KEY, df_sources INTEGER NOT NULL);
 CREATE TABLE wiki_units (
@@ -687,8 +713,11 @@ CREATE TABLE wiki_units (
     tf_z BLOB NOT NULL,
     text_z BLOB NOT NULL
 );
-CREATE VIRTUAL TABLE fts_wiki USING fts5(tokens, tokenize='ascii');
+CREATE VIRTUAL TABLE fts_wiki USING fts5(tokens, {fts_opts});
 """
+
+
+_WIKI_SCHEMA_SQL = _wiki_schema_sql(False)
 
 
 def _populate_wiki_tables(con: sqlite3.Connection, wiki_rows: list[dict]) -> None:
@@ -769,7 +798,7 @@ def refresh_wiki_fts_sqlite(prev_db_path: Path, db_path: Path, wiki_rows: list[d
             DROP TABLE IF EXISTS wiki_vocab;
             DROP TABLE IF EXISTS wiki_meta;
             """
-            + _WIKI_SCHEMA_SQL
+            + _wiki_schema_sql(_supports_contentless_delete())
         )
         _populate_wiki_tables(con, wiki_rows)
         con.commit()
@@ -789,6 +818,8 @@ def build_fts_sqlite(
     db_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_db = db_path.with_name(f".{db_path.name}.tmp-{os.getpid()}")
     tmp_db.unlink(missing_ok=True)
+    use_cl = _supports_contentless_delete()
+    fts_units_opts = "tokenize='ascii', content='', contentless_delete=1" if use_cl else "tokenize='ascii'"
 
     with closing(sqlite3.connect(str(tmp_db))) as con:
         con.executescript(
@@ -837,9 +868,9 @@ def build_fts_sqlite(
                 text_z BLOB NOT NULL
             );
             CREATE INDEX idx_units_source ON units(source);
-            CREATE VIRTUAL TABLE fts_units USING fts5(head, body, acl_pfx, tokenize='ascii');
             """
-            + _WIKI_SCHEMA_SQL
+            + f"CREATE VIRTUAL TABLE fts_units USING fts5(head, body, acl_pfx, {fts_units_opts});\n"
+            + _wiki_schema_sql(use_cl)
         )
 
         # Populate Layer-2 primary source units
@@ -903,6 +934,8 @@ def build_fts_sqlite(
                 ("n_units", str(len(layer2_rows))),
                 ("n_sources", str(len(all_l2_sources))),
                 ("avg_len", f"{avg_dl:.4f}"),
+                ("total_dl", str(total_dl)),
+                ("fts_contentless", "1" if use_cl else "0"),
             ],
         )
         con.executemany(
@@ -943,6 +976,217 @@ def build_fts_sqlite(
 
         # Populate Layer-3 Wiki units
         _populate_wiki_tables(con, wiki_rows)
+        con.commit()
+
+    replace_with_retry(tmp_db, db_path)
+
+
+def _clone_sqlite_file(src: Path, dst: Path) -> None:
+    """Fast clone via APFS `cp -c` on macOS when supported, else sequential `copyfile`."""
+    dst.unlink(missing_ok=True)
+    if sys.platform == "darwin":
+        try:
+            proc = subprocess.run(["cp", "-c", str(src), str(dst)], capture_output=True, check=False)
+            if proc.returncode == 0 and dst.is_file():
+                return
+        except OSError:
+            pass
+        dst.unlink(missing_ok=True)
+    shutil.copyfile(src, dst)
+
+
+def update_fts_sqlite_incremental(
+    prev_db_path: Path,
+    db_path: Path,
+    *,
+    removed_sources: Iterable[str],
+    added_l2_rows: list[dict],
+    doc_meta_rows: list[dict] | None = None,
+    doc_targets_rows: list[tuple[str, str, str]] | None = None,
+    doc_links_rows: list[tuple[str, str, str]] | None = None,
+    wiki_rows: list[dict] | None = None,
+) -> None:
+    """Clone an immutable SQLite FTS5 snapshot and apply exact Layer-2 per-source deltas."""
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_db = db_path.with_name(f".{db_path.name}.tmp-{os.getpid()}")
+    _clone_sqlite_file(prev_db_path, tmp_db)
+
+    rm_sources = list(dict.fromkeys(str(s) for s in removed_sources if s))
+    added_sources_set = {str(r.get("source") or "") for r in added_l2_rows if r.get("source")}
+    edge_replace_sources = list(dict.fromkeys([*rm_sources, *sorted(added_sources_set)]))
+
+    with closing(sqlite3.connect(str(tmp_db))) as con:
+        con.execute("PRAGMA journal_mode = OFF;")
+        con.execute("PRAGMA synchronous = OFF;")
+
+        meta_map = dict(con.execute("SELECT key, value FROM meta").fetchall())
+        n_units = int(meta_map.get("n_units") or 0)
+        n_sources = int(meta_map.get("n_sources") or 0)
+        if "total_dl" in meta_map:
+            total_dl = int(meta_map["total_dl"])
+        else:
+            total_dl = int(con.execute("SELECT COALESCE(SUM(dl), 0) FROM units").fetchone()[0])
+
+        vocab_delta: dict[str, int] = defaultdict(int)
+        removed_src_count = 0
+
+        for src in rm_sources:
+            old_rows = con.execute(
+                "SELECT id, dl, body_toks_z FROM units WHERE source = ?", (src,)
+            ).fetchall()
+            if old_rows:
+                removed_src_count += 1
+                old_src_toks: set[str] = set()
+                old_ids: list[int] = []
+                for uid, dl, btz in old_rows:
+                    old_ids.append(int(uid))
+                    total_dl -= int(dl)
+                    n_units -= 1
+                    old_src_toks.update(json.loads(zlib.decompress(btz).decode("utf-8")))
+                for tok in old_src_toks:
+                    vocab_delta[tok] -= 1
+                for i in range(0, len(old_ids), 400):
+                    chunk = old_ids[i : i + 400]
+                    ph = ",".join("?" for _ in chunk)
+                    con.execute(f"DELETE FROM fts_units WHERE rowid IN ({ph})", chunk)
+                    con.execute(f"DELETE FROM units WHERE id IN ({ph})", chunk)
+            con.execute("DELETE FROM doc_meta WHERE source = ?", (src,))
+            con.execute("DELETE FROM doc_targets WHERE target_source = ?", (src,))
+            con.execute("DELETE FROM doc_links WHERE src_source = ?", (src,))
+
+        for src in added_sources_set:
+            if src not in rm_sources:
+                con.execute("DELETE FROM doc_meta WHERE source = ?", (src,))
+                con.execute("DELETE FROM doc_targets WHERE target_source = ?", (src,))
+                con.execute("DELETE FROM doc_links WHERE src_source = ?", (src,))
+
+        next_id = int(con.execute("SELECT COALESCE(MAX(id), 0) FROM units").fetchone()[0]) + 1
+        new_toks_by_src: dict[str, set[str]] = defaultdict(set)
+        for row in added_l2_rows:
+            src = row.get("source") or ""
+            heading = row.get("heading") or ""
+            text = row.get("text") or ""
+            body_toks = tokenize(text)
+            head_toks = tokenize(heading)
+            fname_toks = _source_filename_tokens(src)
+
+            tf: dict[str, float] = defaultdict(float)
+            for t in body_toks:
+                tf[t] += 1.0
+            for t in head_toks:
+                tf[t] += BM25Index.HEADING_BOOST
+            for t in fname_toks:
+                tf[t] += BM25Index.FILENAME_BOOST
+
+            dl = max(1, len(body_toks) + len(head_toks))
+            total_dl += dl
+            n_units += 1
+            body_set_list = sorted(set(body_toks) | set(head_toks) | set(fname_toks))
+            new_toks_by_src[src].update(body_set_list)
+
+            con.execute(
+                "INSERT INTO units VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    next_id,
+                    row.get("kind") or "section",
+                    src,
+                    heading,
+                    row.get("table_header") or "",
+                    row.get("line_start"),
+                    row.get("line_end"),
+                    row.get("page_num"),
+                    row.get("mirror") or "",
+                    dl,
+                    zlib.compress(json.dumps(tf, separators=(",", ":")).encode("utf-8"), level=3),
+                    zlib.compress(json.dumps(body_set_list, separators=(",", ":")).encode("utf-8"), level=3),
+                    zlib.compress(text.encode("utf-8"), level=3),
+                ),
+            )
+            fts_head = " ".join(encode_fts_token(t) for t in (*head_toks, *fname_toks))
+            fts_body = " ".join(encode_fts_token(t) for t in body_toks)
+            fts_acl = " ".join(source_acl_prefix_tokens(src))
+            con.execute(
+                "INSERT INTO fts_units(rowid, head, body, acl_pfx) VALUES (?, ?, ?, ?)",
+                (next_id, fts_head, fts_body, fts_acl),
+            )
+            next_id += 1
+
+        for src, tset in new_toks_by_src.items():
+            for tok in tset:
+                vocab_delta[tok] += 1
+
+        n_sources = max(0, n_sources - removed_src_count + len(new_toks_by_src))
+        avg_dl = (total_dl / n_units) if n_units else 1.0
+
+        for tok, delta in vocab_delta.items():
+            if delta == 0:
+                continue
+            vrow = con.execute("SELECT df_sources FROM vocab WHERE tok = ?", (tok,)).fetchone()
+            new_df = (int(vrow[0]) if vrow is not None else 0) + delta
+            if new_df <= 0:
+                if vrow is not None:
+                    con.execute("DELETE FROM vocab WHERE tok = ?", (tok,))
+            elif vrow is None:
+                con.execute("INSERT INTO vocab VALUES (?, ?)", (tok, new_df))
+            else:
+                con.execute("UPDATE vocab SET df_sources = ? WHERE tok = ?", (new_df, tok))
+
+        con.executemany(
+            "INSERT OR REPLACE INTO meta VALUES (?, ?)",
+            [
+                ("n_units", str(n_units)),
+                ("n_sources", str(n_sources)),
+                ("avg_len", f"{avg_dl:.4f}"),
+                ("total_dl", str(total_dl)),
+            ],
+        )
+
+        if doc_meta_rows:
+            con.executemany(
+                "INSERT OR REPLACE INTO doc_meta VALUES (?, ?, ?, ?, ?)",
+                [
+                    (
+                        str(r.get("source") or ""),
+                        int(r.get("meta_line_start") or 0),
+                        int(r.get("meta_line_end") or 0),
+                        str(r.get("title") or ""),
+                        str(r.get("fields_text") or ""),
+                    )
+                    for r in doc_meta_rows
+                    if r.get("source")
+                ],
+            )
+        if doc_targets_rows:
+            con.executemany(
+                "INSERT INTO doc_targets (target_key, target_kind, target_source) VALUES (?, ?, ?)",
+                [(str(k), str(kd), str(src)) for k, kd, src in doc_targets_rows if k and src],
+            )
+        if doc_links_rows:
+            con.executemany(
+                "INSERT INTO doc_links (src_source, target_key, edge_type) VALUES (?, ?, ?)",
+                [(str(src), str(k), str(et)) for src, k, et in doc_links_rows if src and k and et],
+            )
+        if edge_replace_sources:
+            con.execute("DELETE FROM doc_link_candidates")
+            con.execute(
+                "INSERT INTO doc_link_candidates (target_key, cnt, is_singleton) "
+                "SELECT target_key, COUNT(DISTINCT target_source), "
+                "CASE WHEN COUNT(DISTINCT target_source) = 1 THEN 1 ELSE 0 END "
+                "FROM doc_targets GROUP BY target_key"
+            )
+
+        if wiki_rows is not None:
+            con.executescript(
+                """
+                DROP TABLE IF EXISTS fts_wiki;
+                DROP TABLE IF EXISTS wiki_units;
+                DROP TABLE IF EXISTS wiki_vocab;
+                DROP TABLE IF EXISTS wiki_meta;
+                """
+                + _wiki_schema_sql(_supports_contentless_delete())
+            )
+            _populate_wiki_tables(con, wiki_rows)
+
         con.commit()
 
     replace_with_retry(tmp_db, db_path)

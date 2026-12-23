@@ -84,6 +84,8 @@ def _load_all_registered_vaults(config_dir: Path) -> list[dict[str, str]]:
             continue
         kind = str(v.get("kind") or "local").strip().lower()
         if kind == "remote":
+            if bool(v.get("disconnected")):
+                continue
             out.append({"id": vid, "name": str(v.get("name") or vid), "kind": "remote", "path": ""})
             continue
         vpath_s = str(v.get("path") or "").strip()

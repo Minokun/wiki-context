@@ -93,6 +93,8 @@ def _vault_summary_from_console_rec(rec: dict[str, Any]) -> dict[str, str] | Non
         if vpath:
             return _vault_summary_from_local(vid, vpath, fallback_name=str(rec.get("name") or vid))
         return None
+    if bool(rec.get("disconnected")):
+        return None
     name = str(rec.get("name") or rec.get("remote_vault_id") or vid).strip()
     prof = normalize_domain_profile(rec.get("domain_profile"), preserve_meta=False)
     domain = str(prof.get("domain") or "").strip()
@@ -141,6 +143,8 @@ def _collect_catalog_counts(config_dir: Path | str | None = None) -> dict[str, i
             continue
         kind = str(item.get("kind") or "local").strip().lower()
         if kind == "remote":
+            if bool(item.get("disconnected")):
+                continue
             remote_cnt += 1
             eg = str(item.get("cached_vault_llm_egress") or item.get("cached_llm_egress") or "").strip().lower()
             if bool(item.get("cached_sensitive") is True) or eg in {"only_local", "forbid"}:
@@ -215,6 +219,8 @@ def collect_vault_summaries(
                 continue
             rec = console_by_id.get(sid)
             if rec is not None:
+                if rec.get("kind") == "remote" and bool(rec.get("disconnected")):
+                    continue
                 summary = _vault_summary_from_console_rec(rec)
                 if summary is not None:
                     out.append(summary)

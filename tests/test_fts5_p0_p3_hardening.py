@@ -144,10 +144,24 @@ class TestFTS5P0ToP3Hardening(unittest.TestCase):
                 svc.close()
 
             # Verify backward compatibility with pre-existing 2-column `fts_units(head, body)` SQLite files
+            import zlib
+            from wiki_context.search import _source_filename_tokens, encode_fts_token, tokenize
+
             cur = json.loads((v / "mirrors" / ".index" / "current.json").read_text(encoding="utf-8"))
             db_file = v / "mirrors" / ".index" / cur["generation_id"] / "bm25.sqlite"
             with contextlib.closing(sqlite3.connect(str(db_file))) as con:
                 rows_2col = con.execute("SELECT rowid, head, body FROM fts_units").fetchall()
+                if rows_2col and rows_2col[0][1] is None:
+                    # Contentless FTS5 stores no raw text; rebuild 2-col legacy table from `units`
+                    rows_2col = []
+                    for uid, src, heading, text_z in con.execute("SELECT id, source, heading, text_z FROM units").fetchall():
+                        text = zlib.decompress(text_z).decode("utf-8")
+                        head_toks = tokenize(heading or "")
+                        fname_toks = _source_filename_tokens(src or "")
+                        body_toks = tokenize(text)
+                        fts_head = " ".join(encode_fts_token(t) for t in (*head_toks, *fname_toks))
+                        fts_body = " ".join(encode_fts_token(t) for t in body_toks)
+                        rows_2col.append((uid, fts_head, fts_body))
                 con.execute("DROP TABLE fts_units")
                 con.execute("CREATE VIRTUAL TABLE fts_units USING fts5(head, body, tokenize='ascii')")
                 con.executemany("INSERT INTO fts_units(rowid, head, body) VALUES (?, ?, ?)", rows_2col)

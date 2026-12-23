@@ -374,4 +374,25 @@ describe("vaultStatus helpers", () => {
       },
     );
   });
+
+  it("shows neutral disconnected state for soft-disconnected remote vaults", () => {
+    const status = getVaultSidebarStatus({
+      id: "market",
+      kind: "remote",
+      ready: false,
+      disconnected: true,
+      remote_uid: "wxk",
+      wiki_docs: 0,
+      gateway_url: "http://100.64.195.4:8090",
+      path: "http://100.64.195.4:8090/mcp/market",
+    });
+    assert.deepEqual(status, {
+      subtitle: "共享 · 已断开",
+      title: "已手动断开，可随时一键重连",
+      hasUnsynced: false,
+      isError: false,
+      unsyncedCount: 0,
+      pendingCount: 0,
+    });
+  });
 });

@@ -1229,7 +1229,7 @@ def _yaml_single_quote(val: str) -> str:
     return "'" + str(val).replace("'", "''") + "'"
 
 
-def _inspect_dsh_yaml(path: Path) -> tuple[dict[str, dict[str, Any]], int]:
+def _inspect_dsh_yaml(path: Path, *, include_secrets: bool = False) -> tuple[dict[str, dict[str, Any]], int]:
     if not path.is_file():
         return {}, 0
     try:
@@ -1264,6 +1264,7 @@ def _inspect_dsh_yaml(path: Path) -> tuple[dict[str, dict[str, Any]], int]:
             srv_name = ""
             cmd = ""
             url = ""
+            token = ""
             version = 1
             args: list[str] = []
             in_args = False
@@ -1284,6 +1285,8 @@ def _inspect_dsh_yaml(path: Path) -> tuple[dict[str, dict[str, Any]], int]:
                     cmd = _unquote_yaml_scalar(st.split(":", 1)[1])
                 elif st.startswith("url:"):
                     url = _unquote_yaml_scalar(st.split(":", 1)[1])
+                elif st.startswith("WCTX_TOKEN:"):
+                    token = _unquote_yaml_scalar(st.split(":", 1)[1])
                 elif st.startswith(("WCTX_MCP_VERSION:", "KB_MCP_VERSION:")):
                     raw_v = _unquote_yaml_scalar(st.split(":", 1)[1])
                     if raw_v.isdigit():
@@ -1310,7 +1313,7 @@ def _inspect_dsh_yaml(path: Path) -> tuple[dict[str, dict[str, Any]], int]:
                     d_mode = "dingtalk"
                 else:
                     d_mode = "stdio"
-                out[srv_name] = {
+                entry_obj: dict[str, Any] = {
                     "plugin_id": plugin_id,
                     "server_name": srv_name,
                     "mode": d_mode,
@@ -1320,14 +1323,17 @@ def _inspect_dsh_yaml(path: Path) -> tuple[dict[str, dict[str, Any]], int]:
                     "vault_path": _extract_vault_from_args(args),
                     "version": version,
                 }
+                if include_secrets and token:
+                    entry_obj["token"] = token
+                out[srv_name] = entry_obj
             else:
                 other_count += 1
         i = j
     return out, other_count
 
 
-def _read_dsh_wctx_servers(path: Path) -> dict[str, dict[str, Any]]:
-    return _inspect_dsh_yaml(path)[0]
+def _read_dsh_wctx_servers(path: Path, *, include_secrets: bool = False) -> dict[str, dict[str, Any]]:
+    return _inspect_dsh_yaml(path, include_secrets=include_secrets)[0]
 
 
 def _render_dsh_managed_block(
@@ -1424,7 +1430,7 @@ def _patch_dsh_yaml(
     remove_unlisted_wctx: bool = True,
     dsh_plugin_file: Path | None = None,
 ) -> dict[str, Any]:
-    existing = _read_dsh_wctx_servers(path)
+    existing = _read_dsh_wctx_servers(path, include_secrets=True)
     desired_names = {str(s["server_name"]).strip() for s in desired_servers if str(s.get("server_name") or "").strip()}
 
     merged_list = list(desired_servers)
@@ -1442,6 +1448,13 @@ def _patch_dsh_yaml(
                         if dws_home:
                             spec_m["dws_home"] = dws_home
                     merged_list.append(spec_m)
+                elif old_info.get("mode") in {"bridge", "http"} and old_info.get("url"):
+                    merged_list.append({
+                        "server_name": old_name,
+                        "mode": str(old_info.get("mode")),
+                        "url": str(old_info.get("url")),
+                        "token": str(old_info.get("token") or ""),
+                    })
                 elif old_info.get("vault_path"):
                     merged_list.append({"server_name": old_name, "mode": "stdio", "vault_path": old_info["vault_path"]})
     else:
@@ -2731,4 +2744,93 @@ def sync_dingtalk_mcp_clients(
             )
         if sync_magpie:
             _remove_named_server_from_magpie(home, sname)
+    return results
+
+
+def remove_vault_from_configured_clients(
+    server_name: str,
+    *,
+    home: Path | None = None,
+    config_dir: Path | str | None = None,
+    sync_magpie: bool = True,
+    sync_triggers: bool = True,
+) -> list[dict[str, Any]]:
+    """Remove a single vault MCP entry from configured AI clients and refresh their triggers.
+
+    Preserves unrelated vaults, `wiki-kb`, `wiki-memory`, `wiki-dingtalk`, third-party MCP entries,
+    and each client's active hub/legacy topology.
+    """
+    sname = str(server_name or "").strip()
+    if not sname:
+        return []
+
+    cmd, base_args = resolve_wctx_command()
+    results: list[dict[str, Any]] = []
+    for info in inspect_all_clients(home=home):
+        if not (info.get("installed") or info.get("config_exists")):
+            continue
+        cfg_srvs = info.get("configured_servers") or {}
+        if not isinstance(cfg_srvs, dict) or not cfg_srvs:
+            continue
+        spec = CLIENT_BY_ID.get(str(info.get("id") or ""))
+        if spec is None:
+            continue
+
+        res: dict[str, Any] = {
+            "client_id": spec.id,
+            "client_name": spec.name,
+            "path": str(spec.config_path(home)),
+            "written": [],
+            "removed": [],
+        }
+        removed_here = False
+        if sname in cfg_srvs:
+            res = _remove_named_server_from_client(spec, sname, home=home, config_dir=config_dir)
+            removed_here = bool(res.get("removed"))
+
+        has_hub = "wiki-kb" in cfg_srvs
+        if sync_triggers and (removed_here or has_hub):
+            from .agent_triggers import sync_client_triggers
+
+            if has_hub:
+                remaining_specs: list[dict[str, Any]] = []
+                for nm, sinfo in cfg_srvs.items():
+                    if nm == sname:
+                        continue
+                    if nm == "wiki-kb" or nm == "wiki-memory":
+                        converted = _dsh_info_to_server_spec(nm, sinfo) if isinstance(sinfo, dict) else None
+                        remaining_specs.append(
+                            converted
+                            or {
+                                "server_name": nm,
+                                "mode": "hub" if nm == "wiki-kb" else "memory",
+                            }
+                        )
+                if not any(x.get("server_name") == "wiki-kb" for x in remaining_specs):
+                    remaining_specs.insert(0, {"server_name": "wiki-kb", "mode": "hub"})
+            else:
+                remaining_specs = []
+                for nm, sinfo in cfg_srvs.items():
+                    if nm == sname:
+                        continue
+                    if isinstance(sinfo, dict):
+                        converted = _dsh_info_to_server_spec(nm, sinfo)
+                        if converted is not None:
+                            remaining_specs.append(converted)
+                            continue
+                        mode = str(sinfo.get("mode") or "stdio").strip().lower()
+                        remaining_specs.append({"server_name": nm, "mode": mode})
+            res["triggers"] = sync_client_triggers(
+                spec.id,
+                remaining_specs,
+                cmd=cmd,
+                base_args=base_args,
+                home=home,
+                config_dir=config_dir,
+                prefer_console_catalog=False,
+            )
+        results.append(res)
+
+    if sync_magpie:
+        _remove_named_server_from_magpie(home, sname)
     return results

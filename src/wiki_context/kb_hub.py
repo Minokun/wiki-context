@@ -265,6 +265,8 @@ class VaultRegistry:
                     prof = normalize_domain_profile(raw.get("domain_profile"), preserve_meta=True) if isinstance(raw.get("domain_profile"), dict) else {}
                     manual_desc = str(raw.get("manual_description") or "").strip()
                     if kind == "remote":
+                        if bool(raw.get("disconnected")):
+                            continue
                         egress = str(raw.get("cached_vault_llm_egress") or raw.get("cached_llm_egress") or raw.get("llm_egress") or "undeclared").strip().lower()
                         sup_s = raw.get("cached_supports_search")
                         entries[vid] = VaultRegistryEntry(

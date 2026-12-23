@@ -1092,6 +1092,24 @@ export const api = {
       latency_ms: number;
       error: string;
     }>("/api/remotes/test", { vault_id }),
+  disconnectRemote: (payload: { vault_id: string; sync_clients?: boolean }) =>
+    requestJson<{
+      vault_id: string;
+      disconnected: boolean;
+      disconnected_at?: string;
+      client_sync?: { client_id: string; client_name: string }[];
+    }>("/api/remotes/disconnect", payload),
+  reconnectRemote: (payload: { vault_id: string; sync_clients?: boolean }) =>
+    requestJson<{
+      vault_id: string;
+      gateway_url: string;
+      uid: string;
+      groups: string[];
+      docs: number;
+      sections: number;
+      disconnected: boolean;
+      client_sync?: { client_id: string; client_name: string }[];
+    }>("/api/remotes/reconnect", payload),
 
   // Tokens & ACL
   createToken: (payload: {

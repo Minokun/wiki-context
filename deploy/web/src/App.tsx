@@ -409,7 +409,7 @@ const AppInner: React.FC = () => {
             applyOverviewSnapshot(ov);
             setLoading(false);
             const hasRemoteOrPending = ov.vaults.some(
-              (v) => v.probe_pending || v.kind === "remote",
+              (v) => v.probe_pending || (v.kind === "remote" && !v.disconnected),
             );
             if (hasRemoteOrPending) {
               void api
@@ -486,7 +486,7 @@ const AppInner: React.FC = () => {
   }, [hasHydratingVault]);
 
   // Low-frequency 30s silent heartbeat when remote vaults exist so gateway disconnects surface automatically
-  const hasRemoteVault = Boolean(overview?.vaults?.some((v) => v.kind === "remote"));
+  const hasRemoteVault = Boolean(overview?.vaults?.some((v) => v.kind === "remote" && !v.disconnected));
   useEffect(() => {
     if (!hasRemoteVault) return;
     const silentProbe = () => {

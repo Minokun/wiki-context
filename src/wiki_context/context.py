@@ -104,33 +104,57 @@ def select_prioritized_visual_assets(
 
 _PROJECT_CODE_RE = re.compile(r"\b([A-Z]{2,4}\d{2}-\d{1,3})\b", re.I)
 _LINE_ENTITY_RE = re.compile(
-    r"([\u4e00-\u9fff]{2,4})(?:市域|轨道交通|地铁|机场)?([A-Za-z]?\d{1,3}号线|S\d{1,2}线?|机场线|市域线)"
+    r"([\u4e00-\u9fff]{2,6}?)\s*(?:市)?\s*(?:城市轨道交通|市域铁路|市域快线|市域|轨道交通|地铁|轻轨|机场)?\s*"
+    r"([A-Za-z]?\d{1,3}\s*号线|S\d{1,2}\s*线?|机场线|市域线)"
 )
 _NAMED_LINE_RE = re.compile(r"(成德线|成眉线|宁象市域线|宁象线)")
+_NON_CITY_LINE_PREFIXES = frozenset({
+    "轨道交通", "城市轨道", "城市轨", "市域铁路", "市域快线", "招标文件", "投标文件",
+    "项目名称", "工程名称", "供电系统", "直流牵引", "关于", "针对", "查询", "查找",
+    "查看", "对比", "分析", "统计", "请问", "帮我", "汇总", "对照", "全国", "所有",
+    "任何城市", "某城市", "各城市", "本工程", "本项目", "该工程", "该项目", "地铁",
+    "轻轨", "城市", "市域", "铁路",
+})
+_CITY_VERB_PREFIXES = (
+    "查找", "查看", "查询", "对比", "关于", "针对", "帮我", "请问", "分析", "统计", "检索",
+    "查", "看", "问", "和", "与", "及", "或", "跟", "对", "在", "从", "比",
+)
 
 
-def _extract_explicit_project_markers(text: str, focus_terms: list[str] | None = None) -> dict[str, set[str]]:
+def _normalize_city_name(raw_city: str) -> str:
+    city = (raw_city or "").strip()
+    for prefix in _CITY_VERB_PREFIXES:
+        if city.startswith(prefix) and len(city) - len(prefix) >= 2:
+            city = city[len(prefix):]
+    if city.endswith("市") and len(city) >= 3:
+        city = city[:-1]
+    if len(city) < 2 or city in _NON_CITY_LINE_PREFIXES:
+        return ""
+    if any(tok in city for tok in ("轨道", "招标", "投标", "项目", "工程", "文件", "系统", "设备", "供电")):
+        return ""
+    return city
+
+
+def _extract_explicit_project_markers(text: str, focus_terms: list[str] | None = None) -> dict[str, set]:
     """Extract explicit project codes and transit line entities from query + focus_terms."""
     combined = " ".join([text or "", *(focus_terms or [])])
     codes = {m.group(1).upper() for m in _PROJECT_CODE_RE.finditer(combined)}
     lines: set[tuple[str, str]] = set()
     for m in _LINE_ENTITY_RE.finditer(combined):
-        city = m.group(1)
-        line = m.group(2).upper()
-        # Trim common query verbs accidentally glued before city name
-        for prefix in ("查找", "查看", "查询", "对比", "关于", "针对", "帮我", "请问", "分析", "统计"):
-            if city.startswith(prefix) and len(city) - len(prefix) >= 2:
-                city = city[len(prefix):]
-        lines.add((city, line))
+        city = _normalize_city_name(m.group(1))
+        line = re.sub(r"\s+", "", m.group(2)).upper()
+        if city and line:
+            lines.add((city, line))
     named = {m.group(1) for m in _NAMED_LINE_RE.finditer(combined)}
     return {"codes": codes, "lines": lines, "named": named}
 
 
 def _blob_matches_project(blob: str, markers: dict[str, set]) -> bool:
     blob_u = blob.upper()
+    blob_compact_u = re.sub(r"\s+", "", blob_u)
     if any(code in blob_u for code in markers["codes"]):
         return True
-    if any((city in blob and line in blob_u) for city, line in markers["lines"]):
+    if any((city in blob and line in blob_compact_u) for city, line in markers["lines"]):
         return True
     if any(name in blob for name in markers["named"]):
         return True
@@ -138,16 +162,31 @@ def _blob_matches_project(blob: str, markers: dict[str, set]) -> bool:
 
 
 def _blob_has_other_project(blob: str, markers: dict[str, set]) -> bool:
-    blob_u = blob.upper()
     other_codes = {m.group(1).upper() for m in _PROJECT_CODE_RE.finditer(blob)}
     if other_codes and not (other_codes & markers["codes"]):
-        # Only treat as another project when target markers didn't match this blob
         return True
-    for m in _LINE_ENTITY_RE.finditer(blob):
-        city = m.group(1)
-        line = m.group(2).upper()
-        if markers["lines"] and all(city != c and line != l for c, l in markers["lines"]):
-            return True
+    if markers["lines"]:
+        blob_lines: set[tuple[str, str]] = set()
+        for m in _LINE_ENTITY_RE.finditer(blob):
+            city = _normalize_city_name(m.group(1))
+            line = re.sub(r"\s+", "", m.group(2)).upper()
+            if city and line:
+                blob_lines.add((city, line))
+        # A line entity conflicts unless BOTH city AND line match one of the queried markers
+        if blob_lines and all((city != c or line != l) for city, line in blob_lines for c, l in markers["lines"]):
+            # Double-check: ensure blob doesn't contain any requested (city, line) pair via path+title split
+            blob_compact_u = re.sub(r"\s+", "", blob.upper())
+            if not any((c in blob and l in blob_compact_u) for c, l in markers["lines"]):
+                return True
+        # Catch path/header with same line number and no target city (e.g. "B北京/.../17号线招标文件")
+        target_cities = {c for c, _ in markers["lines"]}
+        target_lines = {l for _, l in markers["lines"]}
+        blob_compact_u = re.sub(r"\s+", "", blob.upper())
+        if any(l in blob_compact_u for l in target_lines) and not any(c in blob for c in target_cities):
+            for m_city in re.finditer(r"(?:^|[/\s（(])[A-Z]?([\u4e00-\u9fff]{2,4})(?:市)?(?:地铁|轨道|/|[\s\d])", blob):
+                cand_c = _normalize_city_name(m_city.group(1))
+                if cand_c and cand_c not in target_cities:
+                    return True
     return False
 
 
@@ -552,6 +591,73 @@ class SynonymBook:
         for added, _ in self.expand_structured(text):
             out.extend(added)
         return out
+
+
+# -- Built-in Bidding Colloquial Intent Expansion (P1-1, strict 1-hop) ------ #
+
+_BUILTIN_BIDDING_SYNONYM_GROUPS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
+    (
+        ("主要交付", "交付什么", "交哪些东西", "卖什么设备", "供什么货", "要供哪些货", "提供什么设备", "采购什么", "买什么设备"),
+        ("供货范围", "设备清单", "技术文件交付", "招标内容与范围"),
+    ),
+    (
+        ("质保期多久", "质保期", "保修期", "保多久", "质保几年"),
+        ("质量保证期", "缺陷责任期", "质量保证"),
+    ),
+    (
+        ("多久交货", "什么时候交货", "交货周期", "工期"),
+        ("交货期", "进度要求", "供货周期"),
+    ),
+    (
+        ("业绩门槛", "业绩条件", "需要哪些业绩", "投标业绩", "什么业绩"),
+        ("投标人资格要求", "资格要求", "同类线路投运业绩", "评审办法"),
+    ),
+    (
+        ("怎么对接", "对接接口", "接口怎么划分"),
+        ("接口界面", "通信接口", "硬接线", "技术协议"),
+    ),
+)
+
+_SOFT_YEAR_RE = re.compile(r"(?<!\d)(20[12]\d)(?!\d)")
+_SOFT_STAGE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("澄清", ("澄清", "补遗", "答疑")),
+    ("招标", ("招标", "邀标", "公告", "询价")),
+    ("投标", ("投标", "报价", "偏离表")),
+    ("合同", ("合同", "补充协议")),
+    ("验收", ("验收", "调试", "试验")),
+    ("规范", ("技术规范", "规格书", "技术要求")),
+)
+
+
+def _expand_builtin_bidding_intent_structured(text: str) -> list[tuple[list[str], list[str]]]:
+    """Strict 1-hop colloquial -> bidding canonical term expansion."""
+    low = (text or "").lower()
+    if not low:
+        return []
+    matched: list[tuple[list[str], list[str]]] = []
+    seen: set[str] = set()
+    for triggers, canonicals in _BUILTIN_BIDDING_SYNONYM_GROUPS:
+        if any(tr.lower() in low for tr in triggers):
+            added: list[str] = []
+            for c in canonicals:
+                cl = c.lower()
+                if cl not in low and cl not in seen:
+                    seen.add(cl)
+                    added.append(c)
+            if added:
+                matched.append((added, list(triggers)))
+    return matched
+
+
+def _expand_builtin_bidding_intent(text: str) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for added, _ in _expand_builtin_bidding_intent_structured(text):
+        for term in added:
+            if term not in seen:
+                seen.add(term)
+                out.append(term)
+    return out
 
 
 # -- Query Plan & Concept Extraction ---------------------------------------- #
@@ -1019,6 +1125,28 @@ def build_query_plan(
             if not merged and syn_toks:
                 groups.append(set(syn_toks))
 
+    for added_cans, all_triggers in _expand_builtin_bidding_intent_structured(syn_input):
+        for ac in added_cans:
+            if ac not in auto_syns:
+                auto_syns.append(ac)
+        trig_toks_b: set[str] = set()
+        for tr in all_triggers:
+            tt, _ = tokenize_query(tr)
+            trig_toks_b.update(tt)
+        syn_toks_b: list[str] = []
+        for ac in added_cans:
+            at, _ = tokenize_query(ac)
+            syn_toks_b.extend(at)
+        for st_tok in syn_toks_b:
+            weights[st_tok] = max(weights.get(st_tok, 0.0), 0.62)
+        merged_b = False
+        for grp in groups:
+            if grp & trig_toks_b:
+                grp.update(syn_toks_b)
+                merged_b = True
+        if not merged_b and syn_toks_b:
+            groups.append(set(syn_toks_b))
+
     ext_terms = [str(t).strip() for t in (expanded_terms or ()) if str(t).strip()][:6]
     if ext_terms:
         for phrase in ext_terms:
@@ -1406,21 +1534,83 @@ class ContextPackEngine:
             l2_candidates.sort(key=_hit_sort_key)
 
         explicit_proj = _extract_explicit_project_markers(q, plan.focus_terms)
+        project_conflict_only = False
         if l2_candidates and (explicit_proj["codes"] or explicit_proj["lines"] or explicit_proj["named"]):
-            matched_flags = [
+            hdr_match_flags = [
                 _blob_matches_project(
-                    f"{h.get('source') or ''} {h.get('heading') or ''} {str(h.get('text') or '')[:300]}",
+                    f"{h.get('source') or ''} {h.get('heading') or ''}",
                     explicit_proj,
                 )
                 for h in l2_candidates
             ]
+            matched_flags = [
+                hdr_m
+                or _blob_matches_project(
+                    str(h.get("text") or "")[:300],
+                    explicit_proj,
+                )
+                for h, hdr_m in zip(l2_candidates, hdr_match_flags)
+            ]
             if any(matched_flags):
-                for h, is_match in zip(l2_candidates, matched_flags):
+                for h, is_match, is_hdr_match in zip(l2_candidates, matched_flags, hdr_match_flags):
                     src_hdr = f"{h.get('source') or ''} {h.get('heading') or ''}"
-                    if is_match:
-                        h["score"] = round(float(h.get("score") or 0.0) * 1.35, 4)
+                    if is_hdr_match:
+                        h["score"] = round(float(h.get("score") or 0.0) * 1.45, 4)
+                    elif is_match:
+                        h["score"] = round(float(h.get("score") or 0.0) * 1.25, 4)
                     elif _blob_has_other_project(src_hdr, explicit_proj):
                         h["score"] = round(float(h.get("score") or 0.0) * 0.20, 4)
+                l2_candidates.sort(key=_hit_sort_key)
+            else:
+                saw_conflict = False
+                for h in l2_candidates:
+                    src_hdr = f"{h.get('source') or ''} {h.get('heading') or ''}"
+                    if _blob_has_other_project(src_hdr, explicit_proj):
+                        h["score"] = round(float(h.get("score") or 0.0) * 0.25, 4)
+                        saw_conflict = True
+                if saw_conflict:
+                    project_conflict_only = True
+                    l2_candidates.sort(key=_hit_sort_key)
+
+        if l2_candidates:
+            q_years = set(_SOFT_YEAR_RE.findall(q))
+            q_stages = {k for k, kws in _SOFT_STAGE_RULES if any(kw in q for kw in kws)}
+            bidding_targets = _expand_builtin_bidding_intent(q)
+            q_cities = {c for c, _ in explicit_proj["lines"]}
+            is_multi_city = len(q_cities) >= 2
+            if q_years or q_stages or bidding_targets or is_multi_city:
+                for h in l2_candidates:
+                    src_hdr = f"{h.get('source') or ''} {h.get('heading') or ''}"
+                    hd = str(h.get("heading") or "")
+                    txt = str(h.get("text") or "")
+                    mult = 1.0
+                    if q_years and not is_multi_city:
+                        h_years = set(_SOFT_YEAR_RE.findall(src_hdr))
+                        if h_years & q_years:
+                            mult *= 1.15
+                        elif h_years:
+                            mult *= 0.78
+                    if q_stages and not is_multi_city:
+                        h_stages = {k for k, kws in _SOFT_STAGE_RULES if any(kw in src_hdr for kw in kws)}
+                        if h_stages & q_stages:
+                            mult *= 1.15
+                        elif h_stages:
+                            mult *= 0.85
+                    if bidding_targets:
+                        hd_hits = sum(1 for t in bidding_targets if t in hd)
+                        tx_hits = sum(1 for t in bidding_targets if t in txt[:600])
+                        if hd_hits >= 2:
+                            mult *= 1.45
+                        elif hd_hits == 1:
+                            mult *= 1.28
+                        elif tx_hits >= 1:
+                            mult *= 1.10
+                    if is_multi_city:
+                        full_blob = f"{src_hdr} {txt}"
+                        if all(c in full_blob for c in q_cities):
+                            mult *= 1.35
+                    if mult != 1.0:
+                        h["score"] = round(float(h.get("score") or 0.0) * mult, 4)
                 l2_candidates.sort(key=_hit_sort_key)
 
         if include_debug and not acl_filter.allow_all:
@@ -2065,6 +2255,18 @@ class ContextPackEngine:
             docs_by_src=docs_by_src,
             omit_query=omit_query,
         )
+        if project_conflict_only and len(boundary_notes) < 6:
+            req_labels = sorted(
+                {*(f"{c}{l}" for c, l in explicit_proj["lines"]), *explicit_proj["codes"], *explicit_proj["named"]}
+            )
+            if req_labels:
+                is_zh_note = any("\u4e00" <= ch <= "\u9fff" for ch in q)
+                shown_req = "、".join(req_labels[:2])
+                boundary_notes.append(
+                    f"未在当前库中找到与「{shown_req}」直接匹配的文档；已对其他城市或项目的结果降权，请核对来源归属"
+                    if is_zh_note
+                    else f"No direct document match found for [{shown_req}]; results from other cities/projects were demoted"
+                )
 
         memory_covered: list[str] = []
         if missing_concepts and federated_blocks:
@@ -3917,7 +4119,10 @@ class ContextPackEngine:
         low_lbl = lbl.lower().strip()
         if not low_lbl:
             return True
-        syns = synonym_book.expand(lbl) if synonym_book is not None else []
+        syns = list(synonym_book.expand(lbl)) if synonym_book is not None else []
+        for b_syn in _expand_builtin_bidding_intent(lbl):
+            if b_syn not in syns:
+                syns.append(b_syn)
 
         # P-03: Structured standard identifiers (`GB/T 49999`, `TB/T 3590`, `IEC 61373`) must match intact with digit boundary
         if _STRUCTURED_STD_RE.fullmatch(lbl):

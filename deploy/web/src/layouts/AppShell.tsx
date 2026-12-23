@@ -329,13 +329,15 @@ export const AppShell: React.FC<AppShellProps> = ({
                 className={`h-2 w-2 rounded-full ${
                   isSelectedSyncing
                     ? "animate-pulse bg-cyan-500"
-                    : selectedVault?.kind === "remote" && !selectedVault.ready
-                      ? "bg-rose-500"
-                      : selectedVault?.ready
-                        ? "bg-emerald-500"
-                        : selectedVault?.hydrating
-                          ? "bg-amber-500"
-                          : "bg-slate-400"
+                    : selectedVault?.kind === "remote" && selectedVault.disconnected
+                      ? "bg-slate-400"
+                      : selectedVault?.kind === "remote" && !selectedVault.ready
+                        ? "bg-rose-500"
+                        : selectedVault?.ready
+                          ? "bg-emerald-500"
+                          : selectedVault?.hydrating
+                            ? "bg-amber-500"
+                            : "bg-slate-400"
                 }`}
               />
               <span className="truncate text-[13px] font-bold text-[var(--ink-primary)]">
@@ -363,9 +365,11 @@ export const AppShell: React.FC<AppShellProps> = ({
                   }`
                 : selectedVault
                   ? selectedVault.kind === "remote"
-                    ? selectedVault.ready
-                      ? `${selectedVault.remote_uid ? `共享 · ${selectedVault.remote_uid} · ` : "共享 · "}${selectedVault.docs} 篇文档`
-                      : "远程连接异常（点击检查或更新密钥）"
+                    ? selectedVault.disconnected
+                      ? "远程连接已断开（可随时一键重连）"
+                      : selectedVault.ready
+                        ? `${selectedVault.remote_uid ? `共享 · ${selectedVault.remote_uid} · ` : "共享 · "}${selectedVault.docs} 篇文档`
+                        : "远程连接异常（点击检查或更新密钥）"
                     : (selectedVault.unsynced_count || 0) > 0
                       ? `${selectedVault.docs} 篇文档 · 待同步 ${selectedVault.unsynced_count} 项`
                       : `${selectedVault.docs} 篇文档 · ${selectedVault.wiki_docs} 篇已整理`
@@ -384,6 +388,7 @@ export const AppShell: React.FC<AppShellProps> = ({
                 {vaults.map((v) => {
                   const selected = v.id === (selectedVault?.id || "");
                   const isRemote = v.kind === "remote";
+                  const isRemoteDisconnected = isRemote && Boolean(v.disconnected);
                   const activeJob = compileJobs?.[v.id] || v.compile_job;
                   const isCompiling = activeJob?.status === "running";
                   const activeSyncJob =
@@ -405,7 +410,7 @@ export const AppShell: React.FC<AppShellProps> = ({
                           : selected
                             ? "border border-[var(--accent)]/45 bg-[var(--bg-surface)] shadow-2xs"
                             : "border border-transparent bg-transparent hover:bg-[var(--bg-surface)]/65"
-                      }`}
+                      } ${isRemoteDisconnected ? "opacity-65" : ""}`}
                     >
                       <div className="flex min-w-0 items-center gap-2">
                         <BrandGlyph
@@ -428,11 +433,13 @@ export const AppShell: React.FC<AppShellProps> = ({
                             className={`truncate text-xs ${
                               isSyncing
                                 ? "font-medium text-cyan-700 dark:text-cyan-300"
-                                : isRemote && !v.ready
-                                  ? "text-rose-600 dark:text-rose-400"
-                                  : status.hasUnsynced
-                                    ? "font-medium text-amber-700 dark:text-amber-400"
-                                    : "text-[var(--ink-muted)]"
+                                : isRemoteDisconnected
+                                  ? "text-[var(--ink-muted)]"
+                                  : isRemote && !v.ready
+                                    ? "text-rose-600 dark:text-rose-400"
+                                    : status.hasUnsynced
+                                      ? "font-medium text-amber-700 dark:text-amber-400"
+                                      : "text-[var(--ink-muted)]"
                             }`}
                           >
                             {status.subtitle}
@@ -452,20 +459,27 @@ export const AppShell: React.FC<AppShellProps> = ({
                             : "整理中"}
                         </span>
                       ) : isRemote ? (
-                        <span
-                          className={`inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-xs font-medium ${
-                            v.ready
-                              ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300"
-                              : "bg-rose-50 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300"
-                          }`}
-                        >
+                        isRemoteDisconnected ? (
+                          <span className="inline-flex shrink-0 items-center gap-1 rounded bg-slate-200 px-1.5 py-0.5 text-xs font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-400">
+                            <span className="h-1.5 w-1.5 rounded-full bg-slate-400" />
+                            已断开
+                          </span>
+                        ) : (
                           <span
-                            className={`h-1.5 w-1.5 rounded-full ${
-                              v.ready ? "bg-emerald-500" : "bg-rose-500"
+                            className={`inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-xs font-medium ${
+                              v.ready
+                                ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300"
+                                : "bg-rose-50 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300"
                             }`}
-                          />
-                          {v.ready ? "在线" : "离线"}
-                        </span>
+                          >
+                            <span
+                              className={`h-1.5 w-1.5 rounded-full ${
+                                v.ready ? "bg-emerald-500" : "bg-rose-500"
+                              }`}
+                            />
+                            {v.ready ? "在线" : "离线"}
+                          </span>
+                        )
                       ) : v.hydrating ? (
                         <span className="shrink-0 rounded bg-amber-100 px-1.5 py-0.5 text-xs font-medium text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
                           授权中

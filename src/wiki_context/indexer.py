@@ -32,6 +32,7 @@ from .search import (
     is_excluded_source,
     load_exclude_patterns,
     refresh_wiki_fts_sqlite,
+    update_fts_sqlite_incremental,
 )
 from .state_lock import atomic_write_bytes, atomic_write_text, file_lock, replace_with_retry
 from .time_utils import SHANGHAI_TZ, compact_slug_shanghai, iso_shanghai, to_shanghai_iso
@@ -688,7 +689,80 @@ def _collect_wiki_sections(cfg: VaultConfig, indexed_hashes: dict[str, str]) -> 
     return wiki_sections, wiki_doc_count
 
 
+def _compute_config_signature(cfg: VaultConfig, exclude_pats: tuple[str, ...]) -> str:
+    h = hashlib.sha256()
+    h.update(f"schema={SCHEMA_VERSION};policy={POLICY_VERSION};".encode("utf-8"))
+    h.update(json.dumps(cfg.config_signature_dict(), sort_keys=True).encode("utf-8"))
+    h.update(json.dumps(list(exclude_pats), ensure_ascii=False).encode("utf-8"))
+    return h.hexdigest()
+
+
+def _mirror_file_stat(cfg: VaultConfig, mirror_rel: str) -> tuple[int, int, int, int] | None:
+    """Return `(md_size, md_mtime_ns, sidecar_size, sidecar_mtime_ns)` or None if missing."""
+    m_path = cfg.mirrors_root / mirror_rel
+    try:
+        if m_path.is_symlink() or not m_path.is_file():
+            return None
+        st = m_path.stat()
+    except OSError:
+        return None
+    orig_rel = mirror_rel[:-3] if mirror_rel.endswith(".md") else mirror_rel
+    sc_path = cfg.mirrors_root / f"{orig_rel}.json"
+    sc_size = -1
+    sc_mtime = -1
+    try:
+        if sc_path.is_file() and not sc_path.is_symlink():
+            sc_st = sc_path.stat()
+            sc_size = int(sc_st.st_size)
+            sc_mtime = int(sc_st.st_mtime_ns)
+    except OSError:
+        pass
+    return (int(st.st_size), int(st.st_mtime_ns), sc_size, sc_mtime)
+
+
+def _stream_filter_jsonl(
+    src_path: Path,
+    dst_path: Path,
+    drop_sources: set[str],
+    append_rows: list[dict],
+) -> dict:
+    """Byte-copy unchanged JSONL rows (skipping `drop_sources`), append `append_rows`, compute SHA-256."""
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst_path.with_name(f".{dst_path.name}.tmp-{os.getpid()}-{secrets.token_hex(4)}")
+    h = hashlib.sha256()
+    total_bytes = 0
+    lines = 0
+    # Fast byte-level precheck: only JSON-parse lines that contain one of the dropped source substrings
+    drop_needles = [s.encode("utf-8") for s in drop_sources if s]
+    drop_needles_esc = [json.dumps(s, ensure_ascii=True)[1:-1].encode("utf-8") for s in drop_sources if s]
+    all_needles = tuple(dict.fromkeys([*drop_needles, *drop_needles_esc]))
+    with src_path.open("rb") as rfh, tmp.open("wb") as wfh:
+        for raw in rfh:
+            if not raw.strip():
+                continue
+            if all_needles and any(n in raw for n in all_needles):
+                try:
+                    obj = json.loads(raw.decode("utf-8"))
+                    if isinstance(obj, dict) and str(obj.get("source") or "") in drop_sources:
+                        continue
+                except (UnicodeDecodeError, ValueError):
+                    pass
+            wfh.write(raw)
+            h.update(raw)
+            total_bytes += len(raw)
+            lines += 1
+        for r in append_rows:
+            raw = (json.dumps(r, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+            wfh.write(raw)
+            h.update(raw)
+            total_bytes += len(raw)
+            lines += 1
+    replace_with_retry(tmp, dst_path)
+    return {"lines": lines, "bytes": total_bytes, "sha256": h.hexdigest()}
+
+
 def _link_or_copy(src: Path, dst: Path) -> None:
+    dst.unlink(missing_ok=True)
     try:
         os.link(src, dst)
     except OSError:
@@ -821,6 +895,8 @@ def rebuild_index(
     lock_path = cfg.index_root / ".build.lock"
     with file_lock(lock_path, blocking=True, busy_message="Another index build is running on this vault"):
 
+        exclude_pats = load_exclude_patterns(cfg.root)
+        config_sig = _compute_config_signature(cfg, exclude_pats)
         primary_sig = _compute_primary_signature(cfg)
         sig = _compute_input_signature(cfg, primary_sig=primary_sig)
         cur_path = cfg.index_root / "current.json"
@@ -902,18 +978,24 @@ def rebuild_index(
                         "wiki_sections": len(wiki_sections),
                     }
                     _atomic_write_text(gen_dir / "summary.json", json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
+                    if (prev_gen_dir / "mirror_state.json").is_file():
+                        _link_or_copy(prev_gen_dir / "mirror_state.json", gen_dir / "mirror_state.json")
                     refresh_wiki_fts_sqlite(prev_gen_dir / "bm25.sqlite", gen_dir / "bm25.sqlite", wiki_fts_rows)
 
                     for fname in ("wiki_sections.jsonl", "summary.json"):
                         dst = cfg.index_root / fname
                         tmp_dst = cfg.index_root / f".{fname}.tmp-{os.getpid()}-{secrets.token_hex(4)}"
-                        shutil.copy2(gen_dir / fname, tmp_dst)
+                        _link_or_copy(gen_dir / fname, tmp_dst)
                         replace_with_retry(tmp_dst, dst)
-                    for fname in ("docs.jsonl", "pages.jsonl", "sections.jsonl"):
+                    for fname in ("docs.jsonl", "pages.jsonl", "sections.jsonl", "mirror_state.json"):
+                        if not (gen_dir / fname).is_file():
+                            continue
                         dst = cfg.index_root / fname
+                        if fname == "mirror_state.json":
+                            continue
                         if not dst.is_file():
                             tmp_dst = cfg.index_root / f".{fname}.tmp-{os.getpid()}-{secrets.token_hex(4)}"
-                            shutil.copy2(gen_dir / fname, tmp_dst)
+                            _link_or_copy(gen_dir / fname, tmp_dst)
                             replace_with_retry(tmp_dst, dst)
 
                     current_payload = {
@@ -923,6 +1005,7 @@ def rebuild_index(
                         "generated_at": now_iso,
                         "input_signature": sig,
                         "primary_signature": primary_sig,
+                        "config_signature": config_sig,
                         "file_stats": {
                             "docs.jsonl": prev_fstats["docs.jsonl"],
                             "pages.jsonl": prev_fstats["pages.jsonl"],
@@ -938,6 +1021,414 @@ def rebuild_index(
                 except (OSError, ValueError, KeyError, sqlite3.Error):
                     # Clean up any partial fast-path generation dir and fall back cleanly to full rebuild
                     shutil.rmtree(gen_dir, ignore_errors=True)
+
+        # Incremental Layer-2 fast path: when config/schema/policy match and only a small subset of
+        # mirrors changed (add/modify/delete) without touching duplicate groups, clone `bm25.sqlite`,
+        # apply exact per-source SQLite FTS5 + vocab DF deltas, and byte-filter JSONL artifacts.
+        if (
+            not force
+            and cur_meta is not None
+            and cur_meta.get("schema_version") == SCHEMA_VERSION
+            and cur_meta.get("config_signature") == config_sig
+        ):
+            prev_gen_id = str(cur_meta.get("generation_id") or "")
+            prev_gen_dir = cfg.index_root / prev_gen_id if prev_gen_id else None
+            prev_state_path = (prev_gen_dir / "mirror_state.json") if prev_gen_dir is not None else None
+            prev_fstats = cur_meta.get("file_stats") if isinstance(cur_meta.get("file_stats"), dict) else {}
+            if (
+                prev_gen_dir is not None
+                and prev_state_path is not None
+                and prev_state_path.is_file()
+                and (prev_gen_dir / "bm25.sqlite").is_file()
+                and (prev_gen_dir / "summary.json").is_file()
+                and all((prev_gen_dir / f).is_file() and f in prev_fstats for f in ("docs.jsonl", "pages.jsonl", "sections.jsonl"))
+            ):
+                inc_gen_dir: Path | None = None
+                try:
+                    prev_state_raw = json.loads(prev_state_path.read_text(encoding="utf-8"))
+                    prev_state: dict[str, dict] = prev_state_raw if isinstance(prev_state_raw, dict) else {}
+                    manifest_inc: dict = {}
+                    mp_inc = cfg.mirrors_root / ".manifest.json"
+                    if mp_inc.is_file():
+                        manifest_inc = json.loads(mp_inc.read_text(encoding="utf-8"))
+                    cur_entries: dict[str, tuple[dict | None, bool, tuple[int, int, int, int]]] = {}
+                    seen_inc: set[str] = set()
+                    for src_rel, entry in sorted(manifest_inc.items()):
+                        if not isinstance(entry, dict):
+                            continue
+                        m_rel = str(entry.get("mirror") or f"{src_rel}.md").lstrip("/")
+                        seen_inc.add(m_rel)
+                        st_t = _mirror_file_stat(cfg, m_rel)
+                        if st_t is not None:
+                            cur_entries[m_rel] = (entry, False, st_t)
+                    if cfg.mirrors_root.is_dir():
+                        for mp in sorted(cfg.mirrors_root.rglob("*.md")):
+                            rel = mp.relative_to(cfg.mirrors_root).as_posix()
+                            if rel in seen_inc or rel in {"INDEX.md", "索引.md"} or rel.startswith("."):
+                                continue
+                            st_t = _mirror_file_stat(cfg, rel)
+                            if st_t is not None:
+                                cur_entries[rel] = (None, True, st_t)
+
+                    added_rels = [r for r in cur_entries if r not in prev_state]
+                    removed_rels = [r for r in prev_state if r not in cur_entries]
+                    modified_rels: list[str] = []
+                    for r, (entry, is_orph, st_t) in cur_entries.items():
+                        pst = prev_state.get(r)
+                        if pst is None:
+                            continue
+                        cur_hash = str((entry.get("hash") if isinstance(entry, dict) else "") or pst.get("hash") or "")
+                        if (
+                            pst.get("size") != st_t[0]
+                            or pst.get("mtime_ns") != st_t[1]
+                            or pst.get("sidecar_size") != st_t[2]
+                            or pst.get("sidecar_mtime_ns") != st_t[3]
+                            or bool(pst.get("is_orphan")) != is_orph
+                            or (entry is not None and cur_hash != str(pst.get("hash") or ""))
+                        ):
+                            modified_rels.append(r)
+
+                    changed_rels = [*added_rels, *modified_rels, *removed_rels]
+                    inc_limit = max(50, int(len(prev_state) * 0.10))
+                    if 0 < len(changed_rels) <= inc_limit and len(prev_state) > 0:
+                        # Abort to full rebuild if any removed/modified source participates in a dup group
+                        touches_dup = any(bool(prev_state[r].get("has_dup_group")) for r in (*removed_rels, *modified_rels))
+                        if not touches_dup:
+                            # Load prev docs once to check duplicate collisions for new/modified docs and build indexed_hashes
+                            prev_hashes_set: set[str] = set()
+                            prev_stems_set: set[tuple[str, str, str]] = set()
+                            prev_docs_by_src: dict[str, dict] = {}
+                            drop_srcs: set[str] = {str(prev_state[r].get("source") or "") for r in (*removed_rels, *modified_rels) if prev_state[r].get("source")}
+                            with (prev_gen_dir / "docs.jsonl").open("r", encoding="utf-8") as dfh:
+                                for raw_ln in dfh:
+                                    if not raw_ln.strip():
+                                        continue
+                                    drow = json.loads(raw_ln)
+                                    ds = str(drow.get("source") or "")
+                                    prev_docs_by_src[ds] = drow
+                                    if ds in drop_srcs:
+                                        continue
+                                    sh_v = str(drow.get("source_hash") or "")
+                                    if len(sh_v) >= 16:
+                                        prev_hashes_set.add(sh_v)
+                                    dp = PurePosixPath(ds)
+                                    prev_stems_set.add((str(dp.parent), _COPY_SUFFIX_RE.sub("", dp.stem).strip().lower(), dp.suffix.lower()))
+
+                            # Parse ONLY added/modified mirrors!
+                            new_docs: list[dict] = []
+                            new_pages: list[dict] = []
+                            new_secs: list[dict] = []
+                            new_l2_fts: list[dict] = []
+                            new_doc_meta: list[dict] = []
+                            new_doc_targets: list[tuple[str, str, str]] = []
+                            new_doc_links: list[tuple[str, str, str]] = []
+                            new_state = dict(prev_state)
+                            for r in removed_rels:
+                                new_state.pop(r, None)
+
+                            new_hashes_seen: set[str] = set()
+                            new_stems_seen: set[tuple[str, str, str]] = set()
+                            dup_collision = False
+                            inc_oversized_delta = 0
+                            inc_policy_skipped_delta = 0
+                            inc_orphan_delta = 0
+                            for r in (*removed_rels, *modified_rels):
+                                pst = prev_state[r]
+                                if pst.get("policy_skipped"):
+                                    inc_policy_skipped_delta -= 1
+                                    if pst.get("oversized"):
+                                        inc_oversized_delta -= 1
+                                elif pst.get("is_orphan"):
+                                    inc_orphan_delta -= 1
+
+                            _emit_idx("rebuilding_index", 0, max(1, len(added_rels) + len(modified_rels)), "正在增量更新全文索引...", force=True)
+                            for r in (*added_rels, *modified_rels):
+                                entry, is_orph, st_t = cur_entries[r]
+                                m_path = (cfg.mirrors_root / r).resolve()
+                                if m_path.is_symlink() or cfg.mirrors_root.resolve() not in m_path.parents or not m_path.is_file():
+                                    continue
+                                skip = mirror_skip_reason(m_path, r, cfg=cfg, manifest_entry=entry)
+                                orig_rel = r[:-3] if r.endswith(".md") else r
+                                src_ref = f"{cfg.source_prefix}{orig_rel}"
+                                if skip is not None:
+                                    is_ov = skip.startswith("oversized")
+                                    inc_policy_skipped_delta += 1
+                                    if is_ov:
+                                        inc_oversized_delta += 1
+                                    new_state[r] = {
+                                        "size": st_t[0], "mtime_ns": st_t[1],
+                                        "sidecar_size": st_t[2], "sidecar_mtime_ns": st_t[3],
+                                        "source": src_ref,
+                                        "hash": str((entry.get("hash") if isinstance(entry, dict) else "") or ""),
+                                        "is_orphan": is_orph, "policy_skipped": True, "oversized": is_ov, "has_dup_group": False,
+                                    }
+                                    continue
+
+                                raw = m_path.read_text(encoding="utf-8", errors="replace")
+                                fm, body = split_frontmatter(raw)
+                                inner_fm, _ = split_frontmatter(body.lstrip())
+                                fm_meta: dict[str, str] = {}
+                                for block in (inner_fm, fm):
+                                    for line in block.splitlines():
+                                        if ":" in line:
+                                            k, v = line.split(":", 1)
+                                            val = v.strip().strip('"').strip("'")
+                                            if val:
+                                                fm_meta[k.strip()] = val
+                                source_str = cfg.normalize_source_ref(fm_meta.get("source") or src_ref)
+                                drop_srcs.add(source_str)
+                                source_hash = (
+                                    (entry.get("hash") if isinstance(entry, dict) else None)
+                                    or fm_meta.get("source_hash")
+                                    or ""
+                                )
+                                dp_new = PurePosixPath(source_str)
+                                stem_key = (str(dp_new.parent), _COPY_SUFFIX_RE.sub("", dp_new.stem).strip().lower(), dp_new.suffix.lower())
+                                if (len(source_hash) >= 16 and (source_hash in prev_hashes_set or source_hash in new_hashes_seen)) or stem_key in prev_stems_set or stem_key in new_stems_seen:
+                                    dup_collision = True
+                                    break
+                                if len(source_hash) >= 16:
+                                    new_hashes_seen.add(source_hash)
+                                new_stems_seen.add(stem_key)
+
+                                converter = (entry.get("converter") if isinstance(entry, dict) else None) or fm_meta.get("converter") or "unknown"
+                                raw_conv_at = (entry.get("converted_at") if isinstance(entry, dict) else None) or fm_meta.get("converted_at") or ""
+                                converted_at = to_shanghai_iso(str(raw_conv_at)) if raw_conv_at else ""
+                                raw_src_mtime = (
+                                    (entry.get("source_mtime") if isinstance(entry, dict) else None)
+                                    or fm_meta.get("source_mtime") or fm_meta.get("svn_mtime")
+                                    or fm_meta.get("modified_at") or fm_meta.get("updated_at") or ""
+                                )
+                                source_mtime = to_shanghai_iso(str(raw_src_mtime)) if raw_src_mtime else converted_at
+                                if not source_mtime:
+                                    try:
+                                        source_mtime = iso_shanghai(dt.datetime.fromtimestamp(m_path.stat().st_mtime, tz=SHANGHAI_TZ))
+                                    except OSError:
+                                        source_mtime = ""
+                                source_author = str(
+                                    (entry.get("source_author") if isinstance(entry, dict) else None)
+                                    or fm_meta.get("source_author") or fm_meta.get("svn_author")
+                                    or fm_meta.get("author") or fm_meta.get("uploader") or ""
+                                ).strip()
+
+                                visual_pages: list[int] = []
+                                warnings: list[str] = []
+                                page_rows: list[dict] = []
+                                sidecar_path = cfg.mirrors_root / f"{orig_rel}.json"
+                                if sidecar_path.is_file() and not sidecar_path.is_symlink():
+                                    try:
+                                        if sidecar_path.stat().st_size <= MAX_SIDECAR_BYTES:
+                                            sc = json.loads(sidecar_path.read_text(encoding="utf-8"))
+                                            visual_pages = list(sc.get("visual_pages") or [])
+                                            warnings = list(sc.get("warnings") or [])
+                                            for p in sc.get("pages") or []:
+                                                if not isinstance(p, dict):
+                                                    continue
+                                                b_texts = [
+                                                    b.get("content", "")
+                                                    for b in (p.get("blocks") or [])
+                                                    if isinstance(b, dict) and b.get("format") != "placeholder"
+                                                ]
+                                                ptxt = "\n".join(x for x in b_texts if x).strip()
+                                                page_rows.append({
+                                                    "source": source_str,
+                                                    "mirror": f"{cfg.mirror_prefix}{r}",
+                                                    "page_num": p.get("page_num", 0),
+                                                    "page_label": p.get("page_label") or f"Page {int(p.get('page_num', 0)) + 1}",
+                                                    "text": ptxt,
+                                                })
+                                    except (OSError, ValueError):
+                                        pass
+
+                                sec_chunks = split_markdown_sections(raw)
+                                sec_rows = [
+                                    {
+                                        "source": source_str,
+                                        "mirror": f"{cfg.mirror_prefix}{r}",
+                                        "heading_path": c["heading_path"],
+                                        "table_header": c["table_header"],
+                                        "line_start": c["line_start"],
+                                        "line_end": c["line_end"],
+                                        "text": c["text"],
+                                    }
+                                    for c in sec_chunks
+                                ]
+
+                                if not is_excluded_source(source_str, exclude_pats):
+                                    if sec_rows:
+                                        for s in sec_rows:
+                                            new_l2_fts.append({
+                                                "kind": "section",
+                                                "source": s["source"],
+                                                "heading": s["heading_path"],
+                                                "table_header": s["table_header"],
+                                                "line_start": s["line_start"],
+                                                "line_end": s["line_end"],
+                                                "mirror": s["mirror"],
+                                                "text": s["text"],
+                                            })
+                                    else:
+                                        for p in page_rows:
+                                            if p["text"].strip():
+                                                new_l2_fts.append({
+                                                    "kind": "page",
+                                                    "source": p["source"],
+                                                    "heading": p["page_label"],
+                                                    "page_num": p["page_num"],
+                                                    "mirror": p["mirror"],
+                                                    "text": p["text"],
+                                                })
+                                    d_meta = extract_doc_meta(raw)
+                                    if d_meta is not None:
+                                        new_doc_meta.append({"source": source_str, **d_meta})
+                                    new_doc_targets.extend(extract_doc_targets(source_str, raw, cfg.source_prefix))
+                                    new_doc_links.extend(extract_doc_links(source_str, raw, cfg.source_prefix))
+
+                                if is_orph:
+                                    inc_orphan_delta += 1
+                                new_docs.append({
+                                    "source": source_str,
+                                    "mirror": f"{cfg.mirror_prefix}{r}",
+                                    "source_hash": source_hash,
+                                    "converter": converter,
+                                    "converted_at": converted_at,
+                                    "source_mtime": source_mtime,
+                                    "source_author": source_author,
+                                    "chars": len(body),
+                                    "lines": len(raw.splitlines()),
+                                    "pages": len(page_rows),
+                                    "sections": len(sec_rows),
+                                    "visual_pages": visual_pages,
+                                    "warnings": warnings,
+                                    "manifest": not is_orph,
+                                })
+                                new_pages.extend(page_rows)
+                                new_secs.extend(sec_rows)
+                                new_state[r] = {
+                                    "size": st_t[0], "mtime_ns": st_t[1],
+                                    "sidecar_size": st_t[2], "sidecar_mtime_ns": st_t[3],
+                                    "source": source_str, "hash": source_hash,
+                                    "is_orphan": is_orph, "policy_skipped": False, "oversized": False, "has_dup_group": False,
+                                }
+
+                            if not dup_collision:
+                                indexed_hashes = {
+                                    ds: str(dr.get("source_hash") or "")
+                                    for ds, dr in prev_docs_by_src.items()
+                                    if ds not in drop_srcs and dr.get("source_hash")
+                                }
+                                for nd in new_docs:
+                                    if nd.get("source_hash"):
+                                        indexed_hashes[nd["source"]] = nd["source_hash"]
+
+                                wiki_sections, wiki_doc_count = _collect_wiki_sections(cfg, indexed_hashes)
+                                wiki_fts_rows = [
+                                    w for w in wiki_sections
+                                    if not is_excluded_source(w["source"], exclude_pats)
+                                    and not any(is_excluded_source(ref, exclude_pats) for ref in w["sources"])
+                                ]
+
+                                ts_str = compact_slug_shanghai()
+                                gen_id = f"gen-{ts_str}-{sig[:8]}"
+                                inc_gen_dir = cfg.index_root / gen_id
+                                while inc_gen_dir.exists():
+                                    gen_id = f"gen-{ts_str}-{sig[:8]}-{secrets.token_hex(3)}"
+                                    inc_gen_dir = cfg.index_root / gen_id
+                                inc_gen_dir.mkdir(parents=True, exist_ok=True)
+
+                                fstats_inc = {
+                                    "docs.jsonl": _stream_filter_jsonl(prev_gen_dir / "docs.jsonl", inc_gen_dir / "docs.jsonl", drop_srcs, new_docs),
+                                    "pages.jsonl": _stream_filter_jsonl(prev_gen_dir / "pages.jsonl", inc_gen_dir / "pages.jsonl", drop_srcs, new_pages),
+                                    "sections.jsonl": _stream_filter_jsonl(prev_gen_dir / "sections.jsonl", inc_gen_dir / "sections.jsonl", drop_srcs, new_secs),
+                                    "wiki_sections.jsonl": _stream_write_jsonl(inc_gen_dir / "wiki_sections.jsonl", wiki_sections),
+                                }
+
+                                prev_summary = json.loads((prev_gen_dir / "summary.json").read_text(encoding="utf-8"))
+                                by_conv_inc = dict(prev_summary.get("by_converter") or {})
+                                for ds in drop_srcs:
+                                    pd_old = prev_docs_by_src.get(ds)
+                                    if pd_old:
+                                        oc = str(pd_old.get("converter") or "unknown")
+                                        by_conv_inc[oc] = max(0, int(by_conv_inc.get(oc, 0)) - 1)
+                                        if by_conv_inc[oc] == 0:
+                                            by_conv_inc.pop(oc, None)
+                                for nd in new_docs:
+                                    nc = str(nd.get("converter") or "unknown")
+                                    by_conv_inc[nc] = int(by_conv_inc.get(nc, 0)) + 1
+
+                                old_vis_dropped = sum(1 for ds in drop_srcs if (prev_docs_by_src.get(ds) or {}).get("visual_pages"))
+                                new_vis_added = sum(1 for nd in new_docs if nd.get("visual_pages"))
+                                now_iso = iso_shanghai()
+                                failed_map_inc: dict = {}
+                                fp_inc = cfg.mirrors_root / ".failed.json"
+                                if fp_inc.is_file():
+                                    try:
+                                        failed_map_inc = json.loads(fp_inc.read_text(encoding="utf-8"))
+                                    except ValueError:
+                                        failed_map_inc = {}
+                                summary_inc = {
+                                    **prev_summary,
+                                    "schema_version": SCHEMA_VERSION,
+                                    "generator": "wiki-context",
+                                    "generation_id": gen_id,
+                                    "generated_at": now_iso,
+                                    "docs": fstats_inc["docs.jsonl"]["lines"],
+                                    "pages": fstats_inc["pages.jsonl"]["lines"],
+                                    "sections": fstats_inc["sections.jsonl"]["lines"],
+                                    "wiki_docs": wiki_doc_count,
+                                    "wiki_sections": len(wiki_sections),
+                                    "orphan_docs": max(0, int(prev_summary.get("orphan_docs") or 0) + inc_orphan_delta),
+                                    "policy_skipped": max(0, int(prev_summary.get("policy_skipped") or 0) + inc_policy_skipped_delta),
+                                    "oversized_skipped": max(0, int(prev_summary.get("oversized_skipped") or 0) + inc_oversized_delta),
+                                    "docs_with_visual": max(0, int(prev_summary.get("docs_with_visual") or 0) - old_vis_dropped + new_vis_added),
+                                    "failed_count": len(failed_map_inc),
+                                    "failed_sources": sorted(failed_map_inc.keys())[:50],
+                                    "by_converter": by_conv_inc,
+                                }
+                                _atomic_write_text(inc_gen_dir / "summary.json", json.dumps(summary_inc, ensure_ascii=False, indent=2) + "\n")
+                                _atomic_write_text(inc_gen_dir / "mirror_state.json", json.dumps(new_state, ensure_ascii=False, separators=(",", ":")) + "\n")
+
+                                update_fts_sqlite_incremental(
+                                    prev_gen_dir / "bm25.sqlite",
+                                    inc_gen_dir / "bm25.sqlite",
+                                    removed_sources=drop_srcs,
+                                    added_l2_rows=new_l2_fts,
+                                    doc_meta_rows=new_doc_meta,
+                                    doc_targets_rows=new_doc_targets,
+                                    doc_links_rows=new_doc_links,
+                                    wiki_rows=wiki_fts_rows,
+                                )
+
+                                for fname in ("docs.jsonl", "pages.jsonl", "sections.jsonl", "wiki_sections.jsonl", "summary.json"):
+                                    dst = cfg.index_root / fname
+                                    tmp_dst = cfg.index_root / f".{fname}.tmp-{os.getpid()}-{secrets.token_hex(4)}"
+                                    _link_or_copy(inc_gen_dir / fname, tmp_dst)
+                                    replace_with_retry(tmp_dst, dst)
+
+                                current_payload_inc = {
+                                    "schema_version": SCHEMA_VERSION,
+                                    "generator": "wiki-context",
+                                    "generation_id": gen_id,
+                                    "generated_at": now_iso,
+                                    "input_signature": sig,
+                                    "primary_signature": primary_sig,
+                                    "config_signature": config_sig,
+                                    "file_stats": fstats_inc,
+                                }
+                                _atomic_write_text(cur_path, json.dumps(current_payload_inc, ensure_ascii=False, indent=2) + "\n")
+                                _write_managed_marker(cfg.index_root)
+                                _prune_old_generations(cfg.index_root, gen_id)
+                                _emit_idx("rebuilding_index", max(1, len(added_rels) + len(modified_rels)), max(1, len(added_rels) + len(modified_rels)), "增量索引更新完成", force=True)
+                                return {
+                                    **summary_inc,
+                                    "primary_incremental": True,
+                                    "incremental_added": len(added_rels),
+                                    "incremental_modified": len(modified_rels),
+                                    "incremental_removed": len(removed_rels),
+                                }
+                except (OSError, ValueError, KeyError, sqlite3.Error):
+                    if inc_gen_dir is not None:
+                        shutil.rmtree(inc_gen_dir, ignore_errors=True)
 
         manifest: dict = {}
         manifest_path = cfg.mirrors_root / ".manifest.json"
@@ -964,19 +1455,30 @@ def rebuild_index(
         orphan_docs = 0
 
         seen_mirrors: set[str] = set()
+        mirror_state_entries: dict[str, dict] = {}
+        mirror_rel_by_src: dict[str, str] = {}
 
         def ingest_one_mirror(mirror_rel: str, m_entry: dict | None, is_orphan: bool) -> None:
             nonlocal oversized_skipped, orphan_docs
+            st_t = _mirror_file_stat(cfg, mirror_rel)
             m_path = (cfg.mirrors_root / mirror_rel).resolve()
-            if m_path.is_symlink() or cfg.mirrors_root.resolve() not in m_path.parents or not m_path.is_file():
+            if st_t is None or m_path.is_symlink() or cfg.mirrors_root.resolve() not in m_path.parents or not m_path.is_file():
                 return
             skip = mirror_skip_reason(m_path, mirror_rel, cfg=cfg, manifest_entry=m_entry)
             orig_rel = mirror_rel[:-3] if mirror_rel.endswith(".md") else mirror_rel
             src_ref = f"{cfg.source_prefix}{orig_rel}"
             if skip is not None:
-                if skip.startswith("oversized"):
+                is_ov = skip.startswith("oversized")
+                if is_ov:
                     oversized_skipped += 1
                 policy_skipped.append(src_ref)
+                mirror_state_entries[mirror_rel] = {
+                    "size": st_t[0], "mtime_ns": st_t[1],
+                    "sidecar_size": st_t[2], "sidecar_mtime_ns": st_t[3],
+                    "source": src_ref,
+                    "hash": str((m_entry.get("hash") if isinstance(m_entry, dict) else "") or ""),
+                    "is_orphan": is_orphan, "policy_skipped": True, "oversized": is_ov, "has_dup_group": False,
+                }
                 return
 
             raw = m_path.read_text(encoding="utf-8", errors="replace")
@@ -1104,6 +1606,13 @@ def rebuild_index(
             })
             pages_by_src[source_str] = page_rows
             secs_by_src[source_str] = sec_rows
+            mirror_rel_by_src[source_str] = mirror_rel
+            mirror_state_entries[mirror_rel] = {
+                "size": st_t[0], "mtime_ns": st_t[1],
+                "sidecar_size": st_t[2], "sidecar_mtime_ns": st_t[3],
+                "source": source_str, "hash": source_hash,
+                "is_orphan": is_orphan, "policy_skipped": False, "oversized": False, "has_dup_group": False,
+            }
 
         manifest_items = [
             (src_rel, entry)
@@ -1135,6 +1644,11 @@ def rebuild_index(
 
         dup_docs, dup_groups = assign_duplicates(docs, num_tokens_by_src=num_tokens_by_src)
         duplicate_sources = {d["source"] for d in docs if d.get("duplicate_of")}
+        for d in docs:
+            if d.get("duplicate_of") or d.get("duplicates"):
+                mrel_d = mirror_rel_by_src.get(d["source"])
+                if mrel_d and mrel_d in mirror_state_entries:
+                    mirror_state_entries[mrel_d]["has_dup_group"] = True
 
         all_pages = [p for src, plist in pages_by_src.items() if src not in duplicate_sources for p in plist]
         all_sections = [s for src, slist in secs_by_src.items() if src not in duplicate_sources for s in slist]
@@ -1242,6 +1756,7 @@ def rebuild_index(
             "wiki_sections.jsonl": _stream_write_jsonl(gen_dir / "wiki_sections.jsonl", wiki_sections),
         }
         _atomic_write_text(gen_dir / "summary.json", json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
+        _atomic_write_text(gen_dir / "mirror_state.json", json.dumps(mirror_state_entries, ensure_ascii=False, separators=(",", ":")) + "\n")
         doc_meta_rows = [
             row
             for src, row in doc_meta_by_src.items()
@@ -1269,11 +1784,11 @@ def rebuild_index(
             doc_links_rows=doc_links_rows,
         )
 
-        # Dual-publish root JSONL for tooling compatibility, then atomically swap current.json
+        # Dual-publish root JSONL via hardlinks (zero extra disk on POSIX) for tooling compatibility, then atomically swap current.json
         for fname in ("docs.jsonl", "pages.jsonl", "sections.jsonl", "wiki_sections.jsonl", "summary.json"):
             dst = cfg.index_root / fname
             tmp_dst = cfg.index_root / f".{fname}.tmp-{os.getpid()}-{secrets.token_hex(4)}"
-            shutil.copy2(gen_dir / fname, tmp_dst)
+            _link_or_copy(gen_dir / fname, tmp_dst)
             replace_with_retry(tmp_dst, dst)
 
         current_payload = {
@@ -1283,6 +1798,7 @@ def rebuild_index(
             "generated_at": summary["generated_at"],
             "input_signature": sig,
             "primary_signature": primary_sig,
+            "config_signature": config_sig,
             "file_stats": fstats,
         }
         _atomic_write_text(cur_path, json.dumps(current_payload, ensure_ascii=False, indent=2) + "\n")

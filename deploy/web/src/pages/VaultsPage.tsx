@@ -415,7 +415,7 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
   const [remoteTokenInput, setRemoteTokenInput] = useState("");
   const [remoteShowToken, setRemoteShowToken] = useState(false);
   const [remoteSyncClients, setRemoteSyncClients] = useState(true);
-  const [remoteBusy, setRemoteBusy] = useState<"" | "test" | "update">("");
+  const [remoteBusy, setRemoteBusy] = useState<"" | "test" | "update" | "disconnect" | "reconnect">("");
   const [remoteDescInput, setRemoteDescInput] = useState("");
   const [remoteDescBusy, setRemoteDescBusy] = useState(false);
 
@@ -459,6 +459,37 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
       } else {
         onToast("error", `连接异常：${res.error || "认证失败"}`);
       }
+      onRefresh();
+    } catch (e) {
+      onToast("error", e instanceof Error ? e.message : String(e));
+    } finally {
+      setRemoteBusy("");
+    }
+  };
+
+  const handleDisconnectRemote = async () => {
+    if (!activeVault || activeVault.kind !== "remote" || remoteBusy) return;
+    setRemoteBusy("disconnect");
+    try {
+      await api.disconnectRemote({ vault_id: activeVault.id, sync_clients: true });
+      onToast("info", `已断开远程共享库「${activeVault.name}」，状态已置灰，可随时一键重连`);
+      onRefresh();
+    } catch (e) {
+      onToast("error", e instanceof Error ? e.message : String(e));
+    } finally {
+      setRemoteBusy("");
+    }
+  };
+
+  const handleReconnectRemote = async () => {
+    if (!activeVault || activeVault.kind !== "remote" || remoteBusy) return;
+    setRemoteBusy("reconnect");
+    try {
+      const res = await api.reconnectRemote({ vault_id: activeVault.id, sync_clients: true });
+      onToast(
+        "success",
+        `已重新连接「${activeVault.name}」（${res.uid} · ${res.docs} 篇文档），并已同步本机 AI 工具`,
+      );
       onRefresh();
     } catch (e) {
       onToast("error", e instanceof Error ? e.message : String(e));
@@ -1671,6 +1702,7 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                         ? formatUnsyncedTooltip(v.unsynced_sample, unsyncedCnt)
                         : undefined;
                     const selected = v.id === activeVault?.id;
+                    const isRemoteDisconnected = v.kind === "remote" && Boolean(v.disconnected);
                     const { createdAt, updatedAt } = resolveVaultTimestamps(v);
                     return (
                       <div
@@ -1684,7 +1716,7 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                             : selected
                               ? "border-[var(--accent)] bg-[var(--accent-soft)]/45"
                               : "border-[var(--border-default)] bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-surface)]"
-                        }`}
+                        } ${isRemoteDisconnected ? "opacity-65" : ""}`}
                       >
                         <div className="flex items-start justify-between gap-2">
                           <div className="min-w-0">
@@ -1776,14 +1808,22 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                             )}
                           </div>
                           <span
-                            title={v.kind === "remote" && !v.ready ? v.online_error || "连接异常" : undefined}
+                            title={
+                              v.kind === "remote" && v.disconnected
+                                ? "已手动断开，可随时一键重连"
+                                : v.kind === "remote" && !v.ready
+                                  ? v.online_error || "连接异常"
+                                  : undefined
+                            }
                             className={`shrink-0 rounded-md px-2 py-0.5 text-xs font-medium ${
                               isSyncing
                                 ? "bg-cyan-500/15 text-cyan-800 dark:bg-cyan-500/20 dark:text-cyan-200"
                                 : v.kind === "remote"
-                                  ? v.ready
-                                    ? "bg-[var(--accent-soft)] text-[var(--accent)]"
-                                    : "bg-rose-50 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300"
+                                  ? v.disconnected
+                                    ? "bg-slate-100 text-slate-600 dark:bg-slate-800/80 dark:text-slate-400"
+                                    : v.ready
+                                      ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                                      : "bg-rose-50 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300"
                                   : v.ready
                                     ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300"
                                     : "bg-amber-50 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300"
@@ -1794,9 +1834,11 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                                 ? `${v.docs} 篇 · 同步更新中`
                                 : "正在同步中"
                               : v.kind === "remote"
-                                ? v.ready
-                                  ? `共享库 · ${v.docs} 篇`
-                                  : "连接异常"
+                                ? v.disconnected
+                                  ? "已断开"
+                                  : v.ready
+                                    ? `共享库 · ${v.docs} 篇`
+                                    : "连接异常"
                                 : `${v.docs} 篇文档 · ${v.wiki_docs} 篇整理`}
                           </span>
                         </div>
@@ -2668,9 +2710,11 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                     isActiveSyncing
                       ? "bg-cyan-500/15 text-cyan-700 ring-1 ring-cyan-400/50 dark:bg-cyan-500/20 dark:text-cyan-300 dark:ring-cyan-500/40"
                       : activeVault.kind === "remote"
-                        ? activeVault.ready
-                          ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300"
-                          : "bg-rose-50 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300"
+                        ? activeVault.disconnected
+                          ? "bg-slate-200 text-slate-600 dark:bg-slate-800 dark:text-slate-400"
+                          : activeVault.ready
+                            ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300"
+                            : "bg-rose-50 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300"
                         : activeVault.source_available === false
                           ? "bg-rose-50 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300"
                           : activeVault.ready
@@ -2682,9 +2726,11 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                   {isActiveSyncing
                     ? formatSyncProgressLabel(activeSyncJob)
                     : activeVault.kind === "remote"
-                      ? activeVault.ready
-                        ? "共享 · 已连接"
-                        : "共享 · 连接异常"
+                      ? activeVault.disconnected
+                        ? "共享 · 已断开"
+                        : activeVault.ready
+                          ? "共享 · 已连接"
+                          : "共享 · 连接异常"
                       : activeVault.source_available === false
                         ? "源目录离线"
                         : activeVault.ready
@@ -3392,12 +3438,14 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                     </span>
                     <span
                       className={`rounded-md px-2 py-0.5 text-[11px] font-semibold ${
-                        activeVault.ready
-                          ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300"
-                          : "bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300"
+                        activeVault.disconnected
+                          ? "bg-slate-200 text-slate-600 dark:bg-slate-800 dark:text-slate-400"
+                          : activeVault.ready
+                            ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300"
+                            : "bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300"
                       }`}
                     >
-                      {activeVault.ready ? "已连接" : "连接异常"}
+                      {activeVault.disconnected ? "已断开" : activeVault.ready ? "已连接" : "连接异常"}
                     </span>
                   </div>
 
@@ -3413,11 +3461,18 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                     </span>
                   </div>
 
-                  {!activeVault.ready && activeVault.online_error && (
-                    <div className="flex items-start gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-2 text-[11px] leading-relaxed text-rose-800 dark:border-rose-800 dark:bg-rose-950/40 dark:text-rose-300">
-                      <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                      <span>{activeVault.online_error}</span>
+                  {activeVault.disconnected ? (
+                    <div className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-muted)]/60 px-2.5 py-2 text-[11px] leading-relaxed text-[var(--ink-muted)]">
+                      该远程知识库已手动断开，当前不可用于问答与 AI 工具；已保留网关地址与密钥，可随时一键重连。
                     </div>
+                  ) : (
+                    !activeVault.ready &&
+                    activeVault.online_error && (
+                      <div className="flex items-start gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-2 text-[11px] leading-relaxed text-rose-800 dark:border-rose-800 dark:bg-rose-950/40 dark:text-rose-300">
+                        <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                        <span>{activeVault.online_error}</span>
+                      </div>
+                    )
                   )}
 
                   <div className="space-y-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-2.5 text-[11px]">
@@ -3459,30 +3514,61 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                     )}
                   </div>
 
-                  <div className="grid grid-cols-2 gap-2">
-                    <button
-                      type="button"
-                      disabled={Boolean(remoteBusy)}
-                      onClick={() => void handleTestRemote()}
-                      className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] py-1.5 font-semibold text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] disabled:opacity-50"
-                    >
-                      {remoteBusy === "test" ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
-                      ) : (
-                        <RefreshCw className="h-3.5 w-3.5 text-[var(--accent)]" />
-                      )}
-                      测试连接
-                    </button>
-                    <button
-                      type="button"
-                      disabled={Boolean(remoteBusy)}
-                      onClick={() => setRemoveTarget(activeVault)}
-                      className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50/70 py-1.5 font-semibold text-rose-700 hover:bg-rose-100 dark:border-rose-800 dark:bg-rose-950/35 dark:text-rose-300 disabled:opacity-50"
-                    >
-                      <Unlink className="h-3.5 w-3.5" />
-                      断开连接
-                    </button>
-                  </div>
+                  {activeVault.disconnected ? (
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        disabled={Boolean(remoteBusy)}
+                        onClick={() => void handleReconnectRemote()}
+                        className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-[var(--accent)] py-1.5 font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
+                      >
+                        {remoteBusy === "reconnect" ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Link2 className="h-3.5 w-3.5" />
+                        )}
+                        {remoteBusy === "reconnect" ? "重连中..." : "一键重连"}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={Boolean(remoteBusy)}
+                        onClick={() => setRemoveTarget(activeVault)}
+                        className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] py-1.5 font-semibold text-[var(--ink-secondary)] hover:border-rose-300 hover:bg-rose-50 hover:text-rose-700 dark:hover:border-rose-800 dark:hover:bg-rose-950/35 dark:hover:text-rose-300 disabled:opacity-50"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        彻底移除
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        disabled={Boolean(remoteBusy)}
+                        onClick={() => void handleTestRemote()}
+                        className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] py-1.5 font-semibold text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] disabled:opacity-50"
+                      >
+                        {remoteBusy === "test" ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
+                        ) : (
+                          <RefreshCw className="h-3.5 w-3.5 text-[var(--accent)]" />
+                        )}
+                        测试连接
+                      </button>
+                      <button
+                        type="button"
+                        disabled={Boolean(remoteBusy)}
+                        onClick={() => void handleDisconnectRemote()}
+                        className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50/70 py-1.5 font-semibold text-rose-700 hover:bg-rose-100 dark:border-rose-800 dark:bg-rose-950/35 dark:text-rose-300 disabled:opacity-50"
+                      >
+                        {remoteBusy === "disconnect" ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Unlink className="h-3.5 w-3.5" />
+                        )}
+                        {remoteBusy === "disconnect" ? "断开中..." : "断开连接"}
+                      </button>
+                    </div>
+                  )}
 
                   <div className="space-y-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-2.5 text-[11px]">
                     <div className="font-semibold text-[var(--ink-primary)]">
@@ -4190,7 +4276,7 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
             </h1>
             <p className="text-xs leading-relaxed text-[var(--ink-secondary)]">
               {removeTarget.kind === "remote"
-                ? "仅断开此远程共享知识库的本地连接，不会影响提供端电脑上的任何数据。"
+                ? "将彻底移除此远程共享知识库的本地记录与保存的密钥，不会影响提供端电脑上的任何数据。"
                 : "绝对不会删除或修改你的原始文档文件夹。"}
             </p>
             {removeTarget.kind === "local" && (

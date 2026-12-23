@@ -35,6 +35,7 @@ import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterator, Sequence
@@ -1523,6 +1524,349 @@ _SQL_OR_CODE_LINE_RE = re.compile(
     re.I,
 )
 
+_MAX_WM_CLEAN_BYTES = 50 * 1024 * 1024
+_PDF_TM_TEXT_RE = re.compile(
+    r"([\-0-9.]+)\s+([\-0-9.]+)\s+([\-0-9.]+)\s+([\-0-9.]+)\s+[\-0-9.]+\s+[\-0-9.]+\s+Tm\b"
+)
+_PDF_CM_OR_STACK_RE = re.compile(
+    r"(?P<bt>\bBT\b.*?\bET\b)"
+    r"|(?P<cm>([\-0-9.]+)\s+([\-0-9.]+)\s+([\-0-9.]+)\s+([\-0-9.]+)\s+[\-0-9.]+\s+[\-0-9.]+\s+cm\b)"
+    r"|(?P<q>\bq\b)"
+    r"|(?P<Q>\bQ\b)",
+    re.S,
+)
+_PDF_SKIP_STREAM_MARKERS = (
+    b"/Subtype /Image",
+    b"/Subtype/Image",
+    b"/Subtype /Type1C",
+    b"/Subtype/Type1C",
+    b"/FontFile",
+    b"/Metadata",
+    b"/ObjStm",
+    b"/XRef",
+    b"/DecodeParms",
+)
+_PDF_INLINE_LEN_RE = re.compile(rb"(/Length\s+)(\d+)(?!\s+\d+\s+R\b)")
+_PDF_FILTER_ANY_RE = re.compile(rb"/Filter\b")
+_PDF_FILTER_FLATE_RE = re.compile(rb"/Filter\s*/FlateDecode\b(?!\s*\[)")
+_PDF_PAGE_NUM_MARGIN_RE = re.compile(
+    r"^(?:Page\s+\d+(?:\s+of\s+\d+)?|第\s*\d+\s*页(?:\s*共\s*\d+\s*页)?|\d+\s*/\s*\d+)$",
+    re.I,
+)
+_PDF_CONT_TITLE_RE = re.compile(
+    r"(?:续表|continuation|（续）|\(续\)|\(cont\.?\))",
+    re.I,
+)
+_PDF_MD_SEP_RE = re.compile(r"^\|(?:\s*:?-{3,}:?\s*\|)+\s*$")
+
+
+def _is_oblique_matrix(a: float, b: float, c: float, d: float) -> bool:
+    """Return True for diagonal/oblique rotation matrices (catches ~15-75 deg watermarks, keeps 0/90/180/270)."""
+    return (abs(a) > 0.08 and abs(b) > 0.08) or (abs(c) > 0.08 and abs(d) > 0.08)
+
+
+def _strip_oblique_text_from_stream(stream_text: str) -> tuple[str, int]:
+    """Strip oblique `Tm`/`cm` text blocks from a PDF content stream while keeping `q`/`Q` balanced."""
+    stack: list[bool] = [False]
+    stripped = 0
+    out_parts: list[str] = []
+    pos = 0
+
+    for m in _PDF_CM_OR_STACK_RE.finditer(stream_text):
+        out_parts.append(stream_text[pos : m.start()])
+        pos = m.end()
+        if m.group("q"):
+            stack.append(stack[-1])
+            out_parts.append(m.group(0))
+        elif m.group("Q"):
+            if len(stack) > 1:
+                stack.pop()
+            out_parts.append(m.group(0))
+        elif m.group("cm"):
+            try:
+                a, b, c, d = float(m.group(3)), float(m.group(4)), float(m.group(5)), float(m.group(6))
+                if _is_oblique_matrix(a, b, c, d):
+                    stack[-1] = True
+            except ValueError:
+                pass
+            out_parts.append(m.group(0))
+        else:
+            bt_blk = m.group("bt") or ""
+            if stack[-1]:
+                stripped += 1
+                continue
+            tm_matches = list(_PDF_TM_TEXT_RE.finditer(bt_blk))
+            if not tm_matches:
+                out_parts.append(bt_blk)
+                continue
+            oblique_flags = []
+            for tm_m in tm_matches:
+                try:
+                    a, b, c, d = float(tm_m.group(1)), float(tm_m.group(2)), float(tm_m.group(3)), float(tm_m.group(4))
+                    oblique_flags.append(_is_oblique_matrix(a, b, c, d))
+                except ValueError:
+                    oblique_flags.append(False)
+            if not any(oblique_flags):
+                out_parts.append(bt_blk)
+                continue
+            if all(oblique_flags):
+                stripped += 1
+                continue
+            # Mixed BT..ET block: keep non-oblique Tm segments, drop oblique ones
+            rebuilt = [bt_blk[: tm_matches[0].start()]]
+            for idx_t, (tm_m, is_obl) in enumerate(zip(tm_matches, oblique_flags)):
+                seg_end = tm_matches[idx_t + 1].start() if idx_t + 1 < len(tm_matches) else len(bt_blk) - 2
+                if is_obl:
+                    stripped += 1
+                else:
+                    rebuilt.append(bt_blk[tm_m.start() : seg_end])
+            rebuilt.append("ET")
+            out_parts.append("".join(rebuilt))
+
+    out_parts.append(stream_text[pos:])
+    return "".join(out_parts), stripped
+
+
+def _find_pdf_dict_start(raw: bytes, dict_end: int) -> int:
+    """Walk backwards from `>>` at `dict_end` to find the matching `<<`."""
+    depth = 1
+    i = dict_end - 1
+    limit = max(0, dict_end - 8192)
+    while i >= limit:
+        pair = raw[i : i + 2]
+        if pair == b">>":
+            depth += 1
+            i -= 2
+            continue
+        if pair == b"<<":
+            depth -= 1
+            if depth == 0:
+                return i
+            i -= 2
+            continue
+        i -= 1
+    return -1
+
+
+def _strip_rotated_pdf_watermarks(path: Path, tmp_dir: Path) -> tuple[Path | None, int]:
+    """Rewrite a copy of `path` with oblique watermark text stripped while preserving xref byte offsets."""
+    try:
+        st = path.stat()
+        if st.st_size <= 0 or st.st_size > _MAX_WM_CLEAN_BYTES:
+            return None, 0
+        raw = path.read_bytes()
+    except OSError:
+        return None, 0
+    if b"/Encrypt" in raw:
+        return None, 0
+
+    buf = bytearray(raw)
+    total_stripped = 0
+    stream_kw_re = re.compile(rb"stream(?:\r\n|\n)")
+    pos = 0
+    n_raw = len(raw)
+
+    while pos < n_raw:
+        m = stream_kw_re.search(raw, pos)
+        if not m:
+            break
+        kw_start = m.start()
+        data_start = m.end()
+        pos = data_start
+
+        dict_end = raw.rfind(b">>", max(0, kw_start - 16), kw_start)
+        if dict_end == -1 or raw[dict_end + 2 : kw_start].strip():
+            continue
+        dict_start = _find_pdf_dict_start(raw, dict_end)
+        if dict_start == -1:
+            continue
+        dict_bytes = raw[dict_start : dict_end + 2]
+        if any(marker in dict_bytes for marker in _PDF_SKIP_STREAM_MARKERS):
+            continue
+
+        m_len = _PDF_INLINE_LEN_RE.search(dict_bytes)
+        if not m_len:
+            continue
+        orig_len = int(m_len.group(2))
+        data_end = data_start + orig_len
+        if data_end > n_raw:
+            continue
+        tail_slice = raw[data_end : min(n_raw, data_end + 16)]
+        if tail_slice.startswith(b"\r\nendstream"):
+            eol_bytes = b"\r\n"
+        elif tail_slice.startswith(b"\nendstream"):
+            eol_bytes = b"\n"
+        elif tail_slice.startswith(b"endstream"):
+            eol_bytes = b""
+        else:
+            continue
+        endstream_end = data_end + len(eol_bytes) + len(b"endstream")
+        pos = endstream_end
+
+        has_filter = bool(_PDF_FILTER_ANY_RE.search(dict_bytes))
+        if has_filter:
+            if not _PDF_FILTER_FLATE_RE.search(dict_bytes):
+                continue
+            # Also skip chained array filters like `/Filter [/ASCII85Decode /FlateDecode]`
+            if re.search(rb"/Filter\s*\[", dict_bytes):
+                continue
+            is_flate = True
+        else:
+            is_flate = False
+
+        stream_raw = raw[data_start:data_end]
+        if is_flate:
+            try:
+                decoded_b = zlib.decompress(stream_raw)
+            except zlib.error:
+                continue
+        else:
+            decoded_b = stream_raw
+
+        if b"Tm" not in decoded_b and b"cm" not in decoded_b:
+            continue
+        if b"BT" not in decoded_b:
+            continue
+
+        cleaned_text, n_strip = _strip_oblique_text_from_stream(decoded_b.decode("latin-1"))
+        if n_strip <= 0:
+            continue
+
+        cleaned_b = cleaned_text.encode("latin-1")
+        new_stream_b = zlib.compress(cleaned_b, level=9) if is_flate else cleaned_b
+        new_dict_b = dict_bytes[: m_len.start(2)] + str(len(new_stream_b)).encode("ascii") + dict_bytes[m_len.end(2) :]
+        sep_b = raw[dict_end + 2 : data_start]
+        replacement = new_dict_b + sep_b + new_stream_b + eol_bytes + b"endstream"
+        orig_span_len = endstream_end - dict_start
+        if len(replacement) > orig_span_len:
+            continue
+        padded = replacement + (b" " * (orig_span_len - len(replacement)))
+        buf[dict_start:endstream_end] = padded
+        total_stripped += n_strip
+
+    if total_stripped <= 0:
+        return None, 0
+
+    out_path = tmp_dir / "cleaned.pdf"
+    out_path.write_bytes(bytes(buf))
+    return out_path, total_stripped
+
+
+def _parse_md_table_block(lines: Sequence[str]) -> tuple[list[str], list[list[str]]] | None:
+    """Parse a Markdown pipe table block into `(header_cells, body_rows)`."""
+    if len(lines) < 2:
+        return None
+    if not lines[0].strip().startswith("|") or not _PDF_MD_SEP_RE.match(lines[1].strip()):
+        return None
+
+    def _split_row(ln: str) -> list[str]:
+        s = ln.strip()
+        if s.startswith("|"):
+            s = s[1:]
+        if s.endswith("|"):
+            s = s[:-1]
+        return [c.strip() for c in re.split(r"(?<!\\)\|", s)]
+
+    hdr = _split_row(lines[0])
+    if not hdr:
+        return None
+    body: list[list[str]] = []
+    for ln in lines[2:]:
+        if not ln.strip().startswith("|"):
+            break
+        body.append(_split_row(ln))
+    return hdr, body
+
+
+def _stitch_pdf_cross_page_tables(pages_formatted: list[str]) -> list[str]:
+    """Propagate table headers across page breaks while preserving exact `## Page K` boundaries."""
+    if len(pages_formatted) < 2:
+        return pages_formatted
+
+    out: list[str] = []
+    prev_header: list[str] | None = None
+    prev_ncols = 0
+
+    for ptxt in pages_formatted:
+        if not ptxt.strip():
+            out.append(ptxt)
+            prev_header = None
+            prev_ncols = 0
+            continue
+
+        lines = ptxt.splitlines()
+        cur_lines = list(lines)
+
+        if prev_header is not None and prev_ncols >= 2:
+            # Skip blank lines and at most 1 short continuation title line at the top of the page
+            lead_idx = 0
+            while lead_idx < len(cur_lines) and not cur_lines[lead_idx].strip():
+                lead_idx += 1
+            if (
+                lead_idx < len(cur_lines)
+                and len(cur_lines[lead_idx].strip()) <= 48
+                and not cur_lines[lead_idx].strip().startswith("|")
+                and _PDF_CONT_TITLE_RE.search(cur_lines[lead_idx])
+            ):
+                lead_idx += 1
+                while lead_idx < len(cur_lines) and not cur_lines[lead_idx].strip():
+                    lead_idx += 1
+
+            if lead_idx < len(cur_lines):
+                if cur_lines[lead_idx].strip().startswith("|"):
+                    # Case A: Markdown pipe table continuing from previous page
+                    t_end = lead_idx
+                    while t_end < len(cur_lines) and cur_lines[t_end].strip().startswith("|"):
+                        t_end += 1
+                    parsed = _parse_md_table_block(cur_lines[lead_idx:t_end])
+                    if parsed is not None:
+                        cur_hdr, cur_body = parsed
+                        if len(cur_hdr) == prev_ncols and [c.lower() for c in cur_hdr] != [c.lower() for c in prev_header]:
+                            stitched_md = _markdown_table([prev_header, cur_hdr, *cur_body])
+                            cur_lines[lead_idx:t_end] = stitched_md.splitlines()
+                else:
+                    # Case B: 1-2 continuation multi-column raw lines (below per-page 3-row threshold)
+                    raw_rows: list[list[str]] = []
+                    r_end = lead_idx
+                    while r_end < len(cur_lines) and len(raw_rows) < 2:
+                        s_ln = cur_lines[r_end].strip()
+                        if not s_ln or s_ln.startswith("|") or _SQL_OR_CODE_LINE_RE.match(cur_lines[r_end]):
+                            break
+                        cols = [c.strip() for c in re.split(r"\s{2,}", s_ln) if c.strip()]
+                        if len(cols) == prev_ncols:
+                            raw_rows.append(cols)
+                            r_end += 1
+                        else:
+                            break
+                    if raw_rows:
+                        stitched_md = _markdown_table([prev_header, *raw_rows])
+                        cur_lines[lead_idx:r_end] = stitched_md.splitlines()
+
+        # Find trailing Markdown pipe table on this page (allowing at most 1 short trailing footnote line)
+        trail_header: list[str] | None = None
+        trail_ncols = 0
+        tail_idx = len(cur_lines) - 1
+        while tail_idx >= 0 and not cur_lines[tail_idx].strip():
+            tail_idx -= 1
+        if tail_idx >= 0 and not cur_lines[tail_idx].strip().startswith("|") and len(cur_lines[tail_idx].strip()) <= 48:
+            tail_idx -= 1
+            while tail_idx >= 0 and not cur_lines[tail_idx].strip():
+                tail_idx -= 1
+        if tail_idx >= 0 and cur_lines[tail_idx].strip().startswith("|"):
+            t_start = tail_idx
+            while t_start > 0 and cur_lines[t_start - 1].strip().startswith("|"):
+                t_start -= 1
+            parsed_tail = _parse_md_table_block(cur_lines[t_start : tail_idx + 1])
+            if parsed_tail is not None:
+                trail_header, _ = parsed_tail
+                trail_ncols = len(trail_header)
+
+        prev_header = trail_header
+        prev_ncols = trail_ncols
+        out.append("\n".join(cur_lines))
+
+    return out
+
 
 def _reconstruct_pdf_layout_tables(page_text: str) -> str:
     """Convert contiguous multi-column `pdftotext -layout` blocks into pipe Markdown tables."""
@@ -1539,12 +1883,24 @@ def _reconstruct_pdf_layout_tables(page_text: str) -> str:
         cols = [c.strip() for c in re.split(r"\s{2,}", stripped) if c.strip()]
         if 2 <= len(cols) <= 12:
             # Look ahead for at least 2 more consecutive compatible multi-column lines
+            # (allowing single blank lines separating rows with the exact same column count)
             run_rows = [cols]
             j = i + 1
             while j < len(lines):
                 nxt = lines[j]
                 nxt_s = nxt.strip()
-                if not nxt_s or _SQL_OR_CODE_LINE_RE.match(nxt):
+                if not nxt_s:
+                    if j + 1 < len(lines):
+                        peek = lines[j + 1]
+                        peek_s = peek.strip()
+                        if peek_s and not _SQL_OR_CODE_LINE_RE.match(peek) and not peek_s.startswith("|"):
+                            pcols = [c.strip() for c in re.split(r"\s{2,}", peek_s) if c.strip()]
+                            if len(pcols) == len(cols):
+                                run_rows.append(pcols)
+                                j += 2
+                                continue
+                    break
+                if _SQL_OR_CODE_LINE_RE.match(nxt):
                     break
                 ncols = [c.strip() for c in re.split(r"\s{2,}", nxt_s) if c.strip()]
                 if len(ncols) == len(cols) or (len(cols) >= 3 and abs(len(ncols) - len(cols)) <= 1 and len(ncols) >= 2):
@@ -1568,7 +1924,7 @@ def _strip_pdf_repeated_noise(raw_pages: list[str]) -> tuple[list[str], bool]:
     cleanly into Markdown tables in ``_reconstruct_pdf_layout_tables``.
     """
     n_pages = len(raw_pages)
-    if n_pages < 5:
+    if n_pages < 3:
         return raw_pages, False
 
     def _is_multi_col(raw_ln: str) -> bool:
@@ -1578,6 +1934,48 @@ def _strip_pdf_repeated_noise(raw_pages: list[str]) -> tuple[list[str], bool]:
     margin_doc_freq: dict[str, int] = {}
     table_like_norms: set[str] = set()
     multi_col_norms: set[str] = set()
+
+    if n_pages < 5:
+        strict_margin_freq: dict[str, int] = {}
+        for ptxt in raw_pages:
+            raw_lines = ptxt.splitlines()
+            non_empty = [(idx, ln, re.sub(r"\s+", " ", ln.strip())) for idx, ln in enumerate(raw_lines) if ln.strip()]
+            n_ne = len(non_empty)
+            seen_m: set[str] = set()
+            for pos, (_idx, raw_ln, norm) in enumerate(non_empty):
+                if not norm or norm.startswith("#"):
+                    continue
+                if _is_multi_col(raw_ln):
+                    prev_mc = pos > 0 and _is_multi_col(non_empty[pos - 1][1])
+                    next_mc = pos + 1 < n_ne and _is_multi_col(non_empty[pos + 1][1])
+                    if prev_mc or next_mc:
+                        table_like_norms.add(norm)
+                if pos < 2 or pos >= n_ne - 2:
+                    seen_m.add(norm)
+            for norm in seen_m:
+                strict_margin_freq[norm] = strict_margin_freq.get(norm, 0) + 1
+
+        noise_short = {
+            norm for norm, df in strict_margin_freq.items()
+            if df == n_pages and len(norm) <= 60 and norm not in table_like_norms and not re.match(r"^\|?[\s:\-|]+\|?$", norm)
+        }
+        changed_short = False
+        cleaned_short: list[str] = []
+        for ptxt in raw_pages:
+            raw_lines = ptxt.splitlines()
+            ne_positions = [idx for idx, ln in enumerate(raw_lines) if ln.strip()]
+            margin_indices = set(ne_positions[:2] + ne_positions[-2:]) if ne_positions else set()
+            kept: list[str] = []
+            for idx, ln in enumerate(raw_lines):
+                norm = re.sub(r"\s+", " ", ln.strip())
+                if idx in margin_indices and norm not in table_like_norms and (
+                    norm in noise_short or _PDF_PAGE_NUM_MARGIN_RE.match(norm)
+                ):
+                    changed_short = True
+                    continue
+                kept.append(ln)
+            cleaned_short.append("\n".join(kept))
+        return cleaned_short, changed_short
 
     for ptxt in raw_pages:
         raw_lines = ptxt.splitlines()
@@ -1680,7 +2078,34 @@ def _extract_pdf(path: Path) -> ExtractedDocument:
     if proc.stderr.strip():
         warnings.append(f"pdftotext stderr warning: {proc.stderr.strip()[:240]}")
 
-    raw_pages = proc.stdout.split("\f")
+    chosen_stdout = proc.stdout
+    with tempfile.TemporaryDirectory(prefix="wctx-pdf-clean-") as td_clean:
+        cleaned_pdf, stripped_wm_blocks = _strip_rotated_pdf_watermarks(path, Path(td_clean))
+        if cleaned_pdf is not None and stripped_wm_blocks > 0:
+            try:
+                proc_clean = subprocess.run(
+                    [pdftotext, "-layout", "-enc", "UTF-8", str(cleaned_pdf), "-"],
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    check=False,
+                )
+                if proc_clean.returncode == 0:
+                    orig_eff = _effective_chars(proc.stdout)
+                    clean_eff = _effective_chars(proc_clean.stdout)
+                    orig_lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+                    heavy_wm = len(orig_lines) >= 15 and (
+                        sum(1 for ln in orig_lines if len(ln) <= 2) / len(orig_lines) >= 0.30
+                    )
+                    if clean_eff >= 0.50 * orig_eff or (heavy_wm and clean_eff >= 25):
+                        chosen_stdout = proc_clean.stdout
+                        warnings.append(
+                            f"Stripped oblique rotated PDF watermark operators ({stripped_wm_blocks} block(s))"
+                        )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+    raw_pages = chosen_stdout.split("\f")
     if raw_pages and raw_pages[-1] == "":
         raw_pages.pop()
     if not raw_pages:
@@ -1712,20 +2137,36 @@ def _extract_pdf(path: Path) -> ExtractedDocument:
     if stripped_noise:
         warnings.append("Stripped repeated per-page PDF watermark/boilerplate lines")
 
-    pages: list[dict] = []
-    md_sections: list[str] = []
-    visual_pages: list[int] = []
+    visual_pages_set: set[int] = set()
+    anomaly_visual_pages: list[int] = []
     cleaned_page_texts: list[str] = []
 
     for idx, ptxt in enumerate(raw_pages):
         cleaned = _clean_text(ptxt).strip()
         eff = _effective_chars(cleaned)
         if eff < 25:
-            visual_pages.append(idx + 1)
+            visual_pages_set.add(idx + 1)
+        else:
+            ne_lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+            single_char_ratio = (
+                sum(1 for ln in ne_lines if len(ln) == 1) / len(ne_lines)
+                if len(ne_lines) >= 15
+                else 0.0
+            )
+            repl_ratio = (cleaned.count("\ufffd") / eff) if eff > 0 else 0.0
+            if single_char_ratio >= 0.40 or repl_ratio >= 0.08:
+                anomaly_visual_pages.append(idx + 1)
+                visual_pages_set.add(idx + 1)
         formatted = _reconstruct_pdf_layout_tables(cleaned) if cleaned else ""
         if formatted:
             formatted = _compact_pdf_layout_padding(formatted).strip()
         cleaned_page_texts.append(formatted)
+
+    cleaned_page_texts = _stitch_pdf_cross_page_tables(cleaned_page_texts)
+
+    pages: list[dict] = []
+    md_sections: list[str] = []
+    for idx, formatted in enumerate(cleaned_page_texts):
         label = f"Page {idx + 1}"
         md_sections.append(f"## {label}\n\n{formatted}" if formatted else f"## {label}\n\n*(visual/scanned page)*")
         pages.append({
@@ -1734,6 +2175,7 @@ def _extract_pdf(path: Path) -> ExtractedDocument:
             "blocks": [{"type": "Text", "content": formatted, "format": "markdown"}] if formatted else [],
         })
 
+    visual_pages = sorted(visual_pages_set)
     markdown = "\n\n".join(md_sections).strip()
     if markdown:
         markdown += "\n"
@@ -1742,6 +2184,10 @@ def _extract_pdf(path: Path) -> ExtractedDocument:
     if visual_pages:
         warnings.append(f"PDF contains {len(visual_pages)} sparse/visual page(s): {visual_pages[:10]}")
 
+    metadata: dict = {}
+    if anomaly_visual_pages:
+        metadata["anomaly_visual_pages"] = anomaly_visual_pages
+
     return ExtractedDocument(
         method="native-pdf",
         markdown=markdown,
@@ -1749,6 +2195,7 @@ def _extract_pdf(path: Path) -> ExtractedDocument:
         page_count=len(pages),
         warnings=warnings,
         visual_pages=visual_pages,
+        metadata=metadata,
         text_char_count=total_chars,
         usable=usable,
     )
