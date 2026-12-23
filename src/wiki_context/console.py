@@ -514,7 +514,7 @@ def compute_due_dingtalk_vaults(
 from .lint import lint_vault
 from .indexer import compute_vault_storage_bytes, rebuild_index
 from .mcp_server import _is_catalog_ref, scrub_secrets
-from .net import describe_trust_store, resolve_llm_api_key, validate_llm_base_url
+from .net import describe_trust_store, is_private_or_local_llm_url, resolve_llm_api_key, validate_llm_base_url
 from .memory import MemoryEngine, MemoryNote, MemoryStore, resolve_project_key, resolve_project_local_path
 from .memory_dream import draft_memory_fields, dream_memory, enrich_memory_note
 from .ops import detect_stale_mcp_processes, run_doctor
@@ -1949,7 +1949,7 @@ def build_standalone_gateway_context(
             eff_key = saved_asst_key or env_key or (saved_comp_key if base_url and base_url == comp_base else "")
         else:
             eff_key = saved_comp_key or env_key
-        key_optional = (provider == "local") or (bool(base_url) and is_local_llm_url(base_url))
+        key_optional = (provider == "local") or (bool(base_url) and is_private_or_local_llm_url(base_url))
         return {
             "provider": provider,
             "protocol": protocol,
@@ -2601,7 +2601,7 @@ class ConsoleState:
         env_key = resolve_llm_api_key(base_url, protocol=protocol)
 
         eff_key = saved_key or env_key
-        key_optional = (provider == "local") or is_local_llm_url(base_url)
+        key_optional = (provider == "local") or is_private_or_local_llm_url(base_url)
         key_source = "saved" if saved_key else ("env" if env_key else ("local" if key_optional else "none"))
         main_ready = bool(base_url and model and (eff_key or key_optional))
 
@@ -2618,7 +2618,7 @@ class ConsoleState:
         vlm_same_endpoint = (not vlm_base_url) or (vlm_base_url == base_url)
         vlm_env_key = resolve_llm_api_key(vlm_eff_base, protocol=vlm_protocol, vlm=True) if vlm_eff_base else ""
         vlm_eff_key = vlm_saved_key or vlm_env_key or (eff_key if vlm_same_endpoint else "")
-        vlm_key_optional = bool(vlm_eff_base and is_local_llm_url(vlm_eff_base))
+        vlm_key_optional = bool(vlm_eff_base and is_private_or_local_llm_url(vlm_eff_base))
 
         if supports_vision:
             vlm_mode = "reuse_main"
@@ -2708,7 +2708,7 @@ class ConsoleState:
                 base_url and base_url == str(compiler_rt.get("base_url") or "").strip().rstrip("/")
             )
             eff_key = saved_asst_key or env_key or (str(compiler_rt.get("api_key") or "") if same_as_compiler else "")
-            key_optional = (provider == "local") or (bool(base_url) and is_local_llm_url(base_url))
+            key_optional = (provider == "local") or (bool(base_url) and is_private_or_local_llm_url(base_url))
             key_source = (
                 "saved"
                 if saved_asst_key
@@ -2771,7 +2771,7 @@ class ConsoleState:
             vlm_protocol = main_proto
             vlm_api_key = main_key
             effective_vlm_base_url = main_base
-            vlm_key_optional = bool(main_base and is_local_llm_url(main_base))
+            vlm_key_optional = bool(main_base and is_private_or_local_llm_url(main_base))
         elif vlm_mode == "custom":
             # Never inherit compiler_rt["supports_vision"] in custom mode
             supports_vision = bool(acfg.get("supports_vision", False))
@@ -2779,7 +2779,7 @@ class ConsoleState:
             vlm_same_endpoint = (not vlm_base_url) or (vlm_base_url == main_base)
             vlm_env_key = resolve_llm_api_key(vlm_eff_base, protocol=vlm_protocol, vlm=True) if vlm_eff_base else ""
             vlm_api_key = saved_asst_vlm_key or vlm_env_key or (main_key if vlm_same_endpoint else "")
-            vlm_key_optional = bool(vlm_eff_base and is_local_llm_url(vlm_eff_base))
+            vlm_key_optional = bool(vlm_eff_base and is_private_or_local_llm_url(vlm_eff_base))
             vlm_ready = bool(vlm_eff_base and vlm_model and (vlm_api_key or vlm_key_optional)) or bool(
                 supports_vision and main_ready
             )
@@ -2793,7 +2793,7 @@ class ConsoleState:
             comp_vlm_raw_base = str(compiler_rt.get("vlm_base_url") or "").strip().rstrip("/")
             comp_vlm_eff_base = comp_vlm_raw_base or str(compiler_rt.get("base_url") or "").strip().rstrip("/")
             comp_vlm_key = str(compiler_rt.get("vlm_api_key") or "")
-            comp_vlm_opt = bool(comp_vlm_eff_base and is_local_llm_url(comp_vlm_eff_base))
+            comp_vlm_opt = bool(comp_vlm_eff_base and is_private_or_local_llm_url(comp_vlm_eff_base))
             has_vlm_api_key = bool(compiler_rt.get("has_vlm_api_key"))
             vlm_api_key_masked = str(compiler_rt.get("vlm_api_key_masked") or "")
 
@@ -2818,7 +2818,7 @@ class ConsoleState:
                         vlm_model = str(env_vlm.model or "")
                         vlm_api_key = str(env_vlm.api_key or "")
                         effective_vlm_base_url = str(env_vlm.base_url or "").strip().rstrip("/")
-                        vlm_key_optional = bool(effective_vlm_base_url and is_local_llm_url(effective_vlm_base_url))
+                        vlm_key_optional = bool(effective_vlm_base_url and is_private_or_local_llm_url(effective_vlm_base_url))
                     else:
                         vlm_ready = False
                         effective_vlm_base_url = ""
@@ -2840,7 +2840,7 @@ class ConsoleState:
                         vlm_base_url = str(env_vlm.base_url or "").strip().rstrip("/")
                         vlm_model = str(env_vlm.model or "")
                         vlm_api_key = str(env_vlm.api_key or "")
-                        vlm_key_optional = bool(vlm_base_url and is_local_llm_url(vlm_base_url))
+                        vlm_key_optional = bool(vlm_base_url and is_private_or_local_llm_url(vlm_base_url))
                         vlm_ready = True
                         effective_vlm_base_url = vlm_base_url
                     else:
@@ -3300,7 +3300,7 @@ class ConsoleState:
         eff_disable_thinking = bool(
             ov["disable_thinking"] if "disable_thinking" in ov else rt.get("disable_thinking", False)
         )
-        key_optional = (eff_provider == "local") or is_local_llm_url(eff_url)
+        key_optional = (eff_provider == "local") or is_private_or_local_llm_url(eff_url)
         if not eff_key and not key_optional:
             raise ValueError("请先填写大模型访问令牌 (API Key)")
         res = test_llm_connection(

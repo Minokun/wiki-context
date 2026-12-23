@@ -40,7 +40,7 @@ from .assistant_tools import (
     validate_sensitive_pool_selection,
 )
 from .context import Principal
-from .net import resolve_llm_api_key, validate_llm_base_url
+from .net import is_private_or_local_llm_url, resolve_llm_api_key, validate_llm_base_url
 from .telemetry import apply_secret_scrub
 
 PROTOCOL_VERSION = "1.0"
@@ -637,7 +637,7 @@ class GatewayAskManager:
         except ValueError:
             return False, rt
         api_key = resolve_llm_api_key(norm_base, explicit_key=explicit_key or None, protocol=protocol)
-        ready = bool(api_key or is_local_llm_url(norm_base))
+        ready = bool(api_key or is_private_or_local_llm_url(norm_base))
         return ready, rt
 
     def _get_remote_vaults_raw(self) -> dict[str, dict[str, Any]]:

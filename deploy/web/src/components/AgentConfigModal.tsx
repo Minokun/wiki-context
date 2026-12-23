@@ -63,8 +63,45 @@ const DEFAULT_PRESETS = [
   },
 ];
 
-function isLoopbackUrl(raw: string): boolean {
-  return /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\]|0\.0\.0\.0)(?::\d+)?(\/|$)/i.test(raw.trim());
+function isValidIpv4(host: string): number[] | null {
+  const parts = host.split(".");
+  if (parts.length !== 4) return null;
+  const nums: number[] = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const n = Number(part);
+    if (!Number.isInteger(n) || n < 0 || n > 255) return null;
+    nums.push(n);
+  }
+  return nums;
+}
+
+function isLocalOrPrivateUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+  const host = parsed.hostname.trim().toLowerCase();
+  if (!host) return false;
+  if (host === "localhost" || host === "::1" || host === "[::1]" || host === "0.0.0.0") {
+    return true;
+  }
+  const v4 = isValidIpv4(host);
+  if (v4) {
+    const [a, b] = v4;
+    if (a === 127 || a === 10) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    return false;
+  }
+  // IPv6 ULA (fc00::/7)
+  if (/^\[?f[cd][0-9a-f]{2}:/i.test(host)) return true;
+  return false;
 }
 
 export const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
@@ -111,10 +148,10 @@ export const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
   const [asstVlmApiKey, setAsstVlmApiKey] = useState<string>("");
   const [asstClearVlmKey, setAsstClearVlmKey] = useState(false);
 
-  const keyOptional = provider === "local" || isLoopbackUrl(baseUrl);
+  const keyOptional = provider === "local" || isLocalOrPrivateUrl(baseUrl);
   const vlmEffBaseUrl = vlmBaseUrl.trim() || baseUrl.trim();
-  const vlmKeyOptional = isLoopbackUrl(vlmEffBaseUrl);
-  const asstVlmKeyOptional = isLoopbackUrl(asstVlmBaseUrl.trim() || asstCfg?.base_url || baseUrl.trim());
+  const vlmKeyOptional = isLocalOrPrivateUrl(vlmEffBaseUrl);
+  const asstVlmKeyOptional = isLocalOrPrivateUrl(asstVlmBaseUrl.trim() || asstCfg?.base_url || baseUrl.trim());
 
   useEffect(() => {
     if (!open || !llmCompiler) return;
@@ -467,7 +504,7 @@ export const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
               onChange={(e) => setApiKeyInput(e.target.value)}
               placeholder={
                 keyOptional
-                  ? "本地免鉴权接口可直接留空（若服务端开启了校验再填写）"
+                  ? "本地/内网免鉴权接口可直接留空（若服务端开启了校验再填写）"
                   : llmCompiler?.has_api_key
                     ? "已配置密钥；如需更换请粘贴新 API Key，留空则保持不变"
                     : "粘贴你的 API Key（仅保存在本机）"
@@ -613,7 +650,7 @@ export const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
                             onChange={(e) => setVlmApiKeyInput(e.target.value)}
                             placeholder={
                               vlmKeyOptional
-                                ? "本地接口可免填"
+                                ? "本地/内网接口可免填"
                                 : llmCompiler?.has_vlm_api_key
                                   ? "已配置独立 Key；留空保持不变"
                                   : "留空则复用主模型 Key（同厂商接口可直接留空）"
@@ -784,7 +821,7 @@ export const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
                     onChange={(e) => setAsstVlmApiKey(e.target.value)}
                     placeholder={
                       asstVlmKeyOptional
-                        ? "本地回环接口可免填"
+                        ? "本地/内网接口可免填"
                         : asstCfg?.has_vlm_api_key
                           ? "已配置独立密钥；留空保持不变"
                           : "输入独立 VLM API Key（留空则尝试复用主 Key）"

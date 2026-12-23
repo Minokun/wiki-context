@@ -26,7 +26,7 @@ from typing import Any, Callable, Protocol
 
 from .compiler import LLM_PROVIDER_PRESETS, is_local_llm_url
 from .config import VaultConfig
-from .net import resolve_llm_api_key, ssl_context, validate_llm_base_url
+from .net import is_private_or_local_llm_url, resolve_llm_api_key, ssl_context, validate_llm_base_url
 from .search import is_excluded_source, load_exclude_patterns
 from .state_lock import atomic_write_text, file_lock, resolve_external_tool
 from .time_utils import SHANGHAI_TZ, iso_shanghai, parse_iso_epoch, to_shanghai_iso
@@ -216,7 +216,7 @@ class HttpVLMProvider:
         except ValueError:
             return None
         key = resolve_llm_api_key(base_url, protocol=proto, vlm=True)
-        if not key and not is_local_llm_url(base_url):
+        if not key and not is_private_or_local_llm_url(base_url):
             return None
         return cls(model=model, api_key=key, base_url=base_url, protocol=proto)
 
@@ -281,7 +281,7 @@ class HttpVLMProvider:
             validated_base = validate_llm_base_url(eff_base)
         except ValueError:
             return None, ocr_cmd
-        if not eff_key and not is_local_llm_url(validated_base):
+        if not eff_key and not is_private_or_local_llm_url(validated_base):
             return None, ocr_cmd
         return cls(model=eff_model, api_key=eff_key, base_url=validated_base, protocol=eff_proto), ocr_cmd
 

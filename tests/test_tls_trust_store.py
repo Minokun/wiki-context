@@ -20,7 +20,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from wiki_context import net  # noqa: E402
-from wiki_context.compiler import build_http_llm_caller, test_llm_connection  # noqa: E402
+from wiki_context.compiler import build_http_llm_caller, is_local_llm_url, test_llm_connection  # noqa: E402
 from wiki_context.sync import HttpVLMProvider  # noqa: E402
 
 
@@ -237,16 +237,36 @@ class TestLLMEndpointAndKeySafety(unittest.TestCase):
         self.assertEqual(net.validate_llm_base_url("http://127.0.0.1:11434/v1"), "http://127.0.0.1:11434/v1")
         self.assertEqual(net.validate_llm_base_url("http://localhost:8080/v1"), "http://localhost:8080/v1")
 
-        # Non-local plaintext HTTP must be refused by default
+        # Loopback and RFC1918 / IPv6 ULA private LAN plaintext HTTP are allowed by default
         with mock.patch.dict("os.environ", {}, clear=True):
-            with self.assertRaises(ValueError):
-                net.validate_llm_base_url("http://proxy.example.com/v1")
+            for lan_url in (
+                "http://10.10.10.90:8080/v1",
+                "http://172.16.0.5:8000/v1",
+                "http://172.31.255.1:8000/v1",
+                "http://192.168.1.10:8080/v1",
+                "http://[fd00::1]:8080/v1",
+                "http://[::ffff:10.10.10.90]:8080/v1",
+            ):
+                self.assertEqual(net.validate_llm_base_url(lan_url), lan_url)
 
-        # Explicit opt-in allows enterprise LAN plaintext HTTP
+        # Public, non-private, metadata, and unspecified plaintext HTTP must be refused by default
+        with mock.patch.dict("os.environ", {}, clear=True):
+            for refused_url in (
+                "http://proxy.example.com/v1",
+                "http://8.8.8.8:8080/v1",
+                "http://172.15.0.1:8080/v1",
+                "http://172.32.0.1:8080/v1",
+                "http://169.254.169.254/v1",
+                "http://0.0.0.0:8080/v1",
+            ):
+                with self.assertRaises(ValueError, msg=f"Should refuse {refused_url}"):
+                    net.validate_llm_base_url(refused_url)
+
+        # Explicit opt-in allows non-private plaintext HTTP
         with mock.patch.dict("os.environ", {"WCTX_ALLOW_INSECURE_HTTP": "1"}, clear=True):
             self.assertEqual(
-                net.validate_llm_base_url("http://192.168.1.10:8080/v1"),
-                "http://192.168.1.10:8080/v1",
+                net.validate_llm_base_url("http://proxy.example.com/v1"),
+                "http://proxy.example.com/v1",
             )
 
         # Reject non-HTTP(S) schemes and embedded credentials
@@ -259,12 +279,57 @@ class TestLLMEndpointAndKeySafety(unittest.TestCase):
             with self.assertRaises(ValueError):
                 net.validate_llm_base_url(bad)
 
-        # Optional WCTX_ALLOWED_LLM_HOSTS allowlist
+        # Optional WCTX_ALLOWED_LLM_HOSTS allowlist still governs LAN IPs
         with mock.patch.dict("os.environ", {"WCTX_ALLOWED_LLM_HOSTS": "api.openai.com,api.deepseek.com"}, clear=True):
             self.assertEqual(net.validate_llm_base_url("https://api.deepseek.com/v1"), "https://api.deepseek.com/v1")
             self.assertEqual(net.validate_llm_base_url("http://127.0.0.1:8080/v1"), "http://127.0.0.1:8080/v1")
             with self.assertRaises(ValueError):
+                net.validate_llm_base_url("http://10.10.10.90:8080/v1")
+            with self.assertRaises(ValueError):
                 net.validate_llm_base_url("https://untrusted.example.com/v1")
+
+        with mock.patch.dict("os.environ", {"WCTX_ALLOWED_LLM_HOSTS": "10.10.10.90"}, clear=True):
+            self.assertEqual(
+                net.validate_llm_base_url("http://10.10.10.90:8080/v1"),
+                "http://10.10.10.90:8080/v1",
+            )
+
+    def test_private_lan_keyless_llm_and_privacy_boundary(self):
+        lan_url = "http://10.10.10.90:8080/v1"
+        ambient = {
+            "OPENAI_API_KEY": "sk-openai-ambient",
+            "DEEPSEEK_API_KEY": "sk-deepseek-ambient",
+            "ANTHROPIC_API_KEY": "sk-anthropic-ambient",
+        }
+        with mock.patch.dict("os.environ", ambient, clear=True):
+            # Ambient vendor keys must never leak to LAN private endpoints
+            self.assertEqual(net.resolve_llm_api_key(lan_url), "")
+            self.assertEqual(net.resolve_llm_api_key(lan_url, protocol="anthropic"), "")
+
+            # Keyless callers succeed for both openai and anthropic protocols
+            self.assertTrue(callable(build_http_llm_caller(base_url=lan_url, model="qwen", api_key="")))
+            self.assertTrue(
+                callable(build_http_llm_caller(base_url=lan_url, model="qwen", api_key="", protocol="anthropic"))
+            )
+
+            # VLM provider from env also allows keyless LAN private endpoints
+            with mock.patch.dict(
+                "os.environ",
+                {
+                    **ambient,
+                    "WCTX_VLM_MODEL": "qwen",
+                    "WCTX_VLM_BASE_URL": lan_url,
+                },
+                clear=True,
+            ):
+                vlm = HttpVLMProvider.from_env()
+                assert vlm is not None
+                self.assertEqual(vlm.api_key, "")
+                self.assertEqual(vlm.base_url, lan_url)
+
+        # Privacy gate helper remains strictly loopback-only
+        self.assertFalse(is_local_llm_url(lan_url))
+        self.assertTrue(net.is_private_or_local_llm_url(lan_url))
 
     def test_vendor_env_keys_do_not_leak_to_foreign_hosts(self):
         ambient = {

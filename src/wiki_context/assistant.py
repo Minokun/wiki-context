@@ -28,6 +28,7 @@ from .net import (
     TLSUnavailable,
     format_network_error,
     is_loopback_host,
+    is_private_or_local_llm_url,
     resolve_llm_api_key,
     ssl_context,
     validate_llm_base_url,
@@ -1157,7 +1158,7 @@ def answer(
 
     explicit_key = str(llm_runtime.get("api_key") or "").strip()
     api_key = resolve_llm_api_key(base_url, explicit_key=explicit_key or None, protocol=protocol)
-    if not api_key and not is_local_llm_url(base_url):
+    if not api_key and not is_private_or_local_llm_url(base_url):
         yield ("error", "缺少大模型 API 密钥，请先在设置中配置密钥")
         return
 
@@ -3315,7 +3316,7 @@ def agent_answer(
 
     explicit_key = str(llm_runtime.get("api_key") or "").strip()
     api_key = resolve_llm_api_key(base_url, explicit_key=explicit_key or None, protocol=protocol)
-    if not api_key and not is_local_llm_url(base_url):
+    if not api_key and not is_private_or_local_llm_url(base_url):
         yield ("error", {"code": "missing_key", "error": "缺少大模型 API 密钥，请先在设置中配置密钥"})
         return
 
@@ -4646,7 +4647,7 @@ def generate_research_plan(
     base_url = validate_llm_base_url(raw_base_url)
     explicit_key = str(llm_runtime.get("api_key") or "").strip()
     api_key = resolve_llm_api_key(base_url, explicit_key=explicit_key or None, protocol=protocol)
-    if not api_key and not is_local_llm_url(base_url):
+    if not api_key and not is_private_or_local_llm_url(base_url):
         raise ValueError("缺少大模型 API 密钥，请先在设置中配置密钥")
 
     token = cancel_token or CancelToken()
@@ -4805,7 +4806,7 @@ def deep_research_answer(
 
     explicit_key = str(llm_runtime.get("api_key") or "").strip()
     api_key = resolve_llm_api_key(base_url, explicit_key=explicit_key or None, protocol=protocol)
-    if not api_key and not is_local_llm_url(base_url):
+    if not api_key and not is_private_or_local_llm_url(base_url):
         yield ("error", {"code": "missing_key", "error": "缺少大模型 API 密钥，请先在设置中配置密钥"})
         return
 

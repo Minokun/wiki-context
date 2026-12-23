@@ -20,6 +20,7 @@ platform bundle -> OS store) and exposes it as a ready ``ssl.SSLContext``.
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import socket
 import ssl
@@ -300,17 +301,60 @@ VENDOR_API_KEY_HOSTS: dict[str, frozenset[str]] = {
 
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 
+_PRIVATE_LAN_NETWORKS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("fc00::/7"),
+)
+
 
 def is_loopback_host(host: str) -> bool:
     """Return True when ``host`` is a local loopback address."""
     return (host or "").strip().lower() in _LOOPBACK_HOSTS
 
 
+def is_private_lan_host(host: str) -> bool:
+    """Return True when ``host`` is an RFC1918 IPv4 or IPv6 ULA literal address."""
+    h = (host or "").strip().lower()
+    if h.startswith("[") and h.endswith("]"):
+        h = h[1:-1]
+    if not h or "%" in h:
+        return False
+    try:
+        addr = ipaddress.ip_address(h)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    if addr.is_loopback or addr.is_link_local or addr.is_unspecified or addr.is_multicast:
+        return False
+    return any(addr in net for net in _PRIVATE_LAN_NETWORKS)
+
+
+def is_local_or_private_host(host: str) -> bool:
+    """Return True when ``host`` is loopback or an RFC1918/ULA private LAN IP."""
+    return is_loopback_host(host) or is_private_lan_host(host)
+
+
+def is_private_or_local_llm_url(url: str) -> bool:
+    """Return True when ``url`` points to a loopback or RFC1918/ULA private LAN endpoint."""
+    raw = (url or "").strip()
+    if not raw:
+        return False
+    try:
+        host = (urlparse(raw).hostname or "").strip().lower()
+    except ValueError:
+        return False
+    return is_local_or_private_host(host)
+
+
 def validate_llm_base_url(url: str, *, allow_insecure_http: bool = False) -> str:
     """Validate an outbound LLM/VLM endpoint URL before transmitting API credentials.
 
     Enforces:
-    - ``https://`` scheme for all non-loopback hosts (unless explicitly opted in via
+    - ``https://`` scheme for public/non-private hosts, while loopback and RFC1918/ULA
+      private LAN literal IPs may use ``http://`` (unless opted in via
       ``allow_insecure_http=True`` or ``WCTX_ALLOW_INSECURE_HTTP=1``);
     - No embedded userinfo credentials (``user:pass@host``);
     - Optional strict host allowlist via ``WCTX_ALLOWED_LLM_HOSTS`` (comma-separated).
@@ -325,7 +369,7 @@ def validate_llm_base_url(url: str, *, allow_insecure_http: bool = False) -> str
         raise ValueError(f"Invalid LLM endpoint URL (expected https:// or local http://): {raw}")
     if parsed.username is not None or parsed.password is not None:
         raise ValueError("LLM endpoint URL must not embed username/password credentials")
-    if scheme == "http" and not is_loopback_host(host):
+    if scheme == "http" and not is_local_or_private_host(host):
         env_allow = os.environ.get("WCTX_ALLOW_INSECURE_HTTP", "").strip() == "1"
         if not (allow_insecure_http or env_allow):
             raise ValueError(

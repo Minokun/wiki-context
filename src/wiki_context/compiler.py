@@ -44,6 +44,7 @@ from .net import (
     TLSUnavailable,
     describe_trust_store,
     format_network_error,
+    is_private_or_local_llm_url,
     resolve_llm_api_key,
     ssl_context,
     validate_llm_base_url,
@@ -482,7 +483,7 @@ def build_http_llm_caller(
         url = validate_llm_base_url(base_url or os.environ.get("WCTX_BASE_URL") or "https://api.anthropic.com/v1")
         key = resolve_llm_api_key(url, explicit_key=api_key, protocol="anthropic")
         mdl = model or os.environ.get("WCTX_MODEL") or "claude-sonnet-4-20250514"
-        if not key and not is_local_llm_url(url):
+        if not key and not is_private_or_local_llm_url(url):
             raise ValueError("Missing API key: set WCTX_API_KEY or ANTHROPIC_API_KEY (for api.anthropic.com)")
         eff_max_tok = int(max_tokens) if (max_tokens is not None and max_tokens > 0) else 4096
         anth_budget_lock = threading.Lock()
@@ -542,7 +543,7 @@ def build_http_llm_caller(
     url = validate_llm_base_url(base_url or os.environ.get("WCTX_BASE_URL") or "https://api.openai.com/v1")
     key = resolve_llm_api_key(url, explicit_key=api_key, protocol="openai")
     mdl = model or os.environ.get("WCTX_MODEL") or "gpt-4o-mini"
-    if not key and not is_local_llm_url(url):
+    if not key and not is_private_or_local_llm_url(url):
         raise ValueError(
             "Missing API key: set WCTX_API_KEY (or OPENAI_API_KEY / DEEPSEEK_API_KEY for official endpoints)"
         )
