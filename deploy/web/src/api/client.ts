@@ -1,5 +1,6 @@
 import { getBootstrapConfig, type ExportArtifactFormat } from "../platform/adapter";
 import type {
+  GroupVaultMap,
   AgentArtifactEvent,
   AgentCitation,
   AgentConversationDetail,
@@ -1142,6 +1143,8 @@ export const api = {
     requestJson<{ policy: IpAccessPolicy; deleted?: boolean }>("/api/network/ip-access/action", payload),
   saveAcl: (acl: Record<string, { allow: string[]; deny: string[] }>) =>
     requestJson<{ acl: Record<string, { allow: string[]; deny: string[] }> }>("/api/acl/save", { acl }),
+  saveGroupVaults: (group_vaults: GroupVaultMap) =>
+    requestJson<{ group_vaults: GroupVaultMap; updated_tokens: number }>("/api/group-vaults/save", { group_vaults }),
   simulateAcl: (token_id: string, vault_id: string) =>
     requestJson<{
       vault_allowed: boolean;

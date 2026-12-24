@@ -595,7 +595,7 @@ class TestConsoleAndClients(unittest.TestCase):
         legacy_dir.mkdir(parents=True)
         (legacy_dir / "doc.md").write_text("# Legacy\n\nV1 spec.\n", encoding="utf-8")
         self._api("/api/vaults/onboard", {"path": str(legacy_dir), "vault_id": "kb-legacy", "name": "Legacy", "layout": "en"})
-        self._api("/api/tokens/create", {"uid": "alice", "groups": ["all"], "allowed_vaults": ["kb-legacy"]})
+        self._api("/api/tokens/create", {"uid": "alice", "groups": ["reader"], "allowed_vaults": ["kb-legacy"]})
         self._api("/api/clients/sync", {"client_ids": ["claude", "dsh"]})
 
         ren = self._api("/api/vaults/rename", {"old_id": "kb-legacy", "new_id": "wiki-eng", "sync_clients": True})

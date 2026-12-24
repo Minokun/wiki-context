@@ -45,8 +45,13 @@ import {
   saveCustomShareUrls,
   type ShareEndpointOption,
 } from "../utils/shareUrl";
+import {
+  buildUserGroupOptions,
+  canEditTokenVaults,
+  FLEXIBLE_READER_GROUP,
+  vaultsForGroupSelection,
+} from "../utils/userGroups";
 import type {
-  AclRule,
   ClientInfo,
   ClientMcpTopology,
   DevicePairRequest,
@@ -64,7 +69,7 @@ interface NetworkPageProps {
   vaults: VaultInfo[];
   clients: ClientInfo[];
   tokens?: TokenRecord[];
-  acl: Record<string, AclRule>;
+  groupVaults?: Record<string, string[]>;
   gatewayBaseUrl?: string;
   stats: LogStatsResponse | null;
   memoryMcpEnabled?: boolean;
@@ -82,7 +87,7 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
   vaults,
   clients,
   tokens = [],
-  acl,
+  groupVaults = {},
   gatewayBaseUrl = "",
   stats,
   memoryMcpEnabled = false,
@@ -446,17 +451,19 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
       rawUid
         .replace(/[^\w\u4e00-\u9fff.@:-]+/g, "-")
         .replace(/^-+|-+$/g, "") || `user-${Date.now().toString(36).slice(-4)}`;
-    const allowedVaults = newTokenAllowAll
-      ? ["*"]
-      : newTokenVaults.length > 0
-        ? newTokenVaults
-        : ["*"];
+    const allowedVaults = newTokenVaultsEditable
+      ? (newTokenAllowAll ? ["*"] : newTokenVaults)
+      : vaultsForGroupSelection(selectedNewTokenGroup, groupVaults);
+    if (allowedVaults.length === 0) {
+      onToast("error", "请至少选择一个授权知识库");
+      return;
+    }
     setCreatingToken(true);
     try {
       const res = await api.createToken({
         uid: slugUid,
         label: cleanLabel || slugUid,
-        groups: newTokenGroups.length > 0 ? newTokenGroups : ["reader"],
+        groups: [selectedNewTokenGroup],
         allowed_vaults: allowedVaults,
         llm_egress_policy: newTokenLlmEgress,
       });
@@ -918,12 +925,10 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
     );
   };
 
-  const roleChoices = [
-    "reader",
-    "all",
-    "admin",
-    ...Object.keys(acl || {}).filter((k) => !["reader", "all", "admin"].includes(k)),
-  ];
+  const groupOptions = useMemo(() => buildUserGroupOptions(groupVaults), [groupVaults]);
+  const selectedNewTokenGroup =
+    newTokenGroups.find((g) => groupOptions.some((o) => o.id === g)) || FLEXIBLE_READER_GROUP;
+  const newTokenVaultsEditable = canEditTokenVaults(selectedNewTokenGroup);
 
   const maxClientCalls = Math.max(1, ...(stats?.by_client || []).map((x) => x.count));
   const fmtCountdown = `${String(Math.floor(remainSec / 60)).padStart(2, "0")}:${String(
@@ -1916,8 +1921,9 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
 
                     <div>
                       <div className="mb-1 text-[11px] font-medium text-[var(--ink-secondary)]">
-                        授权知识库
+                        授权知识库{!newTokenVaultsEditable && "（由所选用户组固定，不可修改）"}
                       </div>
+                      {newTokenVaultsEditable ? (
                       <div className="flex flex-wrap gap-1.5">
                         <button
                           type="button"
@@ -1953,30 +1959,37 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
                             );
                           })}
                       </div>
+                      ) : (
+                        <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--ink-secondary)]">
+                          {vaultsForGroupSelection(selectedNewTokenGroup, groupVaults).map((vid) => (
+                            <span key={vid} className="rounded-md bg-[var(--accent-soft)] px-2 py-0.5 font-semibold text-[var(--accent)]">
+                              {vid === "*" ? "全部知识库" : (localVaults.find((v) => v.id === vid)?.name || vid)}
+                            </span>
+                          ))}
+                          <span className="text-[var(--ink-muted)]">（只有 reader 可自由勾选）</span>
+                        </div>
+                      )}
                     </div>
 
                     <div className="flex flex-wrap gap-4">
                       <div>
-                        <div className="mb-1 text-[11px] font-medium text-[var(--ink-secondary)]">权限角色</div>
+                        <div className="mb-1 text-[11px] font-medium text-[var(--ink-secondary)]">用户组</div>
                         <div className="flex flex-wrap gap-1.5">
-                          {roleChoices.map((g) => {
-                            const on = newTokenGroups.includes(g);
+                          {groupOptions.map((opt) => {
+                            const on = selectedNewTokenGroup === opt.id;
                             return (
                               <button
-                                key={g}
+                                key={opt.id}
                                 type="button"
-                                onClick={() =>
-                                  setNewTokenGroups((prev) =>
-                                    on ? prev.filter((x) => x !== g) : [...prev, g],
-                                  )
-                                }
+                                title={opt.hint}
+                                onClick={() => setNewTokenGroups([opt.id])}
                                 className={`rounded-md border px-2 py-0.5 font-mono font-semibold ${
                                   on
                                     ? "border-emerald-400 bg-emerald-50 text-emerald-800 dark:border-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300"
                                     : "border-[var(--border-default)] bg-[var(--bg-subtle)] text-[var(--ink-secondary)]"
                                 }`}
                               >
-                                {g}
+                                {opt.label}
                               </button>
                             );
                           })}

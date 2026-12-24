@@ -182,7 +182,7 @@ class TestTokenExpiryAndIpAccess(unittest.TestCase):
         self.assertFalse(is_loopback_ip("192.168.1.5"))
 
         # Direct peer is loopback (simulated local reverse proxy) -> X-Forwarded-For is honored
-        created = self.state.create_token(uid="alice", groups=["all"], allowed_vaults=["kb"])
+        created = self.state.create_token(uid="alice", groups=["reader"], allowed_vaults=["kb"])
         tok = created["token"]
         code, _ = self._gw_req(
             "/v1/context",
@@ -206,7 +206,7 @@ class TestTokenExpiryAndIpAccess(unittest.TestCase):
         self.assertEqual(GatewayRoutesMixin._client_ip(FakeRemoteHandler()), "198.51.100.9")
 
     def test_global_ip_blocklist_allowlist_and_telemetry_tracking(self) -> None:
-        created = self.state.create_token(uid="bob", groups=["all"], allowed_vaults=["kb"])
+        created = self.state.create_token(uid="bob", groups=["reader"], allowed_vaults=["kb"])
         tok = created["token"]
 
         # Standalone gateway sharing the same tokens.json (tests cross-process hot reload)

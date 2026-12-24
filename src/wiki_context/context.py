@@ -210,9 +210,8 @@ class Principal:
     allowed_vaults: tuple[str, ...] = ("*",)
 
     def can_access_vault(self, vault_id: str) -> bool:
-        if "*" in self.allowed_vaults or "admin" in self.groups:
-            return True
-        return vault_id in self.allowed_vaults
+        # Explicit vault whitelist narrows everything, regardless of group labels.
+        return "*" in self.allowed_vaults or vault_id in self.allowed_vaults
 
 
 def resolve_local_principal(

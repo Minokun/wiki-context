@@ -1415,6 +1415,127 @@ def _write_token_secret_locked(config_dir: Path, token_id: str, raw_secret: str 
     )
 
 
+RESERVED_TOKEN_GROUPS = frozenset({"admin"})
+
+
+def _normalize_token_groups(groups: list[str] | None, *, strict: bool = False) -> list[str]:
+    """Normalize token user groups under the single-group model.
+
+    - `strict=True` (writes): reject retired `admin`, `*`, and multiple distinct groups.
+    - `strict=False` (tolerant reads of legacy rows): drop `admin`/`*`, prefer `all`, else first group or `reader`.
+    """
+    if groups is None:
+        return ["reader"]
+    raw: list[str] = []
+    for g in groups:
+        name = str(g or "").strip()
+        if not name or name in raw:
+            continue
+        raw.append(name)
+    if strict:
+        if any(name in RESERVED_TOKEN_GROUPS for name in raw):
+            raise ValueError("用户组 admin 已停用，请改用 all（全部知识库）、reader 或自定义用户组")
+        if "*" in raw:
+            raise ValueError("用户组名称不能为 *")
+        if len(raw) > 1:
+            raise ValueError("每个令牌只能属于一个用户组")
+        return raw or ["reader"]
+    filtered = [name for name in raw if name not in RESERVED_TOKEN_GROUPS and name != "*"]
+    if "all" in filtered:
+        return ["all"]
+    return [filtered[0]] if filtered else ["reader"]
+
+
+def normalize_group_vaults(raw: Any, *, strict: bool = False) -> dict[str, list[str]]:
+    """Clean persisted group->allowed_vaults map. `all` and `reader` are built-in and never stored."""
+    out: dict[str, list[str]] = {}
+    if raw is None:
+        return out
+    if not isinstance(raw, dict):
+        if strict:
+            raise ValueError("自定义用户组配置格式无效")
+        return out
+    for g, vals in raw.items():
+        name = str(g or "").strip()
+        if strict:
+            if not name:
+                raise ValueError("自定义用户组名称不能为空")
+            if name in RESERVED_TOKEN_GROUPS or name in {"all", "reader", "*"}:
+                raise ValueError(f"内置用户组 {name} 不可作为自定义用户组：all 固定全部库，reader 可自由调整，admin 已停用")
+            if not isinstance(vals, list):
+                raise ValueError(f"用户组 {name} 的知识库列表格式无效")
+        elif not name or name in RESERVED_TOKEN_GROUPS or name in {"all", "reader", "*"} or not isinstance(vals, list):
+            continue
+        cleaned: list[str] = []
+        for v in vals:
+            vs = str(v or "").strip()
+            if not vs:
+                continue
+            if vs == "*":
+                cleaned = ["*"]
+                break
+            if vs not in cleaned:
+                cleaned.append(vs)
+        if not cleaned:
+            if strict:
+                raise ValueError(f"用户组 {name} 至少需要指定一个可访问的知识库")
+            continue
+        out[name] = cleaned
+    return out
+
+
+def resolve_groups_and_vaults(
+    groups: list[str] | None,
+    allowed_vaults: list[str] | None,
+    *,
+    group_vaults: dict[str, list[str]] | None = None,
+    force_sync: bool = False,
+    strict: bool = True,
+) -> tuple[list[str], list[str]]:
+    """Resolve (groups, allowed_vaults) under single-group semantics.
+
+    - `all` locks vaults to `["*"]`.
+    - Custom groups present in `group_vaults` own their vault scope; an explicit mismatched
+      `allowed_vaults` raises unless `force_sync=True`.
+    - Only `reader` (and unregistered legacy groups) may carry a custom `allowed_vaults`.
+    - `allowed_vaults=None` defaults to `["*"]`; an explicit `[]` is preserved for non-KB tokens.
+    """
+    grp = _normalize_token_groups(groups, strict=strict)[0]
+    cfg = normalize_group_vaults(group_vaults, strict=False)
+    av_specified = allowed_vaults is not None
+    if av_specified:
+        av_raw = [str(v).strip() for v in allowed_vaults if str(v).strip()]
+        av_clean = ["*"] if "*" in av_raw else list(dict.fromkeys(av_raw))
+    else:
+        av_clean = []
+
+    if grp == "all":
+        if av_specified and av_clean != ["*"] and not force_sync:
+            raise ValueError("all 用户组固定可访问全部知识库，不能单独指定知识库；如需限制范围请选择 reader 或自定义用户组")
+        return ["all"], ["*"]
+
+    if grp in cfg:
+        locked = list(cfg[grp])
+        if av_specified and set(av_clean) != set(locked) and not force_sync:
+            raise ValueError(f"用户组 {grp} 的知识库范围由用户组固定，不可单独修改")
+        return [grp], locked
+
+    if not av_specified:
+        return [grp], ["*"]
+    return [grp], av_clean
+
+
+def _union_group_vaults(cfg: dict[str, list[str]], names: list[str]) -> list[str]:
+    out: list[str] = []
+    for g in names:
+        for v in cfg.get(g) or []:
+            if v == "*":
+                return ["*"]
+            if v not in out:
+                out.append(v)
+    return out
+
+
 def _mint_token_into_file(
     tok_path: Path,
     lock_path: Path,
@@ -1431,17 +1552,10 @@ def _mint_token_into_file(
     uid_clean = re.sub(r"[^\w\u4e00-\u9fff.@:-]+", "-", uid.strip()).strip("-")
     if not uid_clean:
         raise ValueError("令牌身份标识 (uid) 不能为空")
-    grp_clean = [str(g).strip() for g in (groups or ["reader"]) if str(g).strip()] or ["reader"]
     exp_norm = normalize_expires_at(expires_at)
     egress_norm = normalize_llm_egress_policy(llm_egress_policy)
     scopes_norm = list(normalize_token_scopes(scopes, default=DEFAULT_FILE_TOKEN_SCOPES))
     needs_vaults = any(sc in {"kb:context", "kb:ask", "kb:remote_proxy"} for sc in scopes_norm)
-    if allowed_vaults is None:
-        av_clean = ["*"]
-    else:
-        av_clean = [str(v).strip() for v in allowed_vaults if str(v).strip()]
-        if not av_clean and needs_vaults:
-            raise ValueError("至少需要指定一个授权知识库")
 
     raw_secret = f"wctx_{secrets.token_urlsafe(24)}"
     tok_id = f"tok_{secrets.token_hex(5)}"
@@ -1452,8 +1566,8 @@ def _mint_token_into_file(
         "uid": uid_clean,
         "token_sha256": _sha256_hex(raw_secret),
         "token_preview": preview,
-        "groups": grp_clean,
-        "allowed_vaults": av_clean,
+        "groups": ["reader"],
+        "allowed_vaults": ["*"],
         "disabled": False,
         "created_at": _now_iso(),
     }
@@ -1481,6 +1595,18 @@ def _mint_token_into_file(
         for i, r in enumerate(doc["tokens"]):
             if isinstance(r, dict) and not r.get("id"):
                 r["id"] = f"tok_legacy_{i}"
+        grp_cfg = normalize_group_vaults(doc.get("group_vaults"))
+        grp_clean, av_resolved = resolve_groups_and_vaults(
+            groups,
+            allowed_vaults,
+            group_vaults=grp_cfg,
+            force_sync=False,
+            strict=True,
+        )
+        if not av_resolved and needs_vaults:
+            raise ValueError("至少需要指定一个授权知识库")
+        record["groups"] = grp_clean
+        record["allowed_vaults"] = av_resolved
         doc["tokens"].append(record)
         _atomic_write_json(tok_path, doc, private_mode=True)
         _write_token_secret_locked(tok_path.parent, tok_id, raw_secret)
@@ -7461,8 +7587,14 @@ class ConsoleState:
                         continue
                     av = t.get("allowed_vaults")
                     if isinstance(av, list) and old_id in av:
-                        t["allowed_vaults"] = [clean_new if x == old_id else x for x in av]
+                        t["allowed_vaults"] = list(dict.fromkeys(clean_new if x == old_id else x for x in av))
                         tok_changed = True
+                gv_map = tok_doc.get("group_vaults")
+                if isinstance(gv_map, dict):
+                    for gname, gvals in list(gv_map.items()):
+                        if isinstance(gvals, list) and old_id in gvals:
+                            gv_map[gname] = list(dict.fromkeys(clean_new if x == old_id else x for x in gvals))
+                            tok_changed = True
                 tx.save_tokens = tok_changed
             return lpath
 
@@ -8033,7 +8165,10 @@ class ConsoleState:
             )
         elif spec_kind == "group":
             grps = tuple(str(g).strip() for g in (spec.get("groups") or []) if str(g).strip()) or ("reader",)
-            target_principal = Principal(uid="playground-role", groups=grps, allowed_vaults=("*",))
+            group_cfg = self.get_group_vaults()
+            primary_grp = grps[0]
+            group_vaults = tuple(group_cfg[primary_grp]) if primary_grp in group_cfg else ("*",)
+            target_principal = Principal(uid="playground-role", groups=grps, allowed_vaults=group_vaults)
         return target_principal, spec_kind
 
     def is_assistant_disabled(self) -> bool:
@@ -10093,15 +10228,18 @@ class ConsoleState:
             eff_scopes = list(pub_rec.get("scopes") or ["kb:context"])
             bound_label = str(pub_rec.get("label") or pub_rec.get("uid") or clean_tid)
         else:
-            if allowed_vaults is None:
-                av = ["*"]
-            else:
-                av = [str(x).strip() for x in allowed_vaults if str(x).strip()]
-                if not av:
-                    raise ValueError("至少需要指定一个授权知识库")
-            grps = [str(x).strip() for x in (groups or ["reader"]) if str(x).strip()] or ["reader"]
+            eff_scopes = list(normalize_token_scopes(scopes, default=DEFAULT_FILE_TOKEN_SCOPES)) if scopes is not None else None
+            scopes_for_check = eff_scopes if eff_scopes is not None else list(DEFAULT_FILE_TOKEN_SCOPES)
+            needs_vaults = any(sc in {"kb:context", "kb:ask", "kb:remote_proxy"} for sc in scopes_for_check)
+            grps, av = resolve_groups_and_vaults(
+                groups,
+                allowed_vaults,
+                group_vaults=self.get_group_vaults(),
+                strict=True,
+            )
+            if not av and needs_vaults:
+                raise ValueError("至少需要指定一个授权知识库")
             eff_egress = normalize_llm_egress_policy(llm_egress_policy)
-            eff_scopes = scopes
 
         res = self.pairing.create_pairing_code(
             host_label=socket.gethostname(),
@@ -10446,6 +10584,7 @@ class ConsoleState:
         scopes_norm = list(normalize_token_scopes(scopes, default=DEFAULT_FILE_TOKEN_SCOPES)) if scopes is not None else None
         with self._lock:
             doc = self._load_tokens_doc()
+            group_cfg = normalize_group_vaults(doc.get("group_vaults"))
             found = False
             for i, r in enumerate(doc["tokens"]):
                 if not isinstance(r, dict):
@@ -10455,21 +10594,48 @@ class ConsoleState:
                     r["id"] = rid
                     if label is not None:
                         r["label"] = str(label).strip()[:80] or str(r.get("uid") or rid)
-                    if groups is not None:
-                        r["groups"] = [str(g).strip() for g in groups if str(g).strip()] or ["all"]
-                    if allowed_vaults is not None:
-                        eff_scopes = (
-                            scopes_norm
-                            if scopes_norm is not None
-                            else list(normalize_token_scopes(r.get("scopes"), default=DEFAULT_FILE_TOKEN_SCOPES))
+                    cur_groups = [str(g).strip() for g in (r.get("groups") or ["all"]) if str(g).strip()]
+                    cur_av = (
+                        [str(v).strip() for v in r["allowed_vaults"] if str(v).strip()]
+                        if isinstance(r.get("allowed_vaults"), list)
+                        else ["*"]
+                    )
+                    sub_groups = (
+                        [str(g).strip() for g in groups if str(g).strip()]
+                        if groups is not None
+                        else None
+                    )
+                    sub_av = (
+                        [str(v).strip() for v in allowed_vaults if str(v).strip()]
+                        if allowed_vaults is not None
+                        else None
+                    )
+                    grp_changed = sub_groups is not None and sub_groups != cur_groups
+                    av_changed = sub_av is not None and set(sub_av) != set(cur_av)
+                    eff_scopes = (
+                        scopes_norm
+                        if scopes_norm is not None
+                        else list(normalize_token_scopes(r.get("scopes"), default=DEFAULT_FILE_TOKEN_SCOPES))
+                    )
+                    needs_vaults = any(
+                        sc in {"kb:context", "kb:ask", "kb:remote_proxy"} for sc in eff_scopes
+                    )
+                    if grp_changed or av_changed:
+                        target_groups = sub_groups if sub_groups is not None else cur_groups
+                        target_av = sub_av if sub_av is not None else cur_av
+                        eff_groups, eff_av = resolve_groups_and_vaults(
+                            target_groups,
+                            target_av,
+                            group_vaults=group_cfg,
+                            force_sync=(grp_changed and not av_changed),
+                            strict=True,
                         )
-                        needs_vaults = any(
-                            sc in {"kb:context", "kb:ask", "kb:remote_proxy"} for sc in eff_scopes
-                        )
-                        cleaned_av = [str(v).strip() for v in allowed_vaults if str(v).strip()]
-                        if not cleaned_av and needs_vaults:
+                        if not eff_av and needs_vaults:
                             raise ValueError("至少需要指定一个授权知识库")
-                        r["allowed_vaults"] = cleaned_av
+                        r["groups"] = eff_groups
+                        r["allowed_vaults"] = eff_av
+                    elif scopes_norm is not None and not cur_av and needs_vaults:
+                        raise ValueError("至少需要指定一个授权知识库")
                     if scopes_norm is not None:
                         r["scopes"] = scopes_norm
                     if disabled is not None:
@@ -10626,6 +10792,39 @@ class ConsoleState:
             "current_client_ip": norm_cur,
         }
 
+    def get_group_vaults(self) -> dict[str, list[str]]:
+        with self._lock:
+            return normalize_group_vaults(self._load_tokens_doc().get("group_vaults"))
+
+    def save_group_vaults(self, group_vaults: dict[str, Any]) -> dict[str, Any]:
+        cleaned = normalize_group_vaults(group_vaults, strict=True)
+
+        updated_tokens = 0
+        with self._lock:
+            doc = self._load_tokens_doc()
+            doc["group_vaults"] = cleaned
+            acl_doc = doc.get("acl")
+            if isinstance(acl_doc, dict) and acl_doc:
+                for gname in cleaned:
+                    if gname not in acl_doc:
+                        acl_doc[gname] = {"allow": ["**"], "deny": []}
+            for row in doc.get("tokens") or []:
+                if not isinstance(row, dict):
+                    continue
+                grps = [str(g).strip() for g in (row.get("groups") or []) if str(g).strip()]
+                if "all" in grps:
+                    # Never silently widen legacy narrowed `all` tokens to ["*"].
+                    continue
+                locked_groups = [g for g in grps if g in cleaned]
+                if not locked_groups:
+                    continue
+                next_av = _union_group_vaults(cleaned, locked_groups)
+                if row.get("allowed_vaults") != next_av:
+                    row["allowed_vaults"] = next_av
+                    updated_tokens += 1
+            self._save_tokens_doc(doc)
+        return {"group_vaults": cleaned, "updated_tokens": updated_tokens}
+
     def get_acl_rules(self) -> dict[str, dict[str, list[str]]]:
         with self._lock:
             return dict(self._load_tokens_doc().get("acl") or {})
@@ -10641,6 +10840,18 @@ class ConsoleState:
             cleaned[rname] = {"allow": allow, "deny": deny}
         with self._lock:
             doc = self._load_tokens_doc()
+            if cleaned:
+                existing_acl = doc.get("acl") if isinstance(doc.get("acl"), dict) else {}
+                for gname in normalize_group_vaults(doc.get("group_vaults")):
+                    if gname not in cleaned:
+                        prev_rule = existing_acl.get(gname)
+                        if isinstance(prev_rule, dict):
+                            cleaned[gname] = {
+                                "allow": [str(x).strip() for x in (prev_rule.get("allow") or []) if str(x).strip()],
+                                "deny": [str(x).strip() for x in (prev_rule.get("deny") or []) if str(x).strip()],
+                            }
+                        else:
+                            cleaned[gname] = {"allow": ["**"], "deny": []}
             doc["acl"] = cleaned
             self._save_tokens_doc(doc)
         return cleaned
@@ -13057,6 +13268,7 @@ def create_console_server(
                 "vaults": vaults,
                 "tokens": state.list_tokens_public(),
                 "acl": state.get_acl_rules(),
+                "group_vaults": state.get_group_vaults(),
                 "ip_policy": state.get_ip_policy(),
                 "clients": clients,
             }
@@ -14735,6 +14947,11 @@ def create_console_server(
                 if path == "/api/acl/save":
                     saved = state.save_acl_rules(body.get("acl") or {})
                     self._send_json(200, {"acl": saved})
+                    return
+
+                if path == "/api/group-vaults/save":
+                    res = state.save_group_vaults(body.get("group_vaults") or {})
+                    self._send_json(200, res)
                     return
 
                 if path == "/api/acl/simulate":

@@ -76,16 +76,16 @@ class TokenCopyAndEditTest(unittest.TestCase):
         res = self.state.create_token(uid="dave", label="Dave", groups=["reader"], allowed_vaults=["*"])
         tid = res["record"]["id"]
         self.assertTrue(
-            self.state.update_token(tid, label="Dave 的笔记本", groups=["reader", "writer"], allowed_vaults=["wiki"])
+            self.state.update_token(tid, label="Dave 的笔记本", groups=["writer"], allowed_vaults=["wiki"])
         )
         row = self._row(tid)
         self.assertEqual(row["label"], "Dave 的笔记本")
-        self.assertEqual(row["groups"], ["reader", "writer"])
+        self.assertEqual(row["groups"], ["writer"])
         self.assertEqual(row["allowed_vaults"], ["wiki"])
         # Gateway registry sees the new principal immediately; the secret is unchanged.
         principal = self.state.token_registry.authenticate(f"Bearer {res['token']}")
         self.assertIsNotNone(principal)
-        self.assertEqual(set(principal.groups), {"reader", "writer"})
+        self.assertEqual(set(principal.groups), {"writer"})
         self.assertEqual(tuple(principal.allowed_vaults), ("wiki",))
         self.assertTrue(self._row(tid)["copyable"])
 

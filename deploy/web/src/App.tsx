@@ -1281,6 +1281,7 @@ const AppInner: React.FC = () => {
               vaults={overview?.vaults || []}
               tokens={overview?.tokens || []}
               acl={overview?.acl || {}}
+              groupVaults={overview?.group_vaults || {}}
               lan={overview?.lan_gateway || null}
               gatewayBaseUrl={overview?.gateway_base_url || ""}
               onRefresh={() => void refresh()}
@@ -1294,7 +1295,7 @@ const AppInner: React.FC = () => {
               vaults={overview?.vaults || []}
               clients={overview?.clients || []}
               tokens={overview?.tokens || []}
-              acl={overview?.acl || {}}
+              groupVaults={overview?.group_vaults || {}}
               gatewayBaseUrl={overview?.gateway_base_url || ""}
               stats={stats}
               memoryMcpEnabled={Boolean(overview?.memory_mcp_enabled)}

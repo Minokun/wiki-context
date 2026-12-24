@@ -244,6 +244,9 @@ export interface AclRule {
   deny: string[];
 }
 
+/** Custom user group -> fixed allowed_vaults map. `all` and `reader` are built-in and never listed here. */
+export type GroupVaultMap = Record<string, string[]>;
+
 export type ClientMcpTopology = "hub" | "legacy";
 
 export interface ClientInfo {
@@ -328,6 +331,7 @@ export interface OverviewResponse {
   vaults: VaultInfo[];
   tokens: TokenRecord[];
   acl: Record<string, AclRule>;
+  group_vaults?: GroupVaultMap;
   ip_policy?: IpAccessPolicy;
   clients: ClientInfo[];
 }

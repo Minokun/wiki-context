@@ -36,8 +36,20 @@ import {
   SHARE_BASE_URL_STORAGE_KEY,
   saveShareBaseUrl,
 } from "../utils/shareUrl";
+import {
+  activeTokenGroup,
+  buildUserGroupOptions,
+  canEditTokenVaults,
+  cleanCustomGroupVaultMap,
+  FIXED_ALL_GROUP,
+  FLEXIBLE_READER_GROUP,
+  GROUP_RULE_NOTE,
+  validateCustomGroupVaultMap,
+  vaultsForGroupSelection,
+} from "../utils/userGroups";
 import type {
   AclRule,
+  GroupVaultMap,
   IpAccessResponse,
   LanGatewayStatus,
   LlmEgressPolicy,
@@ -237,6 +249,7 @@ interface AccessPageProps {
   vaults: VaultInfo[];
   tokens: TokenRecord[];
   acl: Record<string, AclRule>;
+  groupVaults?: GroupVaultMap;
   lan: LanGatewayStatus | null;
   gatewayBaseUrl?: string;
   onRefresh: () => void;
@@ -247,6 +260,7 @@ export const AccessPage: React.FC<AccessPageProps> = ({
   vaults,
   tokens,
   acl,
+  groupVaults = {},
   lan,
   gatewayBaseUrl,
   onRefresh,
@@ -255,7 +269,7 @@ export const AccessPage: React.FC<AccessPageProps> = ({
   // Token issuer form
   const [uid, setUid] = useState("");
   const [label, setLabel] = useState("");
-  const [selectedGroups, setSelectedGroups] = useState<string[]>(["reader"]);
+  const [selectedGroup, setSelectedGroup] = useState<string>(FLEXIBLE_READER_GROUP);
   const [selectedVaults, setSelectedVaults] = useState<string[]>(["*"]);
   const [createExpiryPreset, setCreateExpiryPreset] = useState<ExpiryPreset>("never");
   const [createExpiryCustom, setCreateExpiryCustom] = useState("");
@@ -266,6 +280,12 @@ export const AccessPage: React.FC<AccessPageProps> = ({
     loadSavedShareBaseUrl(lan, gatewayBaseUrl),
   );
   const [copiedKind, setCopiedKind] = useState<"" | "token" | "snippet" | "message" | "cli" | "agent">("");
+
+  // Custom user group -> fixed vaults editor state
+  const [localGroupVaults, setLocalGroupVaults] = useState<GroupVaultMap>(() => ({ ...groupVaults }));
+  const [newGroupName, setNewGroupName] = useState("");
+  const [newGroupVaults, setNewGroupVaults] = useState<string[]>(["*"]);
+  const [savingGroups, setSavingGroups] = useState(false);
 
   // Visual Role ACL editor state
   const [localAcl, setLocalAcl] = useState<Record<string, AclRule>>(acl || {});
@@ -287,13 +307,13 @@ export const AccessPage: React.FC<AccessPageProps> = ({
     denied_wiki: string[];
   } | null>(null);
 
-  // Issued token row actions: one-click copy + edit (label / roles / vault scope / expiry)
+  // Issued token row actions: one-click copy + edit (label / group / vault scope / expiry)
   const [copiedTokenId, setCopiedTokenId] = useState("");
   const [editTarget, setEditTarget] = useState<{
     id: string;
     uid: string;
     label: string;
-    groups: string[];
+    group: string;
     allowedVaults: string[];
     disabled: boolean;
     expiryPreset: ExpiryPreset;
@@ -355,9 +375,17 @@ export const AccessPage: React.FC<AccessPageProps> = ({
   };
 
   useEffect(() => {
+    setLocalGroupVaults({ ...(groupVaults || {}) });
+  }, [groupVaults]);
+
+  useEffect(() => {
     setLocalAcl(acl || {});
-    const keys = Object.keys(acl || {});
-    if (keys.length > 0 && !keys.includes(activeRole)) {
+    const keys = Object.keys(acl || {}).filter((k) => k !== "admin" && k !== "all");
+    if (
+      keys.length > 0 &&
+      !keys.includes(activeRole) &&
+      !Object.prototype.hasOwnProperty.call(groupVaults || {}, activeRole)
+    ) {
       setActiveRole(keys[0]);
     }
   }, [acl]);
@@ -383,20 +411,126 @@ export const AccessPage: React.FC<AccessPageProps> = ({
     }
   }, [tokens, localVaults.length]);
 
-  const roleList = Object.keys(localAcl);
-  const selectableGroups = Array.from(new Set(["reader", "admin", "all", ...roleList]));
+  const groupOptions = useMemo(() => buildUserGroupOptions(groupVaults), [groupVaults]);
+  const roleList = Array.from(
+    new Set([
+      FLEXIBLE_READER_GROUP,
+      ...Object.keys(localGroupVaults || {}),
+      ...Object.keys(localAcl || {}),
+    ]),
+  ).filter((r) => r && r !== "admin" && r !== "all");
+  const newTokenVaultsEditable = canEditTokenVaults(selectedGroup);
+  const effectiveNewTokenVaults = newTokenVaultsEditable
+    ? selectedVaults
+    : vaultsForGroupSelection(selectedGroup, groupVaults);
+  const customGroupDirty =
+    JSON.stringify(cleanCustomGroupVaultMap(localGroupVaults)) !==
+    JSON.stringify(cleanCustomGroupVaultMap(groupVaults || {}));
+
+  const formatVaultBadge = (vid: string) =>
+    vid === "*" ? "全部知识库" : localVaults.find((v) => v.id === vid)?.name || vid;
+
+  const handleToggleCustomGroupVault = (groupName: string, vid: string) => {
+    setLocalGroupVaults((prev) => {
+      const cur = prev[groupName] || [];
+      if (vid === "*") {
+        return { ...prev, [groupName]: ["*"] };
+      }
+      const withoutAll = cur.filter((x) => x !== "*");
+      const next = withoutAll.includes(vid)
+        ? withoutAll.filter((x) => x !== vid)
+        : [...withoutAll, vid];
+      return { ...prev, [groupName]: next };
+    });
+  };
+
+  const handleToggleNewGroupVault = (vid: string) => {
+    if (vid === "*") {
+      setNewGroupVaults(["*"]);
+      return;
+    }
+    setNewGroupVaults((prev) => {
+      const withoutAll = prev.filter((x) => x !== "*");
+      return withoutAll.includes(vid)
+        ? withoutAll.filter((x) => x !== vid)
+        : [...withoutAll, vid];
+    });
+  };
+
+  const handleAddCustomGroup = () => {
+    const name = newGroupName.trim();
+    if (!name) {
+      onToast("error", "请输入用户组名称");
+      return;
+    }
+    if (name === "all" || name === "reader" || name === "admin" || name === "*") {
+      onToast("error", `${name} 是内置用户组名称，不能用作自定义用户组`);
+      return;
+    }
+    if (Object.prototype.hasOwnProperty.call(localGroupVaults, name)) {
+      onToast("error", `用户组「${name}」已存在`);
+      return;
+    }
+    if (newGroupVaults.length === 0) {
+      onToast("error", "请至少选择一个可访问的知识库");
+      return;
+    }
+    setLocalGroupVaults((prev) => ({
+      ...prev,
+      [name]: newGroupVaults.includes("*") ? ["*"] : Array.from(new Set(newGroupVaults)),
+    }));
+    setNewGroupName("");
+    setNewGroupVaults(["*"]);
+    onToast("info", `已添加「${name}」，请点击「保存用户组」使其生效`);
+  };
+
+  const handleRemoveCustomGroup = (name: string) => {
+    setLocalGroupVaults((prev) => {
+      const next = { ...prev };
+      delete next[name];
+      return next;
+    });
+  };
+
+  const handleSaveGroupVaults = async () => {
+    const err = validateCustomGroupVaultMap(localGroupVaults);
+    if (err) {
+      onToast("error", err);
+      return;
+    }
+    setSavingGroups(true);
+    try {
+      const res = await api.saveGroupVaults(cleanCustomGroupVaultMap(localGroupVaults));
+      setLocalGroupVaults({ ...(res.group_vaults || {}) });
+      onToast(
+        "success",
+        res.updated_tokens > 0
+          ? `用户组已保存，已同步更新 ${res.updated_tokens} 个令牌的库权限`
+          : "用户组权限已保存并立即生效",
+      );
+      onRefresh();
+    } catch (e) {
+      onToast("error", e instanceof Error ? e.message : String(e));
+    } finally {
+      setSavingGroups(false);
+    }
+  };
 
   const handleCreateToken = async () => {
     if (!uid.trim()) return;
+    if (effectiveNewTokenVaults.length === 0) {
+      onToast("error", "请至少选择一个可访问的知识库");
+      return;
+    }
     try {
       const reqUid = uid.trim();
       const reqLabel = label.trim() || reqUid;
-      const reqVaults = selectedVaults.length > 0 ? selectedVaults : ["*"];
+      const reqVaults = effectiveNewTokenVaults;
       const expiresAt = computeExpiresAtIso(createExpiryPreset, createExpiryCustom);
       const res = await api.createToken({
         uid: reqUid,
         label: reqLabel,
-        groups: selectedGroups.length > 0 ? selectedGroups : ["reader"],
+        groups: [selectedGroup],
         allowed_vaults: reqVaults,
         expires_at: expiresAt,
         llm_egress_policy: createLlmEgress,
@@ -491,11 +625,14 @@ export const AccessPage: React.FC<AccessPageProps> = ({
 
   const handleSaveEdit = async () => {
     if (!editTarget) return;
-    if (editTarget.groups.length === 0) {
-      onToast("error", "请至少选择一个角色");
+    if (!editTarget.group) {
+      onToast("error", "请选择一个用户组");
       return;
     }
-    if (editTarget.allowedVaults.length === 0) {
+    const reqVaults = canEditTokenVaults(editTarget.group)
+      ? editTarget.allowedVaults
+      : vaultsForGroupSelection(editTarget.group, groupVaults);
+    if (reqVaults.length === 0) {
       onToast("error", "请至少选择一个可访问的知识库");
       return;
     }
@@ -505,14 +642,14 @@ export const AccessPage: React.FC<AccessPageProps> = ({
       const res = await api.updateToken({
         id: editTarget.id,
         label: editTarget.label.trim() || editTarget.uid,
-        groups: editTarget.groups,
-        allowed_vaults: editTarget.allowedVaults,
+        groups: [editTarget.group],
+        allowed_vaults: reqVaults,
         disabled: editTarget.disabled,
         expires_at: expiresAt,
         llm_egress_policy: editTarget.llmEgressPolicy,
       });
       if (!res.updated) throw new Error("未找到该密钥，可能已被撤销");
-      onToast("success", "已保存，新的角色、有效期与权限立即生效");
+      onToast("success", "已保存，新的用户组、有效期与权限立即生效");
       setEditTarget(null);
       onRefresh();
     } catch (e) {
@@ -944,6 +1081,129 @@ export const AccessPage: React.FC<AccessPageProps> = ({
             </div>
           )}
 
+          {/* Custom User Groups -> Fixed Vault Scopes */}
+          <section className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-subtle)] p-4 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="flex items-center gap-1.5 text-[13px] font-bold text-[var(--ink-primary)]">
+                  <ShieldCheck className="h-4 w-4 text-[var(--accent)]" />
+                  用户组与知识库权限
+                </h2>
+                <p className="mt-0.5 text-[var(--ink-muted)]">{GROUP_RULE_NOTE}</p>
+              </div>
+              <button
+                type="button"
+                disabled={savingGroups}
+                onClick={() => void handleSaveGroupVaults()}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold text-white transition disabled:opacity-40 ${
+                  customGroupDirty
+                    ? "bg-amber-600 hover:bg-amber-700"
+                    : "bg-[var(--accent)] hover:bg-[var(--accent-hover)]"
+                }`}
+              >
+                <Check className="h-3.5 w-3.5" />
+                {savingGroups ? "保存中…" : customGroupDirty ? "保存用户组（有未保存更改）" : "保存用户组"}
+              </button>
+            </div>
+
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              <span className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 py-1">
+                <span className="font-mono font-semibold text-[var(--accent)]">{FIXED_ALL_GROUP}</span>
+                <span className="text-[var(--ink-muted)]">内置 · 固定全部知识库</span>
+              </span>
+              <span className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 py-1">
+                <span className="font-mono font-semibold text-emerald-700 dark:text-emerald-400">{FLEXIBLE_READER_GROUP}</span>
+                <span className="text-[var(--ink-muted)]">内置 · 每个令牌自由勾选</span>
+              </span>
+            </div>
+
+            <div className="mt-3 space-y-2">
+              {Object.entries(localGroupVaults).map(([gname, gvaults]) => {
+                const usedCount = tokens.filter((t) => (t.groups || []).includes(gname)).length;
+                return (
+                  <div
+                    key={gname}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-3 py-2"
+                  >
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="rounded bg-[var(--accent-soft)] px-2 py-0.5 font-mono font-semibold text-[var(--accent)]">
+                        {gname}
+                      </span>
+                      {usedCount > 0 && (
+                        <span className="text-[11px] text-[var(--ink-muted)]">
+                          {usedCount} 个令牌使用中
+                        </span>
+                      )}
+                      <div className="flex flex-wrap gap-1">
+                        {["*", ...localVaults.map((v) => v.id), ...gvaults.filter((v) => v !== "*" && !localVaults.some((lv) => lv.id === v))].map((vid, idx, arr) => {
+                          if (arr.indexOf(vid) !== idx) return null;
+                          const on = gvaults.includes(vid);
+                          return (
+                            <button
+                              key={vid}
+                              type="button"
+                              onClick={() => handleToggleCustomGroupVault(gname, vid)}
+                              className={`rounded-md border px-2 py-0.5 font-semibold ${
+                                on
+                                  ? "border-emerald-400 bg-emerald-50 text-emerald-800 dark:border-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300"
+                                  : "border-[var(--border-default)] bg-[var(--bg-subtle)] text-[var(--ink-secondary)]"
+                              }`}
+                            >
+                              {formatVaultBadge(vid)}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveCustomGroup(gname)}
+                      className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[var(--ink-muted)] hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/50 dark:hover:text-rose-400"
+                      title={`删除用户组 ${gname}`}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" /> 删除
+                    </button>
+                  </div>
+                );
+              })}
+
+              <div className="flex flex-wrap items-center gap-2 rounded-lg border border-dashed border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2.5">
+                <input
+                  value={newGroupName}
+                  onChange={(e) => setNewGroupName(e.target.value)}
+                  placeholder="新用户组名（如 研发部）"
+                  className="w-40 rounded-md border border-[var(--border-strong)] bg-[var(--bg-subtle)] px-2.5 py-1 text-xs text-[var(--ink-primary)] focus:border-[var(--accent)] focus:outline-none"
+                />
+                <div className="flex flex-wrap gap-1">
+                  {["*", ...localVaults.map((v) => v.id)].map((vid) => {
+                    const on = newGroupVaults.includes(vid);
+                    return (
+                      <button
+                        key={vid}
+                        type="button"
+                        onClick={() => handleToggleNewGroupVault(vid)}
+                        className={`rounded-md border px-2 py-0.5 font-semibold ${
+                          on
+                            ? "border-emerald-400 bg-emerald-50 text-emerald-800 dark:border-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300"
+                            : "border-[var(--border-default)] bg-[var(--bg-subtle)] text-[var(--ink-secondary)]"
+                        }`}
+                      >
+                        {formatVaultBadge(vid)}
+                      </button>
+                    );
+                  })}
+                </div>
+                <button
+                  type="button"
+                  onClick={handleAddCustomGroup}
+                  className="ml-auto inline-flex items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-subtle)] px-2.5 py-1 font-semibold text-[var(--accent)] hover:bg-[var(--accent-soft)]"
+                >
+                  <Plus className="h-3.5 w-3.5" /> 添加用户组
+                </button>
+              </div>
+            </div>
+          </section>
+
           {/* Visual Role Selector & Collapsible 2-Level Folder Tree Matrix */}
           <section className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-subtle)] p-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1267,7 +1527,7 @@ export const AccessPage: React.FC<AccessPageProps> = ({
                   <thead className="border-b border-[var(--border-default)] bg-[var(--bg-subtle)] text-[var(--ink-muted)]">
                     <tr>
                       <th className="px-3.5 py-2.5 font-semibold">设备 / 成员</th>
-                      <th className="px-3.5 py-2.5 font-semibold">所属角色</th>
+                      <th className="px-3.5 py-2.5 font-semibold">用户组</th>
                       <th className="px-3.5 py-2.5 font-semibold">可访问的知识库</th>
                       <th className="px-3.5 py-2.5 font-semibold">状态 / 有效期</th>
                       <th className="px-3.5 py-2.5 font-semibold">密钥尾号</th>
@@ -1360,7 +1620,7 @@ export const AccessPage: React.FC<AccessPageProps> = ({
                                   id: t.id,
                                   uid: t.uid,
                                   label: t.label || t.uid,
-                                  groups: [...(t.groups || [])],
+                                  group: activeTokenGroup(t.groups || [], groupVaults),
                                   allowedVaults: [...(t.allowed_vaults || ["*"])],
                                   disabled: Boolean(t.disabled),
                                   expiryPreset: t.expires_at ? "custom" : "never",
@@ -1676,27 +1936,31 @@ export const AccessPage: React.FC<AccessPageProps> = ({
             </div>
             <div>
               <label className="mb-1.5 block font-medium text-[var(--ink-secondary)]">
-                分配角色
+                用户组
               </label>
               <div className="flex flex-wrap gap-1.5">
-                {selectableGroups.map((g) => {
-                  const on = selectedGroups.includes(g);
+                {groupOptions.map((opt) => {
+                  const on = selectedGroup === opt.id;
                   return (
                     <button
-                      key={g}
+                      key={opt.id}
                       type="button"
-                      onClick={() =>
-                        setSelectedGroups((prev) =>
-                          on ? prev.filter((x) => x !== g) : [...prev, g],
-                        )
-                      }
+                      title={opt.hint}
+                      onClick={() => {
+                        setSelectedGroup(opt.id);
+                        if (!canEditTokenVaults(opt.id)) {
+                          setSelectedVaults(vaultsForGroupSelection(opt.id, groupVaults));
+                        } else if (selectedVaults.length === 0) {
+                          setSelectedVaults(["*"]);
+                        }
+                      }}
                       className={`rounded-md border px-2 py-0.5 font-mono font-semibold ${
                         on
                           ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
                           : "border-[var(--border-default)] bg-[var(--bg-subtle)] text-[var(--ink-secondary)]"
                       }`}
                     >
-                      {g}
+                      {opt.label}
                     </button>
                   );
                 })}
@@ -1704,8 +1968,9 @@ export const AccessPage: React.FC<AccessPageProps> = ({
             </div>
             <div>
               <label className="mb-1.5 block font-medium text-[var(--ink-secondary)]">
-                可访问的知识库
+                可访问的知识库{!newTokenVaultsEditable && "（由用户组固定）"}
               </label>
+              {newTokenVaultsEditable ? (
               <div className="flex flex-wrap gap-1.5">
                 {["*", ...localVaults.map((v) => v.id)].map((vid) => {
                   const on = selectedVaults.includes(vid);
@@ -1735,6 +2000,19 @@ export const AccessPage: React.FC<AccessPageProps> = ({
                   );
                 })}
               </div>
+              ) : (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {effectiveNewTokenVaults.map((vid) => (
+                    <span
+                      key={vid}
+                      className="rounded-md bg-[var(--accent-soft)] px-2 py-0.5 font-semibold text-[var(--accent)]"
+                    >
+                      {formatVaultBadge(vid)}
+                    </span>
+                  ))}
+                  <span className="text-[11px] text-[var(--ink-muted)]">仅 reader 可单独调整</span>
+                </div>
+              )}
             </div>
             <div>
               <label className="mb-1.5 block font-medium text-[var(--ink-secondary)]">
@@ -1802,7 +2080,7 @@ export const AccessPage: React.FC<AccessPageProps> = ({
             </div>
             <button
               type="button"
-              disabled={!uid.trim()}
+              disabled={!uid.trim() || effectiveNewTokenVaults.length === 0}
               onClick={() => void handleCreateToken()}
               className="w-full rounded-lg bg-[var(--accent)] py-2 font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-40"
             >
@@ -1956,27 +2234,37 @@ export const AccessPage: React.FC<AccessPageProps> = ({
               </div>
 
               <div>
-                <label className="mb-1.5 block font-medium text-[var(--ink-secondary)]">所属角色</label>
+                <label className="mb-1.5 block font-medium text-[var(--ink-secondary)]">用户组</label>
                 <div className="flex flex-wrap gap-1.5">
-                  {Array.from(new Set([...selectableGroups, ...editTarget.groups])).map((g) => {
-                    const on = editTarget.groups.includes(g);
+                  {Array.from(
+                    new Set([
+                      ...groupOptions.map((o) => o.id),
+                      ...(editTarget.group && editTarget.group !== "admin" ? [editTarget.group] : []),
+                    ]),
+                  ).map((g) => {
+                    const opt = groupOptions.find((o) => o.id === g);
+                    const on = editTarget.group === g;
                     return (
                       <button
                         key={g}
                         type="button"
-                        onClick={() =>
+                        title={opt?.hint}
+                        onClick={() => {
                           setEditTarget({
                             ...editTarget,
-                            groups: on ? editTarget.groups.filter((x) => x !== g) : [...editTarget.groups, g],
-                          })
-                        }
+                            group: g,
+                            allowedVaults: canEditTokenVaults(g)
+                              ? (editTarget.allowedVaults.length > 0 ? editTarget.allowedVaults : ["*"])
+                              : vaultsForGroupSelection(g, groupVaults),
+                          });
+                        }}
                         className={`rounded-md border px-2 py-0.5 font-mono font-semibold ${
                           on
                             ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
                             : "border-[var(--border-default)] bg-[var(--bg-subtle)] text-[var(--ink-secondary)]"
                         }`}
                       >
-                        {g}
+                        {opt?.label || g}
                       </button>
                     );
                   })}
@@ -1984,7 +2272,10 @@ export const AccessPage: React.FC<AccessPageProps> = ({
               </div>
 
               <div>
-                <label className="mb-1.5 block font-medium text-[var(--ink-secondary)]">可访问的知识库</label>
+                <label className="mb-1.5 block font-medium text-[var(--ink-secondary)]">
+                  可访问的知识库{!canEditTokenVaults(editTarget.group) && "（由用户组固定，不可修改）"}
+                </label>
+                {canEditTokenVaults(editTarget.group) ? (
                 <div className="flex flex-wrap gap-1.5">
                   {Array.from(new Set(["*", ...localVaults.map((v) => v.id), ...editTarget.allowedVaults])).map(
                     (vid) => {
@@ -2017,6 +2308,19 @@ export const AccessPage: React.FC<AccessPageProps> = ({
                     },
                   )}
                 </div>
+                ) : (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {vaultsForGroupSelection(editTarget.group, groupVaults).map((vid) => (
+                      <span
+                        key={vid}
+                        className="rounded-md bg-[var(--accent-soft)] px-2 py-0.5 font-semibold text-[var(--accent)]"
+                      >
+                        {formatVaultBadge(vid)}
+                      </span>
+                    ))}
+                    <span className="text-[11px] text-[var(--ink-muted)]">如需单独调整，请切换为 reader 用户组</span>
+                  </div>
+                )}
                 <p className="mt-1.5 text-[var(--ink-muted)]">
                   修改立即生效，对方无需重新配置或重新配对。
                 </p>
@@ -2110,7 +2414,13 @@ export const AccessPage: React.FC<AccessPageProps> = ({
               </button>
               <button
                 type="button"
-                disabled={editSaving || editTarget.groups.length === 0 || editTarget.allowedVaults.length === 0}
+                disabled={
+                  editSaving ||
+                  !editTarget.group ||
+                  (canEditTokenVaults(editTarget.group)
+                    ? editTarget.allowedVaults.length === 0
+                    : vaultsForGroupSelection(editTarget.group, groupVaults).length === 0)
+                }
                 onClick={() => void handleSaveEdit()}
                 className="rounded-lg bg-[var(--accent)] px-4 py-1.5 font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-40"
               >
