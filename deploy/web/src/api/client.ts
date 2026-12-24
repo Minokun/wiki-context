@@ -24,6 +24,10 @@ import type {
   DingTalkSyncInterval,
   DingTalkWikiSpace,
   DoctorResponse,
+  FeishuNodeItem,
+  FeishuQrLoginStatusResponse,
+  FeishuSpaceItem,
+  FeishuStatusResponse,
   ImaKbItem,
   ImaStatusResponse,
   ImportContentResponse,
@@ -42,7 +46,11 @@ import type {
   MemoryItem,
   MemoryLintReport,
   MemoryProjectInfo,
+  NasBrowseEntry,
+  NasStatusResponse,
   NetworkDiscoveryResponse,
+  SvnBrowseEntry,
+  SvnStatusResponse,
   OfficePreviewResponse,
   OverviewResponse,
   ResearchPlan,
@@ -900,6 +908,192 @@ export const api = {
     requestJson<{ ok: boolean; removed_vault: boolean; status: ImaStatusResponse }>(
       "/api/integrations/ima/disconnect",
       payload,
+    ),
+
+  // NAS (Synology DSM / WebDAV) Read-Only Multi-Connection Integration
+  getNasStatus: () => requestJson<NasStatusResponse>("/api/integrations/nas/status"),
+  saveNasConnection: (payload: {
+    connection_id?: string;
+    name?: string;
+    base_url: string;
+    protocol?: "auto" | "synology" | "webdav";
+    username?: string;
+    password?: string;
+    insecure_tls?: boolean;
+    verify?: boolean;
+  }) =>
+    requestJson<{ ok: boolean; connection_id: string; protocol: string; status: NasStatusResponse }>(
+      "/api/integrations/nas/connections",
+      payload,
+    ),
+  deleteNasConnection: (delete_id: string) =>
+    requestJson<{ ok: boolean; status: NasStatusResponse }>("/api/integrations/nas/connections", {
+      delete_id,
+    }),
+  browseNas: (payload: { connection_id: string; remote_path?: string }) =>
+    requestJson<{ connection_id: string; protocol: string; path: string; entries: NasBrowseEntry[] }>(
+      "/api/integrations/nas/browse",
+      payload,
+    ),
+  connectNasFolder: (payload: {
+    connection_id: string;
+    remote_path: string;
+    vault_name?: string;
+    vault_id?: string;
+    sync_now?: boolean;
+    async?: boolean;
+  }) =>
+    requestJson<{
+      ok: boolean;
+      created: boolean;
+      vault_id: string;
+      name: string;
+      connection_id: string;
+      remote_path: string;
+      job?: AsyncJobRecord | null;
+    }>("/api/integrations/nas/connect", payload),
+  syncNasVault: (vault_id: string, force = false) =>
+    requestJson<AsyncJobRecord>("/api/integrations/nas/sync", { vault_id, force }),
+  disconnectNasVault: (vault_id: string) =>
+    requestJson<{ ok: boolean; vault_id: string; status: NasStatusResponse }>(
+      "/api/integrations/nas/disconnect",
+      { vault_id },
+    ),
+
+  // SVN (HTTP/HTTPS mod_dav_svn) Read-Only Multi-Connection Integration
+  getSvnStatus: () => requestJson<SvnStatusResponse>("/api/integrations/svn/status"),
+  saveSvnConnection: (payload: {
+    connection_id?: string;
+    name?: string;
+    repo_url: string;
+    username?: string;
+    password?: string;
+    insecure_tls?: boolean;
+    verify?: boolean;
+  }) =>
+    requestJson<{ ok: boolean; connection_id: string; revision: string; status: SvnStatusResponse }>(
+      "/api/integrations/svn/connections",
+      payload,
+    ),
+  deleteSvnConnection: (delete_id: string) =>
+    requestJson<{ ok: boolean; status: SvnStatusResponse }>("/api/integrations/svn/connections", {
+      delete_id,
+    }),
+  browseSvn: (payload: { connection_id: string; remote_path?: string }) =>
+    requestJson<{ connection_id: string; path: string; revision: string; entries: SvnBrowseEntry[] }>(
+      "/api/integrations/svn/browse",
+      payload,
+    ),
+  connectSvnPath: (payload: {
+    connection_id: string;
+    remote_path?: string;
+    vault_name?: string;
+    vault_id?: string;
+    sync_now?: boolean;
+    async?: boolean;
+  }) =>
+    requestJson<{
+      ok: boolean;
+      created: boolean;
+      vault_id: string;
+      name: string;
+      connection_id: string;
+      remote_path: string;
+      job?: AsyncJobRecord | null;
+    }>("/api/integrations/svn/connect", payload),
+  syncSvnVault: (vault_id: string, force = false) =>
+    requestJson<AsyncJobRecord>("/api/integrations/svn/sync", { vault_id, force }),
+  disconnectSvnVault: (vault_id: string) =>
+    requestJson<{ ok: boolean; vault_id: string; status: SvnStatusResponse }>(
+      "/api/integrations/svn/disconnect",
+      { vault_id },
+    ),
+
+  // Feishu / Lark Read-Only Multi-App Integration
+  getFeishuStatus: () => requestJson<FeishuStatusResponse>("/api/integrations/feishu/status"),
+  saveFeishuConnection: (payload: {
+    connection_id?: string;
+    name?: string;
+    domain?: "feishu" | "lark";
+    app_id?: string;
+    app_secret?: string;
+    verify?: boolean;
+  }) =>
+    requestJson<{ ok: boolean; connection_id: string; warning?: string; status: FeishuStatusResponse }>(
+      "/api/integrations/feishu/connections",
+      payload,
+    ),
+  deleteFeishuConnection: (delete_id: string) =>
+    requestJson<{ ok: boolean; status: FeishuStatusResponse }>(
+      "/api/integrations/feishu/connections",
+      { delete_id },
+    ),
+  clearFeishuUserAuth: (clear_user_auth_id: string) =>
+    requestJson<{ ok: boolean; status: FeishuStatusResponse }>(
+      "/api/integrations/feishu/connections",
+      { clear_user_auth_id },
+    ),
+  startFeishuOAuth: (payload: { connection_id: string; redirect_uri?: string }) =>
+    requestJson<{ ok: boolean; authorize_url: string; state: string; redirect_uri: string }>(
+      "/api/integrations/feishu/oauth/start",
+      payload,
+    ),
+  startFeishuQrLogin: (payload?: { domain?: "feishu" | "lark"; connection_id?: string }) =>
+    requestJson<FeishuQrLoginStatusResponse>("/api/integrations/feishu/qr/start", payload || {}),
+  getFeishuQrLoginStatus: (session_id: string) =>
+    requestJson<FeishuQrLoginStatusResponse>(
+      `/api/integrations/feishu/qr/status?session_id=${encodeURIComponent(session_id)}`,
+    ),
+  cancelFeishuQrLogin: (session_id = "") =>
+    requestJson<{ ok: boolean; cancelled: number }>("/api/integrations/feishu/qr/cancel", {
+      session_id,
+    }),
+  listFeishuSpaces: (connection_id: string) =>
+    requestJson<{ connection_id: string; spaces: FeishuSpaceItem[] }>(
+      "/api/integrations/feishu/spaces",
+      { connection_id },
+    ),
+  browseFeishuNodes: (payload: {
+    connection_id: string;
+    space_id: string;
+    parent_node_token?: string;
+  }) =>
+    requestJson<{
+      connection_id: string;
+      space_id: string;
+      parent_node_token: string;
+      nodes: FeishuNodeItem[];
+    }>("/api/integrations/feishu/browse", payload),
+  resolveFeishuUrl: (payload: { connection_id: string; url_or_token: string }) =>
+    requestJson<{ connection_id: string; node: FeishuNodeItem }>(
+      "/api/integrations/feishu/resolve",
+      payload,
+    ),
+  connectFeishuSpace: (payload: {
+    connection_id: string;
+    space_id: string;
+    node_token?: string;
+    vault_name?: string;
+    vault_id?: string;
+    sync_now?: boolean;
+    async?: boolean;
+  }) =>
+    requestJson<{
+      ok: boolean;
+      created: boolean;
+      vault_id: string;
+      name: string;
+      connection_id: string;
+      space_id: string;
+      node_token: string;
+      job?: AsyncJobRecord | null;
+    }>("/api/integrations/feishu/connect", payload),
+  syncFeishuVault: (vault_id: string, force = false) =>
+    requestJson<AsyncJobRecord>("/api/integrations/feishu/sync", { vault_id, force }),
+  disconnectFeishuVault: (vault_id: string) =>
+    requestJson<{ ok: boolean; vault_id: string; status: FeishuStatusResponse }>(
+      "/api/integrations/feishu/disconnect",
+      { vault_id },
     ),
 
   // DingTalk (dws-cli) Read-Only Integration

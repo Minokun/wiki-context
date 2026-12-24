@@ -5,7 +5,6 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
-  CloudDownload,
   Copy,
   Edit3,
   ExternalLink,
@@ -13,7 +12,6 @@ import {
   EyeOff,
   FileText,
   FolderInput,
-  FolderOpen,
   FolderTree,
   Globe,
   HardDrive,
@@ -43,10 +41,19 @@ import {
   getVaultSummaryStatusText,
   resolveVaultTimestamps,
 } from "../utils/vaultStatus";
+import { AddVaultSourceModal } from "../components/AddVaultSourceModal";
 import { BrandGlyph } from "../components/BrandIcons";
 import { FolderPickerModal } from "../components/FolderPickerModal";
 import { DingTalkConnectModal } from "../components/DingTalkConnectModal";
 import { ImaConnectModal } from "../components/ImaConnectModal";
+import { NasConnectModal } from "../components/NasConnectModal";
+import { SvnConnectModal } from "../components/SvnConnectModal";
+import { FeishuConnectModal } from "../components/FeishuConnectModal";
+import {
+  buildVaultSourceOptions,
+  hasSourceAttention,
+  type VaultSourceId,
+} from "../utils/vaultSources";
 import {
   DINGTALK_PRIVACY_MODES,
   applyVaultPrivacyUpdate,
@@ -79,6 +86,9 @@ import type {
   MemoryDreamReport,
   MemoryItem,
   MemoryLintReport,
+  NasStatusResponse,
+  SvnStatusResponse,
+  FeishuStatusResponse,
   VaultInfo,
 } from "../types";
 
@@ -225,12 +235,27 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
   const [importContentSubmitting, setImportContentSubmitting] = useState(false);
   const [importContentResult, setImportContentResult] = useState<ImportContentResponse | null>(null);
   const [imaStubsExpanded, setImaStubsExpanded] = useState(false);
+  const [addSourceModalOpen, setAddSourceModalOpen] = useState(false);
   const [imaModalOpen, setImaModalOpen] = useState(false);
+  const [nasModalOpen, setNasModalOpen] = useState(false);
+  const [nasInitialConnId, setNasInitialConnId] = useState("");
+  const [svnModalOpen, setSvnModalOpen] = useState(false);
+  const [svnInitialConnId, setSvnInitialConnId] = useState("");
+  const [feishuModalOpen, setFeishuModalOpen] = useState(false);
+  const [feishuInitialConnId, setFeishuInitialConnId] = useState("");
   const [dingtalkModalOpen, setDingtalkModalOpen] = useState(false);
   const [dingtalkInitialTab, setDingtalkInitialTab] = useState<DingTalkTab>("account");
   const [savingPrivacyVaultId, setSavingPrivacyVaultId] = useState("");
   const [imaStatus, setImaStatus] = useState<ImaStatusResponse | null>(null);
   const [dingtalkStatus, setDingtalkStatus] = useState<DingTalkStatusResponse | null>(null);
+  const [nasStatus, setNasStatus] = useState<NasStatusResponse | null>(null);
+  const [svnStatus, setSvnStatus] = useState<SvnStatusResponse | null>(null);
+  const [feishuStatus, setFeishuStatus] = useState<FeishuStatusResponse | null>(null);
+  const sourceOptions = useMemo(
+    () => buildVaultSourceOptions({ imaStatus, dingtalkStatus, nasStatus, svnStatus, feishuStatus }),
+    [imaStatus, dingtalkStatus, nasStatus, svnStatus, feishuStatus],
+  );
+  const sourceNeedsAttention = hasSourceAttention(sourceOptions);
   const [syncNowMs, setSyncNowMs] = useState(() => Date.now());
   const hasAnyRunningSync = useMemo(
     () =>
@@ -280,13 +305,23 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
     void Promise.all([
       api.getImaStatus().then((st) => setImaStatus(st)).catch(() => setImaStatus(null)),
       api.getDingTalkStatus().then((st) => setDingtalkStatus(st)).catch(() => setDingtalkStatus(null)),
+      api.getNasStatus().then((st) => setNasStatus(st)).catch(() => setNasStatus(null)),
+      api.getSvnStatus().then((st) => setSvnStatus(st)).catch(() => setSvnStatus(null)),
+      api.getFeishuStatus().then((st) => setFeishuStatus(st)).catch(() => setFeishuStatus(null)),
     ]);
   };
 
   const integrationVaultSig = useMemo(
     () =>
       vaults
-        .filter((v) => v.source_type === "ima" || isDingTalkSourceType(v.source_type))
+        .filter(
+          (v) =>
+            v.source_type === "ima" ||
+            v.source_type === "nas" ||
+            v.source_type === "svn" ||
+            v.source_type === "feishu" ||
+            isDingTalkSourceType(v.source_type),
+        )
         .map((v) => v.id)
         .sort()
         .join(","),
@@ -756,7 +791,8 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
 
   useEffect(() => {
     if (openOnboardSignal > 0) {
-      void chooseFolder("onboard");
+      refreshIntegrationsStatus();
+      setAddSourceModalOpen(true);
     }
   }, [openOnboardSignal]);
 
@@ -1211,7 +1247,7 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
               <div className="mt-0.5 text-xs text-[var(--ink-muted)]">
                 {vaults.length > 0
                   ? "汇总全部知识库的文档规模、索引状态与检索活跃度；在左侧或下方选择知识库即可在右侧查看单库详情与维护"
-                  : "点击「添加文件夹」即可接入本地 Markdown、PDF、Word、PPT 等文档"}
+                  : "点击「添加知识库」即可接入本地文件夹、腾讯 ima、钉钉等文档来源"}
               </div>
             </div>
           </div>
@@ -1399,7 +1435,13 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              {activeVault && activeVault.kind !== "remote" && activeVault.source_type !== "ima" && (
+              {activeVault &&
+                activeVault.kind !== "remote" &&
+                activeVault.source_type !== "ima" &&
+                activeVault.source_type !== "nas" &&
+                activeVault.source_type !== "svn" &&
+                activeVault.source_type !== "feishu" &&
+                !isDingTalkSourceType(activeVault.source_type) && (
                 <>
                   <button
                     type="button"
@@ -1425,76 +1467,24 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                   </button>
                 </>
               )}
-              {(() => {
-                const imaConnected = Boolean(imaStatus?.has_credentials);
-                const imaCount = imaStatus?.vaults?.length ?? 0;
-                return (
-                  <button
-                    type="button"
-                    onClick={() => setImaModalOpen(true)}
-                    title={imaConnected ? "腾讯 ima 已连接，点击管理知识库与同步" : "连接腾讯 ima 知识库"}
-                    className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
-                      imaConnected
-                        ? "border-emerald-500/45 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300"
-                        : "border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--ink-primary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
-                    }`}
-                  >
-                    {imaConnected ? (
-                      <span className="h-2 w-2 rounded-full bg-emerald-500" />
-                    ) : (
-                      <CloudDownload className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
-                    )}
-                    {imaConnected ? `腾讯 ima · 已连接${imaCount > 0 ? ` (${imaCount})` : ""}` : "连接腾讯 ima"}
-                  </button>
-                );
-              })()}
-              {(() => {
-                const dtAuth = Boolean(dingtalkStatus?.authenticated);
-                const dtPick = Boolean(dtAuth && dingtalkStatus?.needs_profile_pick);
-                const dtConnected = Boolean(dtAuth && !dtPick);
-                const dtCount = dingtalkStatus?.connected_vaults?.length ?? 0;
-                const dtTitle = dtConnected
-                  ? `已连接：${dingtalkStatus?.active_corp_name || ""}${dingtalkStatus?.active_user_name ? ` (${dingtalkStatus.active_user_name})` : ""}，点击管理或同步`
-                  : dtPick
-                    ? "已扫码登录钉钉，请选定默认组织账号"
-                    : "连接钉钉（只读扫码）";
-                return (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setDingtalkInitialTab("account");
-                      setDingtalkModalOpen(true);
-                    }}
-                    title={dtTitle}
-                    className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
-                      dtConnected
-                        ? "border-emerald-500/45 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300"
-                        : dtPick
-                          ? "border-amber-500/45 bg-amber-500/10 text-amber-700 hover:bg-amber-500/15 dark:text-amber-300"
-                          : "border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--ink-primary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
-                    }`}
-                  >
-                    {dtConnected ? (
-                      <span className="h-2 w-2 rounded-full bg-emerald-500" />
-                    ) : dtPick ? (
-                      <span className="h-2 w-2 rounded-full bg-amber-500" />
-                    ) : (
-                      <CloudDownload className="h-3.5 w-3.5 text-cyan-600 dark:text-cyan-400" />
-                    )}
-                    {dtConnected
-                      ? `钉钉 · 已连接${dtCount > 0 ? ` (${dtCount})` : ""}`
-                      : dtPick
-                        ? "钉钉 · 待选组织"
-                        : "连接钉钉"}
-                  </button>
-                );
-              })()}
               <button
                 type="button"
-                onClick={() => void chooseFolder("onboard")}
+                onClick={() => {
+                  refreshIntegrationsStatus();
+                  setAddSourceModalOpen(true);
+                }}
+                title={
+                  sourceNeedsAttention
+                    ? "有数据源待完成配置，点击查看或添加知识库"
+                    : "选择来源添加知识库"
+                }
                 className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)]"
               >
-                <FolderOpen className="h-3.5 w-3.5" /> 添加文件夹
+                <Plus className="h-3.5 w-3.5" />
+                <span>添加知识库</span>
+                {sourceNeedsAttention && (
+                  <span className="h-2 w-2 rounded-full bg-amber-300" aria-hidden="true" />
+                )}
               </button>
             </div>
           </div>
@@ -1731,6 +1721,21 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                                   ima 只读同步
                                 </span>
                               )}
+                              {v.kind === "local" && v.source_type === "nas" && (
+                                <span className="shrink-0 whitespace-nowrap rounded bg-slate-500/15 px-1.5 py-0.5 text-[11px] font-semibold text-slate-700 dark:bg-slate-500/25 dark:text-slate-200">
+                                  NAS 只读同步
+                                </span>
+                              )}
+                              {v.kind === "local" && v.source_type === "svn" && (
+                                <span className="shrink-0 whitespace-nowrap rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-semibold text-amber-800 dark:text-amber-300">
+                                  SVN 只读同步{v.svn_revision ? ` · r${v.svn_revision}` : ""}
+                                </span>
+                              )}
+                              {v.kind === "local" && v.source_type === "feishu" && (
+                                <span className="shrink-0 whitespace-nowrap rounded bg-indigo-500/15 px-1.5 py-0.5 text-[11px] font-semibold text-indigo-700 dark:bg-indigo-500/25 dark:text-indigo-300">
+                                  飞书只读同步
+                                </span>
+                              )}
                               {v.kind === "local" && isDingTalkSourceType(v.source_type) && (() => {
                                 const dtConn = dingtalkConnectedMap.get(v.id);
                                 const pMeta = getPrivacyBadgeMeta(
@@ -1759,6 +1764,9 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                               {v.kind === "local" &&
                                 v.storage_mode === "managed" &&
                                 v.source_type !== "ima" &&
+                                v.source_type !== "nas" &&
+                                v.source_type !== "svn" &&
+                                v.source_type !== "feishu" &&
                                 !isDingTalkSourceType(v.source_type) && (
                                 <span className="shrink-0 whitespace-nowrap rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--accent)]">
                                   原目录只读
@@ -2754,25 +2762,84 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                   const effSensitive = dtConn?.sensitive ?? activeVault.sensitive;
                   const effEgress = dtConn?.llm_egress ?? activeVault.llm_egress;
                   return (
-                    <span
-                      className={`rounded-md px-1.5 py-0.5 text-[11px] font-medium ${
-                        activeVault.source_type === "ima"
-                          ? "bg-sky-500/15 text-sky-700 dark:text-sky-300"
-                          : isDingTalkSourceType(activeVault.source_type)
-                            ? "bg-cyan-500/15 text-cyan-700 dark:text-cyan-300"
-                            : activeVault.storage_mode === "managed"
-                              ? "bg-[var(--accent-soft)] text-[var(--accent)]"
-                              : "bg-[var(--bg-muted)] text-[var(--ink-secondary)]"
-                      }`}
-                    >
-                      {activeVault.source_type === "ima"
-                        ? "腾讯 ima 只读同步"
-                        : isDingTalkSourceType(activeVault.source_type)
-                          ? getDingTalkSyncLabel(activeVault.source_type, effSensitive, effEgress)
-                          : activeVault.storage_mode === "managed"
-                            ? "原目录只读"
-                            : "原地自包含"}
-                    </span>
+                    <>
+                      <span
+                        className={`rounded-md px-1.5 py-0.5 text-[11px] font-medium ${
+                          activeVault.source_type === "ima"
+                            ? "bg-sky-500/15 text-sky-700 dark:text-sky-300"
+                            : activeVault.source_type === "nas"
+                              ? "bg-slate-500/15 text-slate-700 dark:bg-slate-500/25 dark:text-slate-200"
+                              : activeVault.source_type === "svn"
+                                ? "bg-amber-500/15 text-amber-800 dark:text-amber-300"
+                                : activeVault.source_type === "feishu"
+                                  ? "bg-indigo-500/15 text-indigo-700 dark:bg-indigo-500/25 dark:text-indigo-300"
+                                  : isDingTalkSourceType(activeVault.source_type)
+                                    ? "bg-cyan-500/15 text-cyan-700 dark:text-cyan-300"
+                                    : activeVault.storage_mode === "managed"
+                                      ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                                      : "bg-[var(--bg-muted)] text-[var(--ink-secondary)]"
+                        }`}
+                      >
+                        {activeVault.source_type === "ima"
+                          ? "腾讯 ima 只读同步"
+                          : activeVault.source_type === "nas"
+                            ? "NAS 只读同步"
+                            : activeVault.source_type === "svn"
+                              ? `SVN 只读同步${activeVault.svn_revision ? ` (r${activeVault.svn_revision})` : ""}`
+                              : activeVault.source_type === "feishu"
+                                ? "飞书只读同步"
+                                : isDingTalkSourceType(activeVault.source_type)
+                                  ? getDingTalkSyncLabel(activeVault.source_type, effSensitive, effEgress)
+                                  : activeVault.storage_mode === "managed"
+                                    ? "原目录只读"
+                                    : "原地自包含"}
+                      </span>
+                      {activeVault.source_type === "ima" && (
+                        <button
+                          type="button"
+                          onClick={() => setImaModalOpen(true)}
+                          className="rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                        >
+                          管理同步
+                        </button>
+                      )}
+                      {activeVault.source_type === "nas" && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setNasInitialConnId(activeVault.nas_connection_id || "");
+                            setNasModalOpen(true);
+                          }}
+                          className="rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                        >
+                          管理同步
+                        </button>
+                      )}
+                      {activeVault.source_type === "svn" && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSvnInitialConnId(activeVault.svn_connection_id || "");
+                            setSvnModalOpen(true);
+                          }}
+                          className="rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                        >
+                          管理同步
+                        </button>
+                      )}
+                      {activeVault.source_type === "feishu" && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setFeishuInitialConnId(activeVault.feishu_connection_id || "");
+                            setFeishuModalOpen(true);
+                          }}
+                          className="rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                        >
+                          管理同步
+                        </button>
+                      )}
+                    </>
                   );
                 })()}
                 {isDingTalkSourceType(activeVault.source_type) && (() => {
@@ -3867,6 +3934,90 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
           ) : null}
         </div>
       </aside>
+
+      <AddVaultSourceModal
+        open={addSourceModalOpen}
+        imaStatus={imaStatus}
+        dingtalkStatus={dingtalkStatus}
+        nasStatus={nasStatus}
+        svnStatus={svnStatus}
+        feishuStatus={feishuStatus}
+        onClose={() => setAddSourceModalOpen(false)}
+        onSelectSource={(sourceId: VaultSourceId) => {
+          setAddSourceModalOpen(false);
+          if (sourceId === "local") {
+            void chooseFolder("onboard");
+          } else if (sourceId === "ima") {
+            setImaModalOpen(true);
+          } else if (sourceId === "dingtalk") {
+            setDingtalkInitialTab("account");
+            setDingtalkModalOpen(true);
+          } else if (sourceId === "nas") {
+            setNasInitialConnId("");
+            setNasModalOpen(true);
+          } else if (sourceId === "svn") {
+            setSvnInitialConnId("");
+            setSvnModalOpen(true);
+          } else if (sourceId === "feishu") {
+            setFeishuInitialConnId("");
+            setFeishuModalOpen(true);
+          }
+        }}
+      />
+
+      <FeishuConnectModal
+        open={feishuModalOpen}
+        initialConnectionId={feishuInitialConnId}
+        onClose={() => {
+          setFeishuModalOpen(false);
+          refreshIntegrationsStatus();
+        }}
+        onConnected={(vid, job) => {
+          if (vid && job?.job_id && job.status === "running") {
+            onTrackSyncJob(vid, job);
+          }
+          void onRefresh();
+          refreshIntegrationsStatus();
+          if (vid) onSelectVault(vid);
+        }}
+        onToast={onToast}
+      />
+
+      <NasConnectModal
+        open={nasModalOpen}
+        initialConnectionId={nasInitialConnId}
+        onClose={() => {
+          setNasModalOpen(false);
+          refreshIntegrationsStatus();
+        }}
+        onConnected={(vid, job) => {
+          if (vid && job?.job_id && job.status === "running") {
+            onTrackSyncJob(vid, job);
+          }
+          void onRefresh();
+          refreshIntegrationsStatus();
+          if (vid) onSelectVault(vid);
+        }}
+        onToast={onToast}
+      />
+
+      <SvnConnectModal
+        open={svnModalOpen}
+        initialConnectionId={svnInitialConnId}
+        onClose={() => {
+          setSvnModalOpen(false);
+          refreshIntegrationsStatus();
+        }}
+        onConnected={(vid, job) => {
+          if (vid && job?.job_id && job.status === "running") {
+            onTrackSyncJob(vid, job);
+          }
+          void onRefresh();
+          refreshIntegrationsStatus();
+          if (vid) onSelectVault(vid);
+        }}
+        onToast={onToast}
+      />
 
       <ImaConnectModal
         open={imaModalOpen}

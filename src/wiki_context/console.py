@@ -14,6 +14,7 @@ import base64
 import datetime as dt
 import hashlib
 import hmac
+import html as _html
 import ipaddress
 import json
 import mimetypes
@@ -159,9 +160,39 @@ from .dws_client import (
 from .gateway_ask import GatewayAskManager
 from .freshness import snapshot_wiki_hashes
 from .ima_sync import ImaClient, ImaOpenApiError, _mask_secret, sync_ima_kb_to_vault
+from .nas_sync import (
+    NAS_SYNC_STATE_FILENAME,
+    NasSyncError,
+    _normalize_remote_nas_path,
+    create_nas_client,
+    normalize_nas_url,
+    sync_nas_to_vault,
+)
+from .svn_sync import (
+    SVN_SYNC_STATE_FILENAME,
+    SvnDavClient,
+    SvnSyncError,
+    _normalize_subpath as _normalize_svn_subpath,
+    normalize_svn_url,
+    sync_svn_to_vault,
+)
+from .feishu_sync import (
+    FEISHU_SYNC_STATE_FILENAME,
+    FeishuClient,
+    FeishuSyncError,
+    _mask_app_id,
+    normalize_feishu_domain,
+    parse_feishu_wiki_token,
+    poll_feishu_app_registration,
+    poll_feishu_device_token,
+    start_feishu_app_registration,
+    start_feishu_device_authorization,
+    sync_feishu_to_vault,
+)
+from .qr_svg import render_qr_svg_data_uri
 
 DINGTALK_SYNC_SOURCE_TYPES = frozenset({"dingtalk_wiki", "dingtalk_minutes", "dingtalk_chat"})
-READONLY_SYNC_SOURCE_TYPES = frozenset({"ima"}) | DINGTALK_SYNC_SOURCE_TYPES
+READONLY_SYNC_SOURCE_TYPES = frozenset({"ima", "nas", "svn", "feishu"}) | DINGTALK_SYNC_SOURCE_TYPES
 _EGRESS_PREC: dict[str, int] = {"": 0, "allow": 0, "only_local": 2, "forbid": 3}
 _PRIVACY_ACTIVE_REDACTION_STATES = frozenset({"pending", "failed"})
 
@@ -2274,6 +2305,9 @@ class ConsoleState:
         self._dt_sched_tick_sec = max(0.05, float(dingtalk_sched_tick_sec))
         self._dt_sched_startup_delay_sec = max(0.0, float(dingtalk_sched_startup_delay_sec))
         self._dt_sched_thread: threading.Thread | None = None
+        self._feishu_token_locks: dict[str, threading.Lock] = {}
+        self._feishu_oauth_states: dict[str, dict[str, Any]] = {}
+        self._feishu_qr_sessions: dict[str, dict[str, Any]] = {}
         self._remote_sync_stop = threading.Event()
         self._remote_sync_interval_sec = max(0.05, float(remote_sync_interval_sec))
         self._remote_sync_thread: threading.Thread | None = None
@@ -4064,6 +4098,42 @@ class ConsoleState:
                             entry["ima_stub_items"] = stubs[:20]
                     except Exception:
                         pass
+            if item.get("nas_connection_id"):
+                entry["nas_connection_id"] = str(item.get("nas_connection_id"))
+            if item.get("nas_remote_path"):
+                entry["nas_remote_path"] = str(item.get("nas_remote_path"))
+            if item.get("nas_protocol"):
+                entry["nas_protocol"] = str(item.get("nas_protocol"))
+            if item.get("nas_last_synced_at"):
+                entry["nas_last_synced_at"] = str(item.get("nas_last_synced_at"))
+            if item.get("svn_connection_id"):
+                entry["svn_connection_id"] = str(item.get("svn_connection_id"))
+            if item.get("svn_remote_path") is not None and item.get("source_type") == "svn":
+                entry["svn_remote_path"] = str(item.get("svn_remote_path") or "")
+            if item.get("svn_revision"):
+                entry["svn_revision"] = str(item.get("svn_revision"))
+            if item.get("svn_last_synced_at"):
+                entry["svn_last_synced_at"] = str(item.get("svn_last_synced_at"))
+            if item.get("feishu_connection_id"):
+                entry["feishu_connection_id"] = str(item.get("feishu_connection_id"))
+            if item.get("feishu_space_id"):
+                entry["feishu_space_id"] = str(item.get("feishu_space_id"))
+            if item.get("feishu_node_token"):
+                entry["feishu_node_token"] = str(item.get("feishu_node_token"))
+            if item.get("feishu_last_synced_at"):
+                entry["feishu_last_synced_at"] = str(item.get("feishu_last_synced_at"))
+            if item.get("source_type") == "feishu":
+                fs_state_file = vpath / FEISHU_SYNC_STATE_FILENAME
+                if fs_state_file.is_file():
+                    try:
+                        fst = json.loads(fs_state_file.read_text(encoding="utf-8"))
+                        f_items = fst.get("items") if isinstance(fst, dict) else None
+                        if isinstance(f_items, dict):
+                            entry["feishu_stub_count"] = sum(
+                                1 for m in f_items.values() if isinstance(m, dict) and m.get("is_stub")
+                            )
+                    except Exception:
+                        pass
             if item.get("dingtalk_target_id"):
                 entry["dingtalk_target_id"] = str(item.get("dingtalk_target_id"))
             if item.get("dingtalk_last_synced_at"):
@@ -4496,6 +4566,9 @@ class ConsoleState:
         vpath = self.get_vault_path(vault_id)
         ima_report: dict[str, Any] | None = None
         dingtalk_report: dict[str, Any] | None = None
+        nas_report: dict[str, Any] | None = None
+        svn_report: dict[str, Any] | None = None
+        feishu_report: dict[str, Any] | None = None
         src_type = str(rec.get("source_type") or "")
         if src_type == "ima" and rec.get("ima_kb_id") and eff_trigger != "watcher":
             creds = self._load_ima_credentials()
@@ -4515,6 +4588,69 @@ class ConsoleState:
             )
             self._update_ima_vault_sync_ts(vault_id, str(ima_report.get("synced_at") or ""))
             rep = dict(ima_report.get("vault_sync") or {})
+        elif src_type == "nas" and rec.get("nas_connection_id") and eff_trigger != "watcher":
+            conn = self._get_nas_connection(str(rec["nas_connection_id"]))
+            _, nas_client = create_nas_client(
+                str(conn.get("protocol") or "auto"),
+                str(conn.get("base_url") or ""),
+                str(conn.get("username") or ""),
+                str(conn.get("password") or ""),
+                insecure_tls=bool(conn.get("insecure_tls", False)),
+            )
+            try:
+                nas_report = sync_nas_to_vault(
+                    nas_client,
+                    connection_id=str(conn["id"]),
+                    remote_path=str(rec.get("nas_remote_path") or "/"),
+                    vault_name=str(rec.get("name") or vault_id),
+                    vault_dir=vpath,
+                    force=force,
+                    config_dir=self.config_dir,
+                    progress_cb=eff_on_progress,
+                )
+            finally:
+                nas_client.close()
+            self._update_nas_vault_sync_ts(vault_id, str(nas_report.get("synced_at") or ""))
+            rep = dict(nas_report.get("vault_sync") or {})
+        elif src_type == "svn" and rec.get("svn_connection_id") and eff_trigger != "watcher":
+            conn = self._get_svn_connection(str(rec["svn_connection_id"]))
+            svn_client = SvnDavClient(
+                str(conn.get("repo_url") or ""),
+                str(conn.get("username") or ""),
+                str(conn.get("password") or ""),
+                insecure_tls=bool(conn.get("insecure_tls", False)),
+            )
+            svn_report = sync_svn_to_vault(
+                svn_client,
+                connection_id=str(conn["id"]),
+                remote_path=str(rec.get("svn_remote_path") or ""),
+                vault_name=str(rec.get("name") or vault_id),
+                vault_dir=vpath,
+                force=force,
+                config_dir=self.config_dir,
+                progress_cb=eff_on_progress,
+            )
+            self._update_svn_vault_sync_meta(
+                vault_id,
+                str(svn_report.get("synced_at") or ""),
+                str(svn_report.get("revision") or ""),
+            )
+            rep = dict(svn_report.get("vault_sync") or {})
+        elif src_type == "feishu" and rec.get("feishu_connection_id") and eff_trigger != "watcher":
+            fs_client = self._make_feishu_client(str(rec["feishu_connection_id"]))
+            feishu_report = sync_feishu_to_vault(
+                fs_client,
+                connection_id=str(rec["feishu_connection_id"]),
+                space_id=str(rec.get("feishu_space_id") or ""),
+                root_node_token=str(rec.get("feishu_node_token") or ""),
+                vault_name=str(rec.get("name") or vault_id),
+                vault_dir=vpath,
+                force=force,
+                config_dir=self.config_dir,
+                progress_cb=eff_on_progress,
+            )
+            self._update_feishu_vault_sync_ts(vault_id, str(feishu_report.get("synced_at") or ""))
+            rep = dict(feishu_report.get("vault_sync") or {})
         elif src_type in DINGTALK_SYNC_SOURCE_TYPES and eff_trigger != "watcher":
             vcfg = VaultConfig.load(vpath)
             if vcfg.redaction_state in _PRIVACY_ACTIVE_REDACTION_STATES:
@@ -4602,6 +4738,12 @@ class ConsoleState:
         out = {"vault_id": vault_id, **rep}
         if ima_report is not None:
             out["ima_sync"] = ima_report
+        if nas_report is not None:
+            out["nas_sync"] = nas_report
+        if svn_report is not None:
+            out["svn_sync"] = svn_report
+        if feishu_report is not None:
+            out["feishu_sync"] = feishu_report
         if dingtalk_report is not None:
             out["dingtalk_sync"] = dingtalk_report
         return out
@@ -4890,6 +5032,1557 @@ class ConsoleState:
             "vault_id": vid,
             "status": self.get_ima_status(),
         }
+
+    # ---- NAS (Synology DSM / WebDAV) Read-Only Multi-Connection Integration ----
+
+    def _nas_connections_file(self) -> Path:
+        return self.config_dir / "nas_connections.json"
+
+    def _load_nas_connections(self) -> list[dict[str, Any]]:
+        p = self._nas_connections_file()
+        if not p.is_file():
+            return []
+        try:
+            parsed = json.loads(p.read_text(encoding="utf-8"))
+            raw = parsed.get("connections") if isinstance(parsed, dict) else []
+            return [c for c in (raw or []) if isinstance(c, dict) and c.get("id")]
+        except (OSError, ValueError):
+            return []
+
+    def _save_nas_connections(self, conns: list[dict[str, Any]]) -> None:
+        self._nas_connections_file().parent.mkdir(parents=True, exist_ok=True)
+        _atomic_write_json(self._nas_connections_file(), {"version": 1, "connections": conns}, private_mode=True)
+
+    def _get_nas_connection(self, connection_id: str) -> dict[str, Any]:
+        cid = str(connection_id or "").strip()
+        if not cid:
+            raise ValueError("缺少 NAS 连接 ID")
+        with self._lock:
+            conns = self._load_nas_connections()
+        for c in conns:
+            if str(c.get("id") or "") == cid:
+                return dict(c)
+        raise NasSyncError("未找到对应的 NAS 服务器配置，请重新添加", category="not_found")
+
+    def _update_nas_vault_sync_ts(self, vault_id: str, synced_at: str) -> None:
+        if not synced_at:
+            return
+        def _mut(tx: _StateTx) -> None:
+            for v in tx.console.get("vaults") or []:
+                if isinstance(v, dict) and str(v.get("id") or "") == vault_id:
+                    v["nas_last_synced_at"] = synced_at
+                    break
+        self._mutate_state(_mut)
+
+    def get_nas_status(self) -> dict[str, Any]:
+        with self._lock:
+            conns = self._load_nas_connections()
+            data = self._load_console_data()
+        vaults = [v for v in (data.get("vaults") or []) if isinstance(v, dict)]
+        bound_counts: dict[str, int] = {}
+        connected_vaults: list[dict[str, Any]] = []
+        for v in vaults:
+            if v.get("source_type") != "nas":
+                continue
+            cid = str(v.get("nas_connection_id") or "")
+            if cid:
+                bound_counts[cid] = bound_counts.get(cid, 0) + 1
+            connected_vaults.append({
+                "vault_id": str(v.get("id") or ""),
+                "name": str(v.get("name") or v.get("id") or ""),
+                "connection_id": cid,
+                "protocol": str(v.get("nas_protocol") or ""),
+                "remote_path": str(v.get("nas_remote_path") or "/"),
+                "last_synced_at": str(v.get("nas_last_synced_at") or ""),
+            })
+        public_conns = [
+            {
+                "id": str(c.get("id") or ""),
+                "name": str(c.get("name") or c.get("base_url") or ""),
+                "protocol": str(c.get("protocol") or "auto"),
+                "base_url": str(c.get("base_url") or ""),
+                "username": str(c.get("username") or ""),
+                "has_password": bool(c.get("password")),
+                "password_masked": "••••" if c.get("password") else "",
+                "insecure_tls": bool(c.get("insecure_tls", False)),
+                "vault_count": bound_counts.get(str(c.get("id") or ""), 0),
+                "updated_at": str(c.get("updated_at") or ""),
+            }
+            for c in conns
+        ]
+        return {"connections": public_conns, "connected_vaults": connected_vaults}
+
+    def save_nas_connection(
+        self,
+        *,
+        name: str = "",
+        base_url: str,
+        protocol: str = "auto",
+        username: str = "",
+        password: str = "",
+        insecure_tls: bool = False,
+        connection_id: str = "",
+        verify: bool = True,
+        client_factory: Callable[..., tuple[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        cid = str(connection_id or "").strip()
+        raw_url = str(base_url or "").strip()
+        if not raw_url:
+            raise ValueError("请填写 NAS 服务器地址")
+        req_proto = str(protocol or "auto").strip().lower()
+        if req_proto not in ("auto", "synology", "webdav"):
+            raise ValueError("不支持的 NAS 协议类型")
+        uname = str(username or "").strip()
+        pwd = str(password or "")
+        with self._lock:
+            conns = self._load_nas_connections()
+            existing = next((c for c in conns if str(c.get("id") or "") == cid), None) if cid else None
+            if existing is not None and not pwd:
+                pwd = str(existing.get("password") or "")
+
+        factory = client_factory or create_nas_client
+        if verify:
+            detected_proto, client = factory(
+                req_proto,
+                raw_url,
+                uname,
+                pwd,
+                insecure_tls=bool(insecure_tls),
+            )
+            try:
+                client.test_connection()
+                resolved_url = str(getattr(client, "base_url", raw_url) or raw_url)
+            finally:
+                client.close()
+        else:
+            detected_proto = req_proto if req_proto != "auto" else "synology"
+            resolved_url = normalize_nas_url(raw_url, default_port=5000 if detected_proto == "synology" else 0)
+
+        display_name = str(name or "").strip() or (urlparse(resolved_url).hostname or resolved_url)
+        now = _now_iso()
+        saved_id = cid or f"nas-{secrets.token_hex(6)}"
+        record = {
+            "id": saved_id,
+            "name": display_name,
+            "protocol": detected_proto,
+            "base_url": resolved_url,
+            "username": uname,
+            "password": pwd,
+            "insecure_tls": bool(insecure_tls),
+            "updated_at": now,
+        }
+        with self._lock:
+            conns = self._load_nas_connections()
+            idx = next((i for i, c in enumerate(conns) if str(c.get("id") or "") == saved_id), -1)
+            if idx >= 0:
+                conns[idx] = record
+            else:
+                conns.append(record)
+            self._save_nas_connections(conns)
+        return {"ok": True, "connection_id": saved_id, "protocol": detected_proto, "status": self.get_nas_status()}
+
+    def delete_nas_connection(self, connection_id: str) -> dict[str, Any]:
+        cid = str(connection_id or "").strip()
+        if not cid:
+            raise ValueError("缺少 NAS 连接 ID")
+        with self._lock:
+            data = self._load_console_data()
+            bound = [
+                str(v.get("name") or v.get("id") or "")
+                for v in (data.get("vaults") or [])
+                if isinstance(v, dict) and v.get("source_type") == "nas" and str(v.get("nas_connection_id") or "") == cid
+            ]
+            if bound:
+                raise ValueError(f"该服务器仍绑定知识库「{'、'.join(bound)}」，请先断开或移除对应知识库")
+            conns = [c for c in self._load_nas_connections() if str(c.get("id") or "") != cid]
+            self._save_nas_connections(conns)
+        return {"ok": True, "status": self.get_nas_status()}
+
+    def browse_nas(
+        self,
+        *,
+        connection_id: str,
+        remote_path: str = "/",
+        client_factory: Callable[..., tuple[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        conn = self._get_nas_connection(connection_id)
+        norm_path = _normalize_remote_nas_path(remote_path)
+        factory = client_factory or create_nas_client
+        proto, client = factory(
+            str(conn.get("protocol") or "auto"),
+            str(conn.get("base_url") or ""),
+            str(conn.get("username") or ""),
+            str(conn.get("password") or ""),
+            insecure_tls=bool(conn.get("insecure_tls", False)),
+        )
+        try:
+            entries = client.list_dir(norm_path)
+        finally:
+            client.close()
+        return {
+            "connection_id": str(conn["id"]),
+            "protocol": proto,
+            "path": norm_path,
+            "entries": entries,
+        }
+
+    def connect_nas_folder(
+        self,
+        *,
+        connection_id: str,
+        remote_path: str,
+        vault_name: str = "",
+        vault_id: str = "",
+        sync_now: bool = True,
+        async_sync: bool = True,
+        client_factory: Callable[..., tuple[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        conn = self._get_nas_connection(connection_id)
+        cid = str(conn["id"])
+        norm_path = _normalize_remote_nas_path(remote_path)
+        leaf = norm_path.rstrip("/").split("/")[-1] if norm_path != "/" else str(conn.get("name") or "NAS")
+        display_name = str(vault_name or "").strip() or f"{conn.get('name') or 'NAS'}-{leaf}"
+        rt_asst = self._resolve_assistant_llm_runtime()
+        cur_base = str(rt_asst.get("base_url") or "").strip().rstrip("/")
+        cur_model = str(rt_asst.get("model") or "").strip()
+
+        def _mut_register(tx: _StateTx) -> tuple[str, Path, bool]:
+            vaults = list(tx.console.get("vaults") or [])
+            for existing in vaults:
+                if (
+                    isinstance(existing, dict)
+                    and existing.get("source_type") == "nas"
+                    and str(existing.get("nas_connection_id") or "") == cid
+                    and _normalize_remote_nas_path(str(existing.get("nas_remote_path") or "/")) == norm_path
+                ):
+                    return str(existing["id"]), Path(str(existing["path"])).expanduser().resolve(), False
+            existing_ids = {str(v.get("id") or "") for v in vaults if isinstance(v, dict)}
+            reused_vid = ""
+            reused_dir: Path | None = None
+            disk_taken: set[str] = set()
+            if self.vaults_dir.is_dir():
+                for cand in sorted(self.vaults_dir.iterdir(), key=lambda p: p.name):
+                    if not cand.is_dir():
+                        continue
+                    try:
+                        if not any(cand.iterdir()):
+                            continue
+                    except OSError:
+                        continue
+                    disk_taken.add(cand.name)
+                    if cand.name in existing_ids:
+                        continue
+                    st_file = cand / NAS_SYNC_STATE_FILENAME
+                    if not (cand / "vault.json").is_file() or not st_file.is_file():
+                        continue
+                    try:
+                        st_raw = json.loads(st_file.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        continue
+                    if (
+                        isinstance(st_raw, dict)
+                        and str(st_raw.get("connection_id") or "") == cid
+                        and _normalize_remote_nas_path(str(st_raw.get("remote_path") or "/")) == norm_path
+                    ):
+                        reused_vid = cand.name
+                        reused_dir = cand.resolve()
+                        break
+            req_vid = str(vault_id or "").strip()
+            taken_ids = existing_ids | disk_taken
+            if reused_vid and reused_dir is not None and (not req_vid or req_vid == reused_vid):
+                new_vid = reused_vid
+                vdir = reused_dir
+            elif req_vid and req_vid not in taken_ids:
+                new_vid = req_vid
+                vdir = (self.vaults_dir / new_vid).resolve()
+                vdir.mkdir(parents=True, exist_ok=True)
+                init_vault(vdir, layout="zh", name=display_name)
+            else:
+                new_vid = _slugify_vault_id(f"nas-{leaf}", taken_ids)
+                vdir = (self.vaults_dir / new_vid).resolve()
+                vdir.mkdir(parents=True, exist_ok=True)
+                init_vault(vdir, layout="zh", name=display_name)
+            vaults.append({
+                "id": new_vid,
+                "kind": "local",
+                "source_type": "nas",
+                "nas_connection_id": cid,
+                "nas_protocol": str(conn.get("protocol") or "auto"),
+                "nas_remote_path": norm_path,
+                "storage_mode": "managed",
+                "name": display_name,
+                "layout": "zh",
+                "path": str(vdir),
+                "nas_last_synced_at": "",
+                "added_at": _resolve_vault_created_at({}, vdir) or _now_iso(),
+            })
+            tx.console["vaults"] = vaults
+            _enable_vault_in_tx(tx, new_vid, base_url=cur_base, model=cur_model)
+            return new_vid, vdir, True
+
+        vid, vpath, created = self._mutate_state(_mut_register)
+        cfg_check = VaultConfig.load(vpath)
+        if (cfg_check.index_root / "current.json").is_file() or (cfg_check.index_root / "bm25.sqlite").is_file():
+            self.gateway.upsert_vault(vid, vpath)
+
+        job_rec: dict[str, Any] | None = None
+        sync_res: dict[str, Any] | None = None
+        if sync_now:
+            if async_sync and client_factory is None:
+                job_rec = self.start_sync_job(vid, force=False, trigger="manual")
+            else:
+                factory = client_factory or create_nas_client
+                _, cli = factory(
+                    str(conn.get("protocol") or "auto"),
+                    str(conn.get("base_url") or ""),
+                    str(conn.get("username") or ""),
+                    str(conn.get("password") or ""),
+                    insecure_tls=bool(conn.get("insecure_tls", False)),
+                )
+                try:
+                    sync_res = sync_nas_to_vault(
+                        cli,
+                        connection_id=cid,
+                        remote_path=norm_path,
+                        vault_name=display_name,
+                        vault_dir=vpath,
+                        config_dir=self.config_dir,
+                    )
+                finally:
+                    cli.close()
+                self._update_nas_vault_sync_ts(vid, str(sync_res.get("synced_at") or ""))
+                self.gateway.upsert_vault(vid, vpath)
+                with self._lock:
+                    self._compile_plan_cache.pop(vid, None)
+                    self._unsynced_cache.pop(vid, None)
+
+        return {
+            "ok": True,
+            "created": created,
+            "vault_id": vid,
+            "name": display_name,
+            "connection_id": cid,
+            "remote_path": norm_path,
+            "path": str(vpath),
+            "job": job_rec,
+            "sync_result": sync_res,
+        }
+
+    def disconnect_nas_vault(self, *, vault_id: str) -> dict[str, Any]:
+        vid = str(vault_id or "").strip()
+        if not vid:
+            raise ValueError("缺少 vault_id")
+        self.remove_vault_detailed(vid, cleanup_workspace=False)
+        return {"ok": True, "vault_id": vid, "status": self.get_nas_status()}
+
+    # ---- SVN (HTTP/HTTPS mod_dav_svn) Read-Only Multi-Connection Integration ----
+
+    def _svn_connections_file(self) -> Path:
+        return self.config_dir / "svn_connections.json"
+
+    def _load_svn_connections(self) -> list[dict[str, Any]]:
+        p = self._svn_connections_file()
+        if not p.is_file():
+            return []
+        try:
+            parsed = json.loads(p.read_text(encoding="utf-8"))
+            raw = parsed.get("connections") if isinstance(parsed, dict) else []
+            return [c for c in (raw or []) if isinstance(c, dict) and c.get("id")]
+        except (OSError, ValueError):
+            return []
+
+    def _save_svn_connections(self, conns: list[dict[str, Any]]) -> None:
+        self._svn_connections_file().parent.mkdir(parents=True, exist_ok=True)
+        _atomic_write_json(self._svn_connections_file(), {"version": 1, "connections": conns}, private_mode=True)
+
+    def _get_svn_connection(self, connection_id: str) -> dict[str, Any]:
+        cid = str(connection_id or "").strip()
+        if not cid:
+            raise ValueError("缺少 SVN 连接 ID")
+        with self._lock:
+            conns = self._load_svn_connections()
+        for c in conns:
+            if str(c.get("id") or "") == cid:
+                return dict(c)
+        raise SvnSyncError("未找到对应的 SVN 仓库配置，请重新添加", category="not_found")
+
+    def _update_svn_vault_sync_meta(self, vault_id: str, synced_at: str, revision: str) -> None:
+        def _mut(tx: _StateTx) -> None:
+            for v in tx.console.get("vaults") or []:
+                if isinstance(v, dict) and str(v.get("id") or "") == vault_id:
+                    if synced_at:
+                        v["svn_last_synced_at"] = synced_at
+                    if revision:
+                        v["svn_revision"] = revision
+                    break
+        self._mutate_state(_mut)
+
+    def get_svn_status(self) -> dict[str, Any]:
+        with self._lock:
+            conns = self._load_svn_connections()
+            data = self._load_console_data()
+        vaults = [v for v in (data.get("vaults") or []) if isinstance(v, dict)]
+        bound_counts: dict[str, int] = {}
+        connected_vaults: list[dict[str, Any]] = []
+        for v in vaults:
+            if v.get("source_type") != "svn":
+                continue
+            cid = str(v.get("svn_connection_id") or "")
+            if cid:
+                bound_counts[cid] = bound_counts.get(cid, 0) + 1
+            connected_vaults.append({
+                "vault_id": str(v.get("id") or ""),
+                "name": str(v.get("name") or v.get("id") or ""),
+                "connection_id": cid,
+                "remote_path": str(v.get("svn_remote_path") or ""),
+                "revision": str(v.get("svn_revision") or ""),
+                "last_synced_at": str(v.get("svn_last_synced_at") or ""),
+            })
+        public_conns = [
+            {
+                "id": str(c.get("id") or ""),
+                "name": str(c.get("name") or c.get("repo_url") or ""),
+                "repo_url": str(c.get("repo_url") or ""),
+                "username": str(c.get("username") or ""),
+                "has_password": bool(c.get("password")),
+                "password_masked": "••••" if c.get("password") else "",
+                "insecure_tls": bool(c.get("insecure_tls", False)),
+                "last_revision": str(c.get("last_revision") or ""),
+                "vault_count": bound_counts.get(str(c.get("id") or ""), 0),
+                "updated_at": str(c.get("updated_at") or ""),
+            }
+            for c in conns
+        ]
+        return {"connections": public_conns, "connected_vaults": connected_vaults}
+
+    def save_svn_connection(
+        self,
+        *,
+        name: str = "",
+        repo_url: str,
+        username: str = "",
+        password: str = "",
+        insecure_tls: bool = False,
+        connection_id: str = "",
+        verify: bool = True,
+        client_factory: Callable[..., Any] | None = None,
+    ) -> dict[str, Any]:
+        cid = str(connection_id or "").strip()
+        norm_url = normalize_svn_url(repo_url)
+        uname = str(username or "").strip()
+        pwd = str(password or "")
+        with self._lock:
+            conns = self._load_svn_connections()
+            existing = next((c for c in conns if str(c.get("id") or "") == cid), None) if cid else None
+            if existing is not None and not pwd:
+                pwd = str(existing.get("password") or "")
+        last_rev = str((existing or {}).get("last_revision") or "")
+        if verify:
+            cli = (
+                client_factory(norm_url, uname, pwd, insecure_tls=bool(insecure_tls))
+                if client_factory is not None
+                else SvnDavClient(norm_url, uname, pwd, insecure_tls=bool(insecure_tls))
+            )
+            probe = cli.test_connection()
+            last_rev = str(probe.get("revision") or last_rev)
+
+        parsed = urlparse(norm_url)
+        from urllib.parse import unquote as _url_unquote
+        tail = _url_unquote(parsed.path.rstrip("/")).split("/")[-1] or (parsed.hostname or norm_url)
+        display_name = str(name or "").strip() or tail
+        saved_id = cid or f"svn-{secrets.token_hex(6)}"
+        record = {
+            "id": saved_id,
+            "name": display_name,
+            "repo_url": norm_url,
+            "username": uname,
+            "password": pwd,
+            "insecure_tls": bool(insecure_tls),
+            "last_revision": last_rev,
+            "updated_at": _now_iso(),
+        }
+        with self._lock:
+            conns = self._load_svn_connections()
+            idx = next((i for i, c in enumerate(conns) if str(c.get("id") or "") == saved_id), -1)
+            if idx >= 0:
+                conns[idx] = record
+            else:
+                conns.append(record)
+            self._save_svn_connections(conns)
+        return {"ok": True, "connection_id": saved_id, "revision": last_rev, "status": self.get_svn_status()}
+
+    def delete_svn_connection(self, connection_id: str) -> dict[str, Any]:
+        cid = str(connection_id or "").strip()
+        if not cid:
+            raise ValueError("缺少 SVN 连接 ID")
+        with self._lock:
+            data = self._load_console_data()
+            bound = [
+                str(v.get("name") or v.get("id") or "")
+                for v in (data.get("vaults") or [])
+                if isinstance(v, dict) and v.get("source_type") == "svn" and str(v.get("svn_connection_id") or "") == cid
+            ]
+            if bound:
+                raise ValueError(f"该仓库仍绑定知识库「{'、'.join(bound)}」，请先断开或移除对应知识库")
+            conns = [c for c in self._load_svn_connections() if str(c.get("id") or "") != cid]
+            self._save_svn_connections(conns)
+        return {"ok": True, "status": self.get_svn_status()}
+
+    def browse_svn(
+        self,
+        *,
+        connection_id: str,
+        remote_path: str = "",
+        client_factory: Callable[..., Any] | None = None,
+    ) -> dict[str, Any]:
+        conn = self._get_svn_connection(connection_id)
+        clean_sub = _normalize_svn_subpath(remote_path)
+        cli = (
+            client_factory(
+                str(conn.get("repo_url") or ""),
+                str(conn.get("username") or ""),
+                str(conn.get("password") or ""),
+                insecure_tls=bool(conn.get("insecure_tls", False)),
+            )
+            if client_factory is not None
+            else SvnDavClient(
+                str(conn.get("repo_url") or ""),
+                str(conn.get("username") or ""),
+                str(conn.get("password") or ""),
+                insecure_tls=bool(conn.get("insecure_tls", False)),
+            )
+        )
+        res = cli.list_dir(clean_sub)
+        return {"connection_id": str(conn["id"]), **res}
+
+    def connect_svn_path(
+        self,
+        *,
+        connection_id: str,
+        remote_path: str = "",
+        vault_name: str = "",
+        vault_id: str = "",
+        sync_now: bool = True,
+        async_sync: bool = True,
+        client_factory: Callable[..., Any] | None = None,
+    ) -> dict[str, Any]:
+        conn = self._get_svn_connection(connection_id)
+        cid = str(conn["id"])
+        clean_sub = _normalize_svn_subpath(remote_path)
+        leaf = clean_sub.split("/")[-1] if clean_sub else str(conn.get("name") or "SVN")
+        display_name = str(vault_name or "").strip() or (f"{conn.get('name')}-{leaf}" if clean_sub else str(conn.get("name") or leaf))
+        rt_asst = self._resolve_assistant_llm_runtime()
+        cur_base = str(rt_asst.get("base_url") or "").strip().rstrip("/")
+        cur_model = str(rt_asst.get("model") or "").strip()
+
+        def _mut_register(tx: _StateTx) -> tuple[str, Path, bool]:
+            vaults = list(tx.console.get("vaults") or [])
+            for existing in vaults:
+                if (
+                    isinstance(existing, dict)
+                    and existing.get("source_type") == "svn"
+                    and str(existing.get("svn_connection_id") or "") == cid
+                    and _normalize_svn_subpath(str(existing.get("svn_remote_path") or "")) == clean_sub
+                ):
+                    return str(existing["id"]), Path(str(existing["path"])).expanduser().resolve(), False
+            existing_ids = {str(v.get("id") or "") for v in vaults if isinstance(v, dict)}
+            reused_vid = ""
+            reused_dir: Path | None = None
+            disk_taken: set[str] = set()
+            if self.vaults_dir.is_dir():
+                for cand in sorted(self.vaults_dir.iterdir(), key=lambda p: p.name):
+                    if not cand.is_dir():
+                        continue
+                    try:
+                        if not any(cand.iterdir()):
+                            continue
+                    except OSError:
+                        continue
+                    disk_taken.add(cand.name)
+                    if cand.name in existing_ids:
+                        continue
+                    st_file = cand / SVN_SYNC_STATE_FILENAME
+                    if not (cand / "vault.json").is_file() or not st_file.is_file():
+                        continue
+                    try:
+                        st_raw = json.loads(st_file.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        continue
+                    if (
+                        isinstance(st_raw, dict)
+                        and str(st_raw.get("connection_id") or "") == cid
+                        and _normalize_svn_subpath(str(st_raw.get("remote_path") or "")) == clean_sub
+                    ):
+                        reused_vid = cand.name
+                        reused_dir = cand.resolve()
+                        break
+            req_vid = str(vault_id or "").strip()
+            taken_ids = existing_ids | disk_taken
+            if reused_vid and reused_dir is not None and (not req_vid or req_vid == reused_vid):
+                new_vid = reused_vid
+                vdir = reused_dir
+            elif req_vid and req_vid not in taken_ids:
+                new_vid = req_vid
+                vdir = (self.vaults_dir / new_vid).resolve()
+                vdir.mkdir(parents=True, exist_ok=True)
+                init_vault(vdir, layout="zh", name=display_name)
+            else:
+                new_vid = _slugify_vault_id(f"svn-{leaf}", taken_ids)
+                vdir = (self.vaults_dir / new_vid).resolve()
+                vdir.mkdir(parents=True, exist_ok=True)
+                init_vault(vdir, layout="zh", name=display_name)
+            vaults.append({
+                "id": new_vid,
+                "kind": "local",
+                "source_type": "svn",
+                "svn_connection_id": cid,
+                "svn_remote_path": clean_sub,
+                "svn_revision": str(conn.get("last_revision") or ""),
+                "storage_mode": "managed",
+                "name": display_name,
+                "layout": "zh",
+                "path": str(vdir),
+                "svn_last_synced_at": "",
+                "added_at": _resolve_vault_created_at({}, vdir) or _now_iso(),
+            })
+            tx.console["vaults"] = vaults
+            _enable_vault_in_tx(tx, new_vid, base_url=cur_base, model=cur_model)
+            return new_vid, vdir, True
+
+        vid, vpath, created = self._mutate_state(_mut_register)
+        cfg_check = VaultConfig.load(vpath)
+        if (cfg_check.index_root / "current.json").is_file() or (cfg_check.index_root / "bm25.sqlite").is_file():
+            self.gateway.upsert_vault(vid, vpath)
+
+        job_rec: dict[str, Any] | None = None
+        sync_res: dict[str, Any] | None = None
+        if sync_now:
+            if async_sync and client_factory is None:
+                job_rec = self.start_sync_job(vid, force=False, trigger="manual")
+            else:
+                cli = (
+                    client_factory(
+                        str(conn.get("repo_url") or ""),
+                        str(conn.get("username") or ""),
+                        str(conn.get("password") or ""),
+                        insecure_tls=bool(conn.get("insecure_tls", False)),
+                    )
+                    if client_factory is not None
+                    else SvnDavClient(
+                        str(conn.get("repo_url") or ""),
+                        str(conn.get("username") or ""),
+                        str(conn.get("password") or ""),
+                        insecure_tls=bool(conn.get("insecure_tls", False)),
+                    )
+                )
+                sync_res = sync_svn_to_vault(
+                    cli,
+                    connection_id=cid,
+                    remote_path=clean_sub,
+                    vault_name=display_name,
+                    vault_dir=vpath,
+                    config_dir=self.config_dir,
+                )
+                self._update_svn_vault_sync_meta(
+                    vid,
+                    str(sync_res.get("synced_at") or ""),
+                    str(sync_res.get("revision") or ""),
+                )
+                self.gateway.upsert_vault(vid, vpath)
+                with self._lock:
+                    self._compile_plan_cache.pop(vid, None)
+                    self._unsynced_cache.pop(vid, None)
+
+        return {
+            "ok": True,
+            "created": created,
+            "vault_id": vid,
+            "name": display_name,
+            "connection_id": cid,
+            "remote_path": clean_sub,
+            "path": str(vpath),
+            "job": job_rec,
+            "sync_result": sync_res,
+        }
+
+    def disconnect_svn_vault(self, *, vault_id: str) -> dict[str, Any]:
+        vid = str(vault_id or "").strip()
+        if not vid:
+            raise ValueError("缺少 vault_id")
+        self.remove_vault_detailed(vid, cleanup_workspace=False)
+        return {"ok": True, "vault_id": vid, "status": self.get_svn_status()}
+
+    # ---- Feishu / Lark Read-Only Multi-App Integration ----
+
+    def _feishu_connections_file(self) -> Path:
+        return self.config_dir / "feishu_connections.json"
+
+    def _load_feishu_connections(self) -> list[dict[str, Any]]:
+        p = self._feishu_connections_file()
+        if not p.is_file():
+            return []
+        try:
+            parsed = json.loads(p.read_text(encoding="utf-8"))
+            raw = parsed.get("connections") if isinstance(parsed, dict) else []
+            return [c for c in (raw or []) if isinstance(c, dict) and c.get("id")]
+        except (OSError, ValueError):
+            return []
+
+    def _save_feishu_connections(self, conns: list[dict[str, Any]]) -> None:
+        self._feishu_connections_file().parent.mkdir(parents=True, exist_ok=True)
+        _atomic_write_json(self._feishu_connections_file(), {"version": 1, "connections": conns}, private_mode=True)
+
+    def _get_feishu_connection(self, connection_id: str) -> dict[str, Any]:
+        cid = str(connection_id or "").strip()
+        if not cid:
+            raise ValueError("缺少飞书应用连接 ID")
+        with self._lock:
+            conns = self._load_feishu_connections()
+        for c in conns:
+            if str(c.get("id") or "") == cid:
+                return dict(c)
+        raise FeishuSyncError("未找到对应的飞书应用配置，请重新添加", category="not_found")
+
+    def _get_feishu_token_lock(self, connection_id: str) -> threading.Lock:
+        with self._lock:
+            lk = self._feishu_token_locks.get(connection_id)
+            if lk is None:
+                lk = threading.Lock()
+                self._feishu_token_locks[connection_id] = lk
+            return lk
+
+    def _persist_feishu_rotated_token(
+        self,
+        connection_id: str,
+        access_token: str,
+        refresh_token: str,
+        expires_at: float,
+    ) -> None:
+        with self._lock:
+            conns = self._load_feishu_connections()
+            for c in conns:
+                if str(c.get("id") or "") == connection_id:
+                    c["user_access_token"] = access_token
+                    c["refresh_token"] = refresh_token
+                    c["user_token_expires_at"] = float(expires_at)
+                    c["auth_mode"] = "user"
+                    c["updated_at"] = _now_iso()
+                    self._save_feishu_connections(conns)
+                    break
+
+    def _make_feishu_client(
+        self,
+        connection_id: str,
+        *,
+        client_factory: Callable[..., Any] | None = None,
+    ) -> FeishuClient:
+        conn = self._get_feishu_connection(connection_id)
+        cid = str(conn["id"])
+        lock = self._get_feishu_token_lock(cid)
+
+        def _on_rotated(at: str, rt: str, exp: float) -> None:
+            self._persist_feishu_rotated_token(cid, at, rt, exp)
+
+        if client_factory is not None:
+            return client_factory(
+                str(conn.get("app_id") or ""),
+                str(conn.get("app_secret") or ""),
+                domain=str(conn.get("domain") or "feishu"),
+                user_access_token=str(conn.get("user_access_token") or ""),
+                refresh_token=str(conn.get("refresh_token") or ""),
+                user_token_expires_at=float(conn.get("user_token_expires_at") or 0.0),
+                token_lock=lock,
+                on_token_rotated=_on_rotated,
+            )
+        return FeishuClient(
+            str(conn.get("app_id") or ""),
+            str(conn.get("app_secret") or ""),
+            domain=str(conn.get("domain") or "feishu"),
+            user_access_token=str(conn.get("user_access_token") or ""),
+            refresh_token=str(conn.get("refresh_token") or ""),
+            user_token_expires_at=float(conn.get("user_token_expires_at") or 0.0),
+            token_lock=lock,
+            on_token_rotated=_on_rotated,
+        )
+
+    def _update_feishu_vault_sync_ts(self, vault_id: str, synced_at: str) -> None:
+        if not synced_at:
+            return
+
+        def _mut(tx: _StateTx) -> None:
+            for v in tx.console.get("vaults") or []:
+                if isinstance(v, dict) and str(v.get("id") or "") == vault_id:
+                    v["feishu_last_synced_at"] = synced_at
+                    break
+
+        self._mutate_state(_mut)
+
+    def get_feishu_status(self, *, redirect_uri: str = "") -> dict[str, Any]:
+        with self._lock:
+            conns = self._load_feishu_connections()
+            data = self._load_console_data()
+        vaults = [v for v in (data.get("vaults") or []) if isinstance(v, dict)]
+        bound_counts: dict[str, int] = {}
+        connected_vaults: list[dict[str, Any]] = []
+        for v in vaults:
+            if v.get("source_type") != "feishu":
+                continue
+            cid = str(v.get("feishu_connection_id") or "")
+            if cid:
+                bound_counts[cid] = bound_counts.get(cid, 0) + 1
+            connected_vaults.append({
+                "vault_id": str(v.get("id") or ""),
+                "name": str(v.get("name") or v.get("id") or ""),
+                "connection_id": cid,
+                "space_id": str(v.get("feishu_space_id") or ""),
+                "node_token": str(v.get("feishu_node_token") or ""),
+                "last_synced_at": str(v.get("feishu_last_synced_at") or ""),
+            })
+        public_conns = [
+            {
+                "id": str(c.get("id") or ""),
+                "name": str(c.get("name") or _mask_app_id(str(c.get("app_id") or ""))),
+                "domain": normalize_feishu_domain(str(c.get("domain") or "feishu")),
+                "app_id_masked": _mask_app_id(str(c.get("app_id") or "")),
+                "has_secret": bool(c.get("app_secret")),
+                "has_user_auth": bool(c.get("user_access_token") or c.get("refresh_token")),
+                "auth_mode": "user" if (c.get("user_access_token") or c.get("refresh_token")) else "tenant",
+                "user_name": str(c.get("user_name") or ""),
+                "vault_count": bound_counts.get(str(c.get("id") or ""), 0),
+                "updated_at": str(c.get("updated_at") or ""),
+            }
+            for c in conns
+        ]
+        return {
+            "connections": public_conns,
+            "connected_vaults": connected_vaults,
+            "redirect_uri": str(redirect_uri or ""),
+        }
+
+    def save_feishu_connection(
+        self,
+        *,
+        name: str = "",
+        domain: str = "feishu",
+        app_id: str = "",
+        app_secret: str = "",
+        connection_id: str = "",
+        verify: bool = True,
+        client_factory: Callable[..., Any] | None = None,
+    ) -> dict[str, Any]:
+        cid = str(connection_id or "").strip()
+        dom = normalize_feishu_domain(domain)
+        aid = str(app_id or "").strip()
+        asec = str(app_secret or "").strip()
+        with self._lock:
+            conns = self._load_feishu_connections()
+            existing = next((c for c in conns if str(c.get("id") or "") == cid), None) if cid else None
+            if existing is not None:
+                if not aid:
+                    aid = str(existing.get("app_id") or "")
+                if not asec:
+                    asec = str(existing.get("app_secret") or "")
+        if not aid or not asec:
+            raise ValueError("请填写完整的 App ID 与 App Secret")
+
+        warning = ""
+        if verify:
+            cli = (
+                client_factory(aid, asec, domain=dom)
+                if client_factory is not None
+                else FeishuClient(aid, asec, domain=dom)
+            )
+            probe = cli.test_connection()
+            warning = str(probe.get("warning") or "")
+
+        saved_id = cid or f"feishu-{secrets.token_hex(6)}"
+        display_name = str(name or "").strip() or f"{'Lark' if dom == 'lark' else '飞书'}应用 ({aid[:6]})"
+        record = {
+            "id": saved_id,
+            "name": display_name,
+            "domain": dom,
+            "app_id": aid,
+            "app_secret": asec,
+            "auth_mode": str((existing or {}).get("auth_mode") or "tenant"),
+            "user_name": str((existing or {}).get("user_name") or ""),
+            "user_open_id": str((existing or {}).get("user_open_id") or ""),
+            "user_access_token": str((existing or {}).get("user_access_token") or ""),
+            "refresh_token": str((existing or {}).get("refresh_token") or ""),
+            "user_token_expires_at": float((existing or {}).get("user_token_expires_at") or 0.0),
+            "updated_at": _now_iso(),
+        }
+        if existing is not None and (aid != existing.get("app_id") or dom != existing.get("domain")):
+            # Changing app ID or domain invalidates prior user OAuth tokens
+            record["auth_mode"] = "tenant"
+            record["user_name"] = ""
+            record["user_open_id"] = ""
+            record["user_access_token"] = ""
+            record["refresh_token"] = ""
+            record["user_token_expires_at"] = 0.0
+        with self._lock:
+            conns = self._load_feishu_connections()
+            idx = next((i for i, c in enumerate(conns) if str(c.get("id") or "") == saved_id), -1)
+            if idx >= 0:
+                conns[idx] = record
+            else:
+                conns.append(record)
+            self._save_feishu_connections(conns)
+        return {
+            "ok": True,
+            "connection_id": saved_id,
+            "warning": warning,
+            "status": self.get_feishu_status(),
+        }
+
+    def delete_feishu_connection(self, connection_id: str) -> dict[str, Any]:
+        cid = str(connection_id or "").strip()
+        if not cid:
+            raise ValueError("缺少飞书应用连接 ID")
+        with self._lock:
+            data = self._load_console_data()
+            bound = [
+                str(v.get("name") or v.get("id") or "")
+                for v in (data.get("vaults") or [])
+                if isinstance(v, dict)
+                and v.get("source_type") == "feishu"
+                and str(v.get("feishu_connection_id") or "") == cid
+            ]
+            if bound:
+                raise ValueError(f"该飞书应用仍绑定知识库「{'、'.join(bound)}」，请先断开或移除对应知识库")
+            conns = [c for c in self._load_feishu_connections() if str(c.get("id") or "") != cid]
+            self._save_feishu_connections(conns)
+            self._feishu_token_locks.pop(cid, None)
+        return {"ok": True, "status": self.get_feishu_status()}
+
+    def clear_feishu_user_auth(self, connection_id: str) -> dict[str, Any]:
+        cid = str(connection_id or "").strip()
+        if not cid:
+            raise ValueError("缺少飞书应用连接 ID")
+        with self._lock:
+            conns = self._load_feishu_connections()
+            found = False
+            for c in conns:
+                if str(c.get("id") or "") == cid:
+                    c["auth_mode"] = "tenant"
+                    c["user_name"] = ""
+                    c["user_open_id"] = ""
+                    c["user_access_token"] = ""
+                    c["refresh_token"] = ""
+                    c["user_token_expires_at"] = 0.0
+                    c["updated_at"] = _now_iso()
+                    found = True
+                    break
+            if not found:
+                raise FeishuSyncError("未找到对应的飞书应用配置", category="not_found")
+            self._save_feishu_connections(conns)
+        return {"ok": True, "status": self.get_feishu_status()}
+
+    def start_feishu_oauth(
+        self,
+        *,
+        connection_id: str,
+        redirect_uri: str,
+        client_factory: Callable[..., Any] | None = None,
+    ) -> dict[str, Any]:
+        cid = str(connection_id or "").strip()
+        redir = str(redirect_uri or "").strip()
+        if not redir:
+            raise ValueError("缺少 OAuth 回调地址 redirect_uri")
+        cli = self._make_feishu_client(cid, client_factory=client_factory)
+        st_tok = secrets.token_urlsafe(24)
+        now = time.time()
+        with self._lock:
+            # Prune expired states opportunistically
+            expired = [k for k, v in self._feishu_oauth_states.items() if float(v.get("expires_at") or 0) < now]
+            for k in expired:
+                self._feishu_oauth_states.pop(k, None)
+            self._feishu_oauth_states[st_tok] = {
+                "connection_id": cid,
+                "redirect_uri": redir,
+                "expires_at": now + 300.0,
+            }
+        auth_url = cli.build_oauth_authorize_url(redir, st_tok)
+        return {"ok": True, "authorize_url": auth_url, "state": st_tok, "redirect_uri": redir}
+
+    def complete_feishu_oauth(
+        self,
+        state: str,
+        code: str,
+        *,
+        client_factory: Callable[..., Any] | None = None,
+    ) -> dict[str, Any]:
+        st_tok = str(state or "").strip()
+        auth_code = str(code or "").strip()
+        if not st_tok or not auth_code:
+            raise FeishuSyncError("缺少授权 state 或 code", category="auth")
+        with self._lock:
+            entry = self._feishu_oauth_states.pop(st_tok, None)
+        if not entry or float(entry.get("expires_at") or 0) < time.time():
+            raise FeishuSyncError("授权会话已失效或已被使用，请重新发起授权", category="auth")
+        cid = str(entry["connection_id"])
+        redir = str(entry["redirect_uri"])
+        cli = self._make_feishu_client(cid, client_factory=client_factory)
+        tok_res = cli.exchange_oauth_code(auth_code, redir)
+        with self._lock:
+            conns = self._load_feishu_connections()
+            for c in conns:
+                if str(c.get("id") or "") == cid:
+                    c["auth_mode"] = "user"
+                    c["user_access_token"] = str(tok_res["access_token"])
+                    c["refresh_token"] = str(tok_res["refresh_token"])
+                    c["user_token_expires_at"] = float(tok_res["expires_at"])
+                    c["user_name"] = str(tok_res.get("user_name") or "")
+                    c["user_open_id"] = str(tok_res.get("user_open_id") or "")
+                    c["updated_at"] = _now_iso()
+                    self._save_feishu_connections(conns)
+                    break
+        return {
+            "ok": True,
+            "connection_id": cid,
+            "user_name": str(tok_res.get("user_name") or ""),
+        }
+
+    def list_feishu_spaces(
+        self,
+        *,
+        connection_id: str,
+        client_factory: Callable[..., Any] | None = None,
+    ) -> dict[str, Any]:
+        cli = self._make_feishu_client(connection_id, client_factory=client_factory)
+        spaces = cli.list_spaces()
+        return {"connection_id": connection_id, "spaces": spaces}
+
+    def browse_feishu_nodes(
+        self,
+        *,
+        connection_id: str,
+        space_id: str,
+        parent_node_token: str = "",
+        client_factory: Callable[..., Any] | None = None,
+    ) -> dict[str, Any]:
+        sid = str(space_id or "").strip()
+        if not sid:
+            raise ValueError("缺少 space_id")
+        cli = self._make_feishu_client(connection_id, client_factory=client_factory)
+        nodes = cli.list_nodes(sid, str(parent_node_token or "").strip())
+        return {"connection_id": connection_id, "space_id": sid, "parent_node_token": parent_node_token, "nodes": nodes}
+
+    def resolve_feishu_url(
+        self,
+        *,
+        connection_id: str,
+        url_or_token: str,
+        client_factory: Callable[..., Any] | None = None,
+    ) -> dict[str, Any]:
+        tok = parse_feishu_wiki_token(url_or_token)
+        cli = self._make_feishu_client(connection_id, client_factory=client_factory)
+        node = cli.get_node(tok)
+        return {"connection_id": connection_id, "node": node}
+
+    def connect_feishu_space(
+        self,
+        *,
+        connection_id: str,
+        space_id: str,
+        node_token: str = "",
+        vault_name: str = "",
+        vault_id: str = "",
+        sync_now: bool = True,
+        async_sync: bool = True,
+        client_factory: Callable[..., Any] | None = None,
+    ) -> dict[str, Any]:
+        conn = self._get_feishu_connection(connection_id)
+        cid = str(conn["id"])
+        sid = str(space_id or "").strip()
+        ntok = str(node_token or "").strip()
+        if not sid:
+            raise ValueError("缺少飞书知识空间 space_id")
+        display_name = str(vault_name or "").strip() or (f"飞书-{ntok[:6]}" if ntok else f"飞书-{sid[:8]}")
+        rt_asst = self._resolve_assistant_llm_runtime()
+        cur_base = str(rt_asst.get("base_url") or "").strip().rstrip("/")
+        cur_model = str(rt_asst.get("model") or "").strip()
+
+        def _mut_register(tx: _StateTx) -> tuple[str, Path, bool]:
+            vaults = list(tx.console.get("vaults") or [])
+            for existing in vaults:
+                if (
+                    isinstance(existing, dict)
+                    and existing.get("source_type") == "feishu"
+                    and str(existing.get("feishu_connection_id") or "") == cid
+                    and str(existing.get("feishu_space_id") or "") == sid
+                    and str(existing.get("feishu_node_token") or "") == ntok
+                ):
+                    return str(existing["id"]), Path(str(existing["path"])).expanduser().resolve(), False
+            existing_ids = {str(v.get("id") or "") for v in vaults if isinstance(v, dict)}
+            reused_vid = ""
+            reused_dir: Path | None = None
+            disk_taken: set[str] = set()
+            if self.vaults_dir.is_dir():
+                for cand in sorted(self.vaults_dir.iterdir(), key=lambda p: p.name):
+                    if not cand.is_dir():
+                        continue
+                    try:
+                        if not any(cand.iterdir()):
+                            continue
+                    except OSError:
+                        continue
+                    disk_taken.add(cand.name)
+                    if cand.name in existing_ids:
+                        continue
+                    st_file = cand / FEISHU_SYNC_STATE_FILENAME
+                    if not (cand / "vault.json").is_file() or not st_file.is_file():
+                        continue
+                    try:
+                        st_raw = json.loads(st_file.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        continue
+                    if (
+                        isinstance(st_raw, dict)
+                        and str(st_raw.get("connection_id") or "") == cid
+                        and str(st_raw.get("space_id") or "") == sid
+                        and str(st_raw.get("root_node_token") or "") == ntok
+                    ):
+                        reused_vid = cand.name
+                        reused_dir = cand.resolve()
+                        break
+            req_vid = str(vault_id or "").strip()
+            taken_ids = existing_ids | disk_taken
+            if reused_vid and reused_dir is not None and (not req_vid or req_vid == reused_vid):
+                new_vid = reused_vid
+                vdir = reused_dir
+            elif req_vid and req_vid not in taken_ids:
+                new_vid = req_vid
+                vdir = (self.vaults_dir / new_vid).resolve()
+                vdir.mkdir(parents=True, exist_ok=True)
+                init_vault(vdir, layout="zh", name=display_name)
+            else:
+                new_vid = _slugify_vault_id(f"feishu-{display_name}", taken_ids)
+                vdir = (self.vaults_dir / new_vid).resolve()
+                vdir.mkdir(parents=True, exist_ok=True)
+                init_vault(vdir, layout="zh", name=display_name)
+            vaults.append({
+                "id": new_vid,
+                "kind": "local",
+                "source_type": "feishu",
+                "feishu_connection_id": cid,
+                "feishu_space_id": sid,
+                "feishu_node_token": ntok,
+                "storage_mode": "managed",
+                "name": display_name,
+                "layout": "zh",
+                "path": str(vdir),
+                "feishu_last_synced_at": "",
+                "added_at": _resolve_vault_created_at({}, vdir) or _now_iso(),
+            })
+            tx.console["vaults"] = vaults
+            _enable_vault_in_tx(tx, new_vid, base_url=cur_base, model=cur_model)
+            return new_vid, vdir, True
+
+        vid, vpath, created = self._mutate_state(_mut_register)
+        cfg_check = VaultConfig.load(vpath)
+        if (cfg_check.index_root / "current.json").is_file() or (cfg_check.index_root / "bm25.sqlite").is_file():
+            self.gateway.upsert_vault(vid, vpath)
+
+        job_rec: dict[str, Any] | None = None
+        sync_res: dict[str, Any] | None = None
+        if sync_now:
+            if async_sync and client_factory is None:
+                job_rec = self.start_sync_job(vid, force=False, trigger="manual")
+            else:
+                cli = self._make_feishu_client(cid, client_factory=client_factory)
+                sync_res = sync_feishu_to_vault(
+                    cli,
+                    connection_id=cid,
+                    space_id=sid,
+                    root_node_token=ntok,
+                    vault_name=display_name,
+                    vault_dir=vpath,
+                    config_dir=self.config_dir,
+                )
+                self._update_feishu_vault_sync_ts(vid, str(sync_res.get("synced_at") or ""))
+                self.gateway.upsert_vault(vid, vpath)
+                with self._lock:
+                    self._compile_plan_cache.pop(vid, None)
+                    self._unsynced_cache.pop(vid, None)
+
+        return {
+            "ok": True,
+            "created": created,
+            "vault_id": vid,
+            "name": display_name,
+            "connection_id": cid,
+            "space_id": sid,
+            "node_token": ntok,
+            "path": str(vpath),
+            "job": job_rec,
+            "sync_result": sync_res,
+        }
+
+    def disconnect_feishu_vault(self, *, vault_id: str) -> dict[str, Any]:
+        vid = str(vault_id or "").strip()
+        if not vid:
+            raise ValueError("缺少 vault_id")
+        self.remove_vault_detailed(vid, cleanup_workspace=False)
+        return {"ok": True, "vault_id": vid, "status": self.get_feishu_status()}
+
+    @staticmethod
+    def _safe_qr_data_uri(url: str) -> str:
+        raw = str(url or "").strip()
+        if not raw:
+            return ""
+        try:
+            return render_qr_svg_data_uri(raw)
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _public_feishu_qr_snapshot(sess: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "session_id": str(sess.get("session_id") or ""),
+            "mode": str(sess.get("mode") or "full"),
+            "state": str(sess.get("state") or "failed"),
+            "step": int(sess.get("step") or 1),
+            "total_steps": int(sess.get("total_steps") or 2),
+            "domain": str(sess.get("domain") or "feishu"),
+            "verification_uri": str(sess.get("verification_uri") or ""),
+            "user_code": str(sess.get("user_code") or ""),
+            "qr_svg_data_uri": str(sess.get("qr_svg_data_uri") or ""),
+            "connection_id": str(sess.get("connection_id") or ""),
+            "user_name": str(sess.get("user_name") or ""),
+            "message": str(sess.get("message") or ""),
+            "error": str(sess.get("error") or ""),
+        }
+
+    def start_feishu_qr_login(
+        self,
+        *,
+        domain: str = "feishu",
+        connection_id: str = "",
+        accounts_base_override: str = "",
+        api_base_override: str = "",
+        poll_interval_override: float | None = None,
+    ) -> dict[str, Any]:
+        cid_req = str(connection_id or "").strip()
+        dom = normalize_feishu_domain(domain)
+        cancel_ev = threading.Event()
+        sid = f"fsqr-{secrets.token_hex(8)}"
+
+        # Cancel any prior active QR sessions so stale poll threads exit immediately.
+        with self._lock:
+            for old in self._feishu_qr_sessions.values():
+                if old.get("state") in ("awaiting_app_scan", "awaiting_user_scan"):
+                    old["state"] = "cancelled"
+                    ev = old.get("cancel_event")
+                    if isinstance(ev, threading.Event):
+                        ev.set()
+            # Keep dict small
+            if len(self._feishu_qr_sessions) > 12:
+                oldest = list(self._feishu_qr_sessions.keys())[: len(self._feishu_qr_sessions) - 8]
+                for k in oldest:
+                    self._feishu_qr_sessions.pop(k, None)
+
+        if cid_req:
+            conn = self._get_feishu_connection(cid_req)
+            dom = normalize_feishu_domain(str(conn.get("domain") or dom))
+            app_id = str(conn.get("app_id") or "")
+            app_secret = str(conn.get("app_secret") or "")
+            dev = start_feishu_device_authorization(
+                app_id,
+                app_secret,
+                domain=dom,
+                accounts_base_override=accounts_base_override,
+            )
+            sess: dict[str, Any] = {
+                "session_id": sid,
+                "mode": "user_only",
+                "state": "awaiting_user_scan",
+                "step": 1,
+                "total_steps": 1,
+                "domain": dom,
+                "verification_uri": str(dev["verification_uri_complete"]),
+                "user_code": str(dev.get("user_code") or ""),
+                "qr_svg_data_uri": self._safe_qr_data_uri(str(dev["verification_uri_complete"])),
+                "connection_id": cid_req,
+                "user_name": "",
+                "message": "请使用飞书 App 扫码或打开链接授权只读访问你的知识库",
+                "error": "",
+                "cancel_event": cancel_ev,
+            }
+            with self._lock:
+                self._feishu_qr_sessions[sid] = sess
+            t = threading.Thread(
+                target=self._run_feishu_qr_poll,
+                kwargs={
+                    "session_id": sid,
+                    "mode": "user_only",
+                    "domain": dom,
+                    "cancel_event": cancel_ev,
+                    "existing_conn_id": cid_req,
+                    "existing_app_id": app_id,
+                    "existing_app_secret": app_secret,
+                    "initial_dev": dev,
+                    "accounts_base_override": accounts_base_override,
+                    "api_base_override": api_base_override,
+                    "poll_interval_override": poll_interval_override,
+                },
+                daemon=True,
+            )
+            t.start()
+            return self._public_feishu_qr_snapshot(sess)
+
+        reg = start_feishu_app_registration(
+            domain=dom,
+            accounts_base_override=accounts_base_override,
+        )
+        sess = {
+            "session_id": sid,
+            "mode": "full",
+            "state": "awaiting_app_scan",
+            "step": 1,
+            "total_steps": 2,
+            "domain": dom,
+            "verification_uri": str(reg["verification_uri_complete"]),
+            "user_code": str(reg.get("user_code") or ""),
+            "qr_svg_data_uri": self._safe_qr_data_uri(str(reg["verification_uri_complete"])),
+            "connection_id": "",
+            "user_name": "",
+            "message": "第 1 步：请用飞书扫码自动创建个人只读应用（无需手动配置开放平台）",
+            "error": "",
+            "cancel_event": cancel_ev,
+        }
+        with self._lock:
+            self._feishu_qr_sessions[sid] = sess
+        t = threading.Thread(
+            target=self._run_feishu_qr_poll,
+            kwargs={
+                "session_id": sid,
+                "mode": "full",
+                "domain": dom,
+                "cancel_event": cancel_ev,
+                "initial_reg": reg,
+                "accounts_base_override": accounts_base_override,
+                "api_base_override": api_base_override,
+                "poll_interval_override": poll_interval_override,
+            },
+            daemon=True,
+        )
+        t.start()
+        return self._public_feishu_qr_snapshot(sess)
+
+    def _run_feishu_qr_poll(
+        self,
+        *,
+        session_id: str,
+        mode: str,
+        domain: str,
+        cancel_event: threading.Event,
+        initial_reg: dict[str, Any] | None = None,
+        initial_dev: dict[str, Any] | None = None,
+        existing_conn_id: str = "",
+        existing_app_id: str = "",
+        existing_app_secret: str = "",
+        accounts_base_override: str = "",
+        api_base_override: str = "",
+        poll_interval_override: float | None = None,
+    ) -> None:
+        def _update(**fields: Any) -> None:
+            with self._lock:
+                cur = self._feishu_qr_sessions.get(session_id)
+                if cur is not None and not cancel_event.is_set():
+                    cur.update(fields)
+
+        conn_id = existing_conn_id
+        app_id = existing_app_id
+        app_secret = existing_app_secret
+        cur_domain = normalize_feishu_domain(domain)
+        dev = initial_dev
+
+        try:
+            # Stage 1: App Registration
+            if mode == "full" and initial_reg is not None:
+                reg_code = str(initial_reg["device_code"])
+                interval = float(poll_interval_override) if poll_interval_override is not None else float(initial_reg.get("interval") or 5)
+                deadline = time.monotonic() + float(initial_reg.get("expires_in") or 600)
+                switched_brand = False
+                reg_ok = False
+                while time.monotonic() < deadline:
+                    if cancel_event.wait(timeout=max(0.05, interval)):
+                        return
+                    try:
+                        res = poll_feishu_app_registration(
+                            reg_code,
+                            domain=cur_domain,
+                            accounts_base_override=accounts_base_override,
+                        )
+                    except FeishuSyncError:
+                        interval = min(interval + 1.0, 60.0)
+                        continue
+                    st = res.get("status")
+                    if st == "switch_brand" and not switched_brand:
+                        cur_domain = normalize_feishu_domain(str(res.get("tenant_brand") or cur_domain))
+                        switched_brand = True
+                        _update(domain=cur_domain)
+                        interval = 0.05 if poll_interval_override is None else float(poll_interval_override)
+                        continue
+                    if st == "slow_down":
+                        interval = min(interval + 5.0, 60.0)
+                        continue
+                    if st == "pending":
+                        continue
+                    if st == "ok":
+                        app_id = str(res["client_id"])
+                        app_secret = str(res["client_secret"])
+                        cur_domain = normalize_feishu_domain(str(res.get("tenant_brand") or cur_domain))
+                        saved = self.save_feishu_connection(
+                            name=f"{'Lark' if cur_domain == 'lark' else '飞书'}扫码应用",
+                            domain=cur_domain,
+                            app_id=app_id,
+                            app_secret=app_secret,
+                            verify=False,
+                        )
+                        conn_id = str(saved["connection_id"])
+                        reg_ok = True
+                        break
+                    _update(state="failed", error=str(res.get("message") or "扫码创建飞书应用失败"))
+                    return
+
+                if not reg_ok:
+                    _update(state="failed", error="扫码创建飞书应用超时，请重新生成二维码")
+                    return
+
+                # Transition to Stage 2: Device Authorization for user_access_token
+                try:
+                    dev = start_feishu_device_authorization(
+                        app_id,
+                        app_secret,
+                        domain=cur_domain,
+                        accounts_base_override=accounts_base_override,
+                    )
+                except Exception as exc:
+                    _update(
+                        connection_id=conn_id,
+                        state="failed",
+                        error=f"应用已自动创建，但发起账号授权失败（可在列表中点击「扫码授权个人账号」重试）：{exc}",
+                    )
+                    return
+
+                _update(
+                    state="awaiting_user_scan",
+                    step=2,
+                    total_steps=2,
+                    domain=cur_domain,
+                    connection_id=conn_id,
+                    verification_uri=str(dev["verification_uri_complete"]),
+                    user_code=str(dev.get("user_code") or ""),
+                    qr_svg_data_uri=self._safe_qr_data_uri(str(dev["verification_uri_complete"])),
+                    message="第 1 步已完成！请再扫一次二维码，授权只读访问你的飞书知识库",
+                    error="",
+                )
+
+            # Stage 2: Device Authorization Token Polling
+            if dev is None:
+                _update(state="failed", error="未获取到授权设备码")
+                return
+            dev_code = str(dev["device_code"])
+            interval = float(poll_interval_override) if poll_interval_override is not None else float(dev.get("interval") or 5)
+            deadline = time.monotonic() + float(dev.get("expires_in") or 240)
+            while time.monotonic() < deadline:
+                if cancel_event.wait(timeout=max(0.05, interval)):
+                    return
+                try:
+                    res = poll_feishu_device_token(
+                        app_id,
+                        app_secret,
+                        dev_code,
+                        domain=cur_domain,
+                        accounts_base_override=accounts_base_override,
+                    )
+                except FeishuSyncError:
+                    interval = min(interval + 1.0, 60.0)
+                    continue
+                st = res.get("status")
+                if st == "slow_down":
+                    interval = min(interval + 5.0, 60.0)
+                    continue
+                if st == "pending":
+                    continue
+                if st == "ok":
+                    access_token = str(res["access_token"])
+                    refresh_token = str(res.get("refresh_token") or "")
+                    expires_at = time.time() + int(res.get("expires_in") or 7200)
+                    user_name = ""
+                    user_open_id = ""
+                    try:
+                        cli_info = FeishuClient(
+                            app_id,
+                            app_secret,
+                            domain=cur_domain,
+                            user_access_token=access_token,
+                            refresh_token=refresh_token,
+                            user_token_expires_at=expires_at,
+                            api_base_override=api_base_override,
+                        )
+                        uinfo = cli_info._request_json("GET", "/open-apis/authen/v1/user_info", auth=True)
+                        ud = uinfo.get("data") if isinstance(uinfo.get("data"), dict) else {}
+                        user_name = str(ud.get("name") or ud.get("en_name") or "").strip()
+                        user_open_id = str(ud.get("open_id") or "").strip()
+                    except Exception:
+                        pass
+                    with self._lock:
+                        conns = self._load_feishu_connections()
+                        for c in conns:
+                            if str(c.get("id") or "") == conn_id:
+                                c["auth_mode"] = "user"
+                                c["user_access_token"] = access_token
+                                c["refresh_token"] = refresh_token
+                                c["user_token_expires_at"] = expires_at
+                                c["user_name"] = user_name
+                                c["user_open_id"] = user_open_id
+                                if user_name and str(c.get("name") or "").endswith("扫码应用"):
+                                    c["name"] = f"{user_name}的{'Lark' if cur_domain == 'lark' else '飞书'}"
+                                c["updated_at"] = _now_iso()
+                                self._save_feishu_connections(conns)
+                                break
+                    _update(
+                        state="succeeded",
+                        connection_id=conn_id,
+                        user_name=user_name,
+                        qr_svg_data_uri="",
+                        message=f"已成功连接飞书账号{f'「{user_name}」' if user_name else ''}",
+                        error="",
+                    )
+                    return
+                _update(state="failed", connection_id=conn_id, error=str(res.get("message") or "飞书账号授权失败"))
+                return
+
+            _update(state="failed", connection_id=conn_id, error="飞书账号授权超时，请重新扫码")
+        except Exception as exc:
+            _update(state="failed", connection_id=conn_id, error=str(exc))
+
+    def get_feishu_qr_login_status(self, session_id: str) -> dict[str, Any]:
+        sid = str(session_id or "").strip()
+        with self._lock:
+            sess = self._feishu_qr_sessions.get(sid)
+            if sess is None:
+                raise KeyError("未找到飞书扫码会话，请重新发起")
+            snap = self._public_feishu_qr_snapshot(sess)
+        if snap["state"] == "succeeded":
+            snap["status"] = self.get_feishu_status()
+        return snap
+
+    def cancel_feishu_qr_login(self, session_id: str = "") -> dict[str, Any]:
+        sid = str(session_id or "").strip()
+        cancelled = 0
+        with self._lock:
+            targets = [self._feishu_qr_sessions[sid]] if sid and sid in self._feishu_qr_sessions else list(self._feishu_qr_sessions.values())
+            for sess in targets:
+                if sess.get("state") in ("awaiting_app_scan", "awaiting_user_scan"):
+                    sess["state"] = "cancelled"
+                    ev = sess.get("cancel_event")
+                    if isinstance(ev, threading.Event):
+                        ev.set()
+                    cancelled += 1
+        return {"ok": True, "cancelled": cancelled}
 
     # ---- DingTalk (dws-cli) Read-Only Integration ----
 
@@ -13306,6 +14999,40 @@ def create_console_server(
                 self._send_html(200, _DEVICE_PAIR_APPROVAL_HTML)
                 return
 
+            if path == "/api/integrations/feishu/oauth/callback":
+                if not self._is_allowed_host():
+                    self._send_json(403, {"error": "Disallowed Host header"})
+                    return
+                st_param = (qs.get("state") or [""])[0].strip()
+                code_param = (qs.get("code") or [""])[0].strip()
+                err_param = (qs.get("error") or [""])[0].strip()
+                if err_param or not code_param:
+                    safe_err = _html.escape(err_param or "未收到飞书授权码")
+                    self._send_html(
+                        400,
+                        f"<!doctype html><html><meta charset='utf-8'><title>飞书授权失败</title>"
+                        f"<body style='font-family:sans-serif;padding:32px'><h2>飞书授权未完成</h2><p>{safe_err}</p></body></html>",
+                    )
+                    return
+                try:
+                    res_cb = state.complete_feishu_oauth(st_param, code_param)
+                    uname = _html.escape(str(res_cb.get("user_name") or "飞书用户"))
+                    self._send_html(
+                        200,
+                        f"<!doctype html><html><meta charset='utf-8'><title>飞书授权成功</title>"
+                        f"<body style='font-family:sans-serif;padding:32px'><h2>飞书授权成功</h2>"
+                        f"<p>已连接账号：{uname}。您可以关闭此窗口返回 wiki-context。</p>"
+                        f"<script>setTimeout(()=>window.close(),1200)</script></body></html>",
+                    )
+                except Exception as exc:
+                    safe_err = _html.escape(str(exc))
+                    self._send_html(
+                        400,
+                        f"<!doctype html><html><meta charset='utf-8'><title>飞书授权失败</title>"
+                        f"<body style='font-family:sans-serif;padding:32px'><h2>飞书授权失败</h2><p>{safe_err}</p></body></html>",
+                    )
+                return
+
             if path == "/api/logs/stream":
                 self._handle_logs_sse(qs)
                 return
@@ -13531,6 +15258,23 @@ def create_console_server(
                         return
                     if path == "/api/integrations/ima/kbs":
                         self._send_json(200, state.list_ima_kbs())
+                        return
+                    if path == "/api/integrations/nas/status":
+                        self._send_json(200, state.get_nas_status())
+                        return
+                    if path == "/api/integrations/svn/status":
+                        self._send_json(200, state.get_svn_status())
+                        return
+                    if path == "/api/integrations/feishu/status":
+                        redir = f"{self._gateway_base_url()}/api/integrations/feishu/oauth/callback"
+                        self._send_json(200, state.get_feishu_status(redirect_uri=redir))
+                        return
+                    if path == "/api/integrations/feishu/qr/status":
+                        sid_fs = (qs.get("session_id") or [""])[0].strip()
+                        try:
+                            self._send_json(200, state.get_feishu_qr_login_status(sid_fs))
+                        except KeyError as exc:
+                            self._send_json(404, {"error": str(exc)})
                         return
                     if path == "/api/integrations/dingtalk/status":
                         self._send_json(200, state.get_dingtalk_status(is_remote_client=self._is_remote_http_client()))
@@ -14605,6 +16349,253 @@ def create_console_server(
                         clear_credentials=bool(body.get("clear_credentials", False)),
                     )
                     self._send_json(200, res_disc)
+                    return
+
+                if path == "/api/integrations/nas/connections":
+                    try:
+                        if body.get("delete_id"):
+                            self._send_json(200, state.delete_nas_connection(str(body.get("delete_id") or "")))
+                            return
+                        res_nas = state.save_nas_connection(
+                            connection_id=str(body.get("connection_id") or ""),
+                            name=str(body.get("name") or ""),
+                            base_url=str(body.get("base_url") or ""),
+                            protocol=str(body.get("protocol") or "auto"),
+                            username=str(body.get("username") or ""),
+                            password=str(body.get("password") or ""),
+                            insecure_tls=bool(body.get("insecure_tls", False)),
+                            verify=bool(body.get("verify", True)),
+                        )
+                        self._send_json(200, res_nas)
+                    except NasSyncError as exc:
+                        code = {"auth": 401, "permission": 403, "not_found": 404, "protocol": 400}.get(exc.category, 502)
+                        self._send_json(code, {"error": str(exc)})
+                    return
+
+                if path == "/api/integrations/nas/browse":
+                    try:
+                        res_nb = state.browse_nas(
+                            connection_id=str(body.get("connection_id") or ""),
+                            remote_path=str(body.get("remote_path") or "/"),
+                        )
+                        self._send_json(200, res_nb)
+                    except NasSyncError as exc:
+                        code = {"auth": 401, "permission": 403, "not_found": 404, "protocol": 400}.get(exc.category, 502)
+                        self._send_json(code, {"error": str(exc)})
+                    return
+
+                if path == "/api/integrations/nas/connect":
+                    try:
+                        res_nc = state.connect_nas_folder(
+                            connection_id=str(body.get("connection_id") or ""),
+                            remote_path=str(body.get("remote_path") or "/"),
+                            vault_name=str(body.get("vault_name") or ""),
+                            vault_id=str(body.get("vault_id") or ""),
+                            sync_now=bool(body.get("sync_now", True)),
+                            async_sync=bool(body.get("async", True)),
+                        )
+                        self._send_json(200, res_nc)
+                    except NasSyncError as exc:
+                        code = {"auth": 401, "permission": 403, "not_found": 404, "protocol": 400}.get(exc.category, 502)
+                        self._send_json(code, {"error": str(exc)})
+                    return
+
+                if path == "/api/integrations/nas/sync":
+                    vid_nas = str(body.get("vault_id") or "").strip()
+                    if not vid_nas:
+                        self._send_json(400, {"error": "缺少 vault_id"})
+                        return
+                    self._send_json(200, state.start_sync_job(vid_nas, force=bool(body.get("force", False)), trigger="manual"))
+                    return
+
+                if path == "/api/integrations/nas/disconnect":
+                    self._send_json(200, state.disconnect_nas_vault(vault_id=str(body.get("vault_id") or "")))
+                    return
+
+                if path == "/api/integrations/svn/connections":
+                    try:
+                        if body.get("delete_id"):
+                            self._send_json(200, state.delete_svn_connection(str(body.get("delete_id") or "")))
+                            return
+                        res_svn = state.save_svn_connection(
+                            connection_id=str(body.get("connection_id") or ""),
+                            name=str(body.get("name") or ""),
+                            repo_url=str(body.get("repo_url") or ""),
+                            username=str(body.get("username") or ""),
+                            password=str(body.get("password") or ""),
+                            insecure_tls=bool(body.get("insecure_tls", False)),
+                            verify=bool(body.get("verify", True)),
+                        )
+                        self._send_json(200, res_svn)
+                    except SvnSyncError as exc:
+                        code = {"auth": 401, "permission": 403, "not_found": 404, "protocol": 400}.get(exc.category, 502)
+                        self._send_json(code, {"error": str(exc)})
+                    return
+
+                if path == "/api/integrations/svn/browse":
+                    try:
+                        res_sb = state.browse_svn(
+                            connection_id=str(body.get("connection_id") or ""),
+                            remote_path=str(body.get("remote_path") or ""),
+                        )
+                        self._send_json(200, res_sb)
+                    except SvnSyncError as exc:
+                        code = {"auth": 401, "permission": 403, "not_found": 404, "protocol": 400}.get(exc.category, 502)
+                        self._send_json(code, {"error": str(exc)})
+                    return
+
+                if path == "/api/integrations/svn/connect":
+                    try:
+                        res_sc = state.connect_svn_path(
+                            connection_id=str(body.get("connection_id") or ""),
+                            remote_path=str(body.get("remote_path") or ""),
+                            vault_name=str(body.get("vault_name") or ""),
+                            vault_id=str(body.get("vault_id") or ""),
+                            sync_now=bool(body.get("sync_now", True)),
+                            async_sync=bool(body.get("async", True)),
+                        )
+                        self._send_json(200, res_sc)
+                    except SvnSyncError as exc:
+                        code = {"auth": 401, "permission": 403, "not_found": 404, "protocol": 400}.get(exc.category, 502)
+                        self._send_json(code, {"error": str(exc)})
+                    return
+
+                if path == "/api/integrations/svn/sync":
+                    vid_svn = str(body.get("vault_id") or "").strip()
+                    if not vid_svn:
+                        self._send_json(400, {"error": "缺少 vault_id"})
+                        return
+                    self._send_json(200, state.start_sync_job(vid_svn, force=bool(body.get("force", False)), trigger="manual"))
+                    return
+
+                if path == "/api/integrations/svn/disconnect":
+                    self._send_json(200, state.disconnect_svn_vault(vault_id=str(body.get("vault_id") or "")))
+                    return
+
+                if path == "/api/integrations/feishu/connections":
+                    try:
+                        if body.get("delete_id"):
+                            self._send_json(200, state.delete_feishu_connection(str(body.get("delete_id") or "")))
+                            return
+                        if body.get("clear_user_auth_id"):
+                            self._send_json(200, state.clear_feishu_user_auth(str(body.get("clear_user_auth_id") or "")))
+                            return
+                        res_fs = state.save_feishu_connection(
+                            connection_id=str(body.get("connection_id") or ""),
+                            name=str(body.get("name") or ""),
+                            domain=str(body.get("domain") or "feishu"),
+                            app_id=str(body.get("app_id") or ""),
+                            app_secret=str(body.get("app_secret") or ""),
+                            verify=bool(body.get("verify", True)),
+                        )
+                        self._send_json(200, res_fs)
+                    except FeishuSyncError as exc:
+                        code = {"auth": 401, "permission": 403, "not_found": 404, "protocol": 400, "rate_limit": 429}.get(exc.category, 502)
+                        self._send_json(code, {"error": str(exc)})
+                    return
+
+                if path == "/api/integrations/feishu/oauth/start":
+                    try:
+                        redir = str(body.get("redirect_uri") or "").strip() or f"{self._gateway_base_url()}/api/integrations/feishu/oauth/callback"
+                        self._send_json(
+                            200,
+                            state.start_feishu_oauth(
+                                connection_id=str(body.get("connection_id") or ""),
+                                redirect_uri=redir,
+                            ),
+                        )
+                    except FeishuSyncError as exc:
+                        code = {"auth": 401, "permission": 403, "not_found": 404, "protocol": 400, "rate_limit": 429}.get(exc.category, 502)
+                        self._send_json(code, {"error": str(exc)})
+                    return
+
+                if path == "/api/integrations/feishu/spaces":
+                    try:
+                        self._send_json(
+                            200,
+                            state.list_feishu_spaces(connection_id=str(body.get("connection_id") or "")),
+                        )
+                    except FeishuSyncError as exc:
+                        code = {"auth": 401, "permission": 403, "not_found": 404, "protocol": 400, "rate_limit": 429}.get(exc.category, 502)
+                        self._send_json(code, {"error": str(exc)})
+                    return
+
+                if path == "/api/integrations/feishu/browse":
+                    try:
+                        self._send_json(
+                            200,
+                            state.browse_feishu_nodes(
+                                connection_id=str(body.get("connection_id") or ""),
+                                space_id=str(body.get("space_id") or ""),
+                                parent_node_token=str(body.get("parent_node_token") or ""),
+                            ),
+                        )
+                    except FeishuSyncError as exc:
+                        code = {"auth": 401, "permission": 403, "not_found": 404, "protocol": 400, "rate_limit": 429}.get(exc.category, 502)
+                        self._send_json(code, {"error": str(exc)})
+                    return
+
+                if path == "/api/integrations/feishu/resolve":
+                    try:
+                        self._send_json(
+                            200,
+                            state.resolve_feishu_url(
+                                connection_id=str(body.get("connection_id") or ""),
+                                url_or_token=str(body.get("url_or_token") or ""),
+                            ),
+                        )
+                    except FeishuSyncError as exc:
+                        code = {"auth": 401, "permission": 403, "not_found": 404, "protocol": 400, "rate_limit": 429}.get(exc.category, 502)
+                        self._send_json(code, {"error": str(exc)})
+                    return
+
+                if path == "/api/integrations/feishu/connect":
+                    try:
+                        self._send_json(
+                            200,
+                            state.connect_feishu_space(
+                                connection_id=str(body.get("connection_id") or ""),
+                                space_id=str(body.get("space_id") or ""),
+                                node_token=str(body.get("node_token") or ""),
+                                vault_name=str(body.get("vault_name") or ""),
+                                vault_id=str(body.get("vault_id") or ""),
+                                sync_now=bool(body.get("sync_now", True)),
+                                async_sync=bool(body.get("async", True)),
+                            ),
+                        )
+                    except FeishuSyncError as exc:
+                        code = {"auth": 401, "permission": 403, "not_found": 404, "protocol": 400, "rate_limit": 429}.get(exc.category, 502)
+                        self._send_json(code, {"error": str(exc)})
+                    return
+
+                if path == "/api/integrations/feishu/sync":
+                    vid_fs = str(body.get("vault_id") or "").strip()
+                    if not vid_fs:
+                        self._send_json(400, {"error": "缺少 vault_id"})
+                        return
+                    self._send_json(200, state.start_sync_job(vid_fs, force=bool(body.get("force", False)), trigger="manual"))
+                    return
+
+                if path == "/api/integrations/feishu/disconnect":
+                    self._send_json(200, state.disconnect_feishu_vault(vault_id=str(body.get("vault_id") or "")))
+                    return
+
+                if path == "/api/integrations/feishu/qr/start":
+                    try:
+                        self._send_json(
+                            200,
+                            state.start_feishu_qr_login(
+                                domain=str(body.get("domain") or "feishu"),
+                                connection_id=str(body.get("connection_id") or ""),
+                            ),
+                        )
+                    except FeishuSyncError as exc:
+                        code = {"auth": 401, "permission": 403, "not_found": 404, "protocol": 400, "rate_limit": 429}.get(exc.category, 502)
+                        self._send_json(code, {"error": str(exc)})
+                    return
+
+                if path == "/api/integrations/feishu/qr/cancel":
+                    self._send_json(200, state.cancel_feishu_qr_login(str(body.get("session_id") or "")))
                     return
 
                 if path == "/api/integrations/dingtalk/install":

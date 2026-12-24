@@ -373,6 +373,39 @@ describe("vaultStatus helpers", () => {
         updatedAt: "2026-12-21T14:10:07+08:00",
       },
     );
+
+    assert.deepEqual(
+      resolveVaultTimestamps({
+        generated_at: "2026-12-24T10:00:00+08:00",
+        nas_last_synced_at: "2026-12-24T12:00:00+08:00",
+      }),
+      {
+        createdAt: "",
+        updatedAt: "2026-12-24T12:00:00+08:00",
+      },
+    );
+
+    assert.deepEqual(
+      resolveVaultTimestamps({
+        generated_at: "2026-12-24T10:00:00+08:00",
+        svn_last_synced_at: "2026-12-24T13:30:00+08:00",
+      }),
+      {
+        createdAt: "",
+        updatedAt: "2026-12-24T13:30:00+08:00",
+      },
+    );
+
+    assert.deepEqual(
+      resolveVaultTimestamps({
+        generated_at: "2026-12-24T10:00:00+08:00",
+        feishu_last_synced_at: "2026-12-24T15:00:00+08:00",
+      }),
+      {
+        createdAt: "",
+        updatedAt: "2026-12-24T15:00:00+08:00",
+      },
+    );
   });
 
   it("shows neutral disconnected state for soft-disconnected remote vaults", () => {

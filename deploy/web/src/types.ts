@@ -178,11 +178,24 @@ export interface VaultInfo {
   sensitive?: boolean;
   llm_egress?: LlmEgressPolicy | "undeclared";
   manual_description?: string;
-  source_type?: "local" | "ima" | "dingtalk_wiki" | "dingtalk_minutes" | "dingtalk_chat" | string;
+  source_type?: "local" | "ima" | "nas" | "svn" | "feishu" | "dingtalk_wiki" | "dingtalk_minutes" | "dingtalk_chat" | string;
   ima_kb_id?: string;
   ima_last_synced_at?: string;
   ima_stub_count?: number;
   ima_stub_items?: ImaStubItem[];
+  nas_connection_id?: string;
+  nas_remote_path?: string;
+  nas_protocol?: string;
+  nas_last_synced_at?: string;
+  svn_connection_id?: string;
+  svn_remote_path?: string;
+  svn_revision?: string;
+  svn_last_synced_at?: string;
+  feishu_connection_id?: string;
+  feishu_space_id?: string;
+  feishu_node_token?: string;
+  feishu_last_synced_at?: string;
+  feishu_stub_count?: number;
   dingtalk_target_id?: string;
   dingtalk_last_synced_at?: string;
   dingtalk_stub_count?: number;
@@ -1248,4 +1261,149 @@ export interface WebUpdateCheckResponse {
   notes: string;
   wheel_available: boolean;
   status: WebUpdateStatus;
+}
+
+export interface NasConnectionItem {
+  id: string;
+  name: string;
+  protocol: "auto" | "synology" | "webdav" | string;
+  base_url: string;
+  username: string;
+  has_password: boolean;
+  password_masked: string;
+  insecure_tls: boolean;
+  vault_count: number;
+  updated_at: string;
+}
+
+export interface NasConnectedVault {
+  vault_id: string;
+  name: string;
+  connection_id: string;
+  protocol: string;
+  remote_path: string;
+  last_synced_at: string;
+}
+
+export interface NasBrowseEntry {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  size: number;
+  mtime: string;
+  etag?: string;
+}
+
+export interface NasStatusResponse {
+  connections: NasConnectionItem[];
+  connected_vaults: NasConnectedVault[];
+}
+
+export interface SvnConnectionItem {
+  id: string;
+  name: string;
+  repo_url: string;
+  username: string;
+  has_password: boolean;
+  password_masked: string;
+  insecure_tls: boolean;
+  last_revision: string;
+  vault_count: number;
+  updated_at: string;
+}
+
+export interface SvnConnectedVault {
+  vault_id: string;
+  name: string;
+  connection_id: string;
+  remote_path: string;
+  revision: string;
+  last_synced_at: string;
+}
+
+export interface SvnBrowseEntry {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  size: number;
+  mtime: string;
+  etag?: string;
+  rev: string;
+}
+
+export interface SvnStatusResponse {
+  connections: SvnConnectionItem[];
+  connected_vaults: SvnConnectedVault[];
+}
+
+export interface FeishuConnectionItem {
+  id: string;
+  name: string;
+  domain: "feishu" | "lark" | string;
+  app_id_masked: string;
+  has_secret: boolean;
+  has_user_auth: boolean;
+  auth_mode: "user" | "tenant" | string;
+  user_name: string;
+  vault_count: number;
+  updated_at: string;
+}
+
+export interface FeishuConnectedVault {
+  vault_id: string;
+  name: string;
+  connection_id: string;
+  space_id: string;
+  node_token: string;
+  last_synced_at: string;
+}
+
+export interface FeishuSpaceItem {
+  space_id: string;
+  name: string;
+  description?: string;
+  space_type?: string;
+  visibility?: string;
+}
+
+export interface FeishuNodeItem {
+  space_id: string;
+  node_token: string;
+  obj_token: string;
+  obj_type: string;
+  node_type?: string;
+  parent_node_token?: string;
+  title: string;
+  has_child: boolean;
+  obj_edit_time?: string;
+  obj_create_time?: string;
+}
+
+export interface FeishuStatusResponse {
+  connections: FeishuConnectionItem[];
+  connected_vaults: FeishuConnectedVault[];
+  redirect_uri?: string;
+}
+
+export interface FeishuQrLoginStatusResponse {
+  session_id: string;
+  mode: "full" | "user_only" | string;
+  state:
+    | "awaiting_app_scan"
+    | "awaiting_user_scan"
+    | "succeeded"
+    | "failed"
+    | "cancelled"
+    | string;
+  step: number;
+  total_steps: number;
+  domain: "feishu" | "lark" | string;
+  verification_uri?: string;
+  user_code?: string;
+  qr_svg_data_uri?: string;
+  connection_id?: string;
+  user_name?: string;
+  message?: string;
+  error?: string;
+  status?: FeishuStatusResponse;
 }

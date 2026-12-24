@@ -3,7 +3,6 @@ import {
   AlertTriangle,
   ChevronDown,
   ChevronRight,
-  FolderPlus,
   Loader2,
   Monitor,
   Moon,
@@ -377,7 +376,7 @@ export const AppShell: React.FC<AppShellProps> = ({
                     : (selectedVault.unsynced_count || 0) > 0
                       ? `${selectedVault.docs} 篇文档 · 待同步 ${selectedVault.unsynced_count} 项`
                       : `${selectedVault.docs} 篇文档 · ${selectedVault.wiki_docs} 篇已整理`
-                  : "点击下方按钮添加本地文件夹"}
+                  : "点击下方按钮添加知识库"}
             </div>
           </div>
 
@@ -513,8 +512,8 @@ export const AppShell: React.FC<AppShellProps> = ({
                   onClick={onQuickOnboard}
                   className="mt-1 flex w-full items-center justify-center gap-1.5 rounded-lg border border-dashed border-[var(--border-strong)] bg-[var(--bg-surface)]/60 px-2.5 py-1.5 text-xs font-semibold text-[var(--accent)] hover:border-[var(--accent)] hover:bg-[var(--bg-surface)]"
                 >
-                  <FolderPlus className="h-3.5 w-3.5" />
-                  添加本地文件夹
+                  <Plus className="h-3.5 w-3.5" />
+                  添加知识库
                 </button>
               </div>
             </div>

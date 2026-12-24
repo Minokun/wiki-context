@@ -17,6 +17,9 @@ export function resolveVaultTimestamps(
     | "updated_at"
     | "generated_at"
     | "ima_last_synced_at"
+    | "nas_last_synced_at"
+    | "svn_last_synced_at"
+    | "feishu_last_synced_at"
     | "dingtalk_last_synced_at"
   >,
 ): VaultTimestamps {
@@ -25,6 +28,9 @@ export function resolveVaultTimestamps(
     v.updated_at,
     v.generated_at,
     v.ima_last_synced_at,
+    v.nas_last_synced_at,
+    v.svn_last_synced_at,
+    v.feishu_last_synced_at,
     v.dingtalk_last_synced_at,
   ]
     .map((s) => (s || "").trim())

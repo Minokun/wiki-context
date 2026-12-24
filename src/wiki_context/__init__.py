@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__version__ = "0.8.13"
+__version__ = "0.8.14"
 
 from .config import VaultConfig
 from .context import AccessPolicy, AllowAllPolicy, ContextPackEngine, PrefixACLPolicy, Principal, SynonymBook
