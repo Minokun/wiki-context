@@ -40,6 +40,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterator, Sequence
 
+from .axure_rp import extract_axure_rp
 from .ooxml_patch import resolve_opc_target
 from .state_lock import resolve_external_tool
 
@@ -83,7 +84,7 @@ NATIVE_SUPPORTED_EXTS = frozenset({
     ".docx", ".pptx", ".xlsx", ".pdf",
     ".md", ".markdown", ".txt", ".rst", ".csv", ".tsv",
     ".html", ".htm", ".eml", ".ipynb", ".srt", ".vtt", ".lrc", ".svg",
-    ".rtf", ".doc", ".xls", ".ppt",
+    ".rtf", ".doc", ".xls", ".ppt", ".rp",
 })
 
 
@@ -102,6 +103,8 @@ def extract_document(path: Path | str) -> ExtractedDocument:
         return _extract_xlsx(p)
     if ext == ".pdf":
         return _extract_pdf(p)
+    if ext == ".rp":
+        return extract_axure_rp(p)
     if ext in {".csv", ".tsv"}:
         return _extract_delimited(p, delimiter="\t" if ext == ".tsv" else ",")
     if ext in {".html", ".htm"}:

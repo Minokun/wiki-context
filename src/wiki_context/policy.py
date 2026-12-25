@@ -2,7 +2,7 @@
 
 Only human-readable or extractable documents enter mirrors and the FTS5 index:
 - Text & transcript documents (`.md`, `.txt`, `.csv`, `.tsv`, `.rst`, `.srt`, `.vtt`, `.lrc`)
-- Rich & structured documents (`.docx`, `.pptx`, `.xlsx`, `.pdf`, `.html`, `.htm`, `.eml`, `.ipynb`, `.rtf`, legacy Office)
+- Rich & structured documents (`.docx`, `.pptx`, `.xlsx`, `.pdf`, `.rp` Axure RP prototypes, `.html`, `.htm`, `.eml`, `.ipynb`, `.rtf`, legacy Office)
 - Audio/video recordings (`.mp3`, `.m4a`, `.wav`, `.mp4`, etc.) when an ASR hook is configured or explicitly synced
 - Machine logs/dumps (`.log`, `.json`, `.xml`, `.db`, `.sql`, etc.), archives,
   secret files (`.env`, `.pem`, `.key`), oversized exports (>2 MiB by default),
@@ -25,7 +25,8 @@ RICH_STDLIB_EXTS = frozenset({".html", ".htm", ".eml", ".ipynb", ".rtf", ".svg"}
 NATIVE_OOXML_EXTS = frozenset({".docx", ".pptx", ".xlsx"})
 LEGACY_OFFICE_EXTS = frozenset({".doc", ".ppt", ".xls"})
 PDF_EXTS = frozenset({".pdf"})
-RICH_BINARY_EXTS = NATIVE_OOXML_EXTS | LEGACY_OFFICE_EXTS | PDF_EXTS
+PROTOTYPE_EXTS = frozenset({".rp"})
+RICH_BINARY_EXTS = NATIVE_OOXML_EXTS | LEGACY_OFFICE_EXTS | PDF_EXTS | PROTOTYPE_EXTS
 IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff"})
 OCR_CONVERTERS = frozenset({"vlm-caption", "cmd-ocr", "visual-asset"})
 AUDIO_VIDEO_EXTS = frozenset({".mp3", ".wav", ".m4a", ".flac", ".ogg", ".mp4", ".mov", ".avi", ".mkv", ".webm"})
@@ -37,6 +38,7 @@ READABLE_EXTS = (
     | NATIVE_OOXML_EXTS
     | LEGACY_OFFICE_EXTS
     | PDF_EXTS
+    | PROTOTYPE_EXTS
 )
 
 SECRET_EXTS = frozenset({".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx"})
