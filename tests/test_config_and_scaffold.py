@@ -429,6 +429,27 @@ class TestConfigAndScaffold(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Refusing to operate directly on system/home root", msg=refused):
                 _check_safe_target_dir(PurePosixPath(refused), home=posix_home)
 
+    def test_windows_nsis_installer_hooks_configured(self):
+        repo_root = Path(__file__).resolve().parents[1]
+        tauri_dir = repo_root / "deploy" / "desktop" / "src-tauri"
+        conf = json.loads((tauri_dir / "tauri.conf.json").read_text(encoding="utf-8"))
+        hooks_rel = conf["bundle"]["windows"]["nsis"]["installerHooks"]
+        hooks_path = (tauri_dir / hooks_rel).resolve()
+        self.assertTrue(hooks_path.is_file(), f"Missing NSIS hooks file: {hooks_path}")
+
+        text = hooks_path.read_bytes().decode("ascii")
+        self.assertIn("!macro NSIS_HOOK_PREINSTALL", text)
+        self.assertIn("!macro NSIS_HOOK_PREUNINSTALL", text)
+        self.assertIn("wiki-context-desktop.exe", text)
+        self.assertIn("wctx.exe", text)
+
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.strip().startswith(";")]
+        push_cnt = sum(1 for ln in lines if ln.startswith("Push "))
+        pop_cnt = sum(1 for ln in lines if ln.startswith("Pop "))
+        exec_cnt = sum(1 for ln in lines if ln.startswith("nsExec::Exec "))
+        self.assertGreaterEqual(exec_cnt, 2)
+        self.assertEqual(push_cnt + exec_cnt, pop_cnt)
+
 
 if __name__ == "__main__":
     unittest.main()
