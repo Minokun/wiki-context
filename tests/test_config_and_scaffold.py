@@ -9,7 +9,7 @@ import sys
 import tempfile
 import threading
 import unittest
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -17,6 +17,7 @@ from wiki_context.cli import main as cli_main  # noqa: E402
 from wiki_context.config import VaultConfig  # noqa: E402
 from wiki_context.mcp_server import KBService  # noqa: E402
 from wiki_context.scaffold import (  # noqa: E402
+    _check_safe_target_dir,
     create_managed_vault,
     import_external_folder,
     init_vault,
@@ -366,6 +367,67 @@ class TestConfigAndScaffold(unittest.TestCase):
                 self.assertNotIn("sources/old.md", q["context_markdown"])
             finally:
                 svc.close()
+
+    def test_check_safe_target_dir_windows_and_posix(self):
+        win_home = PureWindowsPath(r"C:\Users\Alice")
+        for allowed in (
+            r"D:\现有产品",
+            r"D:\现有产品\文档",
+            r"C:\知识库",
+            r"C:\Users\Alice\Documents\现有产品",
+            r"\\nas\share\现有产品",
+            r"D:\Windows",
+        ):
+            _check_safe_target_dir(PureWindowsPath(allowed), home=win_home)
+
+        for refused in (
+            r"D:\\",
+            r"C:\\",
+            r"\\nas\share",
+            r"C:\Users\Alice",
+            r"C:\Users",
+            r"C:\Windows",
+            r"C:\Windows\System32",
+            r"C:\Program Files",
+            r"C:\Program Files (x86)",
+            r"C:\ProgramData",
+            r"D:\$Recycle.Bin",
+            r"D:\System Volume Information",
+        ):
+            with self.assertRaisesRegex(ValueError, "Refusing to operate directly on system/home root", msg=refused):
+                _check_safe_target_dir(PureWindowsPath(refused), home=win_home)
+
+        posix_home = PurePosixPath("/Users/alice")
+        for allowed in (
+            "/Users/alice/Documents",
+            "/Users/alice/Desktop/现有产品",
+            "/Volumes/ExtDisk/现有产品",
+            "/data/kb",
+            "/data",
+            "/private/var/folders/xx/tmp123/kb",
+        ):
+            _check_safe_target_dir(PurePosixPath(allowed), home=posix_home)
+
+        for refused in (
+            "/",
+            "/Users",
+            "/Users/alice",
+            "/home",
+            "/etc",
+            "/usr",
+            "/var",
+            "/tmp",
+            "/opt",
+            "/System",
+            "/Applications",
+            "/Library",
+            "/Volumes",
+            "/private/tmp",
+            "/private/var",
+            "/private/etc",
+        ):
+            with self.assertRaisesRegex(ValueError, "Refusing to operate directly on system/home root", msg=refused):
+                _check_safe_target_dir(PurePosixPath(refused), home=posix_home)
 
 
 if __name__ == "__main__":

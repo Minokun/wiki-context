@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
-from pathlib import Path
+from pathlib import Path, PurePath, PureWindowsPath
 
 from .config import LAYOUT_PRESETS, VaultConfig, validate_external_source_path
 from .policy import AUDIO_VIDEO_EXTS, IMAGE_EXTS, READABLE_EXTS
@@ -239,10 +239,95 @@ def init_vault(
     }
 
 
-def _check_safe_target_dir(root: Path) -> None:
-    home = Path.home().resolve()
-    if root == Path("/") or root == home or len(root.parts) <= 2:
-        raise ValueError(f"Refusing to operate directly on system/home root '{root}'; choose a subfolder.")
+_POSIX_PROTECTED_TOP_DIRS = frozenset({
+    "applications",
+    "bin",
+    "boot",
+    "cores",
+    "dev",
+    "etc",
+    "home",
+    "lib",
+    "lib32",
+    "lib64",
+    "libx32",
+    "library",
+    "lost+found",
+    "media",
+    "mnt",
+    "net",
+    "opt",
+    "private",
+    "proc",
+    "root",
+    "run",
+    "sbin",
+    "srv",
+    "sys",
+    "system",
+    "tmp",
+    "users",
+    "usr",
+    "var",
+    "volumes",
+})
+_POSIX_PROTECTED_SUBDIRS = frozenset({
+    ("private", "etc"),
+    ("private", "tmp"),
+    ("private", "var"),
+})
+_WINDOWS_ANY_DRIVE_PROTECTED_TOP_DIRS = frozenset({
+    "$recycle.bin",
+    "system volume information",
+})
+_WINDOWS_SYSTEM_DRIVE_PROTECTED_TOP_DIRS = frozenset({
+    "documents and settings",
+    "perflogs",
+    "program files",
+    "program files (x86)",
+    "programdata",
+    "recovery",
+    "users",
+    "windows",
+})
+
+
+def _check_safe_target_dir(root: PurePath, *, home: PurePath | None = None) -> None:
+    resolved_home: PurePath = home if home is not None else Path.home().resolve()
+    msg = f"Refusing to operate directly on system/home root '{root}'; choose a subfolder."
+    parts = root.parts
+    if root == root.parent or len(parts) <= 1:
+        raise ValueError(msg)
+    if root == resolved_home or root in resolved_home.parents:
+        raise ValueError(msg)
+
+    top = parts[1].lower()
+    if isinstance(root, PureWindowsPath):
+        if len(parts) == 2 and top in _WINDOWS_ANY_DRIVE_PROTECTED_TOP_DIRS:
+            raise ValueError(msg)
+        sys_drive = (
+            (os.environ.get("SystemDrive") if home is None else "") or resolved_home.drive or "C:"
+        ).rstrip("\\/").lower()
+        root_drive = root.drive.rstrip("\\/").lower()
+        if root_drive and root_drive == sys_drive:
+            if top == "windows" or (len(parts) == 2 and top in _WINDOWS_SYSTEM_DRIVE_PROTECTED_TOP_DIRS):
+                raise ValueError(msg)
+        if home is None and os.name == "nt":
+            for env_key in ("SystemRoot", "WINDIR", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"):
+                env_val = os.environ.get(env_key)
+                if not env_val:
+                    continue
+                protected = Path(env_val).resolve()
+                if root == protected or (
+                    env_key in ("SystemRoot", "WINDIR") and protected in root.parents
+                ):
+                    raise ValueError(msg)
+        return
+
+    if len(parts) == 2 and top in _POSIX_PROTECTED_TOP_DIRS:
+        raise ValueError(msg)
+    if len(parts) == 3 and (parts[1].lower(), parts[2].lower()) in _POSIX_PROTECTED_SUBDIRS:
+        raise ValueError(msg)
 
 
 def _count_readable_files(root: Path, *, limit: int = 5000) -> int:
