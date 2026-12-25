@@ -1,4 +1,5 @@
 import type { BootstrapConfig, WebUpdateCheckResponse, WebUpdateStatus } from "../types";
+import { isStaleCsrfError } from "../utils/csrf.ts";
 import { isServerRestarted } from "../utils/updatePolicy.ts";
 
 declare global {
@@ -20,6 +21,49 @@ export function isTauriRuntime(): boolean {
 }
 
 let cachedBootstrap: BootstrapConfig | null = null;
+let bootstrapRefreshPromise: Promise<BootstrapConfig> | null = null;
+
+export async function refreshBootstrapConfig(): Promise<BootstrapConfig> {
+  if (bootstrapRefreshPromise) return bootstrapRefreshPromise;
+  bootstrapRefreshPromise = (async () => {
+    if (isTauriRuntime()) {
+      cachedBootstrap = null;
+      return getBootstrapConfig();
+    }
+    const resp = await fetch("/api/bootstrap", {
+      credentials: "same-origin",
+      cache: "no-store",
+    });
+    if (!resp.ok) {
+      throw new Error(`Bootstrap refresh failed (${resp.status})`);
+    }
+    const data = (await resp.json()) as {
+      csrfToken: string;
+      version: string;
+      instanceId?: string;
+      fp?: string;
+    };
+    const next: BootstrapConfig = {
+      mode: "web",
+      baseUrl: "",
+      csrfToken: data.csrfToken,
+      version: data.version || "0.5.6",
+      instanceId: data.instanceId,
+      fp: data.fp,
+    };
+    cachedBootstrap = next;
+    if (typeof window !== "undefined" && window.__WCTX_BOOTSTRAP__) {
+      window.__WCTX_BOOTSTRAP__.csrfToken = next.csrfToken;
+      window.__WCTX_BOOTSTRAP__.version = next.version;
+      window.__WCTX_BOOTSTRAP__.instanceId = next.instanceId;
+      window.__WCTX_BOOTSTRAP__.fp = next.fp;
+    }
+    return next;
+  })().finally(() => {
+    bootstrapRefreshPromise = null;
+  });
+  return bootstrapRefreshPromise;
+}
 
 export async function getBootstrapConfig(): Promise<BootstrapConfig> {
   if (cachedBootstrap) return cachedBootstrap;
@@ -202,24 +246,36 @@ async function webUpdateRequest<T>(
   init?: RequestInit,
   timeoutMs = 15000,
 ): Promise<{ ok: boolean; status: number; data: T | null; error?: string }> {
-  const boot = await getBootstrapConfig();
-  const base = boot.baseUrl || "";
-  const headers: Record<string, string> = { ...(init?.headers as Record<string, string> | undefined) };
-  if (boot.adminToken) {
-    headers["X-WCTX-Admin-Token"] = boot.adminToken;
-  } else if (boot.csrfToken) {
-    headers["X-WCTX-CSRF"] = boot.csrfToken;
-  }
+  const buildHeaders = (boot: BootstrapConfig): Record<string, string> => {
+    const headers: Record<string, string> = { ...(init?.headers as Record<string, string> | undefined) };
+    if (boot.adminToken) {
+      headers["X-WCTX-Admin-Token"] = boot.adminToken;
+    } else if (boot.csrfToken) {
+      headers["X-WCTX-CSRF"] = boot.csrfToken;
+    }
+    return headers;
+  };
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(new Error(`Request timed out after ${timeoutMs}ms`)), timeoutMs);
   try {
-    const resp = await fetch(`${base}${path}`, {
+    let boot = await getBootstrapConfig();
+    let resp = await fetch(`${boot.baseUrl || ""}${path}`, {
       ...init,
-      headers,
+      headers: buildHeaders(boot),
       cache: "no-store",
       signal: ctrl.signal,
     });
-    const text = await resp.text();
+    let text = await resp.text();
+    if (isStaleCsrfError(resp.status, text)) {
+      boot = await refreshBootstrapConfig();
+      resp = await fetch(`${boot.baseUrl || ""}${path}`, {
+        ...init,
+        headers: buildHeaders(boot),
+        cache: "no-store",
+        signal: ctrl.signal,
+      });
+      text = await resp.text();
+    }
     let parsed: unknown = null;
     try {
       parsed = text ? JSON.parse(text) : null;

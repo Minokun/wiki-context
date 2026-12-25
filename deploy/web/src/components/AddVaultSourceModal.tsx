@@ -167,7 +167,7 @@ export const AddVaultSourceModal: React.FC<AddVaultSourceModalProps> = ({
                 添加知识库
               </h1>
               <p className="mt-0.5 text-xs text-[var(--ink-muted)]">
-                选择要接入的知识库来源；已连接的平台可点击继续管理或新增库
+                选择知识库来源，新增本地目录、新服务器/仓库账号或接入更多知识库；已接入来源可直接在主界面点击配置
               </p>
             </div>
           </div>

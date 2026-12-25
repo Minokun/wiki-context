@@ -229,57 +229,61 @@ const IMA_AUTH_HELPER_SCRIPT: &str = r##"
 "##;
 
 #[tauri::command]
-fn open_ima_auth_window(app: tauri::AppHandle) -> Result<(), String> {
-    let label = "ima-auth";
-    if let Some(existing) = app.get_webview_window(label) {
-        let _ = existing.show();
-        let _ = existing.unminimize();
-        let _ = existing.set_focus();
-        return Ok(());
-    }
-    let target_url = tauri::Url::parse("https://ima.qq.com/agent-interface")
-        .map_err(|e| format!("无效的 ima 授权地址: {e}"))?;
-    let app_handle = app.clone();
-    WebviewWindowBuilder::new(&app, label, WebviewUrl::External(target_url))
-        .title("登录腾讯 ima 获取 API 凭证")
-        .inner_size(1080.0, 780.0)
-        .min_inner_size(760.0, 560.0)
-        .center()
-        .resizable(true)
-        .initialization_script(IMA_AUTH_HELPER_SCRIPT)
-        .on_navigation(move |url| {
-            if url.host_str() == Some("wctx-ima-callback.localhost") {
-                let mut client_id = String::new();
-                let mut api_key = String::new();
-                for (k, v) in url.query_pairs() {
-                    if k == "client_id" {
-                        client_id = v.trim().to_string();
-                    } else if k == "api_key" {
-                        api_key = v.trim().to_string();
+async fn open_ima_auth_window(app: tauri::AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let label = "ima-auth";
+        if let Some(existing) = app.get_webview_window(label) {
+            let _ = existing.show();
+            let _ = existing.unminimize();
+            let _ = existing.set_focus();
+            return Ok(());
+        }
+        let target_url = tauri::Url::parse("https://ima.qq.com/agent-interface")
+            .map_err(|e| format!("无效的 ima 授权地址: {e}"))?;
+        let app_handle = app.clone();
+        WebviewWindowBuilder::new(&app, label, WebviewUrl::External(target_url))
+            .title("登录腾讯 ima 获取 API 凭证")
+            .inner_size(1080.0, 780.0)
+            .min_inner_size(760.0, 560.0)
+            .center()
+            .resizable(true)
+            .initialization_script(IMA_AUTH_HELPER_SCRIPT)
+            .on_navigation(move |url| {
+                if url.host_str() == Some("wctx-ima-callback.localhost") {
+                    let mut client_id = String::new();
+                    let mut api_key = String::new();
+                    for (k, v) in url.query_pairs() {
+                        if k == "client_id" {
+                            client_id = v.trim().to_string();
+                        } else if k == "api_key" {
+                            api_key = v.trim().to_string();
+                        }
                     }
-                }
-                if !client_id.is_empty() && !api_key.is_empty() {
-                    let _ = app_handle.emit(
-                        "ima-auth-credentials",
-                        ImaAuthCredentialsEvent { client_id, api_key },
-                    );
-                    if let Some(win) = app_handle.get_webview_window("ima-auth") {
-                        let _ = win.close();
+                    if !client_id.is_empty() && !api_key.is_empty() {
+                        let _ = app_handle.emit(
+                            "ima-auth-credentials",
+                            ImaAuthCredentialsEvent { client_id, api_key },
+                        );
+                        if let Some(win) = app_handle.get_webview_window("ima-auth") {
+                            let _ = win.close();
+                        }
                     }
+                    return false;
                 }
-                return false;
-            }
-            if url.scheme().eq_ignore_ascii_case("imacopilot") {
-                if let Err(err) = open_external_ima_scheme(url) {
-                    eprintln!("[wiki-context] failed to launch ima scheme: {err}");
+                if url.scheme().eq_ignore_ascii_case("imacopilot") {
+                    if let Err(err) = open_external_ima_scheme(url) {
+                        eprintln!("[wiki-context] failed to launch ima scheme: {err}");
+                    }
+                    return false;
                 }
-                return false;
-            }
-            true
-        })
-        .build()
-        .map(|_| ())
-        .map_err(|e| format!("无法打开 ima 授权窗口: {e}"))
+                true
+            })
+            .build()
+            .map(|_| ())
+            .map_err(|e| format!("无法打开 ima 授权窗口: {e}"))
+    })
+    .await
+    .map_err(|e| format!("无法打开 ima 授权窗口: {e}"))?
 }
 
 #[tauri::command]
@@ -293,13 +297,13 @@ fn prepare_for_update(state: tauri::State<'_, Arc<SidecarState>>) {
 }
 
 #[tauri::command]
-fn open_citation_window(
+async fn open_citation_window(
     app: tauri::AppHandle,
     label: String,
     title: String,
     url: String,
 ) -> Result<(), String> {
-    let clean_label = label.trim();
+    let clean_label = label.trim().to_string();
     if !clean_label.starts_with("citation-")
         || clean_label.len() > 64
         || !clean_label
@@ -308,7 +312,7 @@ fn open_citation_window(
     {
         return Err("无效的原文窗口标识".to_string());
     }
-    let clean_url = url.trim();
+    let clean_url = url.trim().to_string();
     if !clean_url.starts_with("index.html?view=citation")
         || clean_url.contains("..")
         || clean_url.contains('\n')
@@ -316,26 +320,30 @@ fn open_citation_window(
     {
         return Err("无效的原文窗口路径".to_string());
     }
-    if let Some(existing) = app.get_webview_window(clean_label) {
-        let _ = existing.show();
-        let _ = existing.unminimize();
-        let _ = existing.set_focus();
-        return Ok(());
-    }
-    let safe_title = if title.trim().is_empty() {
+    let safe_title: String = if title.trim().is_empty() {
         "原文查看".to_string()
     } else {
         title.trim().chars().take(100).collect()
     };
-    WebviewWindowBuilder::new(&app, clean_label, WebviewUrl::App(clean_url.into()))
-        .title(&safe_title)
-        .inner_size(960.0, 760.0)
-        .min_inner_size(640.0, 480.0)
-        .center()
-        .resizable(true)
-        .build()
-        .map(|_| ())
-        .map_err(|e| format!("无法打开原文窗口: {e}"))
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(existing) = app.get_webview_window(&clean_label) {
+            let _ = existing.show();
+            let _ = existing.unminimize();
+            let _ = existing.set_focus();
+            return Ok(());
+        }
+        WebviewWindowBuilder::new(&app, clean_label, WebviewUrl::App(clean_url.into()))
+            .title(&safe_title)
+            .inner_size(960.0, 760.0)
+            .min_inner_size(640.0, 480.0)
+            .center()
+            .resizable(true)
+            .build()
+            .map(|_| ())
+            .map_err(|e| format!("无法打开原文窗口: {e}"))
+    })
+    .await
+    .map_err(|e| format!("无法打开原文窗口: {e}"))?
 }
 
 #[tauri::command]

@@ -4,11 +4,14 @@ import {
   buildVaultCallDistribution,
   computeGlobalVaultTotals,
   formatElapsedDuration,
+  formatRemoteHostBadge,
   formatSyncPhase,
   formatSyncProgressLabel,
   formatUnsyncedTooltip,
+  getVaultCardRemoteAction,
   getVaultSidebarStatus,
   getVaultSummaryStatusText,
+  groupRemoteVaultsByHost,
   resolveVaultTimestamps,
   type VaultSidebarInput,
 } from "../src/utils/vaultStatus.ts";
@@ -450,5 +453,86 @@ describe("vaultStatus helpers", () => {
       unsyncedCount: 0,
       pendingCount: 0,
     });
+  });
+
+  it("soft-disconnects connected remote vaults on card action and only allows hard-remove after disconnect or revoke", () => {
+    assert.equal(
+      getVaultCardRemoteAction({ kind: "remote", disconnected: false, access_revoked: false }),
+      "disconnect",
+    );
+    assert.equal(
+      getVaultCardRemoteAction({ kind: "remote", disconnected: true, access_revoked: false }),
+      "remove",
+    );
+    assert.equal(
+      getVaultCardRemoteAction({ kind: "remote", disconnected: false, access_revoked: true }),
+      "remove",
+    );
+    assert.equal(
+      getVaultCardRemoteAction({ kind: "local", disconnected: false, access_revoked: false }),
+      "remove",
+    );
+  });
+
+  it("groups remote vaults by host with per-host status counts and IP:port fallback", () => {
+    const groups = groupRemoteVaultsByHost([
+      { id: "local-1", kind: "local", ready: true },
+      {
+        id: "wiki-remote",
+        kind: "remote",
+        gateway_url: "http://100.64.195.4:8090",
+        instance_id: "inst_90",
+        remote_host: "user-R485I",
+        ready: true,
+      },
+      {
+        id: "wiki-safe",
+        kind: "remote",
+        gateway_url: "http://100.64.195.4:8090",
+        instance_id: "inst_90",
+        remote_host: "user-R485I",
+        disconnected: true,
+        ready: false,
+      },
+      {
+        id: "dt-1",
+        kind: "remote",
+        gateway_url: "http://100.107.247.119:8090",
+        instance_id: "inst_dgx",
+        remote_host: "spark-3f84",
+        ready: true,
+      },
+      {
+        id: "dt-2",
+        kind: "remote",
+        gateway_url: "http://100.107.247.119:8090",
+        instance_id: "inst_dgx",
+        access_revoked: true,
+        ready: false,
+      },
+      {
+        id: "mystery",
+        kind: "remote",
+        gateway_url: "http://10.0.0.5:8090/",
+        ready: false,
+      },
+    ]);
+
+    assert.equal(groups.length, 3);
+    assert.equal(groups[0].hostLabel, "user-R485I");
+    assert.equal(groups[0].gatewayAddress, "100.64.195.4:8090");
+    assert.deepEqual(groups[0].connectedIds, ["wiki-remote"]);
+    assert.deepEqual(groups[0].disconnectedIds, ["wiki-safe"]);
+    assert.equal(groups[0].revokedCount, 0);
+
+    assert.equal(groups[1].hostLabel, "spark-3f84");
+    assert.equal(groups[1].connectedCount, 1);
+    assert.equal(groups[1].revokedCount, 1);
+    assert.deepEqual(groups[1].revokedIds, ["dt-2"]);
+
+    assert.equal(groups[2].hostLabel, "10.0.0.5:8090");
+    assert.equal(groups[2].errorCount, 1);
+    assert.equal(formatRemoteHostBadge({ remote_host: "spark-3f84", gateway_url: "http://100.107.247.119:8090" }), "spark-3f84");
+    assert.equal(formatRemoteHostBadge({ gateway_url: "http://10.0.0.5:8090/" }), "10.0.0.5:8090");
   });
 });

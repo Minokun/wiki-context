@@ -1,4 +1,11 @@
-import { getBootstrapConfig, type ExportArtifactFormat } from "../platform/adapter";
+import {
+  getBootstrapConfig,
+  refreshBootstrapConfig,
+  type ExportArtifactFormat,
+} from "../platform/adapter";
+import { isStaleCsrfError } from "../utils/csrf";
+
+export { isStaleCsrfError };
 import type {
   GroupVaultMap,
   AgentArtifactEvent,
@@ -73,6 +80,31 @@ async function authHeaders(extra?: Record<string, string>): Promise<Record<strin
     h["X-WCTX-CSRF"] = boot.csrfToken;
   }
   return h;
+}
+
+async function authFetch(
+  pathOrUrl: string,
+  init: RequestInit,
+  extraHeaders?: Record<string, string>,
+  options?: RequestOptions,
+): Promise<Response> {
+  const resolveUrl = (baseUrl: string) =>
+    /^https?:\/\//i.test(pathOrUrl)
+      ? pathOrUrl
+      : `${baseUrl}${pathOrUrl.startsWith("/") ? pathOrUrl : `/${pathOrUrl}`}`;
+
+  let boot = await getBootstrapConfig();
+  let headers = await authHeaders(extraHeaders);
+  let resp = await fetchWithOptions(resolveUrl(boot.baseUrl), { ...init, headers }, options);
+  if (resp.status === 403) {
+    const peekText = await resp.clone().text().catch(() => "");
+    if (isStaleCsrfError(resp.status, peekText)) {
+      boot = await refreshBootstrapConfig();
+      headers = await authHeaders(extraHeaders);
+      resp = await fetchWithOptions(resolveUrl(boot.baseUrl), { ...init, headers }, options);
+    }
+  }
+  return resp;
 }
 
 export interface RequestOptions {
@@ -156,17 +188,14 @@ async function requestJson<T>(
   body?: unknown,
   options?: RequestOptions,
 ): Promise<T> {
-  const boot = await getBootstrapConfig();
-  const url = `${boot.baseUrl}${path}`;
   const isPost = body !== undefined;
-  const headers = await authHeaders(isPost ? { "Content-Type": "application/json" } : undefined);
-  const resp = await fetchWithOptions(
-    url,
+  const resp = await authFetch(
+    path,
     {
       method: isPost ? "POST" : "GET",
-      headers,
       body: isPost ? JSON.stringify(body) : undefined,
     },
+    isPost ? { "Content-Type": "application/json" } : undefined,
     options,
   );
   const text = await resp.text();
@@ -202,17 +231,14 @@ async function requestWorkspaceJson<T>(
   body?: unknown,
   options?: RequestOptions,
 ): Promise<T> {
-  const boot = await getBootstrapConfig();
-  const url = `${boot.baseUrl}${path}`;
   const isPost = body !== undefined;
-  const headers = await authHeaders(isPost ? { "Content-Type": "application/json" } : undefined);
-  const resp = await fetchWithOptions(
-    url,
+  const resp = await authFetch(
+    path,
     {
       method: isPost ? "POST" : "GET",
-      headers,
       body: isPost ? JSON.stringify(body) : undefined,
     },
+    isPost ? { "Content-Type": "application/json" } : undefined,
     options,
   );
   const text = await resp.text();
@@ -461,14 +487,8 @@ export const api = {
     error?: string;
     config: AssistantConfigResponse | null;
   }> => {
-    const boot = await getBootstrapConfig();
-    const headers = await authHeaders();
     const qs = options?.skipRemoteProbe ? "?skip_remote_probe=1" : "";
-    const resp = await fetchWithOptions(
-      `${boot.baseUrl}/api/assistant/config${qs}`,
-      { method: "GET", headers },
-      options,
-    );
+    const resp = await authFetch(`/api/assistant/config${qs}`, { method: "GET" }, undefined, options);
     if (resp.status === 404) {
       return { supported: false, config: null };
     }
@@ -512,15 +532,13 @@ export const api = {
     payload: { vault_ids: string[]; question: string },
     options?: RequestOptions,
   ): Promise<ResearchPlanResponse> => {
-    const boot = await getBootstrapConfig();
-    const headers = await authHeaders({ "Content-Type": "application/json" });
-    const resp = await fetchWithOptions(
-      `${boot.baseUrl}/api/assistant/research-plan`,
+    const resp = await authFetch(
+      "/api/assistant/research-plan",
       {
         method: "POST",
-        headers,
         body: JSON.stringify(payload),
       },
+      { "Content-Type": "application/json" },
       options,
     );
     const text = await resp.text();
@@ -581,13 +599,14 @@ export const api = {
     full_document?: boolean;
     heading?: string;
   }): Promise<CitationReadResponse> => {
-    const boot = await getBootstrapConfig();
-    const headers = await authHeaders({ "Content-Type": "application/json" });
-    const resp = await fetch(`${boot.baseUrl}/api/assistant/citation-read`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(payload),
-    });
+    const resp = await authFetch(
+      "/api/assistant/citation-read",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+      { "Content-Type": "application/json" },
+    );
     const text = await resp.text().catch(() => "");
     try {
       const parsed = text ? (JSON.parse(text) as CitationReadResponse) : { status: "invalid" as const };
@@ -605,12 +624,9 @@ export const api = {
     asset: string,
     signal?: AbortSignal,
   ): Promise<string> => {
-    const boot = await getBootstrapConfig();
-    const headers = await authHeaders();
     const qs = new URLSearchParams({ vault_id, source, asset });
-    const resp = await fetch(`${boot.baseUrl}/api/assistant/visual-asset?${qs.toString()}`, {
+    const resp = await authFetch(`/api/assistant/visual-asset?${qs.toString()}`, {
       method: "GET",
-      headers,
       signal,
     });
     if (!resp.ok) {
@@ -624,12 +640,9 @@ export const api = {
     source: string,
     signal?: AbortSignal,
   ): Promise<{ url: string; contentType: string }> => {
-    const boot = await getBootstrapConfig();
-    const headers = await authHeaders();
     const qs = new URLSearchParams({ vault_id, source });
-    const resp = await fetch(`${boot.baseUrl}/api/assistant/source-file?${qs.toString()}`, {
+    const resp = await authFetch(`/api/assistant/source-file?${qs.toString()}`, {
       method: "GET",
-      headers,
       signal,
     });
     if (!resp.ok) {
@@ -653,17 +666,14 @@ export const api = {
     dpi = 150,
     signal?: AbortSignal,
   ): Promise<string> => {
-    const boot = await getBootstrapConfig();
-    const headers = await authHeaders();
     const qs = new URLSearchParams({
       vault_id,
       source,
       page_num: String(page_num),
       dpi: String(dpi),
     });
-    const resp = await fetch(`${boot.baseUrl}/api/assistant/source-pdf-page?${qs.toString()}`, {
+    const resp = await authFetch(`/api/assistant/source-pdf-page?${qs.toString()}`, {
       method: "GET",
-      headers,
       signal,
     });
     if (!resp.ok) {
@@ -709,13 +719,14 @@ export const api = {
     citations?: AgentCitation[];
     format: "md" | "docx";
   }): Promise<{ blob: Blob; filename: string }> => {
-    const boot = await getBootstrapConfig();
-    const headers = await authHeaders({ "Content-Type": "application/json" });
-    const resp = await fetch(`${boot.baseUrl}/api/assistant/export-report`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(payload),
-    });
+    const resp = await authFetch(
+      "/api/assistant/export-report",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+      { "Content-Type": "application/json" },
+    );
     if (!resp.ok) {
       let msg = `导出失败 (HTTP ${resp.status})`;
       try {
@@ -796,14 +807,15 @@ export const api = {
   closeEphemeralWorkspace: async (ephemeral_ws_id: string, keepalive = false): Promise<void> => {
     const clean = ephemeral_ws_id.trim();
     if (!clean) return;
-    const boot = await getBootstrapConfig();
-    const headers = await authHeaders({ "Content-Type": "application/json" });
-    await fetch(`${boot.baseUrl}/api/assistant/workspace/close-ephemeral`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ ephemeral_ws_id: clean }),
-      keepalive,
-    }).catch(() => undefined);
+    await authFetch(
+      "/api/assistant/workspace/close-ephemeral",
+      {
+        method: "POST",
+        body: JSON.stringify({ ephemeral_ws_id: clean }),
+        keepalive,
+      },
+      { "Content-Type": "application/json" },
+    ).catch(() => undefined);
   },
   previewOfficeArtifact: (payload: {
     conv_id?: string;
@@ -818,14 +830,8 @@ export const api = {
     previewUrl: string,
     signal?: AbortSignal,
   ): Promise<string> => {
-    const boot = await getBootstrapConfig();
-    const headers = await authHeaders();
-    const fullUrl = /^https?:\/\//i.test(previewUrl)
-      ? previewUrl
-      : `${boot.baseUrl}${previewUrl.startsWith("/") ? previewUrl : `/${previewUrl}`}`;
-    const resp = await fetch(fullUrl, {
+    const resp = await authFetch(previewUrl, {
       method: "GET",
-      headers,
       signal,
     });
     if (!resp.ok) {
@@ -846,13 +852,14 @@ export const api = {
     citations?: AgentCitation[];
     format: ExportArtifactFormat;
   }): Promise<{ blob: Blob; filename: string }> => {
-    const boot = await getBootstrapConfig();
-    const headers = await authHeaders({ "Content-Type": "application/json" });
-    const resp = await fetch(`${boot.baseUrl}/api/assistant/export-artifact`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(payload),
-    });
+    const resp = await authFetch(
+      "/api/assistant/export-artifact",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+      { "Content-Type": "application/json" },
+    );
     if (!resp.ok) {
       let msg = `导出失败 (HTTP ${resp.status})`;
       try {
@@ -1305,6 +1312,53 @@ export const api = {
       disconnected: boolean;
       client_sync?: { client_id: string; client_name: string }[];
     }>("/api/remotes/reconnect", payload),
+  batchDisconnectRemotes: async (payload: { vault_ids: string[]; sync_clients?: boolean }) => {
+    try {
+      return await requestJson<{
+        disconnected_ids: string[];
+        count: number;
+        disconnected_at?: string;
+        client_sync?: { client_id: string; client_name: string }[];
+      }>("/api/remotes/batch-disconnect", payload);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!/404|not found/i.test(msg)) throw err;
+      const done: string[] = [];
+      const syncFlag = payload.sync_clients ?? true;
+      for (let i = 0; i < payload.vault_ids.length; i += 1) {
+        const vid = payload.vault_ids[i];
+        await api.disconnectRemote({ vault_id: vid, sync_clients: syncFlag && i === payload.vault_ids.length - 1 });
+        done.push(vid);
+      }
+      return { disconnected_ids: done, count: done.length };
+    }
+  },
+  batchReconnectRemotes: async (payload: { vault_ids: string[]; sync_clients?: boolean }) => {
+    try {
+      return await requestJson<{
+        reconnected_ids: string[];
+        failed: { vault_id: string; error: string }[];
+        count: number;
+        client_sync?: { client_id: string; client_name: string }[];
+      }>("/api/remotes/batch-reconnect", payload);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!/404|not found/i.test(msg)) throw err;
+      const done: string[] = [];
+      const failed: { vault_id: string; error: string }[] = [];
+      const syncFlag = payload.sync_clients ?? true;
+      for (let i = 0; i < payload.vault_ids.length; i += 1) {
+        const vid = payload.vault_ids[i];
+        try {
+          await api.reconnectRemote({ vault_id: vid, sync_clients: syncFlag && i === payload.vault_ids.length - 1 });
+          done.push(vid);
+        } catch (e) {
+          failed.push({ vault_id: vid, error: e instanceof Error ? e.message : String(e) });
+        }
+      }
+      return { reconnected_ids: done, failed, count: done.length };
+    }
+  },
 
   // Tokens & ACL
   createToken: (payload: {
@@ -1524,12 +1578,11 @@ export function subscribeLogStream(handlers: {
     while (!aborted) {
       controller = new AbortController();
       try {
-        const boot = await getBootstrapConfig();
-        const headers = await authHeaders(lastId > 0 ? { "Last-Event-ID": String(lastId) } : undefined);
-        const resp = await fetch(`${boot.baseUrl}/api/logs/stream?after_id=${lastId}`, {
-          headers,
-          signal: controller.signal,
-        });
+        const resp = await authFetch(
+          `/api/logs/stream?after_id=${lastId}`,
+          { signal: controller.signal },
+          lastId > 0 ? { "Last-Event-ID": String(lastId) } : undefined,
+        );
         if (!resp.ok || !resp.body) {
           throw new Error(`SSE HTTP ${resp.status}`);
         }
@@ -1629,14 +1682,15 @@ export async function streamAssistantAsk(
   },
   signal: AbortSignal,
 ): Promise<void> {
-  const boot = await getBootstrapConfig();
-  const headers = await authHeaders({ "Content-Type": "application/json" });
-  const resp = await fetch(`${boot.baseUrl}/api/assistant/ask`, {
-    method: "POST",
-    headers,
-    body: JSON.stringify(payload),
-    signal,
-  });
+  const resp = await authFetch(
+    "/api/assistant/ask",
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+      signal,
+    },
+    { "Content-Type": "application/json" },
+  );
 
   if (!resp.ok || !resp.body) {
     const text = await resp.text().catch(() => "");
@@ -1774,14 +1828,15 @@ export async function streamAgentAsk(
   },
   signal: AbortSignal,
 ): Promise<void> {
-  const boot = await getBootstrapConfig();
-  const headers = await authHeaders({ "Content-Type": "application/json" });
-  const resp = await fetch(`${boot.baseUrl}/api/assistant/agent-ask`, {
-    method: "POST",
-    headers,
-    body: JSON.stringify(payload),
-    signal,
-  });
+  const resp = await authFetch(
+    "/api/assistant/agent-ask",
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+      signal,
+    },
+    { "Content-Type": "application/json" },
+  );
 
   if (!resp.ok || !resp.body) {
     const text = await resp.text().catch(() => "");

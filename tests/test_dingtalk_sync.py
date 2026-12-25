@@ -1497,6 +1497,98 @@ class TestDingTalkSync(unittest.TestCase):
             self.assertEqual(r3["synced_count"], 1)
             self.assertEqual(exports, 2)
 
+    def test_legacy_doc_file_routes_to_drive_download_and_cleans_stub(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vdir = Path(tmp) / "vault_doc_dl"
+            init_vault(vdir, layout="zh", name="旧版Word测试")
+            cfg = VaultConfig.load(vdir)
+            nid = "OG9lyrgJPXnag1q0sLgxK4vPJzN67Mw4"
+            old_stub_rel = f"安装方案__{nid[:10]}.md"
+            old_stub_path = cfg.sources_root / old_stub_rel
+            old_stub_path.write_text(
+                "---\ntitle: \"安装方案\"\nsource_type: dingtalk_wiki_stub\nstub: true\n---\n\n# 安装方案\n",
+                encoding="utf-8",
+            )
+            (vdir / SYNC_STATE_FILENAME).write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "profile": "c1:u1",
+                        "source_type": "dingtalk_wiki",
+                        "target_id": "ws_doc",
+                        "items": {
+                            nid: {
+                                "rel_path": old_stub_rel,
+                                "hash": "old",
+                                "updated_at": "1731685255000",
+                                "kind": "stub",
+                                "status": "stub",
+                                "reason": "读取在线文档失败: 当前节点不是钉钉在线文档（扩展名=adoc）。当前文档类型：doc。",
+                                "retryable": True,
+                            }
+                        },
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+
+            seen_calls: list[tuple[str, str, list[str]]] = []
+
+            class _DocDownloadRunner:
+                def run_json(self, svc, sub, args=None, **_kw):
+                    extra = list(args or [])
+                    seen_calls.append((svc, sub, extra))
+                    if (svc, sub) == ("auth", "status"):
+                        return {"authenticated": True, "token_valid": True}
+                    if (svc, sub) == ("wiki", "+node-list"):
+                        return {
+                            "autoPageComplete": True,
+                            "nodes": [
+                                {
+                                    "nodeId": nid,
+                                    "name": "安装方案",
+                                    "extension": "doc",
+                                    "nodeType": "file",
+                                    "updateTime": "1731685255000",
+                                }
+                            ],
+                        }
+                    if (svc, sub) == ("doc", "+fetch"):
+                        raise AssertionError("Legacy .doc binary file must NOT call doc +fetch")
+                    raise AssertionError(f"Unexpected run_json call: {svc} {sub} {extra}")
+
+                def run_in_stage_dir(self, svc, sub, args_builder, *, rel_output, **_kw):
+                    seen_calls.append((svc, sub, args_builder(rel_output)))
+                    sdir = Path(tempfile.mkdtemp(prefix="doc-dl-"))
+                    out_file = sdir / rel_output
+                    out_file.parent.mkdir(parents=True, exist_ok=True)
+                    out_file.write_bytes(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1mock-doc")
+                    return {"ok": True}, sdir, [out_file]
+
+            rep = sync_dingtalk_wiki_to_vault(
+                _DocDownloadRunner(),  # type: ignore[arg-type]
+                profile="c1:u1",
+                workspace_id="ws_doc",
+                workspace_name="旧版Word空间",
+                vault_dir=vdir,
+                request_interval=0,
+                sleep_fn=lambda _s: None,
+                skip_vault_index=True,
+            )
+            self.assertEqual(rep["status"], "SUCCEEDED")
+            self.assertEqual(rep["synced_count"], 1)
+            self.assertEqual(rep["stub_count"], 0)
+            self.assertIn(("drive", "+download"), [(s, c) for s, c, _ in seen_calls])
+            self.assertNotIn(("doc", "+fetch"), [(s, c) for s, c, _ in seen_calls])
+            expected_doc = cfg.sources_root / f"安装方案__{nid[:10]}.doc"
+            self.assertTrue(expected_doc.is_file())
+            self.assertFalse(old_stub_path.exists())
+            saved_state = json.loads((vdir / SYNC_STATE_FILENAME).read_text(encoding="utf-8"))
+            self.assertEqual(saved_state["items"][nid]["kind"], "file")
+            self.assertEqual(saved_state["items"][nid]["status"], "synced")
+            self.assertEqual(saved_state["items"][nid]["rel_path"], expected_doc.name)
+
 
 if __name__ == "__main__":
     unittest.main()

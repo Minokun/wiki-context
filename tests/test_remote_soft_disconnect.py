@@ -309,6 +309,71 @@ class TestRemoteSoftDisconnect(unittest.TestCase):
         clients = {c["id"]: c for c in inspect_all_clients(home=self.cli_home)}
         self.assertIn("market", clients["claude"]["configured_servers"])
 
+    def test_remote_host_metadata_and_batch_disconnect_reconnect(self) -> None:
+        # Seed node metadata in remotes.json: wiki-remote matched by instance_id, market matched by gateway_url fallback
+        rem_path = self.cli_cfg / "remotes.json"
+        rem_doc = json.loads(rem_path.read_text(encoding="utf-8"))
+        rem_doc["nodes"] = {
+            "inst_spark": {
+                "instance_id": "inst_spark",
+                "host": "spark-3f84",
+                "active_url": self.srv_url,
+                "urls": [self.srv_url],
+            }
+        }
+        rem_path.write_text(json.dumps(rem_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        con_path = self.cli_cfg / "console.json"
+        con_doc = json.loads(con_path.read_text(encoding="utf-8"))
+        for v in con_doc["vaults"]:
+            if v["id"] == "wiki-remote":
+                v["instance_id"] = "inst_spark"
+            else:
+                v.pop("instance_id", None)
+        con_path.write_text(json.dumps(con_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        listed = {v["id"]: v for v in self.state.list_vaults_detailed(skip_remote_probe=True)}
+        self.assertEqual(listed["wiki-remote"]["remote_host"], "spark-3f84")
+        self.assertEqual(listed["market"]["remote_host"], "spark-3f84")
+
+        console_srv = create_console_server(self.state, host="127.0.0.1", port=0)
+        base = f"http://127.0.0.1:{console_srv.server_address[1]}"
+        threading.Thread(target=console_srv.serve_forever, daemon=True).start()
+        try:
+            csrf = _fetch_csrf(base)
+            st, disc = _post_json(
+                f"{base}/api/remotes/batch-disconnect",
+                {"vault_ids": ["wiki-remote", "market"], "sync_clients": True},
+                csrf=csrf,
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(disc["count"], 2)
+            self.assertEqual(set(disc["disconnected_ids"]), {"wiki-remote", "market"})
+
+            after_disc = {v["id"]: v for v in self.state.list_vaults_detailed(skip_remote_probe=True)}
+            self.assertTrue(after_disc["wiki-remote"]["disconnected"])
+            self.assertTrue(after_disc["market"]["disconnected"])
+            rem_after = json.loads(rem_path.read_text(encoding="utf-8"))
+            self.assertIn("wiki-remote", rem_after["credentials"])
+            self.assertIn("market", rem_after["credentials"])
+
+            st, reconn = _post_json(
+                f"{base}/api/remotes/batch-reconnect",
+                {"vault_ids": ["wiki-remote", "market"], "sync_clients": True},
+                csrf=csrf,
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(reconn["count"], 2)
+            self.assertEqual(reconn["failed"], [])
+            after_reconn = {v["id"]: v for v in self.state.list_vaults_detailed(skip_remote_probe=True)}
+            self.assertFalse(after_reconn["wiki-remote"]["disconnected"])
+            self.assertFalse(after_reconn["market"]["disconnected"])
+            self.assertTrue(after_reconn["wiki-remote"]["ready"])
+            self.assertTrue(after_reconn["market"]["ready"])
+        finally:
+            console_srv.shutdown()
+            console_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

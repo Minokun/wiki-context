@@ -727,7 +727,7 @@ class TestDingTalkChatSync(unittest.TestCase):
             info_calls = [args for svc, sub, args in fb_runner.calls if (svc, sub) == ("chat", "+conversation-info")]
             self.assertTrue(all("--group" in args for args in info_calls))
             cm_calls = [args for svc, sub, args in fb_runner.calls if (svc, sub) == ("chat", "+chat-messages")]
-            self.assertIn("--page-all", cm_calls[0])
+            self.assertNotIn("--page-all", cm_calls[0])
             self.assertIn("--no-reactions", cm_calls[0])
             self.assertEqual(cm_calls[1][cm_calls[1].index("--page-token") + 1], "t1")
             md_fb = next((VaultConfig.load(vdir).sources_root / "groups").rglob("*.md")).read_text(encoding="utf-8")
@@ -841,10 +841,16 @@ class TestDingTalkChatSync(unittest.TestCase):
             self.assertEqual(rep_fb["status"], "SUCCEEDED")
             self.assertEqual(rep_fb["fetch_mode"], "per_group_fallback")
             self.assertEqual(rep_fb["synced_count"], 1)
-            la_args = next(args for svc, sub, args in fb_runner.calls if (svc, sub) == ("chat", "message"))
-            start_dt = datetime.fromisoformat(la_args[la_args.index("--start") + 1])
-            end_dt = datetime.fromisoformat(la_args[la_args.index("--end") + 1])
-            self.assertGreaterEqual((end_dt - start_dt).total_seconds(), 89 * 86400)
+            la_calls = [args for svc, sub, args in fb_runner.calls if (svc, sub) == ("chat", "message")]
+            self.assertGreaterEqual(len(la_calls), 2)
+            for args in la_calls:
+                self.assertNotIn("--page-all", args)
+                s_dt = datetime.fromisoformat(args[args.index("--start") + 1])
+                e_dt = datetime.fromisoformat(args[args.index("--end") + 1])
+                self.assertLessEqual((e_dt - s_dt).total_seconds(), 14 * 86400 + 60)
+            earliest_start = min(datetime.fromisoformat(a[a.index("--start") + 1]) for a in la_calls)
+            latest_end = max(datetime.fromisoformat(a[a.index("--end") + 1]) for a in la_calls)
+            self.assertGreaterEqual((latest_end - earliest_start).total_seconds(), 89 * 86400)
 
             # Routine 24h edit sweep after high_water_ms > 0 caps lookback at 7 days even when edit_lookback_days=90
             con = sqlite3.connect(str(vdir / WAL_DB_FILENAME))
@@ -869,6 +875,302 @@ class TestDingTalkChatSync(unittest.TestCase):
             r_start = datetime.fromisoformat(r_args[r_args.index("--start") + 1])
             r_end = datetime.fromisoformat(r_args[r_args.index("--end") + 1])
             self.assertLessEqual((r_end - r_start).total_seconds(), 7 * 86400 + 60)
+
+    def test_single_page_pagination_never_uses_page_all_and_emits_progress(self) -> None:
+        class _MultiPageRunner(_MockChatRunner):
+            def run_json(self, service: str, subcommand: str, args: list[str] | None = None, **_kw):
+                extra = list(args or [])
+                self.calls.append((service, subcommand, extra))
+                if (service, subcommand) == ("auth", "status"):
+                    return {"authenticated": True, "token_valid": True}
+                if (service, subcommand) == ("chat", "message"):
+                    cur = extra[extra.index("--cursor") + 1] if "--cursor" in extra else "0"
+                    pages = {
+                        "0": {
+                            "result": {
+                                "hasMore": True,
+                                "nextCursor": "cur_2",
+                                "conversationMessagesList": [
+                                    {
+                                        "openConversationId": "cid_mp",
+                                        "singleChat": False,
+                                        "title": "分页群",
+                                        "messages": [
+                                            {"messageId": "mp_1", "createTime": "2026-12-20 10:00:00", "sender": "A", "text": "p1"}
+                                        ],
+                                    }
+                                ],
+                            }
+                        },
+                        "cur_2": {
+                            "result": {
+                                "hasMore": True,
+                                "nextCursor": "cur_3",
+                                "conversationMessagesList": [
+                                    {
+                                        "openConversationId": "cid_mp",
+                                        "singleChat": False,
+                                        "title": "分页群",
+                                        "messages": [
+                                            {"messageId": "mp_2", "createTime": "2026-12-20 10:05:00", "sender": "B", "text": "p2"}
+                                        ],
+                                    }
+                                ],
+                            }
+                        },
+                        "cur_3": {
+                            "result": {
+                                "hasMore": False,
+                                "nextCursor": "",
+                                "conversationMessagesList": [
+                                    {
+                                        "openConversationId": "cid_mp",
+                                        "singleChat": False,
+                                        "title": "分页群",
+                                        "messages": [
+                                            {"messageId": "mp_3", "createTime": "2026-12-20 10:10:00", "sender": "C", "text": "p3"}
+                                        ],
+                                    }
+                                ],
+                            }
+                        },
+                    }
+                    return pages[cur]
+                if (service, subcommand) == ("chat", "+my-groups"):
+                    cur = extra[extra.index("--cursor") + 1] if "--cursor" in extra else ""
+                    if not cur:
+                        return {
+                            "complete": False,
+                            "hasMore": True,
+                            "nextCursor": "g_cur_2",
+                            "groups": [{"conversationId": "g1", "name": "群1", "type": "NORMAL_GROUP"}],
+                        }
+                    return {
+                        "complete": True,
+                        "hasMore": False,
+                        "nextCursor": "",
+                        "groups": [{"conversationId": "g2", "name": "群2", "type": "NORMAL_GROUP"}],
+                    }
+                return super().run_json(service, subcommand, args, **_kw)
+
+        runner = _MultiPageRunner()
+        g_res = list_dingtalk_groups(runner, profile="c1:u1", request_interval=0, sleep_fn=lambda _s: None)  # type: ignore[arg-type]
+        self.assertTrue(g_res["complete"])
+        self.assertEqual([g["conversation_id"] for g in g_res["groups"]], ["g1", "g2"])
+        mg_calls = [args for svc, sub, args in runner.calls if (svc, sub) == ("chat", "+my-groups")]
+        self.assertEqual(mg_calls, [[], ["--cursor", "g_cur_2"]])
+        for args in mg_calls:
+            self.assertNotIn("--page-all", args)
+
+        events: list[dict] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            vdir = Path(tmp) / "vault_mp"
+            init_vault(vdir, layout="zh", name="分页测试")
+            rep = sync_dingtalk_chat_to_vault(
+                runner,  # type: ignore[arg-type]
+                profile="c1:u1",
+                vault_dir=vdir,
+                chat_scope_mode="all_groups",
+                request_interval=0,
+                sleep_fn=lambda _s: None,
+                on_progress=events.append,
+                skip_vault_index=True,
+            )
+            self.assertEqual(rep["status"], "SUCCEEDED")
+            self.assertEqual(rep["synced_count"], 3)
+            la_calls = [args for svc, sub, args in runner.calls if (svc, sub) == ("chat", "message")]
+            self.assertEqual(len(la_calls), 3)
+            for args in la_calls:
+                self.assertNotIn("--page-all", args)
+            self.assertNotIn("--cursor", la_calls[0])
+            self.assertEqual(la_calls[1][la_calls[1].index("--cursor") + 1], "cur_2")
+            self.assertEqual(la_calls[2][la_calls[2].index("--cursor") + 1], "cur_3")
+            listing_ev = [e for e in events if e.get("phase") == "listing" and "第" in str(e.get("current") or "")]
+            self.assertGreaterEqual(len(listing_ev), 3)
+
+    def test_90_day_windowing_mid_sync_failure_flushes_partial_and_resumes(self) -> None:
+        class _WindowedRunner:
+            def __init__(self, fail_window_idx: int | None = None) -> None:
+                self.fail_window_idx = fail_window_idx
+                self.calls: list[tuple[str, str, list[str]]] = []
+                self.window_order: list[tuple[str, str]] = []
+
+            def run_json(self, service: str, subcommand: str, args: list[str] | None = None, **_kw):
+                extra = list(args or [])
+                self.calls.append((service, subcommand, extra))
+                if (service, subcommand) == ("auth", "status"):
+                    return {"authenticated": True, "token_valid": True}
+                if (service, subcommand) == ("chat", "message"):
+                    s_iso = extra[extra.index("--start") + 1]
+                    e_iso = extra[extra.index("--end") + 1]
+                    cur = extra[extra.index("--cursor") + 1] if "--cursor" in extra else "0"
+                    key = (s_iso, e_iso)
+                    if key not in self.window_order:
+                        self.window_order.append(key)
+                    w_idx = self.window_order.index(key)
+                    s_dt = datetime.fromisoformat(s_iso)
+                    msg_ts_1 = int((s_dt + timedelta(hours=2)).timestamp() * 1000)
+                    msg_ts_2 = int((s_dt + timedelta(hours=4)).timestamp() * 1000)
+                    if self.fail_window_idx is not None and w_idx == self.fail_window_idx:
+                        if cur == "0":
+                            return {
+                                "result": {
+                                    "hasMore": True,
+                                    "nextCursor": "w_fail_p2",
+                                    "conversationMessagesList": [
+                                        {
+                                            "openConversationId": "cid_win",
+                                            "singleChat": False,
+                                            "title": "分窗群",
+                                            "messages": [
+                                                {
+                                                    "messageId": f"wf_{w_idx}_p1",
+                                                    "sentAt": msg_ts_1,
+                                                    "sender": "Alice",
+                                                    "text": f"窗口{w_idx}第1页",
+                                                }
+                                            ],
+                                        }
+                                    ],
+                                }
+                            }
+                        raise DwsError("dws chat message 执行超时（>45s）", category="runtime", reason="timeout", retryable=False)
+                    return {
+                        "result": {
+                            "hasMore": False,
+                            "nextCursor": "",
+                            "conversationMessagesList": [
+                                {
+                                    "openConversationId": "cid_win",
+                                    "singleChat": False,
+                                    "title": "分窗群",
+                                    "messages": [
+                                        {
+                                            "messageId": f"w_{self.fail_window_idx is None}_{w_idx}",
+                                            "sentAt": msg_ts_2,
+                                            "sender": "Bob",
+                                            "text": f"窗口{w_idx}消息",
+                                        }
+                                    ],
+                                }
+                            ],
+                        }
+                    }
+                raise AssertionError(f"Unexpected call: {service} {subcommand} {extra}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vdir = Path(tmp) / "vault_win"
+            init_vault(vdir, layout="zh", name="分窗断点测试")
+            runner1 = _WindowedRunner(fail_window_idx=2)
+            rep1 = sync_dingtalk_chat_to_vault(
+                runner1,  # type: ignore[arg-type]
+                profile="c1:u1",
+                vault_dir=vdir,
+                chat_scope_mode="all_groups",
+                edit_lookback_days=90,
+                request_interval=0,
+                sleep_fn=lambda _s: None,
+                skip_vault_index=True,
+            )
+            self.assertEqual(rep1["status"], "PARTIAL_STALE")
+            self.assertFalse(rep1["listing_complete"])
+            self.assertGreaterEqual(len(runner1.window_order), 4)
+            # Windows 0, 1 clean + window 2 page 1 partial + remaining clean windows all flushed
+            con = sqlite3.connect(str(vdir / WAL_DB_FILENAME))
+            try:
+                msg_ids = {r[0] for r in con.execute("SELECT msg_id FROM messages").fetchall()}
+                self.assertIn("w_False_0", msg_ids)
+                self.assertIn("w_False_1", msg_ids)
+                self.assertIn("wf_2_p1", msg_ids)
+                cur_row = con.execute(
+                    "SELECT high_water_ms, last_lookback_at FROM cursors WHERE scope_key = 'all_groups'"
+                ).fetchone()
+                self.assertIsNotNone(cur_row)
+                hw_after_fail, lb_after_fail = int(cur_row[0]), float(cur_row[1])
+                expected_w1_end_ms = int(datetime.fromisoformat(runner1.window_order[1][1]).timestamp() * 1000)
+                w2_end_ms = int(datetime.fromisoformat(runner1.window_order[2][1]).timestamp() * 1000)
+                self.assertGreaterEqual(hw_after_fail, expected_w1_end_ms - 1000)
+                self.assertLess(hw_after_fail, w2_end_ms)
+                self.assertEqual(lb_after_fail, 0.0)
+            finally:
+                con.close()
+
+            shards = list((VaultConfig.load(vdir).sources_root / "groups").rglob("*.md"))
+            self.assertGreaterEqual(len(shards), 3)
+
+            # Follow-up sync resumes from window 2 end - OVERLAP_MS (not 90 days ago)
+            runner2 = _WindowedRunner(fail_window_idx=None)
+            rep2 = sync_dingtalk_chat_to_vault(
+                runner2,  # type: ignore[arg-type]
+                profile="c1:u1",
+                vault_dir=vdir,
+                chat_scope_mode="all_groups",
+                edit_lookback_days=90,
+                request_interval=0,
+                sleep_fn=lambda _s: None,
+                skip_vault_index=True,
+            )
+            self.assertEqual(rep2["status"], "SUCCEEDED")
+            self.assertTrue(rep2["listing_complete"])
+            resume_start_ms = int(datetime.fromisoformat(runner2.window_order[0][0]).timestamp() * 1000)
+            self.assertEqual(resume_start_ms, ((hw_after_fail - 5 * 60 * 1000) // 1000) * 1000)
+            self.assertLess(len(runner2.window_order), len(runner1.window_order))
+
+            con = sqlite3.connect(str(vdir / WAL_DB_FILENAME))
+            try:
+                cur_row2 = con.execute(
+                    "SELECT high_water_ms, last_lookback_at FROM cursors WHERE scope_key = 'all_groups'"
+                ).fetchone()
+                self.assertIsNotNone(cur_row2)
+                self.assertGreater(int(cur_row2[0]), hw_after_fail)
+                self.assertGreater(float(cur_row2[1]), 0.0)
+            finally:
+                con.close()
+
+    def test_cursor_cycle_guard_breaks_cleanly(self) -> None:
+        class _CycleRunner(_MockChatRunner):
+            def run_json(self, service: str, subcommand: str, args: list[str] | None = None, **_kw):
+                extra = list(args or [])
+                self.calls.append((service, subcommand, extra))
+                if (service, subcommand) == ("auth", "status"):
+                    return {"authenticated": True, "token_valid": True}
+                if (service, subcommand) == ("chat", "message"):
+                    return {
+                        "result": {
+                            "hasMore": True,
+                            "nextCursor": "stuck_cursor",
+                            "conversationMessagesList": [],
+                        }
+                    }
+                if (service, subcommand) == ("chat", "+my-groups"):
+                    return {
+                        "complete": False,
+                        "hasMore": True,
+                        "nextCursor": "stuck_g_cursor",
+                        "groups": [{"conversationId": "g_cyc", "name": "循环群", "type": "NORMAL_GROUP"}],
+                    }
+                raise AssertionError(f"Unexpected call: {service} {subcommand} {extra}")
+
+        runner = _CycleRunner()
+        g_res = list_dingtalk_groups(runner, profile="c1:u1", request_interval=0, sleep_fn=lambda _s: None)  # type: ignore[arg-type]
+        self.assertFalse(g_res["complete"])
+        self.assertEqual(len([1 for s, c, _ in runner.calls if (s, c) == ("chat", "+my-groups")]), 2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vdir = Path(tmp) / "vault_cyc"
+            init_vault(vdir, layout="zh", name="游标防环测试")
+            rep = sync_dingtalk_chat_to_vault(
+                runner,  # type: ignore[arg-type]
+                profile="c1:u1",
+                vault_dir=vdir,
+                chat_scope_mode="all_groups",
+                request_interval=0,
+                sleep_fn=lambda _s: None,
+                skip_vault_index=True,
+            )
+            self.assertEqual(rep["status"], "PARTIAL_STALE")
+            self.assertFalse(rep["listing_complete"])
+            self.assertEqual(len([1 for s, c, _ in runner.calls if (s, c) == ("chat", "message")]), 2)
 
 
 if __name__ == "__main__":

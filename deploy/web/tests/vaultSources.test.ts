@@ -1,6 +1,10 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { buildVaultSourceOptions, hasSourceAttention } from "../src/utils/vaultSources.ts";
+import {
+  buildConfiguredSourceChips,
+  buildVaultSourceOptions,
+  hasSourceAttention,
+} from "../src/utils/vaultSources.ts";
 import type {
   DingTalkStatusResponse,
   FeishuStatusResponse,
@@ -254,5 +258,99 @@ describe("vaultSources registry helpers", () => {
       },
     }).find((o) => o.id === "feishu")!;
     assert.equal(fsBound.badgeLabel, "已连接 · 1 个库");
+  });
+
+  it("builds configured source chips only for configured categories with multi-connection counts", () => {
+    assert.deepEqual(buildConfiguredSourceChips(), []);
+
+    const chips = buildConfiguredSourceChips({
+      dingtalkStatus: makeDingTalkStatus({
+        authenticated: true,
+        needs_profile_pick: true,
+      }),
+      nasStatus: {
+        connections: [
+          {
+            id: "nas-1",
+            name: "群晖94",
+            protocol: "synology",
+            base_url: "http://10.0.0.94:5000",
+            username: "u",
+            has_password: true,
+            password_masked: "••••",
+            insecure_tls: true,
+            vault_count: 1,
+            updated_at: "",
+          },
+          {
+            id: "nas-2",
+            name: "群晖95",
+            protocol: "synology",
+            base_url: "http://10.0.0.95:5000",
+            username: "u",
+            has_password: true,
+            password_masked: "••••",
+            insecure_tls: true,
+            vault_count: 1,
+            updated_at: "",
+          },
+        ],
+        connected_vaults: [
+          {
+            vault_id: "nas-v1",
+            name: "研发",
+            connection_id: "nas-1",
+            protocol: "synology",
+            remote_path: "/rd",
+            last_synced_at: "",
+          },
+          {
+            vault_id: "nas-v2",
+            name: "市场",
+            connection_id: "nas-2",
+            protocol: "synology",
+            remote_path: "/mkt",
+            last_synced_at: "",
+          },
+        ],
+      },
+      svnStatus: {
+        connections: [
+          {
+            id: "svn-1",
+            name: "项目库",
+            repo_url: "https://svn.local/pm",
+            username: "u",
+            has_password: true,
+            password_masked: "••••",
+            insecure_tls: true,
+            last_revision: "100",
+            vault_count: 0,
+            updated_at: "",
+          },
+        ],
+        connected_vaults: [],
+      },
+      feishuStatus: {
+        connections: [],
+        connected_vaults: [],
+      },
+      imaStatus: makeImaStatus({
+        has_credentials: true,
+        vaults: [{ vault_id: "ima-1", name: "个人笔记", ima_kb_id: "k1" }],
+      }),
+    });
+
+    assert.deepEqual(
+      chips.map((c) => c.id),
+      ["dingtalk", "nas", "svn", "ima"],
+    );
+    assert.equal(chips[0].tone, "attention");
+    assert.equal(chips[0].summary, "待选组织");
+    assert.equal(chips[1].summary, "2 台 · 2 个库");
+    assert.equal(chips[1].detail, "群晖94、群晖95");
+    assert.equal(chips[2].summary, "1 个仓库");
+    assert.equal(chips[2].detail, "项目库");
+    assert.equal(chips[3].summary, "1 个库");
   });
 });

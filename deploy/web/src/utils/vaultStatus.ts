@@ -470,3 +470,103 @@ export function buildVaultCallDistribution(
     activeItems,
   };
 }
+
+/** Resolve primary card danger action: connected remote vaults soft-disconnect instead of hard-remove. */
+export function getVaultCardRemoteAction(
+  v: Pick<VaultInfo, "kind" | "disconnected" | "access_revoked">,
+): "disconnect" | "remove" {
+  if (v.kind === "remote" && !v.disconnected && !v.access_revoked) {
+    return "disconnect";
+  }
+  return "remove";
+}
+
+function stripGatewayUrl(raw?: string): string {
+  return (raw || "")
+    .trim()
+    .replace(/^https?:\/\//i, "")
+    .replace(/\/+$/, "");
+}
+
+export function formatRemoteHostBadge(
+  v: Pick<VaultInfo, "remote_host" | "gateway_url">,
+): string {
+  const host = (v.remote_host || "").trim();
+  if (host) return host;
+  return stripGatewayUrl(v.gateway_url) || "远程主机";
+}
+
+export type RemoteHostVaultInput = Pick<
+  VaultInfo,
+  | "id"
+  | "kind"
+  | "gateway_url"
+  | "mcp_url"
+  | "instance_id"
+  | "remote_host"
+  | "disconnected"
+  | "access_revoked"
+  | "ready"
+>;
+
+export interface RemoteHostGroup<T extends RemoteHostVaultInput = RemoteHostVaultInput> {
+  key: string;
+  hostLabel: string;
+  gatewayAddress: string;
+  vaults: T[];
+  connectedIds: string[];
+  disconnectedIds: string[];
+  revokedIds: string[];
+  connectedCount: number;
+  disconnectedCount: number;
+  revokedCount: number;
+  errorCount: number;
+}
+
+/** Group remote vaults by host instance_id (or gateway address fallback) with per-host status counts. */
+export function groupRemoteVaultsByHost<T extends RemoteHostVaultInput>(
+  vaults: readonly T[],
+): RemoteHostGroup<T>[] {
+  const map = new Map<string, RemoteHostGroup<T>>();
+  for (const v of vaults) {
+    if (v.kind !== "remote") continue;
+    const gwAddr = stripGatewayUrl(v.gateway_url || v.mcp_url?.replace(/\/mcp\/[^/]+$/, ""));
+    const inst = (v.instance_id || "").trim();
+    const key = inst || gwAddr || v.id;
+    let group = map.get(key);
+    if (!group) {
+      group = {
+        key,
+        hostLabel: (v.remote_host || "").trim() || gwAddr || "未知远程主机",
+        gatewayAddress: gwAddr,
+        vaults: [],
+        connectedIds: [],
+        disconnectedIds: [],
+        revokedIds: [],
+        connectedCount: 0,
+        disconnectedCount: 0,
+        revokedCount: 0,
+        errorCount: 0,
+      };
+      map.set(key, group);
+    } else if (group.hostLabel === group.gatewayAddress && (v.remote_host || "").trim()) {
+      group.hostLabel = (v.remote_host || "").trim();
+    } else if (!group.gatewayAddress && gwAddr) {
+      group.gatewayAddress = gwAddr;
+    }
+
+    group.vaults.push(v);
+    if (v.disconnected) {
+      group.disconnectedIds.push(v.id);
+      group.disconnectedCount += 1;
+    } else if (v.access_revoked) {
+      group.revokedIds.push(v.id);
+      group.revokedCount += 1;
+    } else {
+      group.connectedIds.push(v.id);
+      group.connectedCount += 1;
+      if (!v.ready) group.errorCount += 1;
+    }
+  }
+  return Array.from(map.values());
+}

@@ -35,6 +35,7 @@ import {
   isHubTopologyEffective,
   summarizePreviewDiff,
 } from "../utils/clientTopology";
+import { groupRemoteVaultsByHost, type RemoteHostGroup } from "../utils/vaultStatus";
 import {
   DEFAULT_FALLBACK_URL,
   getDetectedEndpointCandidates,
@@ -154,6 +155,10 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
     [vaults],
   );
   const remoteVaults = useMemo(() => vaults.filter((v) => v.kind === "remote"), [vaults]);
+  const remoteHostGroups = useMemo(() => groupRemoteVaultsByHost(remoteVaults), [remoteVaults]);
+  const [hostBatchBusy, setHostBatchBusy] = useState<
+    Record<string, "disconnect" | "reconnect" | "">
+  >({});
   const disconnectedRemoteCount = useMemo(
     () => remoteVaults.filter((v) => Boolean(v.disconnected)).length,
     [remoteVaults],
@@ -760,6 +765,59 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
       onToast("error", e instanceof Error ? e.message : String(e));
     } finally {
       setRemoteBusy((prev) => ({ ...prev, [v.id]: "" }));
+    }
+  };
+
+  const handleBatchDisconnectHost = async (group: RemoteHostGroup<VaultInfo>) => {
+    if (group.connectedIds.length === 0 || hostBatchBusy[group.key]) return;
+    setHostBatchBusy((prev) => ({ ...prev, [group.key]: "disconnect" }));
+    try {
+      const res = await api.batchDisconnectRemotes({
+        vault_ids: group.connectedIds,
+        sync_clients: true,
+      });
+      setConfirmDisconnectId(null);
+      onToast(
+        "info",
+        `已一键断开「${group.hostLabel}」的 ${res.count} 个远程库（已置灰保留，可随时一键重连）`,
+      );
+      onRefresh();
+    } catch (e) {
+      onToast("error", e instanceof Error ? e.message : String(e));
+    } finally {
+      setHostBatchBusy((prev) => ({ ...prev, [group.key]: "" }));
+    }
+  };
+
+  const handleBatchReconnectHost = async (group: RemoteHostGroup<VaultInfo>) => {
+    const targetIds = [...group.disconnectedIds, ...group.revokedIds];
+    if (targetIds.length === 0 || hostBatchBusy[group.key]) return;
+    setHostBatchBusy((prev) => ({ ...prev, [group.key]: "reconnect" }));
+    try {
+      const res = await api.batchReconnectRemotes({
+        vault_ids: targetIds,
+        sync_clients: true,
+      });
+      setConfirmDisconnectId(null);
+      setConfirmRemoveId(null);
+      if (res.failed.length > 0 && res.count === 0) {
+        onToast("error", `重连「${group.hostLabel}」失败：${res.failed[0].error}`);
+      } else if (res.failed.length > 0) {
+        onToast(
+          "info",
+          `已重连「${group.hostLabel}」${res.count} 个库，${res.failed.length} 个未恢复（${res.failed[0].error}）`,
+        );
+      } else {
+        onToast(
+          "success",
+          `已一键重连「${group.hostLabel}」的 ${res.count} 个远程库，并已同步本机 AI 工具`,
+        );
+      }
+      onRefresh();
+    } catch (e) {
+      onToast("error", e instanceof Error ? e.message : String(e));
+    } finally {
+      setHostBatchBusy((prev) => ({ ...prev, [group.key]: "" }));
     }
   };
 
@@ -1535,14 +1593,77 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
                   </h2>
                   <p className="text-xs text-[var(--ink-muted)]">
                     {disconnectedRemoteCount > 0 || revokedRemoteCount > 0
-                      ? `共登记 ${remoteVaults.length} 个远程共享知识库（${remoteVaults.length - disconnectedRemoteCount - revokedRemoteCount} 个已连接${revokedRemoteCount > 0 ? ` · ${revokedRemoteCount} 个权限已收回` : ""}${disconnectedRemoteCount > 0 ? ` · ${disconnectedRemoteCount} 个已断开，可随时一键重连` : ""}）`
-                      : `共接入 ${remoteVaults.length} 个远程共享知识库，可在此直接更新访问密钥、修改地址、测试连通或断开连接`}
+                      ? `共 ${remoteHostGroups.length} 台主机 · ${remoteVaults.length} 个库（${remoteVaults.length - disconnectedRemoteCount - revokedRemoteCount} 个已连接${revokedRemoteCount > 0 ? ` · ${revokedRemoteCount} 个权限已收回` : ""}${disconnectedRemoteCount > 0 ? ` · ${disconnectedRemoteCount} 个已断开，可随时一键重连` : ""}）`
+                      : `共 ${remoteHostGroups.length} 台主机 · ${remoteVaults.length} 个远程共享知识库，可按主机一键全部断开/重连，或单独更新密钥与测试连通`}
                   </p>
                 </div>
               </div>
 
-              <div className="space-y-2.5">
-                {remoteVaults.map((rv) => {
+              <div className="space-y-4">
+                {remoteHostGroups.map((group) => {
+                  const hostBusy = hostBatchBusy[group.key] || "";
+                  const reconnectableCount = group.disconnectedIds.length + group.revokedIds.length;
+                  return (
+                    <div
+                      key={group.key}
+                      className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)]/80 p-3.5"
+                    >
+                      <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-2.5">
+                        <div className="flex min-w-0 flex-wrap items-center gap-2">
+                          <Server className="h-4 w-4 shrink-0 text-[var(--accent)]" />
+                          <span className="text-[13px] font-bold text-[var(--ink-primary)]">
+                            {group.hostLabel}
+                          </span>
+                          {group.gatewayAddress && group.gatewayAddress !== group.hostLabel && (
+                            <span className="rounded bg-[var(--bg-muted)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--ink-secondary)]">
+                              {group.gatewayAddress}
+                            </span>
+                          )}
+                          <span className="text-[11px] text-[var(--ink-muted)]">
+                            共 {group.vaults.length} 个库 · {group.connectedCount} 已连接
+                            {group.disconnectedCount > 0 ? ` · ${group.disconnectedCount} 已断开` : ""}
+                            {group.revokedCount > 0 ? ` · ${group.revokedCount} 权限收回` : ""}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {reconnectableCount > 0 && (
+                            <button
+                              type="button"
+                              disabled={Boolean(hostBusy)}
+                              onClick={() => void handleBatchReconnectHost(group)}
+                              className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
+                            >
+                              {hostBusy === "reconnect" ? (
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                              ) : (
+                                <Link2 className="h-3 w-3" />
+                              )}
+                              {hostBusy === "reconnect"
+                                ? "重连中..."
+                                : `一键全部重连 (${reconnectableCount})`}
+                            </button>
+                          )}
+                          {group.connectedIds.length > 0 && (
+                            <button
+                              type="button"
+                              disabled={Boolean(hostBusy)}
+                              onClick={() => void handleBatchDisconnectHost(group)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50/70 px-2.5 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-100 dark:border-rose-800 dark:bg-rose-950/35 dark:text-rose-300 disabled:opacity-50"
+                            >
+                              {hostBusy === "disconnect" ? (
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                              ) : (
+                                <Unlink className="h-3 w-3" />
+                              )}
+                              {hostBusy === "disconnect"
+                                ? "断开中..."
+                                : `一键全部断开 (${group.connectedIds.length})`}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      <div className="space-y-2.5">
+                        {group.vaults.map((rv) => {
                   const busyKind = remoteBusy[rv.id] || "";
                   const isEditing = editingRemoteId === rv.id;
                   const isDisconnected = Boolean(rv.disconnected);
@@ -1859,6 +1980,10 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
                           </div>
                         </form>
                       )}
+                    </div>
+                  );
+                        })}
+                      </div>
                     </div>
                   );
                 })}

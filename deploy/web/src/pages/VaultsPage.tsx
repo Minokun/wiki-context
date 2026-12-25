@@ -1,10 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Archive,
+  BookOpen,
   Check,
   ChevronDown,
   ChevronRight,
   Clock,
+  CloudDownload,
   Copy,
   Edit3,
   ExternalLink,
@@ -13,6 +15,7 @@ import {
   FileText,
   FolderInput,
   FolderTree,
+  GitBranch,
   Globe,
   HardDrive,
   KeyRound,
@@ -20,8 +23,11 @@ import {
   Link2,
   Loader2,
   Lock,
+  MessagesSquare,
   Plus,
   RefreshCw,
+  Server,
+  Settings2,
   ShieldAlert,
   Sparkles,
   Square,
@@ -35,11 +41,15 @@ import {
   buildVaultCallDistribution,
   computeGlobalVaultTotals,
   formatElapsedDuration,
+  formatRemoteHostBadge,
   formatSyncPhase,
   formatSyncProgressLabel,
   formatUnsyncedTooltip,
+  getVaultCardRemoteAction,
   getVaultSummaryStatusText,
+  groupRemoteVaultsByHost,
   resolveVaultTimestamps,
+  type RemoteHostGroup,
 } from "../utils/vaultStatus";
 import { AddVaultSourceModal } from "../components/AddVaultSourceModal";
 import { BrandGlyph } from "../components/BrandIcons";
@@ -50,8 +60,10 @@ import { NasConnectModal } from "../components/NasConnectModal";
 import { SvnConnectModal } from "../components/SvnConnectModal";
 import { FeishuConnectModal } from "../components/FeishuConnectModal";
 import {
+  buildConfiguredSourceChips,
   buildVaultSourceOptions,
   hasSourceAttention,
+  type ConfiguredSourceChip,
   type VaultSourceId,
 } from "../utils/vaultSources";
 import {
@@ -246,6 +258,12 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
   const [dingtalkModalOpen, setDingtalkModalOpen] = useState(false);
   const [dingtalkInitialTab, setDingtalkInitialTab] = useState<DingTalkTab>("account");
   const [savingPrivacyVaultId, setSavingPrivacyVaultId] = useState("");
+  const [hostBatchBusy, setHostBatchBusy] = useState<
+    Record<string, "disconnect" | "reconnect" | "">
+  >({});
+  const [collapsedRemoteHosts, setCollapsedRemoteHosts] = useState<Record<string, boolean>>({});
+  const localVaults = useMemo(() => vaults.filter((v) => v.kind !== "remote"), [vaults]);
+  const remoteHostGroups = useMemo(() => groupRemoteVaultsByHost(vaults), [vaults]);
   const [imaStatus, setImaStatus] = useState<ImaStatusResponse | null>(null);
   const [dingtalkStatus, setDingtalkStatus] = useState<DingTalkStatusResponse | null>(null);
   const [nasStatus, setNasStatus] = useState<NasStatusResponse | null>(null);
@@ -255,7 +273,30 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
     () => buildVaultSourceOptions({ imaStatus, dingtalkStatus, nasStatus, svnStatus, feishuStatus }),
     [imaStatus, dingtalkStatus, nasStatus, svnStatus, feishuStatus],
   );
+  const configuredSources = useMemo(
+    () => buildConfiguredSourceChips({ imaStatus, dingtalkStatus, nasStatus, svnStatus, feishuStatus }),
+    [imaStatus, dingtalkStatus, nasStatus, svnStatus, feishuStatus],
+  );
   const sourceNeedsAttention = hasSourceAttention(sourceOptions);
+
+  const openConfiguredSourceModal = (chipId: ConfiguredSourceChip["id"]) => {
+    refreshIntegrationsStatus();
+    if (chipId === "dingtalk") {
+      setDingtalkInitialTab("account");
+      setDingtalkModalOpen(true);
+    } else if (chipId === "nas") {
+      setNasInitialConnId("");
+      setNasModalOpen(true);
+    } else if (chipId === "svn") {
+      setSvnInitialConnId("");
+      setSvnModalOpen(true);
+    } else if (chipId === "feishu") {
+      setFeishuInitialConnId("");
+      setFeishuModalOpen(true);
+    } else if (chipId === "ima") {
+      setImaModalOpen(true);
+    }
+  };
   const [syncNowMs, setSyncNowMs] = useState(() => Date.now());
   const hasAnyRunningSync = useMemo(
     () =>
@@ -502,12 +543,13 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
     }
   };
 
-  const handleDisconnectRemote = async () => {
-    if (!activeVault || activeVault.kind !== "remote" || remoteBusy) return;
+  const handleDisconnectRemote = async (target?: VaultInfo) => {
+    const v = target ?? activeVault;
+    if (!v || v.kind !== "remote" || remoteBusy) return;
     setRemoteBusy("disconnect");
     try {
-      await api.disconnectRemote({ vault_id: activeVault.id, sync_clients: true });
-      onToast("info", `已断开远程共享库「${activeVault.name}」，状态已置灰，可随时一键重连`);
+      await api.disconnectRemote({ vault_id: v.id, sync_clients: true });
+      onToast("info", `已断开远程共享库「${v.name}」，状态已置灰，可随时一键重连`);
       onRefresh();
     } catch (e) {
       onToast("error", e instanceof Error ? e.message : String(e));
@@ -516,20 +558,71 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
     }
   };
 
-  const handleReconnectRemote = async () => {
-    if (!activeVault || activeVault.kind !== "remote" || remoteBusy) return;
+  const handleReconnectRemote = async (target?: VaultInfo) => {
+    const v = target ?? activeVault;
+    if (!v || v.kind !== "remote" || remoteBusy) return;
     setRemoteBusy("reconnect");
     try {
-      const res = await api.reconnectRemote({ vault_id: activeVault.id, sync_clients: true });
+      const res = await api.reconnectRemote({ vault_id: v.id, sync_clients: true });
       onToast(
         "success",
-        `已重新连接「${activeVault.name}」（${res.uid} · ${res.docs} 篇文档），并已同步本机 AI 工具`,
+        `已重新连接「${v.name}」（${res.uid} · ${res.docs} 篇文档），并已同步本机 AI 工具`,
       );
       onRefresh();
     } catch (e) {
       onToast("error", e instanceof Error ? e.message : String(e));
     } finally {
       setRemoteBusy("");
+    }
+  };
+
+  const handleBatchDisconnectHost = async (group: RemoteHostGroup<VaultInfo>) => {
+    if (group.connectedIds.length === 0 || hostBatchBusy[group.key]) return;
+    setHostBatchBusy((prev) => ({ ...prev, [group.key]: "disconnect" }));
+    try {
+      const res = await api.batchDisconnectRemotes({
+        vault_ids: group.connectedIds,
+        sync_clients: true,
+      });
+      onToast(
+        "info",
+        `已一键断开「${group.hostLabel}」的 ${res.count} 个远程库（已置灰保留，可随时一键重连）`,
+      );
+      onRefresh();
+    } catch (e) {
+      onToast("error", e instanceof Error ? e.message : String(e));
+    } finally {
+      setHostBatchBusy((prev) => ({ ...prev, [group.key]: "" }));
+    }
+  };
+
+  const handleBatchReconnectHost = async (group: RemoteHostGroup<VaultInfo>) => {
+    const targetIds = [...group.disconnectedIds, ...group.revokedIds];
+    if (targetIds.length === 0 || hostBatchBusy[group.key]) return;
+    setHostBatchBusy((prev) => ({ ...prev, [group.key]: "reconnect" }));
+    try {
+      const res = await api.batchReconnectRemotes({
+        vault_ids: targetIds,
+        sync_clients: true,
+      });
+      if (res.failed.length > 0 && res.count === 0) {
+        onToast("error", `重连「${group.hostLabel}」失败：${res.failed[0].error}`);
+      } else if (res.failed.length > 0) {
+        onToast(
+          "info",
+          `已重连「${group.hostLabel}」${res.count} 个库，${res.failed.length} 个未恢复（${res.failed[0].error}）`,
+        );
+      } else {
+        onToast(
+          "success",
+          `已一键重连「${group.hostLabel}」的 ${res.count} 个远程库，并已同步本机 AI 工具`,
+        );
+      }
+      onRefresh();
+    } catch (e) {
+      onToast("error", e instanceof Error ? e.message : String(e));
+    } finally {
+      setHostBatchBusy((prev) => ({ ...prev, [group.key]: "" }));
     }
   };
 
@@ -1409,6 +1502,66 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
             </section>
           )}
 
+          {/* Configured Source Categories Quick-Access Bar */}
+          {configuredSources.length > 0 && (
+            <section
+              aria-label="已接入来源"
+              className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/65 px-3 py-2"
+            >
+              <span className="mr-1 text-[11px] font-semibold tracking-wide text-[var(--ink-muted)]">
+                已接入来源
+              </span>
+              {configuredSources.map((chip) => {
+                const isAttention = chip.tone === "attention";
+                const iconEl =
+                  chip.id === "dingtalk" ? (
+                    <MessagesSquare className="h-3.5 w-3.5 text-cyan-600 dark:text-cyan-300" />
+                  ) : chip.id === "nas" ? (
+                    <HardDrive className="h-3.5 w-3.5 text-slate-600 dark:text-slate-300" />
+                  ) : chip.id === "svn" ? (
+                    <GitBranch className="h-3.5 w-3.5 text-amber-600 dark:text-amber-300" />
+                  ) : chip.id === "feishu" ? (
+                    <BookOpen className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-300" />
+                  ) : (
+                    <CloudDownload className="h-3.5 w-3.5 text-sky-600 dark:text-sky-300" />
+                  );
+                return (
+                  <button
+                    key={chip.id}
+                    type="button"
+                    onClick={() => openConfiguredSourceModal(chip.id)}
+                    title={
+                      chip.detail
+                        ? `${chip.detail} · 点击管理账号与同步配置`
+                        : "点击管理账号、连接与同步配置"
+                    }
+                    className={`group inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs transition-colors ${
+                      isAttention
+                        ? "border-amber-400/70 bg-amber-500/10 text-amber-900 hover:border-amber-500 dark:border-amber-500/50 dark:bg-amber-500/15 dark:text-amber-200"
+                        : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--ink-primary)] hover:border-[var(--accent)] hover:bg-[var(--accent-soft)]/35"
+                    }`}
+                  >
+                    {iconEl}
+                    <span className="font-semibold">{chip.name}</span>
+                    <span
+                      className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium leading-none ${
+                        isAttention
+                          ? "bg-amber-500/20 text-amber-800 dark:text-amber-200"
+                          : "bg-[var(--bg-muted)] text-[var(--ink-secondary)]"
+                      }`}
+                    >
+                      {chip.summary}
+                    </span>
+                    <Settings2 className="h-3 w-3 text-[var(--ink-muted)] opacity-70 transition-colors group-hover:text-[var(--accent)] group-hover:opacity-100" />
+                  </button>
+                );
+              })}
+              <span className="ml-auto hidden text-[11px] text-[var(--ink-muted)] xl:inline">
+                点击类别管理多台服务器、仓库账号与同步
+              </span>
+            </section>
+          )}
+
           {/* Vault-Scoped Sub-Navigation Bar */}
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-3">
             <div className="flex flex-wrap items-center rounded-lg border border-[var(--border-default)] bg-[var(--bg-muted)] p-0.5">
@@ -1667,55 +1820,51 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
           )}
 
           {/* SUB-TAB 1: STRUCTURE & VAULT ROSTER */}
-          {subTab === "structure" && (
-            <div className="space-y-5">
-              {/* All Registered Vaults Roster */}
-              <div>
-                <div className="mb-2.5 flex items-center justify-between">
-                  <h2 className="text-[13px] font-bold text-[var(--ink-primary)]">全部知识库</h2>
-                  <span className="text-xs text-[var(--ink-muted)]">
-                    共 {vaults.length} 个（支持直接拖入文件夹添加）
-                  </span>
-                </div>
-                <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
-                  {vaults.map((v) => {
-                    const vSyncJob =
-                      syncJobs[v.id] ||
-                      (v.sync_job?.status === "running" ? v.sync_job : undefined);
-                    const isSyncing = vSyncJob?.status === "running";
-                    const vCompileJob = compileJobs[v.id] || v.compile_job;
-                    const isCompiling = vCompileJob?.status === "running";
-                    const pendingCnt = (v.uncompiled_count || 0) + (v.stale_count || 0);
-                    const unsyncedCnt = v.kind === "local" ? v.unsynced_count || 0 : 0;
-                    const unsyncedTip =
-                      unsyncedCnt > 0
-                        ? formatUnsyncedTooltip(v.unsynced_sample, unsyncedCnt)
-                        : undefined;
-                    const selected = v.id === activeVault?.id;
-                    const isRemoteDisconnected = v.kind === "remote" && Boolean(v.disconnected);
-                    const isRemoteRevoked =
-                      v.kind === "remote" && !v.disconnected && Boolean(v.access_revoked);
-                    const { createdAt, updatedAt } = resolveVaultTimestamps(v);
-                    return (
-                      <div
-                        key={v.id}
-                        onClick={() => onSelectVault(v.id)}
-                        className={`cursor-pointer rounded-xl border p-4 transition-colors ${
-                          isSyncing
-                            ? selected
-                              ? "border-cyan-500 bg-cyan-50/85 ring-1 ring-cyan-400/50 dark:border-cyan-400 dark:bg-cyan-950/45 dark:ring-cyan-500/40"
-                              : "border-cyan-400/85 bg-cyan-50/55 hover:border-cyan-500 hover:bg-cyan-50/80 dark:border-cyan-500/60 dark:bg-cyan-950/30 dark:hover:bg-cyan-950/45"
-                            : selected
-                              ? "border-[var(--accent)] bg-[var(--accent-soft)]/45"
-                              : "border-[var(--border-default)] bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-surface)]"
-                        } ${isRemoteDisconnected || isRemoteRevoked ? "opacity-75" : ""}`}
-                      >
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="min-w-0">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <span className="truncate text-[14px] font-bold text-[var(--ink-primary)]">
-                                {v.name}
-                              </span>
+          {subTab === "structure" && (() => {
+            const renderVaultCard = (v: VaultInfo) => {
+              const vSyncJob =
+                syncJobs[v.id] ||
+                (v.sync_job?.status === "running" ? v.sync_job : undefined);
+              const isSyncing = vSyncJob?.status === "running";
+              const vCompileJob = compileJobs[v.id] || v.compile_job;
+              const isCompiling = vCompileJob?.status === "running";
+              const pendingCnt = (v.uncompiled_count || 0) + (v.stale_count || 0);
+              const unsyncedCnt = v.kind === "local" ? v.unsynced_count || 0 : 0;
+              const unsyncedTip =
+                unsyncedCnt > 0
+                  ? formatUnsyncedTooltip(v.unsynced_sample, unsyncedCnt)
+                  : undefined;
+              const selected = v.id === activeVault?.id;
+              const isRemoteDisconnected = v.kind === "remote" && Boolean(v.disconnected);
+              const isRemoteRevoked =
+                v.kind === "remote" && !v.disconnected && Boolean(v.access_revoked);
+              const { createdAt, updatedAt } = resolveVaultTimestamps(v);
+              return (
+                <div
+                  key={v.id}
+                  onClick={() => onSelectVault(v.id)}
+                  className={`cursor-pointer rounded-xl border p-4 transition-colors ${
+                    isSyncing
+                      ? selected
+                        ? "border-cyan-500 bg-cyan-50/85 ring-1 ring-cyan-400/50 dark:border-cyan-400 dark:bg-cyan-950/45 dark:ring-cyan-500/40"
+                        : "border-cyan-400/85 bg-cyan-50/55 hover:border-cyan-500 hover:bg-cyan-50/80 dark:border-cyan-500/60 dark:bg-cyan-950/30 dark:hover:bg-cyan-950/45"
+                      : selected
+                        ? "border-[var(--accent)] bg-[var(--accent-soft)]/45"
+                        : "border-[var(--border-default)] bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-surface)]"
+                  } ${isRemoteDisconnected || isRemoteRevoked ? "opacity-75" : ""}`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="truncate text-[14px] font-bold text-[var(--ink-primary)]">
+                          {v.name}
+                        </span>
+                        {v.kind === "remote" && (
+                          <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded bg-[var(--bg-muted)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--ink-secondary)]">
+                            <Server className="h-3 w-3 opacity-75" />
+                            {formatRemoteHostBadge(v)}
+                          </span>
+                        )}
                               {v.kind === "local" && v.source_type === "ima" && (
                                 <span className="shrink-0 whitespace-nowrap rounded bg-sky-500/15 px-1.5 py-0.5 text-[11px] font-semibold text-sky-700 dark:text-sky-300">
                                   ima 只读同步
@@ -1969,13 +2118,31 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                                 {v.watching ? "自动监听中" : "开启自动监听"}
                               </button>
                             )}
-                            <button
-                              type="button"
-                              onClick={() => onOpenPlayground(v.id)}
-                              className="rounded-md bg-[var(--accent-soft)] px-2.5 py-1 font-semibold text-[var(--accent)] hover:opacity-90"
-                            >
-                              去问答与检索
-                            </button>
+                            {v.kind === "remote" && (isRemoteDisconnected || isRemoteRevoked) ? (
+                              <button
+                                type="button"
+                                disabled={Boolean(remoteBusy)}
+                                onClick={() => void handleReconnectRemote(v)}
+                                className="inline-flex items-center gap-1 rounded-md bg-[var(--accent)] px-2.5 py-1 font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
+                              >
+                                {remoteBusy === "reconnect" ? (
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                ) : isRemoteRevoked ? (
+                                  <RefreshCw className="h-3 w-3" />
+                                ) : (
+                                  <Link2 className="h-3 w-3" />
+                                )}
+                                {isRemoteRevoked ? "重新检测" : "一键重连"}
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => onOpenPlayground(v.id)}
+                                className="rounded-md bg-[var(--accent-soft)] px-2.5 py-1 font-semibold text-[var(--accent)] hover:opacity-90"
+                              >
+                                去问答与检索
+                              </button>
+                            )}
                           </div>
 
                           <div
@@ -1990,21 +2157,155 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                             >
                               <Edit3 className="h-3.5 w-3.5" />
                             </button>
-                            <button
-                              type="button"
-                              onClick={() => setRemoveTarget(v)}
-                              className="rounded p-1 text-[var(--ink-muted)] hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/50 dark:hover:text-rose-400"
-                              title="移除知识库"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </button>
+                            {getVaultCardRemoteAction(v) === "disconnect" ? (
+                              <button
+                                type="button"
+                                disabled={Boolean(remoteBusy)}
+                                onClick={() => void handleDisconnectRemote(v)}
+                                className="rounded p-1 text-[var(--ink-muted)] hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/50 dark:hover:text-rose-400 disabled:opacity-50"
+                                title="断开连接（置灰保留，可随时一键重连）"
+                              >
+                                <Unlink className="h-3.5 w-3.5" />
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setRemoveTarget(v)}
+                                className="rounded p-1 text-[var(--ink-muted)] hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/50 dark:hover:text-rose-400"
+                                title={v.kind === "remote" ? "彻底移除远程共享库" : "移除知识库"}
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            )}
                           </div>
                         </div>
                       </div>
-                    );
-                  })}
-                </div>
-              </div>
+              );
+            };
+
+            return (
+              <div className="space-y-5">
+                {localVaults.length > 0 && (
+                  <div>
+                    <div className="mb-2.5 flex items-center justify-between">
+                      <h2 className="text-[13px] font-bold text-[var(--ink-primary)]">
+                        本地知识库
+                      </h2>
+                      <span className="text-xs text-[var(--ink-muted)]">
+                        共 {localVaults.length} 个（支持直接拖入文件夹添加）
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
+                      {localVaults.map(renderVaultCard)}
+                    </div>
+                  </div>
+                )}
+
+                {remoteHostGroups.length > 0 && (
+                  <div className="space-y-3">
+                    <div className="flex items-center justify-between">
+                      <h2 className="flex items-center gap-1.5 text-[13px] font-bold text-[var(--ink-primary)]">
+                        <Server className="h-4 w-4 text-[var(--accent)]" />
+                        远程共享知识库
+                      </h2>
+                      <span className="text-xs text-[var(--ink-muted)]">
+                        {remoteHostGroups.length} 台主机 ·{" "}
+                        {remoteHostGroups.reduce((acc, g) => acc + g.vaults.length, 0)} 个库
+                      </span>
+                    </div>
+                    {remoteHostGroups.map((group) => {
+                      const isCollapsed = Boolean(collapsedRemoteHosts[group.key]);
+                      const busy = hostBatchBusy[group.key] || "";
+                      const reconnectableCount = group.disconnectedIds.length + group.revokedIds.length;
+                      return (
+                        <div
+                          key={group.key}
+                          className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)]/70 p-3"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setCollapsedRemoteHosts((prev) => ({
+                                  ...prev,
+                                  [group.key]: !prev[group.key],
+                                }))
+                              }
+                              className="flex min-w-0 flex-wrap items-center gap-2 text-left"
+                            >
+                              {isCollapsed ? (
+                                <ChevronRight className="h-4 w-4 shrink-0 text-[var(--ink-muted)]" />
+                              ) : (
+                                <ChevronDown className="h-4 w-4 shrink-0 text-[var(--ink-muted)]" />
+                              )}
+                              <Server className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+                              <span className="text-[13px] font-bold text-[var(--ink-primary)]">
+                                {group.hostLabel}
+                              </span>
+                              {group.gatewayAddress && group.gatewayAddress !== group.hostLabel && (
+                                <span className="rounded bg-[var(--bg-muted)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--ink-secondary)]">
+                                  {group.gatewayAddress}
+                                </span>
+                              )}
+                              <span className="text-[11px] text-[var(--ink-muted)]">
+                                共 {group.vaults.length} 个库 · {group.connectedCount} 已连接
+                                {group.disconnectedCount > 0 ? ` · ${group.disconnectedCount} 已断开` : ""}
+                                {group.revokedCount > 0 ? ` · ${group.revokedCount} 权限收回` : ""}
+                              </span>
+                            </button>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {reconnectableCount > 0 && (
+                                <button
+                                  type="button"
+                                  disabled={Boolean(busy)}
+                                  onClick={() => void handleBatchReconnectHost(group)}
+                                  className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
+                                >
+                                  {busy === "reconnect" ? (
+                                    <Loader2 className="h-3 w-3 animate-spin" />
+                                  ) : (
+                                    <Link2 className="h-3 w-3" />
+                                  )}
+                                  {busy === "reconnect"
+                                    ? "重连中..."
+                                    : `一键重连全部 (${reconnectableCount})`}
+                                </button>
+                              )}
+                              {group.connectedIds.length > 0 && (
+                                <button
+                                  type="button"
+                                  disabled={Boolean(busy)}
+                                  onClick={() => void handleBatchDisconnectHost(group)}
+                                  className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50/70 px-2.5 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-100 dark:border-rose-800 dark:bg-rose-950/35 dark:text-rose-300 disabled:opacity-50"
+                                >
+                                  {busy === "disconnect" ? (
+                                    <Loader2 className="h-3 w-3 animate-spin" />
+                                  ) : (
+                                    <Unlink className="h-3 w-3" />
+                                  )}
+                                  {busy === "disconnect"
+                                    ? "断开中..."
+                                    : `一键断开全部 (${group.connectedIds.length})`}
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                          {!isCollapsed && (
+                            <div className="mt-3 grid grid-cols-1 gap-3 xl:grid-cols-2">
+                              {group.vaults.map(renderVaultCard)}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {localVaults.length === 0 && remoteHostGroups.length === 0 && (
+                  <div className="rounded-xl border border-dashed border-[var(--border-strong)] p-8 text-center text-xs text-[var(--ink-muted)]">
+                    暂无已接入的知识库，点击右上角「添加知识库」开始接入。
+                  </div>
+                )}
 
               {/* Active Vault Collapsible 2-Level Directory Tree */}
               {activeVault && activeVault.kind === "local" && (
@@ -2227,7 +2528,8 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                 </details>
               )}
             </div>
-          )}
+            );
+          })()}
 
           {/* SUB-TAB 2: ERRATA & VAULT MEMORY */}
           {subTab === "memory" && (
@@ -3950,7 +4252,10 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
           } else if (sourceId === "ima") {
             setImaModalOpen(true);
           } else if (sourceId === "dingtalk") {
-            setDingtalkInitialTab("account");
+            const dtReady = Boolean(
+              dingtalkStatus?.authenticated && !dingtalkStatus?.needs_profile_pick,
+            );
+            setDingtalkInitialTab(dtReady ? "wiki" : "account");
             setDingtalkModalOpen(true);
           } else if (sourceId === "nas") {
             setNasInitialConnId("");
@@ -4445,7 +4750,9 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
           const target = removeTarget;
           const cleanup = removeCleanupWs;
           setRemoveTarget(null);
-          if (choice === "confirm" && target) {
+          if (choice === "disconnect" && target) {
+            void handleDisconnectRemote(target);
+          } else if (choice === "confirm" && target) {
             void executeConfirmedRemove(target, cleanup);
           }
         }}
@@ -4458,7 +4765,7 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
             </h1>
             <p className="text-xs leading-relaxed text-[var(--ink-secondary)]">
               {removeTarget.kind === "remote"
-                ? "将彻底移除此远程共享知识库的本地记录与保存的密钥，不会影响提供端电脑上的任何数据。"
+                ? "彻底移除会删除本地记录与已保存密钥，并停止自动发现该库（不会影响提供端电脑上的任何数据）；如果只是暂时不用，建议选择断开连接置灰保留，方便随时一键重连。"
                 : "绝对不会删除或修改你的原始文档文件夹。"}
             </p>
             {removeTarget.kind === "local" && (
@@ -4493,12 +4800,21 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
               >
                 取消
               </button>
+              {removeTarget.kind === "remote" && !removeTarget.disconnected && !removeTarget.access_revoked && (
+                <button
+                  type="submit"
+                  value="disconnect"
+                  className="rounded-lg border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-3.5 py-1.5 text-xs font-semibold text-[var(--accent)] hover:bg-[var(--accent)]/15"
+                >
+                  仅断开（置灰保留）
+                </button>
+              )}
               <button
                 type="submit"
                 value="confirm"
                 className="rounded-lg bg-rose-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-rose-700"
               >
-                确认移除
+                {removeTarget.kind === "remote" ? "彻底移除" : "确认移除"}
               </button>
             </div>
           </form>

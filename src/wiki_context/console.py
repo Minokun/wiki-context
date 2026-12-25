@@ -2238,6 +2238,45 @@ def build_standalone_gateway_context(
     }
 
 
+def _resolve_remote_host(inst_id: str, gw_url: str, nodes: dict[str, Any]) -> str:
+    if inst_id and isinstance(nodes.get(inst_id), dict):
+        host = str(nodes[inst_id].get("host") or "").strip()
+        if host:
+            return host
+    gw_norm = gw_url.strip().rstrip("/")
+    if gw_norm:
+        for node in nodes.values():
+            if not isinstance(node, dict):
+                continue
+            active = str(node.get("active_url") or "").strip().rstrip("/")
+            urls = [str(u).strip().rstrip("/") for u in (node.get("urls") or []) if str(u).strip()]
+            if gw_norm == active or gw_norm in urls:
+                host = str(node.get("host") or "").strip()
+                if host:
+                    return host
+    return ""
+
+
+def _resolve_remote_instance_id(gw_url: str, vaults: list[Any], nodes: dict[str, Any]) -> str:
+    gw_norm = gw_url.strip().rstrip("/")
+    if not gw_norm:
+        return ""
+    for v in vaults:
+        if isinstance(v, dict) and v.get("kind") == "remote":
+            if str(v.get("gateway_url") or "").strip().rstrip("/") == gw_norm:
+                inst = str(v.get("instance_id") or "").strip()
+                if inst:
+                    return inst
+    for nid, node in nodes.items():
+        if not isinstance(node, dict):
+            continue
+        active = str(node.get("active_url") or "").strip().rstrip("/")
+        urls = [str(u).strip().rstrip("/") for u in (node.get("urls") or []) if str(u).strip()]
+        if gw_norm == active or gw_norm in urls:
+            return str(node.get("instance_id") or nid or "").strip()
+    return ""
+
+
 class ConsoleState:
     """Thread-safe persistence & orchestration layer for the `wiki-context` Control Console."""
 
@@ -3721,7 +3760,9 @@ class ConsoleState:
             cdata = self._load_console_data()
             rows = list(cdata.get("vaults") or [])
             watched_set = {str(x) for x in (cdata.get("watched_vaults") or []) if str(x).strip()}
-            creds = dict(self._load_remotes_doc().get("credentials") or {})
+            rem_doc = self._load_remotes_doc()
+            creds = dict(rem_doc.get("credentials") or {})
+            rem_nodes = dict(rem_doc.get("nodes") or {}) if isinstance(rem_doc.get("nodes"), dict) else {}
 
         # Collect unique remote (gateway_url, token) pairs and probe concurrently OUTSIDE lock with 15s TTL cache
         now_m = time.monotonic()
@@ -3823,6 +3864,7 @@ class ConsoleState:
                     (matched_remote or {}).get("generated_at"),
                     item.get("cached_generated_at"),
                 ) or _timestamp_from_generation_id(rem_gen_id)
+                inst_id = str(item.get("instance_id") or "").strip()
                 out.append({
                     "id": vid,
                     "kind": "remote",
@@ -3836,7 +3878,8 @@ class ConsoleState:
                     "has_token": bool(tok),
                     "remote_uid": str((probed or {}).get("uid") or item.get("remote_uid") or ""),
                     "remote_groups": list((probed or {}).get("groups") or item.get("remote_groups") or []),
-                    "instance_id": str(item.get("instance_id") or ""),
+                    "instance_id": inst_id,
+                    "remote_host": _resolve_remote_host(inst_id, gw, rem_nodes),
                     "name": str((matched_remote or {}).get("name") or item.get("name") or rvid),
                     "layout": str((matched_remote or {}).get("layout") or item.get("layout") or "zh"),
                     "added_at": created_at,
@@ -8346,6 +8389,8 @@ class ConsoleState:
             data = tx.console
             vaults = list(data.get("vaults") or [])
             rem_doc = tx.remotes if isinstance(tx.remotes, dict) else {"version": 2, "credentials": {}, "nodes": {}}
+            rem_nodes = rem_doc.get("nodes") if isinstance(rem_doc.get("nodes"), dict) else {}
+            matched_inst_id = _resolve_remote_instance_id(base, vaults, rem_nodes)
             creds = dict(rem_doc.get("credentials") or {})
             existing_ids = {str(v.get("id")) for v in vaults if isinstance(v, dict)}
             out_conn: list[dict[str, Any]] = []
@@ -8385,6 +8430,8 @@ class ConsoleState:
                         "cached_supports_search": bool(rv.get("supports_search") is True),
                         "cached_generated_at": str(rv.get("generated_at") or ""),
                     })
+                    if matched_inst_id and not str(existing_entry.get("instance_id") or "").strip():
+                        existing_entry["instance_id"] = matched_inst_id
                     is_sens = bool(rv.get("sensitive") is True)
                     eff_egress = resolve_effective_llm_egress(
                         str(rv.get("llm_egress") or ""),
@@ -8398,7 +8445,7 @@ class ConsoleState:
                     else:
                         local_id = _slugify_vault_id(f"{rvid}-remote", existing_ids)
                     existing_ids.add(local_id)
-                    vaults.append({
+                    new_rec: dict[str, Any] = {
                         "id": local_id,
                         "kind": "remote",
                         "remote_vault_id": rvid,
@@ -8416,7 +8463,10 @@ class ConsoleState:
                         "cached_supports_search": bool(rv.get("supports_search") is True),
                         "cached_generated_at": str(rv.get("generated_at") or ""),
                         "added_at": _now_iso(),
-                    })
+                    }
+                    if matched_inst_id:
+                        new_rec["instance_id"] = matched_inst_id
+                    vaults.append(new_rec)
                     is_sens = bool(rv.get("sensitive") is True)
                     eff_egress = resolve_effective_llm_egress(
                         str(rv.get("llm_egress") or ""),
@@ -8819,6 +8869,208 @@ class ConsoleState:
             "docs": matched["docs"],
             "sections": matched["sections"],
             "disconnected": False,
+            "client_sync": client_sync_results,
+        }
+
+    def batch_disconnect_remote_vaults(
+        self,
+        vault_ids: list[str],
+        *,
+        sync_clients: bool = True,
+    ) -> dict[str, Any]:
+        """Soft-disconnect multiple remote vaults atomically while preserving saved credentials."""
+        clean_ids: list[str] = []
+        seen: set[str] = set()
+        for raw in vault_ids or []:
+            vid = str(raw or "").strip()
+            if vid and vid not in seen:
+                seen.add(vid)
+                clean_ids.append(vid)
+        disconnected_at = _now_iso()
+        if not clean_ids:
+            return {"disconnected_ids": [], "count": 0, "disconnected_at": disconnected_at, "client_sync": []}
+
+        def _mut_batch_disconnect(tx: _StateTx) -> list[str]:
+            hit: list[str] = []
+            want = set(clean_ids)
+            asst = tx.console.get("assistant")
+            ev = asst.get("enabled_vaults") if isinstance(asst, dict) else None
+            for v in tx.console.get("vaults") or []:
+                if not isinstance(v, dict):
+                    continue
+                vid = str(v.get("id") or "").strip()
+                if vid not in want or v.get("kind") != "remote":
+                    continue
+                v["disconnected"] = True
+                v["disconnected_at"] = disconnected_at
+                v.pop("access_revoked", None)
+                v.pop("access_revoked_at", None)
+                v.pop("access_revoked_reason", None)
+                if isinstance(ev, dict):
+                    ev.pop(vid, None)
+                hit.append(vid)
+            if not hit:
+                tx.save_console = False
+            return hit
+
+        disconnected_ids = self._mutate_state(_mut_batch_disconnect, touch_remotes=False)
+        client_sync_results: list[dict[str, Any]] = []
+        if sync_clients and disconnected_ids:
+            for vid in disconnected_ids:
+                client_sync_results = remove_vault_from_configured_clients(
+                    vid,
+                    home=self.client_home,
+                    config_dir=self.config_dir,
+                )
+
+        return {
+            "disconnected_ids": disconnected_ids,
+            "count": len(disconnected_ids),
+            "disconnected_at": disconnected_at,
+            "client_sync": client_sync_results,
+        }
+
+    def batch_reconnect_remote_vaults(
+        self,
+        vault_ids: list[str],
+        *,
+        sync_clients: bool = True,
+    ) -> dict[str, Any]:
+        """Reconnect multiple remote vaults, probing each unique (gateway_url, token) pair once."""
+        clean_ids: list[str] = []
+        seen: set[str] = set()
+        for raw in vault_ids or []:
+            vid = str(raw or "").strip()
+            if vid and vid not in seen:
+                seen.add(vid)
+                clean_ids.append(vid)
+        if not clean_ids:
+            return {"reconnected_ids": [], "failed": [], "count": 0, "client_sync": []}
+
+        targets: dict[str, tuple[str, str, str]] = {}
+        failed: list[dict[str, str]] = []
+        unique_pairs: set[tuple[str, str]] = set()
+        with self._lock:
+            cdata = self._load_console_data()
+            creds = dict(self._load_remotes_doc().get("credentials") or {})
+            vmap = {
+                str(v.get("id") or "").strip(): v
+                for v in (cdata.get("vaults") or [])
+                if isinstance(v, dict)
+            }
+        for vid in clean_ids:
+            rec = vmap.get(vid)
+            if rec is None or rec.get("kind") != "remote":
+                failed.append({"vault_id": vid, "error": f"'{vid}' 不是已登记的远程知识库"})
+                continue
+            gw = str(rec.get("gateway_url") or "").strip().rstrip("/")
+            rvid = str(rec.get("remote_vault_id") or vid).strip()
+            tok = str((creds.get(vid) or {}).get("token") or "").strip()
+            if not gw:
+                failed.append({"vault_id": vid, "error": "缺少远程网关地址"})
+                continue
+            if not tok:
+                failed.append({"vault_id": vid, "error": "缺少访问密钥"})
+                continue
+            targets[vid] = (gw, tok, rvid)
+            unique_pairs.add((gw, tok))
+
+        probed_ok: dict[tuple[str, str], dict[str, Any]] = {}
+        probe_errs: dict[tuple[str, str], str] = {}
+        for gw, tok in unique_pairs:
+            try:
+                res_p = probe_remote_gateway(gw, tok, timeout=5.0)
+                probed_ok[(gw, tok)] = res_p
+                self._remote_probe_cache[(gw, tok)] = (time.monotonic(), res_p, "")
+            except Exception as exc:
+                probe_errs[(gw, tok)] = str(exc)
+
+        rt_asst = self._resolve_assistant_llm_runtime()
+        cur_base = str(rt_asst.get("base_url") or "").strip().rstrip("/")
+        cur_model = str(rt_asst.get("model") or "").strip()
+        cur_local = bool(cur_base and is_local_llm_url(cur_base))
+
+        matched_by_vid: dict[str, tuple[str, dict[str, Any], dict[str, Any]]] = {}
+        for vid, (gw, tok, rvid) in targets.items():
+            if (gw, tok) in probe_errs:
+                failed.append({"vault_id": vid, "error": probe_errs[(gw, tok)]})
+                continue
+            probed = probed_ok[(gw, tok)]
+            matched = next((v for v in probed["vaults"] if v["remote_vault_id"] == rvid), None)
+            if matched is None:
+                failed.append({"vault_id": vid, "error": f"远端网关未授权或不存在知识库 '{rvid}'"})
+                continue
+            matched_by_vid[vid] = (gw, probed, matched)
+
+        reconnected_ids: list[str] = []
+        if matched_by_vid:
+            def _mut_batch_reconnect(tx: _StateTx) -> list[str]:
+                hit: list[str] = []
+                rem_doc = tx.remotes
+                ignored_map = rem_doc.get("ignored_remote_vaults") if isinstance(rem_doc, dict) else None
+                for v in tx.console.get("vaults") or []:
+                    if not isinstance(v, dict):
+                        continue
+                    vid = str(v.get("id") or "").strip()
+                    if vid not in matched_by_vid:
+                        continue
+                    gw, probed, matched = matched_by_vid[vid]
+                    rvid = str(v.get("remote_vault_id") or vid).strip()
+                    v.pop("disconnected", None)
+                    v.pop("disconnected_at", None)
+                    v.pop("access_revoked", None)
+                    v.pop("access_revoked_at", None)
+                    v.pop("access_revoked_reason", None)
+                    v.update({
+                        "name": matched["name"],
+                        "layout": matched["layout"],
+                        "gateway_url": gw,
+                        "remote_uid": probed["uid"],
+                        "remote_groups": probed["groups"],
+                        "cached_docs": matched["docs"],
+                        "cached_sections": matched["sections"],
+                        "cached_sensitive": bool(matched.get("sensitive") is True),
+                        "cached_vault_llm_egress": str(matched.get("vault_llm_egress") or matched.get("llm_egress") or "undeclared"),
+                        "cached_llm_egress": str(matched.get("llm_egress") or "undeclared"),
+                        "cached_domain_profile": dict(matched.get("domain_profile") or {}),
+                        "cached_supports_search": bool(matched.get("supports_search") is True),
+                        "cached_generated_at": str(matched.get("generated_at") or ""),
+                    })
+                    is_sens = bool(matched.get("sensitive") is True)
+                    eff_egress = resolve_effective_llm_egress(
+                        str(matched.get("llm_egress") or ""),
+                        vault_sensitive=is_sens,
+                    )
+                    if (eff_egress == "allow" and not is_sens) or (eff_egress == "only_local" and cur_local):
+                        _enable_vault_in_tx(tx, vid, base_url=cur_base, model=cur_model)
+                    if isinstance(ignored_map, dict) and gw in ignored_map:
+                        left = [
+                            str(x).strip()
+                            for x in (ignored_map.get(gw) or [])
+                            if str(x).strip() and str(x).strip() != rvid
+                        ]
+                        if left:
+                            ignored_map[gw] = left
+                        else:
+                            ignored_map.pop(gw, None)
+                            if not ignored_map:
+                                rem_doc.pop("ignored_remote_vaults", None)
+                        tx.save_remotes = True
+                    hit.append(vid)
+                if not hit:
+                    tx.save_console = False
+                return hit
+
+            reconnected_ids = self._mutate_state(_mut_batch_reconnect, touch_remotes=True)
+
+        client_sync_results: list[dict[str, Any]] = []
+        if sync_clients and reconnected_ids:
+            client_sync_results = self._auto_sync_clients_for_discovered_remotes(reconnected_ids)
+
+        return {
+            "reconnected_ids": reconnected_ids,
+            "failed": failed,
+            "count": len(reconnected_ids),
             "client_sync": client_sync_results,
         }
 
@@ -16997,6 +17249,26 @@ def create_console_server(
                 if path == "/api/remotes/reconnect":
                     res = state.reconnect_remote_vault(
                         str(body.get("vault_id") or ""),
+                        sync_clients=bool(body.get("sync_clients", True)),
+                    )
+                    self._send_json(200, res)
+                    return
+
+                if path == "/api/remotes/batch-disconnect":
+                    raw_ids = body.get("vault_ids")
+                    vids = raw_ids if isinstance(raw_ids, list) else []
+                    res = state.batch_disconnect_remote_vaults(
+                        vids,
+                        sync_clients=bool(body.get("sync_clients", True)),
+                    )
+                    self._send_json(200, res)
+                    return
+
+                if path == "/api/remotes/batch-reconnect":
+                    raw_ids = body.get("vault_ids")
+                    vids = raw_ids if isinstance(raw_ids, list) else []
+                    res = state.batch_reconnect_remote_vaults(
+                        vids,
                         sync_clients=bool(body.get("sync_clients", True)),
                     )
                     self._send_json(200, res)

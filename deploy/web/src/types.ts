@@ -175,6 +175,7 @@ export interface VaultInfo {
   access_revoked_at?: string;
   access_revoked_reason?: string;
   instance_id?: string;
+  remote_host?: string;
   sensitive?: boolean;
   llm_egress?: LlmEgressPolicy | "undeclared";
   manual_description?: string;

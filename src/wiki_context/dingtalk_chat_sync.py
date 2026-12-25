@@ -59,7 +59,9 @@ TOPIC_GAP_MS = 30 * 60 * 1000  # 30 minutes
 BURST_MERGE_MS = 120 * 1000  # 120 seconds
 LOOKBACK_INTERVAL_SEC = 86400.0  # 1 day
 MAX_TOPIC_BODY_LINES = 108  # keeps H3 heading + body <= 110 (well under TARGET_CHUNK_LINES=130)
-MAX_CURSOR_PAGES = 50
+MAX_CURSOR_PAGES = 500
+CHAT_SYNC_WINDOW_DAYS = 14
+CHAT_SYNC_WINDOW_MS = CHAT_SYNC_WINDOW_DAYS * 86400 * 1000
 _GROUP_TYPE_TOKENS = frozenset({"group", "groupchat", "group_chat", "2"})
 _DM_TYPE_TOKENS = frozenset(
     {"dm", "direct", "single", "singlechat", "single_chat", "p2p", "one_to_one", "private", "1"}
@@ -273,6 +275,31 @@ def _is_entitlement_error(exc: Exception) -> bool:
     return any(kw in hay for kw in _ENTITLEMENT_KEYWORDS)
 
 
+def _is_auth_expired_error(exc: Exception) -> bool:
+    if not isinstance(exc, DwsError):
+        return False
+    cat = exc.category.lower()
+    reason = exc.reason.lower()
+    return cat == "auth" and ("expired" in reason or "auth_required" in reason)
+
+
+def _split_time_windows(
+    start_ms: int,
+    end_ms: int,
+    *,
+    window_ms: int = CHAT_SYNC_WINDOW_MS,
+) -> list[tuple[int, int]]:
+    if end_ms <= start_ms or window_ms <= 0 or (end_ms - start_ms) <= window_ms:
+        return [(start_ms, end_ms)]
+    windows: list[tuple[int, int]] = []
+    cur = start_ms
+    while cur < end_ms:
+        nxt = min(end_ms, cur + window_ms)
+        windows.append((cur, nxt))
+        cur = nxt
+    return windows
+
+
 def _extract_conv_type(obj: dict[str, Any]) -> str:
     for skey in _SINGLE_CHAT_KEYS:
         if skey in obj and isinstance(obj[skey], bool):
@@ -307,11 +334,10 @@ def list_dingtalk_groups(
     groups: list[dict[str, Any]] = []
     seen: set[str] = set()
     cursor = ""
+    seen_cursors: set[str] = set()
     all_complete = False
     for _page in range(MAX_CURSOR_PAGES):
-        args = ["--page-all"]
-        if cursor:
-            args = ["--cursor", cursor]
+        args = ["--cursor", cursor] if cursor else []
         payload = _call_with_retry(
             runner,
             "chat",
@@ -365,10 +391,11 @@ def list_dingtalk_groups(
         if complete and not nxt:
             all_complete = True
             break
-        if nxt and nxt != cursor:
+        if nxt and nxt not in seen_cursors:
+            seen_cursors.add(nxt)
             cursor = nxt
             continue
-        all_complete = complete
+        all_complete = complete and not nxt
         break
     return {"groups": groups, "complete": all_complete}
 
@@ -929,15 +956,18 @@ def _fetch_messages_list_all(
     end_iso: str,
     request_interval: float,
     sleep_fn: Callable[[float], None],
+    on_page: Callable[[int, int], None] | None = None,
+    partial_out: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], bool]:
     items: list[dict[str, Any]] = []
     cursor = ""
+    seen_cursors: set[str] = set()
     complete_all = False
     for _page in range(MAX_CURSOR_PAGES):
         if cursor:
             args = ["list-all", "--start", start_iso, "--end", end_iso, "--limit", "100", "--cursor", cursor, "--no-reactions"]
         else:
-            args = ["list-all", "--start", start_iso, "--end", end_iso, "--limit", "100", "--page-all", "--no-reactions"]
+            args = ["list-all", "--start", start_iso, "--end", end_iso, "--limit", "100", "--no-reactions"]
         payload = _call_with_retry(
             runner,
             "chat",
@@ -949,14 +979,22 @@ def _fetch_messages_list_all(
         )
         batch, comp = _extract_list_all_messages_and_completeness(payload)
         items.extend(batch)
+        if partial_out is not None:
+            partial_out.extend(batch)
+        if on_page is not None:
+            try:
+                on_page(_page + 1, len(items))
+            except Exception:
+                pass
         nxt = _extract_next_cursor(payload)
         if comp and not nxt:
             complete_all = True
             break
-        if nxt and nxt != cursor:
+        if nxt and nxt not in seen_cursors:
+            seen_cursors.add(nxt)
             cursor = nxt
             continue
-        complete_all = comp
+        complete_all = comp and not nxt
         break
     return items, complete_all
 
@@ -970,9 +1008,12 @@ def _fetch_messages_for_group(
     end_iso: str,
     request_interval: float,
     sleep_fn: Callable[[float], None],
+    on_page: Callable[[int, int], None] | None = None,
+    partial_out: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], bool]:
     items: list[dict[str, Any]] = []
     cursor = ""
+    seen_cursors: set[str] = set()
     complete_all = False
     for _page in range(MAX_CURSOR_PAGES):
         if cursor:
@@ -990,7 +1031,6 @@ def _fetch_messages_for_group(
                 "--start", start_iso,
                 "--end", end_iso,
                 "--limit", "100",
-                "--page-all",
                 "--no-reactions",
             ]
         payload = _call_with_retry(
@@ -1004,14 +1044,22 @@ def _fetch_messages_for_group(
         )
         batch, comp = _extract_list_and_completeness(payload, ("messages", "items", "list", "records"))
         items.extend(batch)
+        if partial_out is not None:
+            partial_out.extend(batch)
+        if on_page is not None:
+            try:
+                on_page(_page + 1, len(items))
+            except Exception:
+                pass
         nxt = _extract_next_cursor(payload)
         if comp and not nxt:
             complete_all = True
             break
-        if nxt and nxt != cursor:
+        if nxt and nxt not in seen_cursors:
+            seen_cursors.add(nxt)
             cursor = nxt
             continue
-        complete_all = comp
+        complete_all = comp and not nxt
         break
     return items, complete_all
 
@@ -1094,40 +1142,64 @@ def sync_dingtalk_chat_to_vault(
             start_ms = max(0, high_water_ms - OVERLAP_MS)
         start_iso = iso_shanghai(_ms_to_dt(start_ms))
 
-        _emit({"phase": "listing", "done": 0, "total": 0, "current": vault_name or "钉钉群聊"})
+        windows = _split_time_windows(start_ms, now_ms)
+        _emit({"phase": "listing", "done": 0, "total": len(windows), "current": vault_name or "钉钉群聊"})
 
         fetch_mode = "list_all"
-        raw_messages: list[dict[str, Any]] = []
-        listing_complete = False
+        per_group_latched = False
+        cached_target_groups: list[dict[str, Any]] | None = None
+        cached_fb_list_complete = True
         errors: list[dict[str, str]] = []
         dm_skipped_count = 0
+        synced_count = 0
+        skipped_count = 0
+        shards_written = 0
+        total_redactions_by_day: Counter[tuple[str, str]] = Counter()
+        checkpoint_hw = high_water_ms
+        all_prior_windows_clean = True
+        all_windows_listing_complete = True
+        abort_remaining_windows = False
 
-        def _run_per_group_fallback() -> None:
-            nonlocal fetch_mode, raw_messages, listing_complete, errors, dm_skipped_count
+        def _run_per_group_fallback(
+            w_start_iso: str,
+            w_end_iso: str,
+            win_idx: int,
+            w_label: str,
+        ) -> tuple[list[dict[str, Any]], bool, list[dict[str, str]], bool]:
+            nonlocal fetch_mode, dm_skipped_count, cached_target_groups, cached_fb_list_complete
             fetch_mode = "per_group_fallback"
-            raw_messages = []
-            errors = []
-            target_groups: list[dict[str, Any]] = []
+            fb_msgs: list[dict[str, Any]] = []
+            fb_errors: list[dict[str, str]] = []
+            fb_abort = False
+
             if scope_mode == "allowlist":
                 target_groups = [{"conversation_id": cid, "name": conv_names.get(cid, "")} for cid in allow_ids]
                 fb_list_complete = True
             else:
-                try:
-                    g_res = list_dingtalk_groups(
-                        runner,
-                        profile=profile,
-                        request_interval=request_interval,
-                        sleep_fn=sleep_fn,
-                    )
-                    target_groups = list(g_res.get("groups") or [])
-                    fb_list_complete = bool(g_res.get("complete", False))
-                except Exception as g_exc:
-                    errors.append({"conversation_id": scope_key, "error": apply_secret_scrub(str(g_exc))})
-                    target_groups = []
-                    fb_list_complete = False
+                if cached_target_groups is None:
+                    try:
+                        g_res = list_dingtalk_groups(
+                            runner,
+                            profile=profile,
+                            request_interval=request_interval,
+                            sleep_fn=sleep_fn,
+                        )
+                        cached_target_groups = list(g_res.get("groups") or [])
+                        cached_fb_list_complete = bool(g_res.get("complete", False))
+                    except Exception as g_exc:
+                        fb_errors.append({"conversation_id": scope_key, "error": apply_secret_scrub(str(g_exc))})
+                        if _is_auth_expired_error(g_exc):
+                            fb_abort = True
+                        return fb_msgs, False, fb_errors, fb_abort
+                target_groups = cached_target_groups
+                fb_list_complete = cached_fb_list_complete
 
-            listing_complete = fb_list_complete
-            for grp in target_groups:
+            fb_complete = fb_list_complete
+            total_groups = len(target_groups)
+            for g_idx, grp in enumerate(target_groups, start=1):
+                if not _check_redaction_epoch(vdir, expected_redaction_epoch):
+                    fb_complete = False
+                    break
                 cid = str(grp.get("conversation_id") or "").strip()
                 if not cid:
                     continue
@@ -1150,19 +1222,21 @@ def sync_dingtalk_chat_to_vault(
                 conv_types[cid] = g_type
                 if g_name:
                     conv_names[cid] = g_name
-                try:
-                    g_msgs, g_comp = _fetch_messages_for_group(
-                        runner,
-                        profile=profile,
-                        conversation_id=cid,
-                        start_iso=start_iso,
-                        end_iso=end_iso,
-                        request_interval=request_interval,
-                        sleep_fn=sleep_fn,
-                    )
-                    if not g_comp:
-                        listing_complete = False
-                    for gm in g_msgs:
+
+                g_partial: list[dict[str, Any]] = []
+                g_display = g_name or cid[-8:]
+
+                def _on_grp_page(page_num: int, item_cnt: int, _gd: str = g_display, _gi: int = g_idx) -> None:
+                    _emit({
+                        "phase": "listing",
+                        "done": win_idx,
+                        "total": len(windows),
+                        "synced": synced_count,
+                        "current": f"{w_label} 群 {_gi}/{total_groups} { _gd } 第{page_num}页（{item_cnt} 条）",
+                    })
+
+                def _enrich_group_msgs(raw_list: list[dict[str, Any]]) -> None:
+                    for gm in raw_list:
                         if not isinstance(gm, dict):
                             continue
                         enriched = dict(gm)
@@ -1170,319 +1244,413 @@ def sync_dingtalk_chat_to_vault(
                         enriched.setdefault("conversationType", g_type)
                         if g_name:
                             enriched.setdefault("conversationName", g_name)
-                        raw_messages.append(enriched)
+                        fb_msgs.append(enriched)
+
+                try:
+                    _g_msgs, g_comp = _fetch_messages_for_group(
+                        runner,
+                        profile=profile,
+                        conversation_id=cid,
+                        start_iso=w_start_iso,
+                        end_iso=w_end_iso,
+                        request_interval=request_interval,
+                        sleep_fn=sleep_fn,
+                        on_page=_on_grp_page,
+                        partial_out=g_partial,
+                    )
+                    if not g_comp:
+                        fb_complete = False
+                    _enrich_group_msgs(g_partial)
                 except Exception as m_exc:
-                    listing_complete = False
-                    errors.append({"conversation_id": cid, "error": apply_secret_scrub(str(m_exc))})
+                    fb_complete = False
+                    _enrich_group_msgs(g_partial)
+                    fb_errors.append({"conversation_id": cid, "error": apply_secret_scrub(str(m_exc))})
+                    if _is_auth_expired_error(m_exc):
+                        fb_abort = True
+                        break
+            return fb_msgs, fb_complete, fb_errors, fb_abort
 
-        if scope_mode == "allowlist" and not allow_ids:
-            listing_complete = True
-        else:
-            try:
-                raw_messages, listing_complete = _fetch_messages_list_all(
-                    runner,
-                    profile=profile,
-                    start_iso=start_iso,
-                    end_iso=end_iso,
-                    request_interval=request_interval,
-                    sleep_fn=sleep_fn,
-                )
-            except Exception as exc:
-                if _is_entitlement_error(exc):
-                    _run_per_group_fallback()
-                else:
-                    errors.append({"conversation_id": scope_key, "error": apply_secret_scrub(str(exc))})
-                    listing_complete = False
-            else:
-                if scope_mode == "allowlist" and not listing_complete:
-                    _run_per_group_fallback()
+        def _flush_window_messages(raw_messages: list[dict[str, Any]]) -> tuple[bool, int, int]:
+            nonlocal dm_skipped_count, synced_count, skipped_count, shards_written
+            dirty_days: set[tuple[str, str]] = set()
+            seen_batch_keys: set[tuple[str, str]] = set()
+            win_max_sent_ms = 0
+            win_shards_written = 0
 
-        if not _check_redaction_epoch(vdir, expected_redaction_epoch):
-            return _aborted_epoch_report("dingtalk_chat", scope_key, expected_epoch=int(expected_redaction_epoch or 0))
+            _emit({
+                "phase": "fetching",
+                "done": 0,
+                "total": len(raw_messages),
+                "synced": synced_count,
+                "current": "",
+            })
 
-        # Filter strictly to group conversations & upsert into WAL
-        synced_count = 0
-        skipped_count = 0
-        dirty_days: set[tuple[str, str]] = set()
-        new_high_water = high_water_ms
-        total_redactions_by_day: Counter[tuple[str, str]] = Counter()
-        seen_batch_keys: set[tuple[str, str]] = set()
-
-        _emit({"phase": "fetching", "done": 0, "total": len(raw_messages), "synced": 0, "current": ""})
-
-        for item in raw_messages:
-            if not isinstance(item, dict):
-                continue
-            cid = str(
-                item.get("conversationId")
-                or item.get("openConversationId")
-                or item.get("conversation_id")
-                or item.get("groupId")
-                or item.get("chatId")
-                or ""
-            ).strip()
-            if not cid:
-                dm_skipped_count += 1
-                continue
-            if scope_mode == "allowlist" and cid not in allow_set:
-                continue
-
-            raw_type = _extract_conv_type(item)
-            if not raw_type or raw_type.upper() == "UNKNOWN_TYPE":
-                raw_type, looked_name = _resolve_group_type(
-                    runner,
-                    profile=profile,
-                    conversation_id=cid,
-                    cached_types=conv_types,
-                    request_interval=request_interval,
-                    sleep_fn=sleep_fn,
-                )
-                if looked_name and not conv_names.get(cid):
-                    conv_names[cid] = looked_name
-            if not _is_group_type(raw_type):
-                dm_skipped_count += 1
-                continue
-            conv_types[cid] = raw_type
-
-            cname = str(
-                item.get("conversationName")
-                or item.get("conversationTitle")
-                or item.get("groupName")
-                or item.get("chatName")
-                or item.get("title")
-                or conv_names.get(cid)
-                or cid[-8:]
-            ).strip()
-            if sensitive:
-                cname, _ = redact_sensitive_text(cname)
-            conv_names[cid] = cname
-            if cid not in conv_slugs:
-                conv_slugs[cid] = _sanitize_segment(cname, fallback=cid[-8:], max_len=24)
-
-            sent_ms = _parse_ts_ms(
-                item.get("sentAt")
-                or item.get("sendTime")
-                or item.get("createTime")
-                or item.get("timestamp")
-                or item.get("createdAt")
-                or item.get("msgTime")
-            )
-            if sent_ms <= 0:
-                sent_ms = now_ms
-            new_high_water = max(new_high_water, sent_ms)
-
-            recalled = _is_recalled_msg(item)
-            sender = apply_secret_scrub(_extract_sender(item))
-            body = apply_secret_scrub(_extract_body(item))
-            reply_quote = apply_secret_scrub(_extract_reply_quote(item))
-            msg_type = str(item.get("msgType") or item.get("messageType") or "").strip().lower()
-            raw_mid = str(
-                item.get("msgId") or item.get("messageId") or item.get("msg_id") or item.get("id") or ""
-            ).strip()
-            if not raw_mid:
-                raw_mid = hashlib.sha256(f"{cid}|{sent_ms}|{sender}|{body[:64]}".encode("utf-8")).hexdigest()[:16]
-
-            if (cid, raw_mid) in seen_batch_keys:
-                continue
-            seen_batch_keys.add((cid, raw_mid))
-
-            date_str = _ms_to_dt(sent_ms).strftime("%Y-%m-%d")
-            day_redactions = 0
-            if sensitive:
-                sender, n_s = redact_sensitive_text(sender)
-                body, n_b = redact_sensitive_text(body)
-                reply_quote, n_q = redact_sensitive_text(reply_quote)
-                day_redactions = n_s + n_b + n_q
-                if day_redactions:
-                    total_redactions_by_day[(cid, date_str)] += day_redactions
-
-            if _is_noise_message({"recalled": recalled, "body": body, "msg_type": msg_type}):
-                continue
-
-            if recalled:
-                body = ""
-                reply_quote = ""
-
-            c_hash = _msg_content_hash(recalled=recalled, sender=sender, body=body, reply_quote=reply_quote)
-            raw_ev = item.get("editVersion")
-            if raw_ev is None:
-                raw_ev = item.get("edit_version")
-            if raw_ev is None:
-                raw_ev = item.get("revision")
-
-            prev_row = con.execute(
-                "SELECT edit_version, recalled, content_hash, sent_ms FROM messages WHERE conversation_id = ? AND msg_id = ?",
-                (cid, raw_mid),
-            ).fetchone()
-
-            if prev_row is not None:
-                prev_ev, prev_rec, prev_hash, prev_sent_ms = int(prev_row[0]), int(prev_row[1]), str(prev_row[2]), int(prev_row[3])
-                if not force and prev_hash == c_hash and prev_rec == (1 if recalled else 0):
-                    skipped_count += 1
+            for item in raw_messages:
+                if not isinstance(item, dict):
                     continue
-                if raw_ev is not None:
-                    try:
-                        new_ev = max(prev_ev, int(raw_ev))
-                    except (TypeError, ValueError):
+                cid = str(
+                    item.get("conversationId")
+                    or item.get("openConversationId")
+                    or item.get("conversation_id")
+                    or item.get("groupId")
+                    or item.get("chatId")
+                    or ""
+                ).strip()
+                if not cid:
+                    dm_skipped_count += 1
+                    continue
+                if scope_mode == "allowlist" and cid not in allow_set:
+                    continue
+
+                raw_type = _extract_conv_type(item)
+                if not raw_type or raw_type.upper() == "UNKNOWN_TYPE":
+                    raw_type, looked_name = _resolve_group_type(
+                        runner,
+                        profile=profile,
+                        conversation_id=cid,
+                        cached_types=conv_types,
+                        request_interval=request_interval,
+                        sleep_fn=sleep_fn,
+                    )
+                    if looked_name and not conv_names.get(cid):
+                        conv_names[cid] = looked_name
+                if not _is_group_type(raw_type):
+                    dm_skipped_count += 1
+                    continue
+                conv_types[cid] = raw_type
+
+                cname = str(
+                    item.get("conversationName")
+                    or item.get("conversationTitle")
+                    or item.get("groupName")
+                    or item.get("chatName")
+                    or item.get("title")
+                    or conv_names.get(cid)
+                    or cid[-8:]
+                ).strip()
+                if sensitive:
+                    cname, _ = redact_sensitive_text(cname)
+                conv_names[cid] = cname
+                if cid not in conv_slugs:
+                    conv_slugs[cid] = _sanitize_segment(cname, fallback=cid[-8:], max_len=24)
+
+                sent_ms = _parse_ts_ms(
+                    item.get("sentAt")
+                    or item.get("sendTime")
+                    or item.get("createTime")
+                    or item.get("timestamp")
+                    or item.get("createdAt")
+                    or item.get("msgTime")
+                )
+                if sent_ms <= 0:
+                    sent_ms = now_ms
+                win_max_sent_ms = max(win_max_sent_ms, sent_ms)
+
+                recalled = _is_recalled_msg(item)
+                sender = apply_secret_scrub(_extract_sender(item))
+                body = apply_secret_scrub(_extract_body(item))
+                reply_quote = apply_secret_scrub(_extract_reply_quote(item))
+                msg_type = str(item.get("msgType") or item.get("messageType") or "").strip().lower()
+                raw_mid = str(
+                    item.get("msgId") or item.get("messageId") or item.get("msg_id") or item.get("id") or ""
+                ).strip()
+                if not raw_mid:
+                    raw_mid = hashlib.sha256(f"{cid}|{sent_ms}|{sender}|{body[:64]}".encode("utf-8")).hexdigest()[:16]
+
+                if (cid, raw_mid) in seen_batch_keys:
+                    continue
+                seen_batch_keys.add((cid, raw_mid))
+
+                date_str = _ms_to_dt(sent_ms).strftime("%Y-%m-%d")
+                day_redactions = 0
+                if sensitive:
+                    sender, n_s = redact_sensitive_text(sender)
+                    body, n_b = redact_sensitive_text(body)
+                    reply_quote, n_q = redact_sensitive_text(reply_quote)
+                    day_redactions = n_s + n_b + n_q
+                    if day_redactions:
+                        total_redactions_by_day[(cid, date_str)] += day_redactions
+
+                if _is_noise_message({"recalled": recalled, "body": body, "msg_type": msg_type}):
+                    continue
+
+                if recalled:
+                    body = ""
+                    reply_quote = ""
+
+                c_hash = _msg_content_hash(recalled=recalled, sender=sender, body=body, reply_quote=reply_quote)
+                raw_ev = item.get("editVersion")
+                if raw_ev is None:
+                    raw_ev = item.get("edit_version")
+                if raw_ev is None:
+                    raw_ev = item.get("revision")
+
+                prev_row = con.execute(
+                    "SELECT edit_version, recalled, content_hash, sent_ms FROM messages WHERE conversation_id = ? AND msg_id = ?",
+                    (cid, raw_mid),
+                ).fetchone()
+
+                if prev_row is not None:
+                    prev_ev, prev_rec, prev_hash, prev_sent_ms = int(prev_row[0]), int(prev_row[1]), str(prev_row[2]), int(prev_row[3])
+                    if not force and prev_hash == c_hash and prev_rec == (1 if recalled else 0):
+                        skipped_count += 1
+                        continue
+                    if raw_ev is not None:
+                        try:
+                            new_ev = max(prev_ev, int(raw_ev))
+                        except (TypeError, ValueError):
+                            new_ev = prev_ev + 1
+                    else:
                         new_ev = prev_ev + 1
+                    prev_date = _ms_to_dt(prev_sent_ms).strftime("%Y-%m-%d")
+                    dirty_days.add((cid, prev_date))
+                    dirty_days.add((cid, date_str))
                 else:
-                    new_ev = prev_ev + 1
-                prev_date = _ms_to_dt(prev_sent_ms).strftime("%Y-%m-%d")
-                dirty_days.add((cid, prev_date))
-                dirty_days.add((cid, date_str))
-            else:
-                if raw_ev is not None:
-                    try:
-                        new_ev = max(0, int(raw_ev))
-                    except (TypeError, ValueError):
+                    if raw_ev is not None:
+                        try:
+                            new_ev = max(0, int(raw_ev))
+                        except (TypeError, ValueError):
+                            new_ev = 0
+                    else:
                         new_ev = 0
-                else:
-                    new_ev = 0
-                dirty_days.add((cid, date_str))
+                    dirty_days.add((cid, date_str))
 
-            con.execute(
-                """
-                INSERT INTO messages (
-                    conversation_id, msg_id, shard_rel, section_key, edit_version,
-                    recalled, content_hash, sent_ms, sender, body, reply_quote
-                ) VALUES (?, ?, '', '', ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(conversation_id, msg_id) DO UPDATE SET
-                    edit_version = excluded.edit_version,
-                    recalled = excluded.recalled,
-                    content_hash = excluded.content_hash,
-                    sent_ms = excluded.sent_ms,
-                    sender = excluded.sender,
-                    body = excluded.body,
-                    reply_quote = excluded.reply_quote
-                """,
-                (cid, raw_mid, new_ev, 1 if recalled else 0, c_hash, sent_ms, sender, body, reply_quote),
-            )
-            con.execute(
-                """
-                INSERT INTO conversations (conversation_id, name, slug, conversation_type, member_count, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(conversation_id) DO UPDATE SET
-                    name = excluded.name,
-                    slug = excluded.slug,
-                    conversation_type = excluded.conversation_type,
-                    updated_at = excluded.updated_at
-                """,
-                (cid, cname, conv_slugs[cid], raw_type, 0, iso_shanghai(now_dt)),
-            )
-            synced_count += 1
+                con.execute(
+                    """
+                    INSERT INTO messages (
+                        conversation_id, msg_id, shard_rel, section_key, edit_version,
+                        recalled, content_hash, sent_ms, sender, body, reply_quote
+                    ) VALUES (?, ?, '', '', ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(conversation_id, msg_id) DO UPDATE SET
+                        edit_version = excluded.edit_version,
+                        recalled = excluded.recalled,
+                        content_hash = excluded.content_hash,
+                        sent_ms = excluded.sent_ms,
+                        sender = excluded.sender,
+                        body = excluded.body,
+                        reply_quote = excluded.reply_quote
+                    """,
+                    (cid, raw_mid, new_ev, 1 if recalled else 0, c_hash, sent_ms, sender, body, reply_quote),
+                )
+                con.execute(
+                    """
+                    INSERT INTO conversations (conversation_id, name, slug, conversation_type, member_count, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(conversation_id) DO UPDATE SET
+                        name = excluded.name,
+                        slug = excluded.slug,
+                        conversation_type = excluded.conversation_type,
+                        updated_at = excluded.updated_at
+                    """,
+                    (cid, cname, conv_slugs[cid], raw_type, 0, iso_shanghai(now_dt)),
+                )
+                synced_count += 1
 
-        if not _check_redaction_epoch(vdir, expected_redaction_epoch):
-            con.rollback()
-            return _aborted_epoch_report("dingtalk_chat", scope_key, expected_epoch=int(expected_redaction_epoch or 0))
-
-        # Recompute every dirty (conversation_id, date_str) shard set atomically
-        shards_written = 0
-        for cid, date_str in sorted(dirty_days):
             if not _check_redaction_epoch(vdir, expected_redaction_epoch):
                 con.rollback()
-                return _aborted_epoch_report("dingtalk_chat", scope_key, expected_epoch=int(expected_redaction_epoch or 0))
-            day_start_dt = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=SHANGHAI_TZ)
-            day_start_ms = int(day_start_dt.timestamp() * 1000.0)
-            day_end_ms = int((day_start_dt + timedelta(days=1)).timestamp() * 1000.0)
-            rows = con.execute(
-                """
-                SELECT msg_id, sent_ms, sender, body, reply_quote, recalled, shard_rel
-                FROM messages
-                WHERE conversation_id = ? AND sent_ms >= ? AND sent_ms < ?
-                ORDER BY sent_ms ASC, msg_id ASC
-                """,
-                (cid, day_start_ms, day_end_ms),
-            ).fetchall()
-            if not rows:
-                continue
+                return False, win_max_sent_ms, win_shards_written
 
-            old_shards = {str(r[6]) for r in rows if r[6]}
-            day_msgs: list[dict[str, Any]] = []
-            msg_by_id: dict[str, dict[str, Any]] = {}
-            for r in rows:
-                mdict = {
-                    "msg_id": str(r[0]),
-                    "sent_ms": int(r[1]),
-                    "sender": str(r[2]),
-                    "body": str(r[3]),
-                    "reply_quote": str(r[4]),
-                    "recalled": bool(r[5]),
-                }
-                day_msgs.append(mdict)
-                msg_by_id[mdict["msg_id"]] = mdict
-
-            g_name = conv_names.get(cid) or cid[-8:]
-            g_slug = conv_slugs.get(cid) or _sanitize_segment(g_name, fallback=cid[-8:], max_len=24)
-            blocks = _build_topic_blocks(day_msgs)
-            # Track cumulative redaction count if existing shards already had non-zero count
-            prior_redactions = 0
-            if sensitive:
-                for old_rel in old_shards:
-                    old_p = sources_root / old_rel
-                    if old_p.is_file() and not old_p.is_symlink():
-                        try:
-                            m_rc = _INNER_REDACTION_COUNT_RE.search(old_p.read_text(encoding="utf-8", errors="replace")[:512])
-                            if m_rc:
-                                prior_redactions = max(prior_redactions, int(m_rc.group(1)))
-                        except OSError:
-                            pass
-            red_cnt = prior_redactions + total_redactions_by_day.get((cid, date_str), 0)
-
-            shards = _partition_blocks_into_shards(
-                conversation_id=cid,
-                group_name=g_name,
-                date_str=date_str,
-                blocks=blocks,
-                msg_by_id=msg_by_id,
-                redaction_count=red_cnt,
-            )
-            ym = date_str[:7]
-            new_rels: set[str] = set()
-            for shard_num, shard_md, shard_blocks in shards:
-                rel_p = f"groups/{g_slug}/{ym}/{date_str}_{g_slug}_p{shard_num:02d}.md"
-                new_rels.add(rel_p)
+            for cid, date_str in sorted(dirty_days):
                 if not _check_redaction_epoch(vdir, expected_redaction_epoch):
                     con.rollback()
-                    return _aborted_epoch_report("dingtalk_chat", scope_key, expected_epoch=int(expected_redaction_epoch or 0))
-                atomic_write_text(sources_root / rel_p, shard_md)
-                shards_written += 1
-                for blk in shard_blocks:
-                    sec_key = blk["section_key"]
-                    for mid in blk["msg_ids"]:
-                        con.execute(
-                            "UPDATE messages SET shard_rel = ?, section_key = ? WHERE conversation_id = ? AND msg_id = ?",
-                            (rel_p, sec_key, cid, mid),
-                        )
+                    return False, win_max_sent_ms, win_shards_written
+                day_start_dt = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=SHANGHAI_TZ)
+                day_start_ms = int(day_start_dt.timestamp() * 1000.0)
+                day_end_ms = int((day_start_dt + timedelta(days=1)).timestamp() * 1000.0)
+                rows = con.execute(
+                    """
+                    SELECT msg_id, sent_ms, sender, body, reply_quote, recalled, shard_rel
+                    FROM messages
+                    WHERE conversation_id = ? AND sent_ms >= ? AND sent_ms < ?
+                    ORDER BY sent_ms ASC, msg_id ASC
+                    """,
+                    (cid, day_start_ms, day_end_ms),
+                ).fetchall()
+                if not rows:
+                    continue
 
-            # Remove obsolete shards for this (group, day) if shard count shrank
-            for stale_rel in old_shards - new_rels:
-                stale_raw = sources_root / stale_rel
+                old_shards = {str(r[6]) for r in rows if r[6]}
+                day_msgs: list[dict[str, Any]] = []
+                msg_by_id: dict[str, dict[str, Any]] = {}
+                for r in rows:
+                    mdict = {
+                        "msg_id": str(r[0]),
+                        "sent_ms": int(r[1]),
+                        "sender": str(r[2]),
+                        "body": str(r[3]),
+                        "reply_quote": str(r[4]),
+                        "recalled": bool(r[5]),
+                    }
+                    day_msgs.append(mdict)
+                    msg_by_id[mdict["msg_id"]] = mdict
+
+                g_name = conv_names.get(cid) or cid[-8:]
+                g_slug = conv_slugs.get(cid) or _sanitize_segment(g_name, fallback=cid[-8:], max_len=24)
+                blocks = _build_topic_blocks(day_msgs)
+                prior_redactions = 0
+                if sensitive:
+                    for old_rel in old_shards:
+                        old_p = sources_root / old_rel
+                        if old_p.is_file() and not old_p.is_symlink():
+                            try:
+                                m_rc = _INNER_REDACTION_COUNT_RE.search(old_p.read_text(encoding="utf-8", errors="replace")[:512])
+                                if m_rc:
+                                    prior_redactions = max(prior_redactions, int(m_rc.group(1)))
+                            except OSError:
+                                pass
+                red_cnt = prior_redactions + total_redactions_by_day.get((cid, date_str), 0)
+
+                shards = _partition_blocks_into_shards(
+                    conversation_id=cid,
+                    group_name=g_name,
+                    date_str=date_str,
+                    blocks=blocks,
+                    msg_by_id=msg_by_id,
+                    redaction_count=red_cnt,
+                )
+                ym = date_str[:7]
+                new_rels: set[str] = set()
+                for shard_num, shard_md, shard_blocks in shards:
+                    rel_p = f"groups/{g_slug}/{ym}/{date_str}_{g_slug}_p{shard_num:02d}.md"
+                    new_rels.add(rel_p)
+                    if not _check_redaction_epoch(vdir, expected_redaction_epoch):
+                        con.rollback()
+                        return False, win_max_sent_ms, win_shards_written
+                    atomic_write_text(sources_root / rel_p, shard_md)
+                    win_shards_written += 1
+                    shards_written += 1
+                    for blk in shard_blocks:
+                        sec_key = blk["section_key"]
+                        for mid in blk["msg_ids"]:
+                            con.execute(
+                                "UPDATE messages SET shard_rel = ?, section_key = ? WHERE conversation_id = ? AND msg_id = ?",
+                                (rel_p, sec_key, cid, mid),
+                            )
+
+                for stale_rel in old_shards - new_rels:
+                    stale_raw = sources_root / stale_rel
+                    try:
+                        if not stale_raw.is_symlink():
+                            stale_res = stale_raw.resolve()
+                            stale_res.relative_to(sources_resolved)
+                            if stale_res.is_file():
+                                stale_res.unlink(missing_ok=True)
+                    except (ValueError, OSError):
+                        pass
+
+            return True, win_max_sent_ms, win_shards_written
+
+        for win_idx, (w_start_ms, w_end_ms) in enumerate(windows):
+            if not _check_redaction_epoch(vdir, expected_redaction_epoch):
+                return _aborted_epoch_report("dingtalk_chat", scope_key, expected_epoch=int(expected_redaction_epoch or 0))
+
+            w_start_iso = start_iso if win_idx == 0 else iso_shanghai(_ms_to_dt(w_start_ms))
+            w_end_iso = end_iso if win_idx == len(windows) - 1 else iso_shanghai(_ms_to_dt(w_end_ms))
+            w_label = f"{_ms_to_dt(w_start_ms).strftime('%m-%d')}~{_ms_to_dt(w_end_ms).strftime('%m-%d')}"
+
+            win_raw: list[dict[str, Any]] = []
+            win_complete = False
+            win_errors: list[dict[str, str]] = []
+
+            if scope_mode == "allowlist" and not allow_ids:
+                win_complete = True
+            elif per_group_latched:
+                win_raw, win_complete, win_errors, fb_abort = _run_per_group_fallback(
+                    w_start_iso, w_end_iso, win_idx, w_label
+                )
+                if fb_abort:
+                    abort_remaining_windows = True
+            else:
+                la_partial: list[dict[str, Any]] = []
+
+                def _on_la_page(page_num: int, item_cnt: int, _wl: str = w_label, _wi: int = win_idx) -> None:
+                    _emit({
+                        "phase": "listing",
+                        "done": _wi,
+                        "total": len(windows),
+                        "synced": synced_count,
+                        "current": f"{_wl} 第{page_num}页（本窗 {item_cnt} 条）",
+                    })
+
                 try:
-                    if not stale_raw.is_symlink():
-                        stale_res = stale_raw.resolve()
-                        stale_res.relative_to(sources_resolved)
-                        if stale_res.is_file():
-                            stale_res.unlink(missing_ok=True)
-                except (ValueError, OSError):
-                    pass
+                    _la_msgs, win_complete = _fetch_messages_list_all(
+                        runner,
+                        profile=profile,
+                        start_iso=w_start_iso,
+                        end_iso=w_end_iso,
+                        request_interval=request_interval,
+                        sleep_fn=sleep_fn,
+                        on_page=_on_la_page,
+                        partial_out=la_partial,
+                    )
+                    win_raw = la_partial
+                except Exception as exc:
+                    if _is_entitlement_error(exc):
+                        per_group_latched = True
+                        win_raw, win_complete, win_errors, fb_abort = _run_per_group_fallback(
+                            w_start_iso, w_end_iso, win_idx, w_label
+                        )
+                        if fb_abort:
+                            abort_remaining_windows = True
+                    else:
+                        win_raw = la_partial
+                        win_complete = False
+                        win_errors.append({"conversation_id": scope_key, "error": apply_secret_scrub(str(exc))})
+                        if _is_auth_expired_error(exc):
+                            abort_remaining_windows = True
+                else:
+                    if scope_mode == "allowlist" and not win_complete and not win_errors:
+                        win_raw, win_complete, win_errors, fb_abort = _run_per_group_fallback(
+                            w_start_iso, w_end_iso, win_idx, w_label
+                        )
+                        if fb_abort:
+                            abort_remaining_windows = True
 
-        # Update cursors only when listing succeeded cleanly or high_water advanced
-        now_iso = iso_shanghai(now_dt)
-        eff_hw = new_high_water if (listing_complete and not errors) else high_water_ms
-        eff_lb = now_sec if (did_lookback and listing_complete and not errors) else last_lookback_at
-        con.execute(
-            """
-            INSERT INTO cursors (scope_key, high_water_ms, last_cursor, last_lookback_at, fetch_mode, updated_at)
-            VALUES (?, ?, '', ?, ?, ?)
-            ON CONFLICT(scope_key) DO UPDATE SET
-                high_water_ms = excluded.high_water_ms,
-                last_lookback_at = excluded.last_lookback_at,
-                fetch_mode = excluded.fetch_mode,
-                updated_at = excluded.updated_at
-            """,
-            (scope_key, eff_hw, eff_lb, fetch_mode, now_iso),
-        )
-        con.commit()
+            if not _check_redaction_epoch(vdir, expected_redaction_epoch):
+                return _aborted_epoch_report("dingtalk_chat", scope_key, expected_epoch=int(expected_redaction_epoch or 0))
+
+            flushed_ok, win_max_sent_ms, _win_shards = _flush_window_messages(win_raw)
+            if not flushed_ok:
+                return _aborted_epoch_report("dingtalk_chat", scope_key, expected_epoch=int(expected_redaction_epoch or 0))
+
+            errors.extend(win_errors)
+            if not win_complete:
+                all_windows_listing_complete = False
+
+            win_clean = win_complete and not win_errors
+            if all_prior_windows_clean and win_clean:
+                if win_idx < len(windows) - 1:
+                    checkpoint_hw = max(checkpoint_hw, win_max_sent_ms, w_end_ms)
+                else:
+                    checkpoint_hw = max(checkpoint_hw, win_max_sent_ms)
+            else:
+                all_prior_windows_clean = False
+
+            now_iso = iso_shanghai(now_dt)
+            eff_lb = (
+                now_sec
+                if (did_lookback and win_idx == len(windows) - 1 and all_prior_windows_clean)
+                else last_lookback_at
+            )
+            con.execute(
+                """
+                INSERT INTO cursors (scope_key, high_water_ms, last_cursor, last_lookback_at, fetch_mode, updated_at)
+                VALUES (?, ?, '', ?, ?, ?)
+                ON CONFLICT(scope_key) DO UPDATE SET
+                    high_water_ms = excluded.high_water_ms,
+                    last_lookback_at = excluded.last_lookback_at,
+                    fetch_mode = excluded.fetch_mode,
+                    updated_at = excluded.updated_at
+                """,
+                (scope_key, checkpoint_hw, eff_lb, fetch_mode, now_iso),
+            )
+            con.commit()
+
+            if abort_remaining_windows:
+                all_windows_listing_complete = False
+                break
+
+        listing_complete = all_windows_listing_complete
 
     index_report = None
     if not skip_vault_index and shards_written > 0:

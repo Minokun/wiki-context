@@ -59,7 +59,7 @@ _DOWNLOADABLE_EXTS = frozenset(
 _SHEET_EXTS = frozenset({"axls", "sheet"})
 _AITABLE_EXTS = frozenset({"able", "base", "bitable", "aitable"})
 _NON_TEXT_DOC_EXTS = frozenset({"adraw", "amind", "appt", "aboard", "awb", "aform", "mind", "whiteboard"})
-_SUPPORTED_SYNC_EXTS = frozenset({"adoc", "doc", "alidoc"}) | _SHEET_EXTS | _AITABLE_EXTS
+_SUPPORTED_SYNC_EXTS = frozenset({"adoc", "alidoc"}) | _SHEET_EXTS | _AITABLE_EXTS
 _TRANSIENT_STUB_PREFIXES = ("读取在线文档失败", "下载附件失败", "拉取在线表格失败", "拉取多维表失败")
 
 MAX_SHEETS_PER_BOOK = 30
@@ -1227,7 +1227,7 @@ def sync_dingtalk_wiki_to_vault(
             ).strip()
             dot_ext = f".{t_ext}" if t_ext and not t_ext.startswith(".") else t_ext
 
-            if t_ext in {"adoc", "doc", "alidoc", ""} or t_ext == "file" and Path(title).suffix.lower() == ".md":
+            if t_ext in {"adoc", "alidoc", ""} or (t_ext == "file" and Path(title).suffix.lower() == ".md"):
                 try:
                     doc_payload = _call_with_retry(
                         runner,
@@ -1478,6 +1478,17 @@ def sync_dingtalk_wiki_to_vault(
                     dest_file = sources_root / rel_path
                     dest_file.parent.mkdir(parents=True, exist_ok=True)
                     shutil.move(str(files[0]), str(dest_file))
+                    if isinstance(prev, dict):
+                        old_rel = str(prev.get("rel_path") or "").strip()
+                        if old_rel and old_rel != rel_path:
+                            old_p = sources_root / old_rel
+                            try:
+                                if not old_p.is_symlink():
+                                    old_p.resolve().relative_to(sources_root.resolve())
+                                    if old_p.is_file():
+                                        old_p.unlink(missing_ok=True)
+                            except (ValueError, OSError):
+                                pass
                     items_map[orig_nid] = {
                         "rel_path": rel_path,
                         "hash": hashlib.sha256(dest_file.read_bytes()).hexdigest(),
