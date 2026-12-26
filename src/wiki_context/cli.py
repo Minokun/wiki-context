@@ -12,6 +12,7 @@ import sys
 from pathlib import Path
 
 from . import __version__
+from .admin_auth import AdminAuthStore
 from .compiler import compile_vault, generate_domain_profile
 from .config import VaultConfig, is_private_vault, load_domain_profile
 from .console import (
@@ -437,6 +438,23 @@ def _build_parser() -> argparse.ArgumentParser:
     p_remote.add_argument("--id", help="Local vault ID to remove when action=remove")
     p_remote.add_argument("--no-sync-clients", action="store_true", help="Register remote vaults without auto-writing local AI client configs")
     p_remote.add_argument("--config-dir", help="Console & token storage directory (default: ~/.wiki-context)")
+
+    # admin (manage remote Web Console username/password auth)
+    p_adm = sub.add_parser("admin", help="Manage remote Web Console administrator username/password login")
+    adm_sub = p_adm.add_subparsers(dest="action", required=True)
+    p_ast = adm_sub.add_parser("status", help="Show admin account status (no secrets)")
+    p_ast.add_argument("--config-dir", help="Console config directory (default: ~/.wiki-context)")
+    p_ast.add_argument("--json", action="store_true", help="Print JSON output")
+
+    p_arst = adm_sub.add_parser("reset-password", help="Reset Web Console admin account back to root / 1234 (must change on login)")
+    p_arst.add_argument("--config-dir", help="Console config directory (default: ~/.wiki-context)")
+    p_arst.add_argument("--json", action="store_true", help="Print JSON output")
+
+    p_aset = adm_sub.add_parser("set-password", help="Set a new Web Console admin password directly")
+    p_aset.add_argument("--username", help="Optional new admin username (default: keep current)")
+    p_aset.add_argument("--password", help="New password (if omitted, prompts interactively via getpass)")
+    p_aset.add_argument("--config-dir", help="Console config directory (default: ~/.wiki-context)")
+    p_aset.add_argument("--json", action="store_true", help="Print JSON output")
 
     # hook (SessionStart & lifecycle hook runner for AI clients)
     p_hook = sub.add_parser("hook", help="Run lifecycle hook for AI clients (agy, claude, claude-harvest, dsh, print)")
@@ -1504,6 +1522,47 @@ def main(argv: list[str] | None = None) -> int:
                     "results": results_sync,
                 }, ensure_ascii=False, indent=2))
                 return 1 if any_failed else 0
+
+        if args.cmd == "admin":
+            cfg_base = args.config_dir or os.environ.get("WCTX_HOME") or (Path.home() / ".wiki-context")
+            store = AdminAuthStore(Path(cfg_base))
+            store.ensure_initialized()
+            if args.action == "status":
+                info = store.get_status()
+                if args.json:
+                    print(json.dumps(info, ensure_ascii=False, indent=2))
+                else:
+                    flag = "待首次修改" if info["must_change_password"] else "已设置自定义密码"
+                    updated = info["password_updated_at"] or "尚未修改"
+                    print(f"管理员账号：{info['username']}（状态：{flag}，最近修改：{updated}）")
+                return 0
+            if args.action == "reset-password":
+                info = store.reset_to_default()
+                if args.json:
+                    print(json.dumps({"ok": True, **info}, ensure_ascii=False, indent=2))
+                else:
+                    print("已重置 Web 控制台管理员账号为 root / 1234（所有旧登录会话已失效，首次登录须修改密码）。")
+                return 0
+            if args.action == "set-password":
+                import getpass
+
+                new_pwd = args.password
+                if new_pwd is None:
+                    new_pwd = getpass.getpass("请输入新密码（至少 6 位，不可为 1234）：")
+                    cfm_pwd = getpass.getpass("请再次输入新密码：")
+                    if new_pwd != cfm_pwd:
+                        print("两次输入的密码不一致。", file=sys.stderr)
+                        return 1
+                info = store.set_password_admin(
+                    new_pwd,
+                    username=args.username,
+                    must_change=False,
+                )
+                if args.json:
+                    print(json.dumps({"ok": True, **info}, ensure_ascii=False, indent=2))
+                else:
+                    print(f"已更新管理员 {info['username']} 的密码（所有旧登录会话已失效）。")
+                return 0
 
     except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)

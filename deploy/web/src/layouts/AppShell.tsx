@@ -1,15 +1,18 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   ChevronDown,
   ChevronRight,
+  KeyRound,
   Loader2,
+  LogOut,
   Monitor,
   Moon,
   Plus,
   RefreshCw,
   Sparkles,
   Sun,
+  User,
 } from "lucide-react";
 import { BrandGlyph, WctxMark } from "../components/BrandIcons";
 import { useTheme, type ThemeMode } from "../theme";
@@ -45,6 +48,10 @@ interface AppShellProps {
   onCheckUpdate?: () => void;
   onOpenUpdateModal?: () => void;
   hideSourceRail?: boolean;
+  remoteAuthMode?: boolean;
+  authUsername?: string;
+  onOpenChangePassword?: () => void;
+  onLogout?: () => void;
   children: React.ReactNode;
 }
 
@@ -86,10 +93,34 @@ export const AppShell: React.FC<AppShellProps> = ({
   onCheckUpdate,
   onOpenUpdateModal,
   hideSourceRail = false,
+  remoteAuthMode = false,
+  authUsername = "",
+  onOpenChangePassword,
+  onLogout,
   children,
 }) => {
   const [showMoreInstalled, setShowMoreInstalled] = useState(false);
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const accountMenuRef = useRef<HTMLDivElement | null>(null);
   const { themeMode, setThemeMode } = useTheme();
+
+  useEffect(() => {
+    if (!accountMenuOpen) return;
+    const onDocClick = (ev: MouseEvent) => {
+      if (accountMenuRef.current && !accountMenuRef.current.contains(ev.target as Node)) {
+        setAccountMenuOpen(false);
+      }
+    };
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") setAccountMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onDocClick);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDocClick);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [accountMenuOpen]);
   const vaults = overview?.vaults || [];
   const clients = overview?.clients || [];
   const lan = overview?.lan_gateway;
@@ -313,6 +344,59 @@ export const AppShell: React.FC<AppShellProps> = ({
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin text-[var(--accent)]" : ""}`} />
           </button>
+
+          {remoteAuthMode && (onOpenChangePassword || onLogout) && (
+            <div ref={accountMenuRef} className="relative">
+              <button
+                type="button"
+                aria-expanded={accountMenuOpen}
+                aria-haspopup="menu"
+                onClick={() => setAccountMenuOpen((v) => !v)}
+                className="inline-flex h-7 items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 text-xs font-medium text-[var(--ink-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--ink-primary)]"
+              >
+                <User className="h-3.5 w-3.5 text-[var(--ink-muted)]" />
+                <span className="hidden max-w-[84px] truncate sm:inline">
+                  {authUsername || "root"}
+                </span>
+                <ChevronDown className="h-3 w-3 text-[var(--ink-muted)]" />
+              </button>
+              {accountMenuOpen && (
+                <div
+                  role="menu"
+                  className="absolute right-0 top-full z-40 mt-1.5 w-40 rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-1 shadow-lg"
+                >
+                  {onOpenChangePassword && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setAccountMenuOpen(false);
+                        onOpenChangePassword();
+                      }}
+                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-subtle)]"
+                    >
+                      <KeyRound className="h-3.5 w-3.5 text-[var(--ink-muted)]" />
+                      修改密码
+                    </button>
+                  )}
+                  {onLogout && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setAccountMenuOpen(false);
+                        onLogout();
+                      }}
+                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-rose-600 hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-950/40"
+                    >
+                      <LogOut className="h-3.5 w-3.5" />
+                      退出登录
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </header>
 

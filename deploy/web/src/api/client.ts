@@ -1,5 +1,6 @@
 import {
   getBootstrapConfig,
+  isTauriRuntime,
   refreshBootstrapConfig,
   type ExportArtifactFormat,
 } from "../platform/adapter";
@@ -103,6 +104,14 @@ async function authFetch(
       headers = await authHeaders(extraHeaders);
       resp = await fetchWithOptions(resolveUrl(boot.baseUrl), { ...init, headers }, options);
     }
+  }
+  if (
+    resp.status === 401 &&
+    !isTauriRuntime() &&
+    boot.remoteAuthMode &&
+    typeof window !== "undefined"
+  ) {
+    window.location.assign("/");
   }
   return resp;
 }
@@ -1558,6 +1567,25 @@ export const api = {
       "/api/memory/conflict-resolve",
       { vault_id, conflict_id, decision, reason },
     ),
+  changeAdminPassword: (payload: {
+    current_password: string;
+    new_password: string;
+    confirm_password: string;
+  }) =>
+    requestJson<{ ok: boolean; username: string }>("/api/auth/change-password", payload),
+  logoutAdmin: async () => {
+    try {
+      await fetch("/auth/logout", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { Accept: "application/json" },
+      });
+    } finally {
+      if (typeof window !== "undefined") {
+        window.location.assign("/");
+      }
+    }
+  },
 };
 
 /**

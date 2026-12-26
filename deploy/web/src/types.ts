@@ -8,6 +8,9 @@ export interface BootstrapConfig {
   adminToken?: string;
   instanceId?: string;
   fp?: string;
+  remoteAuthMode?: boolean;
+  authUsername?: string;
+  authMethod?: "password" | "token" | "local";
 }
 
 export interface VaultCapabilities {

@@ -38,12 +38,14 @@ import webbrowser
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs, quote, urlparse
 
 from . import __version__
+from .admin_auth import AdminAuthStore, LoginRateLimiter
 from .assistant import (
     AssistantCancelled,
     AssistantSessionManager,
@@ -2357,6 +2359,12 @@ class ConsoleState:
         self._pdf_page_cache_lock = threading.Lock()
 
         self._bootstrap_files(extra_vault_specs or {})
+        self.admin_auth = AdminAuthStore(
+            self.config_dir,
+            lock=self._lock,
+            state_lock_file=self.state_lock_file,
+        )
+        self.admin_auth.ensure_initialized()
         init_data = self._load_console_data()
         tok_data = self._load_tokens_doc()
         self.instance_id = str(init_data.get("instance_id") or "")
@@ -13276,6 +13284,395 @@ class ConsoleState:
         }
 
 
+_SESSION_COOKIE_NAME = "wctx_console_session"
+_SESSION_TTL_SECONDS = 7 * 86400
+
+_AUTH_LOGO_SVG = """<svg viewBox="0 0 28 28" width="28" height="28" aria-hidden="true" style="flex:0 0 28px">
+  <rect width="28" height="28" rx="7" fill="#1A56DB"/>
+  <path d="M7.5 10.5l3.2 8 3.3-5.8 3.3 5.8 3.2-8" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"""
+
+_AUTH_PAGE_CSS = """
+  :root {
+    color-scheme: light dark;
+    --bg: #EEF0F4;
+    --surface: #FFFFFF;
+    --subtle: #F7F9FC;
+    --border: #DFE3EC;
+    --border-strong: #CBD2E0;
+    --ink: #14171F;
+    --ink-2: #475061;
+    --ink-3: #687082;
+    --accent: #1A56DB;
+    --accent-hover: #1648B8;
+    --accent-soft: #E8F0FE;
+    --err-bg: #FEF2F2;
+    --err-border: #FECACA;
+    --err-ink: #DC2626;
+    --info-bg: #EFF6FF;
+    --info-border: #BFDBFE;
+    --info-ink: #1E40AF;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0C0F16;
+      --surface: #151B26;
+      --subtle: #1B2230;
+      --border: #252F42;
+      --border-strong: #333F56;
+      --ink: #F1F5F9;
+      --ink-2: #B8C3D6;
+      --ink-3: #8491A8;
+      --accent: #3B82F6;
+      --accent-hover: #2563EB;
+      --accent-soft: rgba(59, 130, 246, 0.18);
+      --err-bg: rgba(127, 29, 29, 0.28);
+      --err-border: #7F1D1D;
+      --err-ink: #FCA5A5;
+      --info-bg: rgba(30, 58, 138, 0.28);
+      --info-border: #1E40AF;
+      --info-ink: #BFDBFE;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    line-height: 1.5;
+  }
+  .card {
+    width: 100%;
+    max-width: 420px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 28px 28px 24px;
+    box-shadow: 0 18px 40px rgba(15, 23, 42, 0.10);
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 10px;
+  }
+  .brand-name { font-size: 15px; font-weight: 700; letter-spacing: -0.01em; }
+  .brand-sub { font-size: 12px; color: var(--ink-3); }
+  h1 { margin: 8px 0 6px; font-size: 19px; font-weight: 700; }
+  .desc { margin: 0 0 18px; color: var(--ink-2); font-size: 13px; }
+  .field { margin-bottom: 14px; }
+  label { display: block; font-size: 13px; font-weight: 600; color: var(--ink); margin-bottom: 6px; }
+  .input-wrap { position: relative; display: flex; align-items: center; }
+  input[type="text"], input[type="password"] {
+    width: 100%;
+    padding: 10px 12px;
+    min-height: 42px;
+    border: 1px solid var(--border-strong);
+    border-radius: 9px;
+    background: var(--surface);
+    color: var(--ink);
+    font-size: 14px;
+    outline: none;
+    transition: border-color .15s, box-shadow .15s;
+  }
+  input[readonly] { background: var(--subtle); color: var(--ink-2); cursor: default; }
+  input.has-toggle { padding-right: 44px; }
+  input.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 13px; }
+  input:focus-visible {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+  }
+  .pwd-toggle {
+    position: absolute;
+    right: 4px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 34px;
+    height: 34px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: none;
+    background: transparent;
+    color: var(--ink-3);
+    border-radius: 7px;
+    cursor: pointer;
+    padding: 0;
+  }
+  .pwd-toggle:hover { color: var(--ink); background: var(--subtle); }
+  .pwd-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .hint { margin-top: 5px; font-size: 12px; color: var(--ink-3); }
+  .btn-primary {
+    width: 100%;
+    min-height: 42px;
+    margin-top: 6px;
+    padding: 10px 14px;
+    background: var(--accent);
+    color: #fff;
+    border: none;
+    border-radius: 9px;
+    font-size: 14px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background .15s, opacity .15s;
+  }
+  .btn-primary:hover { background: var(--accent-hover); }
+  .btn-primary:disabled { opacity: 0.65; cursor: not-allowed; }
+  .btn-secondary {
+    width: 100%;
+    min-height: 38px;
+    margin-top: 8px;
+    padding: 8px 12px;
+    background: var(--subtle);
+    color: var(--ink);
+    border: 1px solid var(--border-strong);
+    border-radius: 9px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .btn-secondary:hover { border-color: var(--accent); color: var(--accent); }
+  .link-btn {
+    margin-top: 14px;
+    width: 100%;
+    border: none;
+    background: transparent;
+    color: var(--ink-3);
+    font-size: 13px;
+    cursor: pointer;
+    padding: 6px;
+  }
+  .link-btn:hover { color: var(--ink); text-decoration: underline; }
+  .err {
+    margin-bottom: 14px;
+    padding: 10px 12px;
+    border-radius: 9px;
+    background: var(--err-bg);
+    color: var(--err-ink);
+    border: 1px solid var(--err-border);
+    font-size: 13px;
+  }
+  .info {
+    margin-bottom: 14px;
+    padding: 10px 12px;
+    border-radius: 9px;
+    background: var(--info-bg);
+    color: var(--info-ink);
+    border: 1px solid var(--info-border);
+    font-size: 12.5px;
+    line-height: 1.55;
+  }
+  details.alt-login {
+    margin-top: 18px;
+    padding-top: 14px;
+    border-top: 1px solid var(--border);
+  }
+  details.alt-login summary {
+    cursor: pointer;
+    font-size: 12.5px;
+    color: var(--ink-3);
+    list-style: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    user-select: none;
+  }
+  details.alt-login summary::-webkit-details-marker { display: none; }
+  details.alt-login summary:hover { color: var(--ink); }
+  details.alt-login[open] summary { margin-bottom: 12px; color: var(--ink-2); }
+  .tip {
+    margin-top: 12px;
+    font-size: 12px;
+    color: var(--ink-3);
+    line-height: 1.6;
+  }
+  code {
+    background: var(--subtle);
+    border: 1px solid var(--border);
+    padding: 1px 5px;
+    border-radius: 4px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 12px;
+  }
+"""
+
+_AUTH_EYE_SVG = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>'
+
+_AUTH_PAGE_SCRIPT = """<script>
+(function(){
+  document.querySelectorAll('.pwd-toggle').forEach(function(btn){
+    btn.addEventListener('click', function(){
+      var id = btn.getAttribute('data-target');
+      var inp = id ? document.getElementById(id) : null;
+      if (!inp) return;
+      var show = inp.type === 'password';
+      inp.type = show ? 'text' : 'password';
+      btn.setAttribute('aria-pressed', show ? 'true' : 'false');
+      btn.setAttribute('aria-label', show ? '隐藏密码' : '显示密码');
+      inp.focus();
+    });
+  });
+  document.querySelectorAll('form[data-guard-submit]').forEach(function(form){
+    form.addEventListener('submit', function(){
+      var btn = form.querySelector('button[type="submit"]');
+      if (btn) {
+        btn.disabled = true;
+        btn.dataset.origText = btn.textContent || '';
+        btn.textContent = btn.getAttribute('data-busy') || '处理中…';
+      }
+    });
+  });
+})();
+</script>"""
+
+
+def _render_remote_login_html(
+    error_msg: str = "",
+    *,
+    show_default_hint: bool = False,
+    prefill_username: str = "root",
+) -> str:
+    err_block = (
+        f'<div class="err" role="alert" aria-live="polite">{_html.escape(error_msg)}</div>'
+        if error_msg
+        else ""
+    )
+    hint_block = (
+        '<div class="info">初始管理员账号：<code>root</code>，初始密码：<code>1234</code>。'
+        "首次登录后请按提示修改密码。</div>"
+        if show_default_hint
+        else ""
+    )
+    safe_user = _html.escape(prefill_username or "root")
+    return (
+        '<!DOCTYPE html>\n<html lang="zh-CN">\n<head>\n'
+        '<meta charset="utf-8" />\n'
+        '<meta name="viewport" content="width=device-width, initial-scale=1" />\n'
+        '<title>登录 · wiki-context 知识库控制台</title>\n'
+        f'<style>{_AUTH_PAGE_CSS}</style>\n'
+        '</head>\n<body>\n'
+        '<main class="card">\n'
+        '  <div class="brand">'
+        f'{_AUTH_LOGO_SVG}'
+        '<div><div class="brand-name">wiki-context</div>'
+        '<div class="brand-sub">知识库 Web 控制台</div></div></div>\n'
+        '  <h1>管理员登录</h1>\n'
+        '  <p class="desc">请输入账号和密码登录管理控制台，登录后 30 天内免重复验证。</p>\n'
+        f'  {hint_block}\n'
+        f'  {err_block}\n'
+        '  <form method="POST" action="/auth/login" data-guard-submit="1">\n'
+        '    <div class="field">\n'
+        '      <label for="username">用户名</label>\n'
+        f'      <input id="username" name="username" type="text" value="{safe_user}" '
+        'autocomplete="username" autocorrect="off" autocapitalize="none" spellcheck="false" '
+        'enterkeyhint="next" required />\n'
+        '    </div>\n'
+        '    <div class="field">\n'
+        '      <label for="password">密码</label>\n'
+        '      <div class="input-wrap">\n'
+        '        <input id="password" name="password" type="password" class="has-toggle" '
+        'placeholder="请输入密码" autocomplete="current-password" enterkeyhint="done" required autofocus />\n'
+        f'        <button type="button" class="pwd-toggle" data-target="password" aria-pressed="false" aria-label="显示密码">{_AUTH_EYE_SVG}</button>\n'
+        '      </div>\n'
+        '    </div>\n'
+        '    <button type="submit" class="btn-primary" data-busy="正在登录…">登录控制台</button>\n'
+        '  </form>\n'
+        '  <details class="alt-login">\n'
+        '    <summary><span>使用管理员令牌登录 / 忘记密码</span><span aria-hidden="true">▾</span></summary>\n'
+        '    <form method="POST" action="/auth/login" data-guard-submit="1">\n'
+        '      <div class="field">\n'
+        '        <label for="tok">管理员令牌 (Bearer Token)</label>\n'
+        '        <input id="tok" name="token" type="password" class="mono" placeholder="wctx_..." autocomplete="off" required />\n'
+        '      </div>\n'
+        '      <button type="submit" class="btn-secondary" data-busy="正在验证…">使用令牌登录</button>\n'
+        '    </form>\n'
+        '    <div class="tip">忘记密码时可在服务器 SSH 执行：<br/>'
+        '      <code>wctx admin reset-password</code></div>\n'
+        '  </details>\n'
+        '</main>\n'
+        f'{_AUTH_PAGE_SCRIPT}\n'
+        '</body>\n</html>'
+    )
+
+
+def _render_force_password_change_html(
+    *,
+    username: str,
+    form_csrf: str,
+    error_msg: str = "",
+) -> str:
+    err_block = (
+        f'<div class="err" role="alert" aria-live="polite">{_html.escape(error_msg)}</div>'
+        if error_msg
+        else ""
+    )
+    safe_user = _html.escape(username or "root")
+    safe_csrf = _html.escape(form_csrf)
+    return (
+        '<!DOCTYPE html>\n<html lang="zh-CN">\n<head>\n'
+        '<meta charset="utf-8" />\n'
+        '<meta name="viewport" content="width=device-width, initial-scale=1" />\n'
+        '<title>修改初始密码 · wiki-context 知识库控制台</title>\n'
+        f'<style>{_AUTH_PAGE_CSS}</style>\n'
+        '</head>\n<body>\n'
+        '<main class="card">\n'
+        '  <div class="brand">'
+        f'{_AUTH_LOGO_SVG}'
+        '<div><div class="brand-name">wiki-context</div>'
+        '<div class="brand-sub">首次登录安全设置</div></div></div>\n'
+        '  <h1>首次登录 · 修改管理员密码</h1>\n'
+        '  <p class="desc">为了保障控制台安全，使用默认密码登录后必须先设置新密码，修改完成即可进入控制台。</p>\n'
+        f'  {err_block}\n'
+        '  <form method="POST" action="/auth/change-password" data-guard-submit="1">\n'
+        f'    <input type="hidden" name="form_csrf" value="{safe_csrf}" />\n'
+        '    <div class="field">\n'
+        '      <label for="chg-user">用户名</label>\n'
+        f'      <input id="chg-user" name="username" type="text" value="{safe_user}" readonly autocomplete="username" />\n'
+        '    </div>\n'
+        '    <div class="field">\n'
+        '      <label for="current_password">当前密码</label>\n'
+        '      <div class="input-wrap">\n'
+        '        <input id="current_password" name="current_password" type="password" class="has-toggle" '
+        'placeholder="请输入当前密码" autocomplete="current-password" enterkeyhint="next" required autofocus />\n'
+        f'        <button type="button" class="pwd-toggle" data-target="current_password" aria-pressed="false" aria-label="显示密码">{_AUTH_EYE_SVG}</button>\n'
+        '      </div>\n'
+        '    </div>\n'
+        '    <div class="field">\n'
+        '      <label for="new_password">新密码</label>\n'
+        '      <div class="input-wrap">\n'
+        '        <input id="new_password" name="new_password" type="password" class="has-toggle" '
+        'minlength="6" maxlength="128" placeholder="请输入至少 6 位新密码" autocomplete="new-password" '
+        'aria-describedby="new-pwd-help" enterkeyhint="next" required />\n'
+        f'        <button type="button" class="pwd-toggle" data-target="new_password" aria-pressed="false" aria-label="显示密码">{_AUTH_EYE_SVG}</button>\n'
+        '      </div>\n'
+        '      <div id="new-pwd-help" class="hint">至少 6 位，且不能与初始密码 1234 相同。</div>\n'
+        '    </div>\n'
+        '    <div class="field">\n'
+        '      <label for="confirm_password">确认新密码</label>\n'
+        '      <div class="input-wrap">\n'
+        '        <input id="confirm_password" name="confirm_password" type="password" class="has-toggle" '
+        'minlength="6" maxlength="128" placeholder="再次输入新密码" autocomplete="new-password" '
+        'enterkeyhint="done" required />\n'
+        f'        <button type="button" class="pwd-toggle" data-target="confirm_password" aria-pressed="false" aria-label="显示密码">{_AUTH_EYE_SVG}</button>\n'
+        '      </div>\n'
+        '    </div>\n'
+        '    <button type="submit" class="btn-primary" data-busy="正在保存…">保存新密码并进入控制台</button>\n'
+        '  </form>\n'
+        '  <form method="POST" action="/auth/logout">\n'
+        '    <button type="submit" class="link-btn">退出登录</button>\n'
+        '  </form>\n'
+        '</main>\n'
+        f'{_AUTH_PAGE_SCRIPT}\n'
+        '</body>\n</html>'
+    )
+
+
 def create_console_server(
     state: ConsoleState,
     *,
@@ -13284,6 +13681,7 @@ def create_console_server(
     allow_remote_admin: bool = False,
     admin_token: str | None = None,
     shutdown_event: threading.Event | None = None,
+    require_remote_token: bool = True,
     updater: WebUpdateManager | None = None,
 ) -> _HighBacklogHTTPServer:
     if not allow_remote_admin and not _is_loopback_host(host):
@@ -13294,6 +13692,55 @@ def create_console_server(
     csrf_token = secrets.token_urlsafe(24)
     eff_admin_token = (admin_token if admin_token is not None else os.environ.get("WCTX_ADMIN_TOKEN") or "").strip()
     stop_evt = shutdown_event or threading.Event()
+    session_lock = threading.Lock()
+    # session_id -> (token_sha256, expire_monotonic)
+    admin_sessions: dict[str, tuple[str, float]] = {}
+    login_limiter = LoginRateLimiter()
+
+    def _verify_admin_token(raw_tok: str) -> str | None:
+        clean = (raw_tok or "").strip()
+        if not clean:
+            return None
+        principal = state.gateway.tokens.authenticate(f"Bearer {clean}")
+        if principal is None:
+            return None
+        if not ({"admin", "all"} & set(principal.groups)):
+            return None
+        return _sha256_hex(clean)
+
+    def _token_hash_still_active(tok_sha256: str) -> bool:
+        try:
+            doc = state._load_tokens_doc()
+        except Exception:
+            return False
+        for row in doc.get("tokens") or []:
+            if not isinstance(row, dict) or row.get("disabled") is True:
+                continue
+            if is_token_expired(row.get("expires_at")):
+                continue
+            row_hash = str(row.get("token_sha256") or "").strip().lower()
+            if row_hash.startswith("sha256:"):
+                row_hash = row_hash[7:]
+            if not row_hash and row.get("token"):
+                row_hash = _sha256_hex(str(row["token"]))
+            if row_hash and hmac.compare_digest(row_hash, tok_sha256):
+                grps = {str(g) for g in (row.get("groups") or ["reader"])}
+                return bool(grps & {"admin", "all"})
+        return False
+
+    def _mint_session(tok_sha256: str) -> str:
+        sid = secrets.token_urlsafe(32)
+        now = time.monotonic()
+        with session_lock:
+            expired = [k for k, (_, exp) in admin_sessions.items() if now >= exp]
+            for k in expired:
+                admin_sessions.pop(k, None)
+            if len(admin_sessions) >= 128:
+                oldest = min(admin_sessions, key=lambda k: admin_sessions[k][1])
+                admin_sessions.pop(oldest, None)
+            admin_sessions[sid] = (tok_sha256, now + _SESSION_TTL_SECONDS)
+        return sid
+
     eff_updater = updater if updater is not None else WebUpdateManager(sidecar=bool(eff_admin_token))
     ui_dist_dir = Path(__file__).resolve().parent / "ui_dist"
     if not ui_dist_dir.is_dir():
@@ -13311,7 +13758,7 @@ def create_console_server(
             return
 
         def _is_allowed_host(self) -> bool:
-            if allow_remote_admin and not _is_loopback_host(host):
+            if allow_remote_admin:
                 return True
             req_host = (self.headers.get("Host") or "").strip().lower()
             if not req_host:
@@ -13380,7 +13827,162 @@ def create_console_server(
                 merged.update(extra_headers)
             super()._send_empty(status, merged or None)
 
-        def _send_html(self, status: int, html_text: str) -> None:
+        def _is_loopback_client(self) -> bool:
+            peer = str((self.client_address or ("",))[0]).strip()
+            if peer.startswith("::ffff:"):
+                peer = peer[7:]
+            if not _is_loopback_host(peer):
+                return False
+            for hdr_name in ("X-Forwarded-For", "X-Real-IP"):
+                fwd = (self.headers.get(hdr_name) or "").split(",", 1)[0].strip()
+                if fwd and not _is_loopback_host(fwd):
+                    return False
+            return True
+
+        def _is_https_request(self) -> bool:
+            proto = (self.headers.get("X-Forwarded-Proto") or "").split(",", 1)[0].strip().lower()
+            return proto == "https"
+
+        def _cookie_header(self, val: str, max_age: int) -> str:
+            sec = "; Secure" if self._is_https_request() else ""
+            return f"{_SESSION_COOKIE_NAME}={val}; HttpOnly; Path=/; SameSite=Lax; Max-Age={int(max_age)}{sec}"
+
+        def _clear_cookie_header(self) -> str:
+            return self._cookie_header("", 0)
+
+        def _extract_session_cookie(self) -> str:
+            raw_cookie = self.headers.get("Cookie") or ""
+            if not raw_cookie:
+                return ""
+            jar = SimpleCookie()
+            try:
+                jar.load(raw_cookie)
+            except Exception:
+                return ""
+            morsel = jar.get(_SESSION_COOKIE_NAME)
+            return str(morsel.value) if (morsel and morsel.value) else ""
+
+        def _revoke_current_cookie(self) -> None:
+            sid = self._extract_session_cookie()
+            if not sid:
+                return
+            if sid.startswith("p."):
+                state.admin_auth.revoke_session_cookie(sid)
+            else:
+                with session_lock:
+                    admin_sessions.pop(sid, None)
+
+        def _remote_auth_state(self) -> tuple[str, dict[str, Any]]:
+            if not require_remote_token or self._is_loopback_client():
+                return "authenticated", {"method": "local", "username": ""}
+            supplied_admin = (self.headers.get("X-WCTX-Admin-Token") or "").strip()
+            if eff_admin_token and supplied_admin and hmac.compare_digest(supplied_admin, eff_admin_token):
+                return "authenticated", {"method": "admin_token", "username": "admin"}
+            auth_hdr = (self.headers.get("Authorization") or "").strip()
+            if auth_hdr.lower().startswith("bearer "):
+                if _verify_admin_token(auth_hdr[7:]) is not None:
+                    return "authenticated", {"method": "admin_token", "username": "admin"}
+            sid = self._extract_session_cookie()
+            if sid:
+                if sid.startswith("p."):
+                    st_pw, claims = state.admin_auth.verify_session_cookie(sid)
+                    if st_pw in {"must_change_password", "authenticated"} and claims is not None:
+                        return st_pw, {
+                            "method": "password",
+                            "username": str(claims.get("u") or ""),
+                            "jti": str(claims.get("jti") or ""),
+                        }
+                else:
+                    now = time.monotonic()
+                    with session_lock:
+                        rec = admin_sessions.get(sid)
+                        if rec and now >= rec[1]:
+                            admin_sessions.pop(sid, None)
+                            rec = None
+                    if rec and _token_hash_still_active(rec[0]):
+                        return "authenticated", {"method": "token", "username": "token"}
+            return "none", {}
+
+        def _is_remote_authenticated(self) -> bool:
+            return self._remote_auth_state()[0] == "authenticated"
+
+        def _deny_remote_api(self) -> bool:
+            auth_st, _ = self._remote_auth_state()
+            if auth_st == "authenticated":
+                return False
+            if auth_st == "must_change_password":
+                self._send_json(
+                    403,
+                    {"error": "初次登录必须先修改默认密码", "code": "PASSWORD_CHANGE_REQUIRED"},
+                )
+                return True
+            self._send_json(401, {"error": "Unauthorized: admin login required"})
+            return True
+
+        def _render_remote_gate_page(self) -> bool:
+            auth_st, meta = self._remote_auth_state()
+            if auth_st == "authenticated":
+                return False
+            if auth_st == "must_change_password":
+                f_csrf = state.admin_auth.mint_form_csrf(meta["jti"])
+                self._send_html(
+                    200,
+                    _render_force_password_change_html(
+                        username=meta.get("username") or state.admin_auth.get_username(),
+                        form_csrf=f_csrf,
+                    ),
+                )
+                return True
+            self._send_html(
+                200,
+                _render_remote_login_html(
+                    show_default_hint=state.admin_auth.is_must_change_password(),
+                    prefill_username=state.admin_auth.get_username(),
+                ),
+            )
+            return True
+
+        def _read_auth_payload(self) -> tuple[dict[str, str], bool, str | None]:
+            ctype = (self.headers.get("Content-Type") or "").lower()
+            is_json = "application/json" in ctype
+            try:
+                clen = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                clen = 0
+            if clen < 0 or clen > 16384:
+                return {}, is_json, "请求体大小无效"
+            raw_bytes = self.rfile.read(clen) if clen > 0 else b""
+            data: dict[str, str] = {}
+            if is_json:
+                try:
+                    jobj = json.loads(raw_bytes.decode("utf-8", errors="replace") or "{}")
+                    if isinstance(jobj, dict):
+                        for k, v in jobj.items():
+                            data[str(k)] = "" if v is None else str(v)
+                except ValueError:
+                    return {}, is_json, "JSON 请求格式无效"
+            else:
+                form_qs = parse_qs(raw_bytes.decode("utf-8", errors="replace"), keep_blank_values=True)
+                for k, vals in form_qs.items():
+                    data[str(k)] = vals[0] if vals else ""
+            return data, is_json, None
+
+        def _is_same_origin_allowed(self) -> bool:
+            if not self._is_allowed_host():
+                return False
+            origin = (self.headers.get("Origin") or "").strip()
+            if not origin:
+                return True
+            if self._cors_origin():
+                return True
+            req_host = (self.headers.get("Host") or "").strip().lower()
+            if req_host and origin.lower() in {f"http://{req_host}", f"https://{req_host}"}:
+                return True
+            return False
+
+        def _send_html(
+            self, status: int, html_text: str, extra_headers: dict[str, str] | None = None
+        ) -> None:
             raw = html_text.encode("utf-8")
             try:
                 self.send_response(status)
@@ -13389,9 +13991,32 @@ def create_console_server(
                 self.send_header("X-Frame-Options", "DENY")
                 for hk, hv in self._cors_headers().items():
                     self.send_header(hk, hv)
+                if extra_headers:
+                    for hk, hv in extra_headers.items():
+                        self.send_header(hk, hv)
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
                 self.wfile.write(raw)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                self.close_connection = True
+
+        def _send_redirect(
+            self,
+            location: str,
+            cookie_val: str | None = None,
+            clear_cookie: bool = False,
+            max_age: int = _SESSION_TTL_SECONDS,
+        ) -> None:
+            try:
+                self.send_response(303)
+                self.send_header("Location", location)
+                self.send_header("Cache-Control", "no-store")
+                if cookie_val is not None:
+                    self.send_header("Set-Cookie", self._cookie_header(cookie_val, max_age))
+                elif clear_cookie:
+                    self.send_header("Set-Cookie", self._clear_cookie_header())
+                self.send_header("Content-Length", "0")
+                self.end_headers()
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 self.close_connection = True
 
@@ -13463,6 +14088,7 @@ def create_console_server(
             return f"http://{disp_host}:{actual_port}"
 
         def _bootstrap_payload(self) -> dict[str, Any]:
+            _, auth_meta = self._remote_auth_state()
             return {
                 "csrfToken": csrf_token,
                 "version": __version__,
@@ -13471,6 +14097,9 @@ def create_console_server(
                 "instanceId": state.instance_id,
                 "fp": state.fp,
                 "uiDist": (ui_dist_dir / "index.html").is_file(),
+                "remoteAuthMode": bool(require_remote_token and not self._is_loopback_client()),
+                "authUsername": str(auth_meta.get("username") or state.admin_auth.get_username()),
+                "authMethod": str(auth_meta.get("method") or "local"),
             }
 
         def _serve_ui_index(self) -> None:
@@ -15223,9 +15852,70 @@ def create_console_server(
             path = parsed.path.rstrip("/") or "/"
             qs = parse_qs(parsed.query)
 
+            if path == "/auth/logout":
+                self._revoke_current_cookie()
+                self._send_redirect("/", clear_cookie=True)
+                return
+
+            if path == "/auth/login":
+                if not self._is_allowed_host():
+                    self._send_json(403, {"error": "Disallowed Host header"})
+                    return
+                auth_st, _ = self._remote_auth_state()
+                if auth_st == "authenticated":
+                    self._send_redirect("/")
+                    return
+                if auth_st == "must_change_password":
+                    self._send_redirect("/auth/change-password")
+                    return
+                self._send_html(
+                    200,
+                    _render_remote_login_html(
+                        show_default_hint=state.admin_auth.is_must_change_password(),
+                        prefill_username=state.admin_auth.get_username(),
+                    ),
+                )
+                return
+
+            if path == "/auth/change-password":
+                if not self._is_allowed_host():
+                    self._send_json(403, {"error": "Disallowed Host header"})
+                    return
+                auth_st, meta = self._remote_auth_state()
+                if auth_st in {"must_change_password", "authenticated"} and meta.get("jti"):
+                    f_csrf = state.admin_auth.mint_form_csrf(meta["jti"])
+                    self._send_html(
+                        200,
+                        _render_force_password_change_html(
+                            username=meta.get("username") or state.admin_auth.get_username(),
+                            form_csrf=f_csrf,
+                        ),
+                    )
+                    return
+                self._send_redirect("/")
+                return
+
             if path in {"/", "/index.html"}:
                 if not self._is_allowed_host():
                     self._send_json(403, {"error": "Disallowed Host header"})
+                    return
+                url_tok = (qs.get("token") or [""])[0].strip()
+                if url_tok:
+                    tok_hash = _verify_admin_token(url_tok)
+                    if tok_hash is not None:
+                        sid = _mint_session(tok_hash)
+                        self._send_redirect("/", cookie_val=sid)
+                        return
+                    self._send_html(
+                        401,
+                        _render_remote_login_html(
+                            "访问令牌无效或权限不足",
+                            show_default_hint=state.admin_auth.is_must_change_password(),
+                            prefill_username=state.admin_auth.get_username(),
+                        ),
+                    )
+                    return
+                if self._render_remote_gate_page():
                     return
                 self._serve_ui_index()
                 return
@@ -15233,6 +15923,8 @@ def create_console_server(
             if path == "/api/bootstrap":
                 if not self._is_allowed_host():
                     self._send_json(403, {"error": "Disallowed Host header"})
+                    return
+                if self._deny_remote_api():
                     return
                 origin = (self.headers.get("Origin") or "").strip()
                 if origin and not self._cors_origin():
@@ -15247,6 +15939,8 @@ def create_console_server(
             if path == "/pair":
                 if not self._is_allowed_host():
                     self._send_json(403, {"error": "Disallowed Host header"})
+                    return
+                if self._render_remote_gate_page():
                     return
                 self._send_html(200, _DEVICE_PAIR_APPROVAL_HTML)
                 return
@@ -15286,10 +15980,14 @@ def create_console_server(
                 return
 
             if path == "/api/logs/stream":
+                if self._deny_remote_api():
+                    return
                 self._handle_logs_sse(qs)
                 return
 
             if path.startswith("/api/"):
+                if self._deny_remote_api():
+                    return
                 if not self._require_admin_csrf():
                     return
                 if path.startswith("/api/assistant/") and not self._check_assistant_guard():
@@ -15654,6 +16352,11 @@ def create_console_server(
             # SPA client-side route fallback when ui_dist is built
             if not path.startswith(("/api/", "/mcp", "/v1/", "/healthz")) and "." not in Path(path).name:
                 if (ui_dist_dir / "index.html").is_file():
+                    if not self._is_allowed_host():
+                        self._send_json(403, {"error": "Disallowed Host header"})
+                        return
+                    if self._render_remote_gate_page():
+                        return
                     self._serve_ui_index()
                     return
 
@@ -15670,8 +16373,230 @@ def create_console_server(
             if self.try_gateway_post(path):
                 return
 
+            if path == "/auth/logout":
+                self._revoke_current_cookie()
+                accept_hdr = (self.headers.get("Accept") or "").lower()
+                ctype_hdr = (self.headers.get("Content-Type") or "").lower()
+                if "application/json" in accept_hdr or "application/json" in ctype_hdr:
+                    self._send_json(200, {"ok": True}, extra_headers={"Set-Cookie": self._clear_cookie_header()})
+                else:
+                    self._send_redirect("/", clear_cookie=True)
+                return
+
+            if path == "/auth/login":
+                if not self._is_same_origin_allowed():
+                    self._send_json(403, {"error": "Cross-origin login request blocked"})
+                    return
+                data, is_json, read_err = self._read_auth_payload()
+                if read_err is not None:
+                    if is_json:
+                        self._send_json(400, {"error": read_err})
+                    else:
+                        self._send_html(
+                            400,
+                            _render_remote_login_html(
+                                read_err,
+                                show_default_hint=state.admin_auth.is_must_change_password(),
+                                prefill_username=state.admin_auth.get_username(),
+                            ),
+                        )
+                    return
+
+                client_ip = self._client_ip()
+                locked_s = login_limiter.check_locked(client_ip)
+                if locked_s > 0:
+                    msg = f"尝试次数过多，请 {locked_s} 秒后重试"
+                    if is_json:
+                        self._send_json(429, {"error": msg}, extra_headers={"Retry-After": str(locked_s)})
+                    else:
+                        self._send_html(
+                            429,
+                            _render_remote_login_html(
+                                msg,
+                                show_default_hint=state.admin_auth.is_must_change_password(),
+                                prefill_username=data.get("username") or state.admin_auth.get_username(),
+                            ),
+                            extra_headers={"Retry-After": str(locked_s)},
+                        )
+                    return
+
+                supplied_tok = (data.get("token") or "").strip()
+                has_user_or_pwd = ("username" in data) or ("password" in data)
+                supplied_user = data.get("username") or ""
+                supplied_pwd = data.get("password") or ""
+
+                # Branch B: legacy Bearer token login when token supplied without username/password
+                if supplied_tok and not (supplied_user or supplied_pwd):
+                    tok_hash = _verify_admin_token(supplied_tok)
+                    if tok_hash is None:
+                        lock_after = login_limiter.record_failure(client_ip)
+                        status_code = 429 if lock_after > 0 else 401
+                        msg = f"尝试次数过多，请 {lock_after} 秒后重试" if lock_after > 0 else "访问令牌无效或无管理权限"
+                        hdrs = {"Retry-After": str(lock_after)} if lock_after > 0 else None
+                        if is_json:
+                            self._send_json(status_code, {"error": msg}, extra_headers=hdrs)
+                        else:
+                            self._send_html(
+                                status_code,
+                                _render_remote_login_html(
+                                    msg,
+                                    show_default_hint=state.admin_auth.is_must_change_password(),
+                                    prefill_username=state.admin_auth.get_username(),
+                                ),
+                                extra_headers=hdrs,
+                            )
+                        return
+                    login_limiter.record_success(client_ip)
+                    sid = _mint_session(tok_hash)
+                    if is_json:
+                        self._send_json(
+                            200,
+                            {"ok": True},
+                            extra_headers={"Set-Cookie": self._cookie_header(sid, _SESSION_TTL_SECONDS)},
+                        )
+                    else:
+                        self._send_redirect("/", cookie_val=sid, max_age=_SESSION_TTL_SECONDS)
+                    return
+
+                # Branch A: username + password login
+                ok_pw, must_change, canon_user = (
+                    state.admin_auth.authenticate(supplied_user, supplied_pwd)
+                    if has_user_or_pwd
+                    else (False, False, state.admin_auth.get_username())
+                )
+                if not ok_pw:
+                    lock_after = login_limiter.record_failure(client_ip)
+                    status_code = 429 if lock_after > 0 else 401
+                    msg = f"尝试次数过多，请 {lock_after} 秒后重试" if lock_after > 0 else "用户名或密码错误"
+                    hdrs = {"Retry-After": str(lock_after)} if lock_after > 0 else None
+                    if is_json:
+                        self._send_json(status_code, {"error": msg}, extra_headers=hdrs)
+                    else:
+                        self._send_html(
+                            status_code,
+                            _render_remote_login_html(
+                                msg,
+                                show_default_hint=state.admin_auth.is_must_change_password(),
+                                prefill_username=supplied_user or state.admin_auth.get_username(),
+                            ),
+                            extra_headers=hdrs,
+                        )
+                    return
+
+                login_limiter.record_success(client_ip)
+                cookie_val, ttl_sec = state.admin_auth.mint_session_cookie(
+                    canon_user,
+                    must_change_password=must_change,
+                )
+                if is_json:
+                    self._send_json(
+                        200,
+                        {"ok": True, "must_change_password": must_change, "username": canon_user},
+                        extra_headers={"Set-Cookie": self._cookie_header(cookie_val, ttl_sec)},
+                    )
+                else:
+                    target = "/auth/change-password" if must_change else "/"
+                    self._send_redirect(target, cookie_val=cookie_val, max_age=ttl_sec)
+                return
+
+            if path == "/auth/change-password":
+                if not self._is_same_origin_allowed():
+                    self._send_json(403, {"error": "Cross-origin password change blocked"})
+                    return
+                auth_st, meta = self._remote_auth_state()
+                data, is_json, read_err = self._read_auth_payload()
+                if auth_st not in {"must_change_password", "authenticated"} or not meta.get("jti"):
+                    if is_json:
+                        self._send_json(401, {"error": "Unauthorized: password login session required"})
+                    else:
+                        self._send_redirect("/")
+                    return
+                if read_err is not None:
+                    if is_json:
+                        self._send_json(400, {"error": read_err})
+                    else:
+                        f_csrf = state.admin_auth.mint_form_csrf(meta["jti"])
+                        self._send_html(
+                            400,
+                            _render_force_password_change_html(
+                                username=meta.get("username") or state.admin_auth.get_username(),
+                                form_csrf=f_csrf,
+                                error_msg=read_err,
+                            ),
+                        )
+                    return
+                supplied_csrf_hdr = (self.headers.get("X-WCTX-CSRF") or "").strip()
+                hdr_csrf_ok = bool(supplied_csrf_hdr and hmac.compare_digest(supplied_csrf_hdr, csrf_token))
+                form_csrf_ok = state.admin_auth.verify_form_csrf(meta["jti"], data.get("form_csrf") or "")
+                if not (hdr_csrf_ok or form_csrf_ok):
+                    if is_json:
+                        self._send_json(403, {"error": "Missing or invalid CSRF token"})
+                    else:
+                        f_csrf = state.admin_auth.mint_form_csrf(meta["jti"])
+                        self._send_html(
+                            403,
+                            _render_force_password_change_html(
+                                username=meta.get("username") or state.admin_auth.get_username(),
+                                form_csrf=f_csrf,
+                                error_msg="表单校验失败，请刷新页面后重试",
+                            ),
+                        )
+                    return
+
+                cur_pwd = data.get("current_password") or ""
+                new_pwd = data.get("new_password") or ""
+                cfm_pwd = data.get("confirm_password")
+                try:
+                    res = state.admin_auth.change_password(cur_pwd, new_pwd, cfm_pwd)
+                except PermissionError as exc:
+                    if is_json:
+                        self._send_json(401, {"error": str(exc)})
+                    else:
+                        f_csrf = state.admin_auth.mint_form_csrf(meta["jti"])
+                        self._send_html(
+                            401,
+                            _render_force_password_change_html(
+                                username=meta.get("username") or state.admin_auth.get_username(),
+                                form_csrf=f_csrf,
+                                error_msg=str(exc),
+                            ),
+                        )
+                    return
+                except ValueError as exc:
+                    if is_json:
+                        self._send_json(400, {"error": str(exc)})
+                    else:
+                        f_csrf = state.admin_auth.mint_form_csrf(meta["jti"])
+                        self._send_html(
+                            400,
+                            _render_force_password_change_html(
+                                username=meta.get("username") or state.admin_auth.get_username(),
+                                form_csrf=f_csrf,
+                                error_msg=str(exc),
+                            ),
+                        )
+                    return
+
+                state.admin_auth.revoke_jti(meta["jti"])
+                new_cookie, ttl_sec = state.admin_auth.mint_session_cookie(
+                    res["username"],
+                    must_change_password=False,
+                )
+                if is_json:
+                    self._send_json(
+                        200,
+                        {"ok": True, "username": res["username"]},
+                        extra_headers={"Set-Cookie": self._cookie_header(new_cookie, ttl_sec)},
+                    )
+                else:
+                    self._send_redirect("/", cookie_val=new_cookie, max_age=ttl_sec)
+                return
+
             if not path.startswith("/api/"):
                 self._send_json(404, {"error": f"Not found: {path}"})
+                return
+
+            if self._deny_remote_api():
                 return
 
             if not self._require_admin_csrf():
@@ -15699,6 +16624,36 @@ def create_console_server(
                 return
 
             try:
+                if path == "/api/auth/change-password":
+                    _, auth_meta = self._remote_auth_state()
+                    cur_pwd = str(body.get("current_password") or "")
+                    new_pwd = str(body.get("new_password") or "")
+                    cfm_pwd = (
+                        str(body.get("confirm_password"))
+                        if "confirm_password" in body and body.get("confirm_password") is not None
+                        else None
+                    )
+                    try:
+                        res = state.admin_auth.change_password(cur_pwd, new_pwd, cfm_pwd)
+                    except (PermissionError, ValueError) as exc:
+                        self._send_json(400, {"error": str(exc)})
+                        return
+                    extra_hdrs: dict[str, str] | None = None
+                    if auth_meta.get("method") == "password":
+                        if auth_meta.get("jti"):
+                            state.admin_auth.revoke_jti(auth_meta["jti"])
+                        new_cookie, ttl_sec = state.admin_auth.mint_session_cookie(
+                            res["username"],
+                            must_change_password=False,
+                        )
+                        extra_hdrs = {"Set-Cookie": self._cookie_header(new_cookie, ttl_sec)}
+                    self._send_json(
+                        200,
+                        {"ok": True, "username": res["username"]},
+                        extra_headers=extra_hdrs,
+                    )
+                    return
+
                 if path == "/api/update/install":
                     target_ver = str(body.get("version") or "").strip()
                     code, payload = eff_updater.start_install(target_version=target_ver)

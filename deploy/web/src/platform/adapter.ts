@@ -11,6 +11,9 @@ declare global {
       gatewayBaseUrl?: string;
       instanceId?: string;
       fp?: string;
+      remoteAuthMode?: boolean;
+      authUsername?: string;
+      authMethod?: "password" | "token" | "local";
     };
     __TAURI_INTERNALS__?: unknown;
   }
@@ -42,6 +45,9 @@ export async function refreshBootstrapConfig(): Promise<BootstrapConfig> {
       version: string;
       instanceId?: string;
       fp?: string;
+      remoteAuthMode?: boolean;
+      authUsername?: string;
+      authMethod?: "password" | "token" | "local";
     };
     const next: BootstrapConfig = {
       mode: "web",
@@ -50,6 +56,9 @@ export async function refreshBootstrapConfig(): Promise<BootstrapConfig> {
       version: data.version || "0.5.6",
       instanceId: data.instanceId,
       fp: data.fp,
+      remoteAuthMode: data.remoteAuthMode,
+      authUsername: data.authUsername,
+      authMethod: data.authMethod,
     };
     cachedBootstrap = next;
     if (typeof window !== "undefined" && window.__WCTX_BOOTSTRAP__) {
@@ -57,6 +66,9 @@ export async function refreshBootstrapConfig(): Promise<BootstrapConfig> {
       window.__WCTX_BOOTSTRAP__.version = next.version;
       window.__WCTX_BOOTSTRAP__.instanceId = next.instanceId;
       window.__WCTX_BOOTSTRAP__.fp = next.fp;
+      window.__WCTX_BOOTSTRAP__.remoteAuthMode = next.remoteAuthMode;
+      window.__WCTX_BOOTSTRAP__.authUsername = next.authUsername;
+      window.__WCTX_BOOTSTRAP__.authMethod = next.authMethod;
     }
     return next;
   })().finally(() => {
@@ -110,6 +122,9 @@ export async function getBootstrapConfig(): Promise<BootstrapConfig> {
       version: injected.version || "0.5.6",
       instanceId: injected.instanceId,
       fp: injected.fp,
+      remoteAuthMode: injected.remoteAuthMode,
+      authUsername: injected.authUsername,
+      authMethod: injected.authMethod,
     };
     return cachedBootstrap;
   }
@@ -123,6 +138,9 @@ export async function getBootstrapConfig(): Promise<BootstrapConfig> {
     version: string;
     instanceId?: string;
     fp?: string;
+    remoteAuthMode?: boolean;
+    authUsername?: string;
+    authMethod?: "password" | "token" | "local";
   };
   cachedBootstrap = {
     mode: "web",
@@ -131,6 +149,9 @@ export async function getBootstrapConfig(): Promise<BootstrapConfig> {
     version: data.version || "0.5.6",
     instanceId: data.instanceId,
     fp: data.fp,
+    remoteAuthMode: data.remoteAuthMode,
+    authUsername: data.authUsername,
+    authMethod: data.authMethod,
   };
   return cachedBootstrap;
 }

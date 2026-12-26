@@ -485,7 +485,9 @@ class TestAssistantConsoleService(unittest.TestCase):
 
         # 2. Non-loopback bind with allow_remote_admin allows /api/assistant/* routes
         with mock.patch("wiki_context.console._is_loopback_host", return_value=False):
-            srv2 = create_console_server(self.state, host="0.0.0.0", port=0, allow_remote_admin=True)
+            srv2 = create_console_server(
+                self.state, host="0.0.0.0", port=0, allow_remote_admin=True, require_remote_token=False,
+            )
             threading.Thread(target=srv2.serve_forever, daemon=True).start()
             try:
                 base2 = f"http://127.0.0.1:{srv2.server_address[1]}"

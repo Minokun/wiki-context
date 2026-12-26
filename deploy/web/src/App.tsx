@@ -1,6 +1,7 @@
 import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import { api, subscribeLogStream } from "./api/client";
 import { AgentConfigModal } from "./components/AgentConfigModal";
+import { ChangePasswordModal } from "./components/ChangePasswordModal";
 import { DevicePairModal } from "./components/DevicePairModal";
 import { ToastHost, type ToastItem } from "./components/ToastHost";
 import { UpdateModal } from "./components/UpdateModal";
@@ -121,6 +122,9 @@ const AppInner: React.FC = () => {
   // Active Vault, Global Agent Modal & Cross-Pane Deep Links
   const [activeVaultId, setActiveVaultId] = useState("");
   const [agentModalOpen, setAgentModalOpen] = useState(false);
+  const [changePwdModalOpen, setChangePwdModalOpen] = useState(false);
+  const [remoteAuthMode, setRemoteAuthMode] = useState(false);
+  const [authUsername, setAuthUsername] = useState("root");
   const [externalQuery, setExternalQuery] = useState("");
   const [openOnboardSignal, setOpenOnboardSignal] = useState(0);
   const [focusPairSignal, setFocusPairSignal] = useState(0);
@@ -385,6 +389,8 @@ const AppInner: React.FC = () => {
         const boot = await getBootstrapConfig();
         if (disposed) return;
         setMode(boot.mode);
+        setRemoteAuthMode(Boolean(boot.remoteAuthMode));
+        if (boot.authUsername) setAuthUsername(boot.authUsername);
 
         const fastConfigPromise = refreshAssistantConfig({
           skipRemoteProbe: true,
@@ -1202,6 +1208,10 @@ const AppInner: React.FC = () => {
           setUpdateModalOpen(true);
         }}
         hideSourceRail={tab === "ask"}
+        remoteAuthMode={remoteAuthMode}
+        authUsername={authUsername}
+        onOpenChangePassword={() => setChangePwdModalOpen(true)}
+        onLogout={() => void api.logoutAdmin()}
       >
         <Suspense fallback={<PageSuspenseFallback />}>
           <div className={tab === "ask" ? "flex min-h-0 flex-1 overflow-hidden" : "hidden"}>
@@ -1316,6 +1326,13 @@ const AppInner: React.FC = () => {
         llmCompiler={overview?.llm_compiler || null}
         onClose={() => setAgentModalOpen(false)}
         onSaved={() => void refresh()}
+        onToast={pushToast}
+      />
+
+      <ChangePasswordModal
+        open={changePwdModalOpen}
+        username={authUsername}
+        onClose={() => setChangePwdModalOpen(false)}
         onToast={pushToast}
       />
 

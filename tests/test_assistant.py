@@ -533,7 +533,9 @@ class TestAssistant(unittest.TestCase):
         # 6. Non-loopback binding with allow_remote_admin allows config & ask
         self.llm.reset(mode="openai_stream")
         with mock.patch("wiki_context.console._is_loopback_host", return_value=False):
-            srv2 = create_console_server(self.state, host="0.0.0.0", port=0, allow_remote_admin=True)
+            srv2 = create_console_server(
+                self.state, host="0.0.0.0", port=0, allow_remote_admin=True, require_remote_token=False,
+            )
             t2 = threading.Thread(target=srv2.serve_forever, daemon=True)
             t2.start()
             try:
