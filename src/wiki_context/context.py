@@ -895,12 +895,12 @@ def _split_cjk_concept(run: str, anchors: tuple[str, ...]) -> list[str]:
         out.append(best_anchor)
         rem = rem[best_pos + len(best_anchor):]
 
-    return [seg for seg in (out or [run]) if 2 <= len(seg) <= 8]
+    return [seg for seg in (out or [run]) if 2 <= len(seg) <= 16]
 
 
 def _is_spurious_cjk_concept(sp: str, *, anchor_set: frozenset[str] | set[str]) -> bool:
     """Reject CJK interrogative shells and torn cross-word fragments from missing-concept guardrails."""
-    if not sp or len(sp) < 2 or len(sp) > 8:
+    if not sp or len(sp) < 2 or len(sp) > 16:
         return True
     if sp in _GENERIC_CORE_WORDS:
         return True
@@ -976,7 +976,7 @@ def build_query_plan(
         r"(?:第[一二三四五六七八九十百\d]{1,4}|[这那每各]?[几两三四五六七八九十]+|哪(?:几|两|三|一)?)[次期批轮节条项步类种部分个套台名位]|"
         r"哪个|哪几|哪两|哪三|哪家|哪天|哪年|哪月|哪日|哪一|哪类|哪些|哪儿|哪里|谁|多少|几个|几部分|几类|几种|"
         r"请列出|列出|指出|给出|请问|告诉我|分别|各自|同时|两家|三家|"
-        r"与|和|及|或|或者|对|在|从|将|把|被|向|由|跟|的|了|着|过|但|而|中|内|上|下|有|是|"
+        r"与|和|及|或|或者|在|从|将|把|被|向|由|跟|的|了|着|但|而|中|有|是|"
         r"关于|有关|针对|涉及|围绕|对于|按照|根据|依据|查阅|查询|检索|定位|摘录|截取|引用|原文|行号|页码|出处|"
         r"是否|能否|可不可以|有没有|是不是|为什么|怎么|如何|什么|"
         r"简称|全称|主题|名称|开头|结尾|属于|包含|包括|组成|提出|负责|参与|参会|改动|"
@@ -1605,6 +1605,25 @@ class ContextPackEngine:
         # Defense-in-depth assert: re-verify returned rows through Python AccessPolicy
         l2_candidates = [h for h in raw_l2 if allowed_l2(h.get("source") or "", hit=h)]
 
+        explicit_proj = _extract_explicit_project_markers(q, plan.focus_terms)
+        has_explicit_proj = bool(explicit_proj["codes"] or explicit_proj["lines"] or explicit_proj["named"])
+
+        def _filter_wiki_by_project(cands: list[dict]) -> list[dict]:
+            if not cands or not has_explicit_proj:
+                return cands
+            kept: list[dict] = []
+            for w in cands:
+                w_blob = f"{w.get('source') or ''} {w.get('title') or ''} {w.get('heading') or ''} {str(w.get('text') or '')[:300]}"
+                if _blob_matches_project(w_blob, explicit_proj):
+                    kept.append(w)
+                elif not _blob_has_other_project(w_blob, explicit_proj):
+                    w_copy = dict(w)
+                    w_copy["score"] = round(float(w.get("score") or 0.0) * 0.35, 4)
+                    kept.append(w_copy)
+            return sorted(kept, key=_hit_sort_key)
+
+        wiki_candidates = _filter_wiki_by_project(wiki_candidates)
+
         # ACL-safe Wiki-guided RM3 expansion for conceptual queries when L2 is weak or misses Wiki's primary sources
         if (
             wiki_candidates
@@ -1684,9 +1703,8 @@ class ContextPackEngine:
                     h["score"] = round(float(h.get("score") or 0.0) * 0.28, 4)
             l2_candidates.sort(key=_hit_sort_key)
 
-        explicit_proj = _extract_explicit_project_markers(q, plan.focus_terms)
         project_conflict_only = False
-        if l2_candidates and (explicit_proj["codes"] or explicit_proj["lines"] or explicit_proj["named"]):
+        if l2_candidates and has_explicit_proj:
             hdr_match_flags = [
                 _blob_matches_project(
                     f"{h.get('source') or ''} {h.get('heading') or ''}",
@@ -1818,6 +1836,7 @@ class ContextPackEngine:
                 acl_filter=acl_filter,
                 facets=active_facets,
             )
+            wiki_candidates = _filter_wiki_by_project(wiki_candidates)
 
         # Step 3: Controlled 1-hop Wiki provenance
         wiki_per_source = 1
@@ -1854,7 +1873,11 @@ class ContextPackEngine:
 
         raw_l2_top_sc = float(l2_candidates[0].get("score") or 0.0) if l2_candidates else 0.0
         if selected_wiki and raw_l2_top_sc >= 12.0:
-            top_l2_srcs = {h.get("source") for h in l2_candidates[:3] if h.get("source")}
+            top_l2_srcs = {
+                h.get("source")
+                for h in l2_candidates[:3]
+                if h.get("source") and float(h.get("score") or 0.0) >= raw_l2_top_sc * 0.45
+            }
             high_idf_toks = (
                 {t for t in core_tok_set if q_idf_sample.get(t, 0.0) >= max(core_idfs) * 0.78}
                 if core_idfs
@@ -1864,15 +1887,19 @@ class ContextPackEngine:
             for w in selected_wiki:
                 w_sc = float(w.get("score") or 0.0)
                 w_matched = set(w.get("matched") or ())
-                w_cov = (len(w_matched & core_tok_set) / max(1, len(core_tok_set))) if core_tok_set else 0.0
-                if w_sc >= 5.5 and (len(w_matched) >= 2 or w_cov >= 0.25):
+                w_core_matched = len(w_matched & core_tok_set)
+                w_cov = (w_core_matched / max(1, len(core_tok_set))) if core_tok_set else 0.0
+                if w_sc >= 14.0 and (w_core_matched >= 3 or w_cov >= 0.25):
+                    kept_wiki.append(w)
+                    continue
+                if w_sc >= 5.5 and w_core_matched >= 2 and w_cov >= 0.30:
                     kept_wiki.append(w)
                     continue
                 w_refs = {self.cfg.normalize_source_ref(r) for r in (w.get("sources") or ()) if isinstance(r, str)}
                 if w_refs & top_l2_srcs:
                     kept_wiki.append(w)
                     continue
-                if high_idf_toks and (w_matched & high_idf_toks):
+                if high_idf_toks and (w_matched & high_idf_toks) and (w_sc >= 12.0 or w_cov >= 0.25):
                     kept_wiki.append(w)
             selected_wiki = kept_wiki
 

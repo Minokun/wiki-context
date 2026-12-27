@@ -235,14 +235,16 @@ class DualLayerRetrievalV0819Test(unittest.TestCase):
                 self.assertNotIn("1500V", ta_v)
 
                 # 2. Colloquial CJK fragments suppressed on answerable queries
-                res_ans = svc.tool_context({"question": "刮大风打雷下雨的时候还能不能爬高干活"})
+                res_ans = svc.tool_context({"question": "刮大风、打雷或下大雨的时候还能不能爬高干活"})
                 self.assertEqual(res_ans["missing_concepts"], [])
 
-                # 3. Real absent Chinese entities & tech/standard codes MUST remain Tier A
+                # 3. Real absent Chinese entities (including >8-char unpunctuated runs) & tech/standard codes MUST remain Tier A
                 for q_null, expected in (
                     ("量子弓网检测原理", "量子弓网"),
                     ("包银高铁接触网招标", "包银高铁"),
                     ("火星轨道供电方案", "火星轨道"),
+                    ("火星轨道无线受流实验报告在哪", "火星轨道"),
+                    ("氢燃料电池电堆双极板腐蚀测试方法", "氢燃料电池"),
                     ("TB/T 9999 螺栓要求", "TB/T 9999"),
                     ("LZR-99 故障码含义", "LZR-99"),
                 ):
@@ -260,6 +262,31 @@ class DualLayerRetrievalV0819Test(unittest.TestCase):
                         f"Expected '{expected}' in missing_concepts for '{q_null}', got {ta_n}",
                     )
 
+                # 3b. Negated, truncated, or legitimate domain terms MUST NOT be silenced as covered/fragments
+                for q_adv, doc_txt, expected in (
+                    ("光伏不发电", "光伏阵列正常发电", "光伏不发电"),
+                    ("火星轨道无线测试", "火星轨道无线", "火星轨道无线测试"),
+                    ("量子通信卫星系统", "量子力学 通信协议 传统系统架构", "量子通信卫星"),
+                    ("拉萨地铁刚性接触网", "拉萨地区没有地铁 只有普通接触网", "刚性接触网"),
+                    ("用户手册", "常规说明", "用户手册"),
+                    ("用电安全", "常规说明", "用电安全"),
+                    ("董事会纪要", "常规说明", "董事会"),
+                    ("器件损坏", "常规说明", "损坏"),
+                ):
+                    plan_a = build_query_plan(q_adv)
+                    ta_a, _ = eng._classify_missing_concepts(
+                        plan_a,
+                        doc_txt,
+                        index=snap.index,
+                        vault_gap_only_en=False,
+                        top_l2_score=0.0,
+                        allow_vocab_lookup=False,
+                    )
+                    self.assertTrue(
+                        any(expected in item for item in ta_a),
+                        f"Expected '{expected}' in missing_concepts for '{q_adv}' vs '{doc_txt}', got {ta_a}",
+                    )
+
                 # 4. Restricted ACL caller must NOT query tokens_df in _classify_missing_concepts
                 with mock.patch.object(snap.index, "tokens_df", side_effect=AssertionError("global DF leak!")):
                     plan_r = build_query_plan("量子弓网检测原理")
@@ -272,6 +299,47 @@ class DualLayerRetrievalV0819Test(unittest.TestCase):
                         allow_vocab_lookup=False,
                     )
                     self.assertIn("量子弓网", ta_r)
+            finally:
+                svc.close()
+
+    def test_wiki_project_conflict_and_low_relevance_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            v = self._build_vault(Path(td))
+            src = v / "史料" / "项目"
+            wiki = v / "知识库"
+            src.mkdir(parents=True, exist_ok=True)
+            (src / "成都地铁27号线_方案.md").write_text(
+                "# 成都地铁27号线供电与检测方案\n\n成都地铁27号线导高设计值为 4050 mm。\n",
+                encoding="utf-8",
+            )
+            (src / "郑州地铁8号线_交底.md").write_text(
+                "# 郑州地铁8号线施工交底\n\n郑州地铁8号线正线导高设计值为 4200 mm，热滑限速 60 km/h。\n",
+                encoding="utf-8",
+            )
+            (wiki / "成都地铁27号线供电与检测方案.md").write_text(
+                "---\ntitle: 成都地铁27号线供电与检测方案\ntype: source\nstatus: reviewed\n"
+                "sources:\n  - 史料/项目/成都地铁27号线_方案.md\n---\n\n"
+                "# 成都地铁27号线供电与检测方案\n\n## 概览\n成都地铁27号线导高设计值、热滑限速与验收要点。\n",
+                encoding="utf-8",
+            )
+            snapshot_wiki_hashes(v)
+            sync_vault(v)
+            rebuild_index(v)
+
+            svc = KBService(v)
+            try:
+                res_zz = svc.tool_context({"question": "郑州地铁8号线导高设计值和热滑限速"})
+                self.assertTrue(any("郑州地铁8号线" in h["source"] for h in res_zz["primary_hits"]))
+                self.assertFalse(
+                    any("成都地铁27号线" in w["source"] for w in res_zz["wiki_hits"]),
+                    f"Wrong-city Wiki leaked: {[w['source'] for w in res_zz['wiki_hits']]}",
+                )
+
+                res_cd = svc.tool_context({"question": "成都地铁27号线导高设计值与验收要点"})
+                self.assertTrue(
+                    any("成都地铁27号线" in w["source"] for w in res_cd["wiki_hits"]),
+                    f"Matching-city Wiki dropped: {[w['source'] for w in res_cd['wiki_hits']]}",
+                )
             finally:
                 svc.close()
 
