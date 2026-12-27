@@ -107,7 +107,6 @@ from .compiler import (
 from .context import AllowAllPolicy, PrefixACLPolicy, Principal, SynonymBook
 from .updater import WebUpdateManager, build_restart_argv
 from .discovery import (
-    DevicePairRequestManager,
     LanDiscoveryResponder,
     PairingManager,
     compute_host_fingerprint,
@@ -159,7 +158,6 @@ from .dws_client import (
     is_remote_client as _is_remote_dws_client,
     read_auth_state,
 )
-from .gateway_ask import GatewayAskManager
 from .freshness import snapshot_wiki_hashes
 from .ima_sync import ImaClient, ImaOpenApiError, _mask_secret, sync_ima_kb_to_vault
 from .nas_sync import (
@@ -1588,7 +1586,7 @@ def _mint_token_into_file(
     exp_norm = normalize_expires_at(expires_at)
     egress_norm = normalize_llm_egress_policy(llm_egress_policy)
     scopes_norm = list(normalize_token_scopes(scopes, default=DEFAULT_FILE_TOKEN_SCOPES))
-    needs_vaults = any(sc in {"kb:context", "kb:ask", "kb:remote_proxy"} for sc in scopes_norm)
+    needs_vaults = any(sc == "kb:context" for sc in scopes_norm)
 
     raw_secret = f"wctx_{secrets.token_urlsafe(24)}"
     tok_id = f"tok_{secrets.token_hex(5)}"
@@ -2047,8 +2045,6 @@ def build_standalone_gateway_context(
 
     fp = compute_host_fingerprint(instance_id, host_secret) if (instance_id and host_secret) else ""
     pairing_mgr = PairingManager(storage_path=cfg_dir / "pairing_tickets.json")
-    pair_req_mgr = DevicePairRequestManager(storage_path=cfg_dir / "device_pair_requests.json")
-    memory_engine = MemoryEngine(cfg_dir / "memory", flat_layout=False, scrub_fn=scrub_secrets)
     telemetry = TelemetryStore(
         db_path=cfg_dir / "telemetry.sqlite",
         async_writer=True,
@@ -2116,127 +2112,11 @@ def build_standalone_gateway_context(
                         return resp
             raise first_err
 
-    def _standalone_llm_runtime() -> dict[str, Any]:
-        cdata: dict[str, Any] = {}
-        if console_file.is_file():
-            try:
-                loaded = json.loads(console_file.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    cdata = loaded
-            except (OSError, ValueError):
-                pass
-        sec_path = cfg_dir / "llm_secret.json"
-        sec: dict[str, Any] = {}
-        if sec_path.is_file():
-            try:
-                loaded_s = json.loads(sec_path.read_text(encoding="utf-8"))
-                if isinstance(loaded_s, dict):
-                    sec = loaded_s
-            except (OSError, ValueError):
-                pass
-        preset_map = {p["id"]: p for p in LLM_PROVIDER_PRESETS}
-        comp_cfg = cdata.get("llm_compiler") if isinstance(cdata.get("llm_compiler"), dict) else {}
-        asst_cfg = (cdata.get("assistant") or {}).get("llm") if isinstance(cdata.get("assistant"), dict) else {}
-        use_custom = isinstance(asst_cfg, dict) and str(asst_cfg.get("mode") or "").strip().lower() == "custom"
-        cfg = asst_cfg if use_custom else comp_cfg
-        raw_prov = cfg.get("provider")
-        provider = (raw_prov.strip().lower() if isinstance(raw_prov, str) else "") or "deepseek"
-        if provider not in preset_map:
-            provider = "custom"
-        preset = preset_map[provider]
-        protocol = str(cfg.get("protocol") or preset["protocol"] or "openai").strip().lower()
-        if protocol not in {"openai", "anthropic"}:
-            protocol = "openai"
-        base_url = str(cfg.get("base_url") or preset["base_url"] or "").strip().rstrip("/")
-        model = str(cfg.get("model") or preset["model"] or "").strip()
-        raw_mt = cfg.get("max_tokens")
-        if isinstance(raw_mt, bool) or raw_mt is None:
-            raw_max_tokens = 4096
-        else:
-            try:
-                raw_max_tokens = int(raw_mt) or 4096
-            except (TypeError, ValueError, OverflowError):
-                raw_max_tokens = 4096
-        max_tokens = max(256, min(16384, raw_max_tokens))
-        disable_thinking = bool(cfg.get("disable_thinking", provider == "local"))
-        raw_comp_prov = comp_cfg.get("provider")
-        comp_prov = (raw_comp_prov.strip().lower() if isinstance(raw_comp_prov, str) else "") or "deepseek"
-        if comp_prov not in preset_map:
-            comp_prov = "custom"
-        comp_base = str(comp_cfg.get("base_url") or preset_map[comp_prov]["base_url"] or "").strip().rstrip("/")
-        saved_comp_key = str(sec.get("api_key") or "").strip()
-        saved_asst_key = str(sec.get("assistant_api_key") or "").strip()
-        env_key = resolve_llm_api_key(base_url, protocol=protocol) if base_url else ""
-        if use_custom:
-            eff_key = saved_asst_key or env_key or (saved_comp_key if base_url and base_url == comp_base else "")
-        else:
-            eff_key = saved_comp_key or env_key
-        key_optional = (provider == "local") or (bool(base_url) and is_private_or_local_llm_url(base_url))
-        return {
-            "provider": provider,
-            "protocol": protocol,
-            "base_url": base_url,
-            "model": model,
-            "api_key": eff_key,
-            "max_tokens": max_tokens,
-            "disable_thinking": disable_thinking,
-            "ready": bool(base_url and model and (eff_key or key_optional)),
-        }
-
-    def _standalone_remote_vaults() -> dict[str, dict[str, Any]]:
-        cdata: dict[str, Any] = {}
-        if console_file.is_file():
-            try:
-                loaded = json.loads(console_file.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    cdata = loaded
-            except (OSError, ValueError):
-                pass
-        rem_path = cfg_dir / "remotes.json"
-        creds: dict[str, Any] = {}
-        if rem_path.is_file():
-            try:
-                loaded_r = json.loads(rem_path.read_text(encoding="utf-8"))
-                if isinstance(loaded_r, dict) and isinstance(loaded_r.get("credentials"), dict):
-                    creds = loaded_r["credentials"]
-            except (OSError, ValueError):
-                pass
-        out: dict[str, dict[str, Any]] = {}
-        for item in cdata.get("vaults") or []:
-            if not isinstance(item, dict) or item.get("kind") != "remote":
-                continue
-            if _is_remote_inactive(item):
-                continue
-            vid = str(item.get("id") or "").strip()
-            if not vid:
-                continue
-            out[vid] = {
-                "id": vid,
-                "name": str(item.get("name") or vid),
-                "layout": str(item.get("layout") or "zh"),
-                "gateway_url": str(item.get("gateway_url") or "").strip().rstrip("/"),
-                "remote_vault_id": str(item.get("remote_vault_id") or vid).strip(),
-                "token": str((creds.get(vid) or {}).get("token") or "").strip(),
-                "docs": int(item.get("cached_docs") or 0),
-                "sections": int(item.get("cached_sections") or 0),
-                "sensitive": bool(item.get("cached_sensitive") is True),
-                "vault_llm_egress": str(item.get("cached_vault_llm_egress") or item.get("cached_llm_egress") or "undeclared"),
-                "llm_egress": str(item.get("cached_llm_egress") or "undeclared"),
-                "domain_profile": dict(item.get("cached_domain_profile") or {}),
-                "manual_description": str(item.get("manual_description") or ""),
-                "supports_search": bool(item.get("cached_supports_search", item.get("supports_search", True))),
-            }
-        return out
-
     return {
         "instance_id": instance_id,
         "fp": fp,
         "on_redeem_pairing": _redeem_fn,
         "telemetry": telemetry,
-        "llm_runtime_provider": _standalone_llm_runtime,
-        "remote_vaults_provider": _standalone_remote_vaults,
-        "pair_request_manager": pair_req_mgr,
-        "memory_engine": memory_engine,
     }
 
 
@@ -2370,7 +2250,6 @@ class ConsoleState:
         self.instance_id = str(init_data.get("instance_id") or "")
         self.fp = compute_host_fingerprint(self.instance_id, str(tok_data.get("host_secret") or ""))
         self.pairing = PairingManager(storage_path=self.config_dir / "pairing_tickets.json")
-        self.pair_requests = DevicePairRequestManager(storage_path=self.config_dir / "device_pair_requests.json")
         self.telemetry = TelemetryStore(
             db_path=self.config_dir / "telemetry.sqlite",
             async_writer=True,
@@ -2411,16 +2290,8 @@ class ConsoleState:
             instance_id=self.instance_id,
             fp=self.fp,
             on_redeem_pairing=self.redeem_pairing_ticket,
-            pair_request_manager=self.pair_requests,
-            memory_engine=self._global_memory_engine(),
             enforce_sensitive_env=False,
             config_dir=self.config_dir,
-        )
-        self.gateway.ask_manager = GatewayAskManager(
-            self.gateway,
-            llm_runtime_provider=self._resolve_assistant_llm_runtime,
-            remote_vaults_provider=self._get_gateway_remote_vaults,
-            tool_support_cache=self._tool_support_cache,
         )
 
         self._watcher = VaultWatcherManager(
@@ -2734,37 +2605,6 @@ class ConsoleState:
                 if vp.is_dir():
                     target_map[vid] = vp
         self._watcher.set_vaults(target_map)
-
-    def _get_gateway_remote_vaults(self) -> dict[str, dict[str, Any]]:
-        with self._lock:
-            cdata = self._load_console_data()
-            creds = dict(self._load_remotes_doc().get("credentials") or {})
-        out: dict[str, dict[str, Any]] = {}
-        for item in cdata.get("vaults") or []:
-            if not isinstance(item, dict) or item.get("kind") != "remote":
-                continue
-            if _is_remote_inactive(item):
-                continue
-            vid = str(item.get("id") or "").strip()
-            if not vid:
-                continue
-            out[vid] = {
-                "id": vid,
-                "name": str(item.get("name") or vid),
-                "layout": str(item.get("layout") or "zh"),
-                "gateway_url": str(item.get("gateway_url") or "").strip().rstrip("/"),
-                "remote_vault_id": str(item.get("remote_vault_id") or vid).strip(),
-                "token": str((creds.get(vid) or {}).get("token") or "").strip(),
-                "docs": int(item.get("cached_docs") or 0),
-                "sections": int(item.get("cached_sections") or 0),
-                "sensitive": bool(item.get("cached_sensitive") is True),
-                "vault_llm_egress": str(item.get("cached_vault_llm_egress") or item.get("cached_llm_egress") or "undeclared"),
-                "llm_egress": str(item.get("cached_llm_egress") or "undeclared"),
-                "domain_profile": dict(item.get("cached_domain_profile") or {}),
-                "manual_description": str(item.get("manual_description") or ""),
-                "supports_search": bool(item.get("cached_supports_search", item.get("supports_search", True))),
-            }
-        return out
 
     def get_remote_token(self, vault_id: str) -> str:
         with self._lock:
@@ -3702,11 +3542,7 @@ class ConsoleState:
                     fp=self.fp,
                     host_label=socket.gethostname(),
                     get_gateway_port=lambda: self._lan_server.server_address[1] if self._lan_server else None,
-                    get_capabilities=lambda: (
-                        ["context", "ask", "jobs", "memory", "pair_request"]
-                        if self._resolve_assistant_llm_runtime().get("ready")
-                        else ["context", "memory", "pair_request"]
-                    ),
+                    get_capabilities=lambda: ["context"],
                 )
                 self._udp_responder.start()
 
@@ -12183,7 +12019,7 @@ class ConsoleState:
         else:
             eff_scopes = list(normalize_token_scopes(scopes, default=DEFAULT_FILE_TOKEN_SCOPES)) if scopes is not None else None
             scopes_for_check = eff_scopes if eff_scopes is not None else list(DEFAULT_FILE_TOKEN_SCOPES)
-            needs_vaults = any(sc in {"kb:context", "kb:ask", "kb:remote_proxy"} for sc in scopes_for_check)
+            needs_vaults = any(sc == "kb:context" for sc in scopes_for_check)
             grps, av = resolve_groups_and_vaults(
                 groups,
                 allowed_vaults,
@@ -12340,96 +12176,6 @@ class ConsoleState:
             "paired_nodes": nodes,
         }
 
-    def list_device_pair_requests(self) -> dict[str, Any]:
-        pending = self.pair_requests.list_pending()
-        vaults_out: list[dict[str, Any]] = []
-        with self._lock:
-            for vid, svc in self.gateway.services.items():
-                vaults_out.append({
-                    "id": vid,
-                    "name": svc.cfg.name,
-                    "sensitive": is_private_vault(svc.cfg, vault_id=vid, config_dir=self.config_dir),
-                })
-        return {"requests": pending, "vaults": vaults_out}
-
-    def approve_device_pair_request(
-        self,
-        request_id_or_code: str,
-        *,
-        allowed_vaults: list[str] | None = None,
-        scopes: list[str] | None = None,
-        llm_egress_policy: str = "",
-    ) -> dict[str, Any]:
-        pending = self.pair_requests.list_pending()
-        target = "".join(str(request_id_or_code or "").split())
-        match = next(
-            (r for r in pending if r["request_id"] == target or r["verify_code"] == target),
-            None,
-        )
-        if match is None:
-            raise KeyError(f"未找到待审批的设备配对请求: {target}")
-
-        norm_scopes: list[str] = []
-        valid_scopes = {"kb:context", "kb:ask", "memory:read", "memory:write"}
-        raw_scopes = (
-            scopes
-            if scopes is not None
-            else (match.get("requested_scopes") or ["kb:context", "kb:ask", "memory:read", "memory:write"])
-        )
-        for s in raw_scopes:
-            sc = str(s or "").strip()
-            if sc in valid_scopes and sc not in norm_scopes:
-                norm_scopes.append(sc)
-        if not norm_scopes:
-            raise ValueError("请至少勾选一项授权权限")
-
-        vaults_list = [str(v).strip() for v in (allowed_vaults or []) if str(v).strip()]
-        needs_vaults = any(sc in {"kb:context", "kb:ask"} for sc in norm_scopes)
-        if needs_vaults and not vaults_list:
-            raise ValueError("启用知识库访问时请至少选择一个授权知识库")
-        with self._lock:
-            valid_vault_ids = set(self.gateway.services.keys())
-            for vrow in (self._load_console_data().get("vaults") or []):
-                if isinstance(vrow, dict) and vrow.get("kind") != "remote":
-                    vid = str(vrow.get("id") or "").strip()
-                    if vid:
-                        valid_vault_ids.add(vid)
-        invalid_vaults = [v for v in vaults_list if v == "*" or v not in valid_vault_ids]
-        if invalid_vaults:
-            raise ValueError(f"包含无效或未就绪的知识库: {', '.join(invalid_vaults)}")
-
-        dev_name = str(match.get("device_name") or match.get("device_id") or "EVA S31").strip()
-        uid_slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", dev_name.lower()).strip("-") or "device"
-        minted = self.create_token(
-            uid=f"dev-{uid_slug}-{secrets.token_hex(2)}",
-            label=f"Device: {dev_name}",
-            groups=["reader"],
-            allowed_vaults=vaults_list,
-            llm_egress_policy=llm_egress_policy,
-            scopes=norm_scopes,
-        )
-        rec = minted["record"]
-        tok_id = str(rec.get("id") or "")
-        try:
-            approved = self.pair_requests.approve(
-                match["request_id"],
-                token=str(minted["token"]),
-                token_id=tok_id,
-                allowed_vaults=vaults_list,
-                scopes=norm_scopes,
-                host_name=socket.gethostname(),
-                fp=self.fp,
-            )
-        except Exception:
-            if tok_id:
-                self.delete_token(tok_id)
-                self.token_registry.force_reload()
-            raise
-        return {"ok": True, **approved}
-
-    def reject_device_pair_request(self, request_id_or_code: str) -> dict[str, Any]:
-        return {"ok": self.pair_requests.reject(request_id_or_code)}
-
     # -- Tokens & Role Prefix ACL ------------------------------------------- #
 
     def list_tokens_public(self) -> list[dict[str, Any]]:
@@ -12570,9 +12316,7 @@ class ConsoleState:
                         if scopes_norm is not None
                         else list(normalize_token_scopes(r.get("scopes"), default=DEFAULT_FILE_TOKEN_SCOPES))
                     )
-                    needs_vaults = any(
-                        sc in {"kb:context", "kb:ask", "kb:remote_proxy"} for sc in eff_scopes
-                    )
+                    needs_vaults = any(sc == "kb:context" for sc in eff_scopes)
                     if grp_changed or av_changed:
                         target_groups = sub_groups if sub_groups is not None else cur_groups
                         target_av = sub_av if sub_av is not None else cur_av
@@ -15936,15 +15680,6 @@ def create_console_server(
             if self.try_gateway_get(path):
                 return
 
-            if path == "/pair":
-                if not self._is_allowed_host():
-                    self._send_json(403, {"error": "Disallowed Host header"})
-                    return
-                if self._render_remote_gate_page():
-                    return
-                self._send_html(200, _DEVICE_PAIR_APPROVAL_HTML)
-                return
-
             if path == "/api/integrations/feishu/oauth/callback":
                 if not self._is_allowed_host():
                     self._send_json(403, {"error": "Disallowed Host header"})
@@ -16289,9 +16024,6 @@ def create_console_server(
                     if path == "/api/network/discover":
                         force = (qs.get("refresh") or ["0"])[0] in {"1", "true"}
                         self._send_json(200, state.discover_network(force_refresh=force))
-                        return
-                    if path == "/api/network/pair-requests":
-                        self._send_json(200, state.list_device_pair_requests())
                         return
                     if path == "/api/network/ip-access":
                         self._send_json(200, state.list_ip_access(current_client_ip=self._client_ip()))
@@ -18035,23 +17767,6 @@ def create_console_server(
                     self._send_json(200, res)
                     return
 
-                if path.startswith("/api/network/pair-requests/") and path.endswith("/approve"):
-                    req_id = path[len("/api/network/pair-requests/"):-len("/approve")].strip("/")
-                    res = state.approve_device_pair_request(
-                        req_id,
-                        allowed_vaults=body.get("allowed_vaults"),
-                        scopes=body.get("scopes"),
-                        llm_egress_policy=str(body.get("llm_egress_policy") or "").strip() or "allow",
-                    )
-                    self._send_json(200, res)
-                    return
-
-                if path.startswith("/api/network/pair-requests/") and path.endswith("/reject"):
-                    req_id = path[len("/api/network/pair-requests/"):-len("/reject")].strip("/")
-                    res = state.reject_device_pair_request(req_id)
-                    self._send_json(200, res)
-                    return
-
                 if path == "/api/vaults/lint":
                     res = state.lint_registered_vault(str(body.get("vault_id") or ""))
                     self._send_json(200, res)
@@ -18658,134 +18373,3 @@ def run_console(
         os.execv(sys.executable, [sys.executable, "-m", "wiki_context", *restart_argv])
     return 0
 
-
-_DEVICE_PAIR_APPROVAL_HTML = """<!doctype html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Wiki Context · 设备配对授权</title>
-<style>
-  body{margin:0;background:#0b111b;color:#e5eef9;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;padding:24px}
-  .wrap{max-width:720px;margin:0 auto}
-  h1{font-size:20px;margin:0 0 6px}
-  .sub{color:#8da2bd;font-size:13px;margin-bottom:20px}
-  .card{background:#121b2b;border:1px solid #22334d;border-radius:14px;padding:18px;margin-bottom:14px}
-  .code{font-family:ui-monospace,SFMono-Regular,monospace;font-size:30px;font-weight:700;letter-spacing:4px;color:#38bdf8;margin:8px 0}
-  .row{display:flex;gap:14px;flex-wrap:wrap;margin:10px 0}
-  label.chk{display:inline-flex;align-items:center;gap:6px;background:#0d1522;border:1px solid #23354f;padding:6px 10px;border-radius:8px;font-size:13px;cursor:pointer}
-  .btns{display:flex;gap:10px;margin-top:14px}
-  button{border:0;border-radius:9px;padding:9px 16px;font-size:13px;font-weight:600;cursor:pointer}
-  .ok{background:#0ea5e9;color:#04131f}
-  .no{background:#243247;color:#cbd5e1}
-  .empty{color:#7a8ca5;text-align:center;padding:36px 16px;border:1px dashed #24344d;border-radius:14px}
-</style>
-</head>
-<body>
-<div class="wrap">
-  <h1>局域网设备配对授权</h1>
-  <div class="sub">请核对 EVA 设备屏幕显示的 6 位验证码，勾选允许访问的知识库和本地记忆后点击「允许连接」。所有查询仅在局域网内直连完成。</div>
-  <div id="list" class="empty">正在等待设备发起配对请求…</div>
-</div>
-<script>
-let csrf = '';
-const selState = new Map();
-let knownVaultIds = [];
-const esc = s => String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-function syncState(reqs, vaults) {
-  knownVaultIds = vaults.map(v => String(v.id));
-  const activeIds = new Set(reqs.map(r => r.request_id));
-  for (const id of Array.from(selState.keys())) {
-    if (!activeIds.has(id)) selState.delete(id);
-  }
-  for (const req of reqs) {
-    if (!selState.has(req.request_id)) {
-      selState.set(req.request_id, {
-        vaults: new Set(knownVaultIds),
-        scopes: new Set(req.requested_scopes || ['kb:context','kb:ask','memory:read','memory:write'])
-      });
-    }
-  }
-}
-async function boot(){
-  const r = await fetch('/api/bootstrap'); const d = await r.json(); csrf = d.csrf_token || '';
-  const root = document.getElementById('list');
-  root.addEventListener('change', (ev) => {
-    const t = ev.target;
-    if (!(t instanceof HTMLInputElement)) return;
-    const rid = t.dataset.reqId;
-    const st = rid && selState.get(rid);
-    if (!st) return;
-    const bucket = t.dataset.kind === 'vault' ? st.vaults : st.scopes;
-    if (t.checked) bucket.add(t.value); else bucket.delete(t.value);
-  });
-  root.addEventListener('click', (ev) => {
-    const btn = ev.target instanceof Element ? ev.target.closest('button[data-action]') : null;
-    if (!btn) return;
-    const rid = btn.getAttribute('data-req-id') || '';
-    const act = btn.getAttribute('data-action');
-    if (act === 'approve') void approveReq(rid);
-    else if (act === 'reject') void rejectReq(rid);
-  });
-  await refresh();
-  setInterval(refresh, 2000);
-}
-async function refresh(){
-  const r = await fetch('/api/network/pair-requests', {headers:{'X-CSRF-Token': csrf}});
-  const d = await r.json();
-  const root = document.getElementById('list');
-  const reqs = d.requests || [];
-  const vaults = d.vaults || [];
-  syncState(reqs, vaults);
-  if (!reqs.length){ root.className='empty'; root.textContent='暂无待审批的设备请求（请在手表「设置 → 本地知识库」点击发现并选择本机）'; return; }
-  root.className='';
-  root.innerHTML = reqs.map(req => {
-    const st = selState.get(req.request_id);
-    return `
-    <div class="card" id="c-${esc(req.request_id)}">
-      <div style="font-weight:600">${esc(req.device_name)} <span style="color:#7a8ca5;font-weight:400">(${esc(req.client_ip)}) · ${req.expires_in}s 后过期</span></div>
-      <div class="code">${esc(req.verify_code.slice(0,3)+' '+req.verify_code.slice(3))}</div>
-      <div style="font-size:12px;color:#8da2bd;margin-top:8px">授权知识库：</div>
-      <div class="row">
-        ${vaults.length ? vaults.map(v=>`<label class="chk"><input type="checkbox" data-kind="vault" data-req-id="${esc(req.request_id)}" value="${esc(v.id)}" ${st.vaults.has(v.id)?'checked':''} />${esc(v.name || v.id)}${v.sensitive?' (敏感/本地模型)':''}</label>`).join('') : '<span style="font-size:12px;color:#fbbf24">当前无已就绪本地库，可先仅授权本地记忆</span>'}
-      </div>
-      <div style="font-size:12px;color:#8da2bd">授权能力：</div>
-      <div class="row">
-        <label class="chk"><input type="checkbox" data-kind="scope" data-req-id="${esc(req.request_id)}" value="kb:context" ${st.scopes.has('kb:context')?'checked':''} />知识库检索</label>
-        <label class="chk"><input type="checkbox" data-kind="scope" data-req-id="${esc(req.request_id)}" value="kb:ask" ${st.scopes.has('kb:ask')?'checked':''} />知识库问答</label>
-        <label class="chk"><input type="checkbox" data-kind="scope" data-req-id="${esc(req.request_id)}" value="memory:read" ${st.scopes.has('memory:read')?'checked':''} />读取本地记忆</label>
-        <label class="chk"><input type="checkbox" data-kind="scope" data-req-id="${esc(req.request_id)}" value="memory:write" ${st.scopes.has('memory:write')?'checked':''} />写入本地记忆</label>
-      </div>
-      <div class="btns">
-        <button class="ok" data-action="approve" data-req-id="${esc(req.request_id)}">允许连接</button>
-        <button class="no" data-action="reject" data-req-id="${esc(req.request_id)}">拒绝</button>
-      </div>
-    </div>`;
-  }).join('');
-}
-async function approveReq(id){
-  const st = selState.get(id);
-  const vs = st ? Array.from(st.vaults) : [];
-  const ss = st ? Array.from(st.scopes) : [];
-  const r = await fetch(`/api/network/pair-requests/${encodeURIComponent(id)}/approve`, {
-    method:'POST', headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},
-    body: JSON.stringify({allowed_vaults: vs, scopes: ss})
-  });
-  const d = await r.json();
-  if (!r.ok) { alert(d.error || '审批失败'); return; }
-  selState.delete(id);
-  await refresh();
-}
-async function rejectReq(id){
-  const r = await fetch(`/api/network/pair-requests/${encodeURIComponent(id)}/reject`, {
-    method:'POST', headers:{'Content-Type':'application/json','X-CSRF-Token':csrf}, body:'{}'
-  });
-  const d = await r.json();
-  if (!r.ok) { alert(d.error || '拒绝失败'); return; }
-  selState.delete(id);
-  await refresh();
-}
-boot();
-</script>
-</body>
-</html>"""

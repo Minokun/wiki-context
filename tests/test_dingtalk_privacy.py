@@ -32,7 +32,6 @@ from wiki_context.gateway import (  # noqa: E402
     create_http_server,
     is_direct_loopback_request,
 )
-from wiki_context.gateway_ask import GatewayAskManager, GatewayJob  # noqa: E402
 from wiki_context.indexer import rebuild_index  # noqa: E402
 from wiki_context.kb_hub import HUB_TOOLS_SPEC, KBHubService, _scrub_boundary_note_concepts  # noqa: E402
 from wiki_context.mcp_server import KBService  # noqa: E402
@@ -440,7 +439,7 @@ class TestGatewayDirectLoopbackAndSixRoutes(unittest.TestCase):
                             "token": "tok_admin",
                             "groups": ["all"],
                             "allowed_vaults": ["*"],
-                            "scopes": ["kb:context", "kb:ask", "kb:remote_proxy"],
+                            "scopes": ["kb:context"],
                         }
                     ]
                 }),
@@ -448,197 +447,94 @@ class TestGatewayDirectLoopbackAndSixRoutes(unittest.TestCase):
             )
             tok = TokenRegistry(token_file=tok_file)
 
-            def _run_suite(*, with_ask_manager: bool) -> None:
-                gw = MultiVaultGateway(
-                    {"priv": v_priv, "pub": v_pub},
-                    tokens=tok,
-                    enforce_sensitive_env=False,
-                    config_dir=cfg_dir,
-                )
-                # Default vault is intentionally the private vault to verify zero ID leak!
-                gw.default_vault_id = "priv"
-                if with_ask_manager:
-                    mgr = GatewayAskManager(
-                        gw,
-                        remote_vaults_provider=lambda: {
-                            "rem_priv": {
-                                "name": "远端私有",
-                                "gateway_url": "http://127.0.0.1:19999",
-                                "token": "t",
-                                "sensitive": True,
-                                "vault_llm_egress": "only_local",
-                            }
-                        },
-                    )
-                    gw.ask_manager = mgr
-                srv = create_http_server(gw, host="127.0.0.1", port=0)
-                port = srv.server_address[1]
-                th = threading.Thread(target=srv.serve_forever, daemon=True)
-                th.start()
-                base = f"http://127.0.0.1:{port}"
-                proxy = {"X-Forwarded-For": "10.0.0.5"}
-                try:
-                    # 0. Zero /v1/dingtalk/* routes
-                    for m in ("GET", "POST", "DELETE"):
-                        st, _ = _http_req(f"{base}/v1/dingtalk/status", method=m)
-                        self.assertEqual(st, 404)
+            gw = MultiVaultGateway(
+                {"priv": v_priv, "pub": v_pub},
+                tokens=tok,
+                enforce_sensitive_env=False,
+                config_dir=cfg_dir,
+            )
+            # Default vault is intentionally the private vault to verify zero ID leak!
+            gw.default_vault_id = "priv"
+            srv = create_http_server(gw, host="127.0.0.1", port=0)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            base = f"http://127.0.0.1:{port}"
+            proxy = {"X-Forwarded-For": "10.0.0.5"}
+            try:
+                # 0. Zero /v1/dingtalk/* routes
+                for m in ("GET", "POST", "DELETE"):
+                    st, _ = _http_req(f"{base}/v1/dingtalk/status", method=m)
+                    self.assertEqual(st, 404)
 
-                    # 1. GET /healthz
-                    st, h_local = _http_req(f"{base}/healthz")
-                    self.assertEqual(st, 200)
-                    self.assertIn("priv", h_local["vaults"])
-                    self.assertEqual(h_local["default_vault"], "priv")
+                # 1. GET /healthz
+                st, h_local = _http_req(f"{base}/healthz")
+                self.assertEqual(st, 200)
+                self.assertIn("priv", h_local["vaults"])
+                self.assertEqual(h_local["default_vault"], "priv")
 
-                    st, h_proxy = _http_req(f"{base}/healthz", headers=proxy)
-                    self.assertEqual(st, 200)
-                    self.assertNotIn("priv", h_proxy["vaults"])
-                    self.assertIn("pub", h_proxy["vaults"])
-                    self.assertEqual(h_proxy["default_vault"], "pub")
+                st, h_proxy = _http_req(f"{base}/healthz", headers=proxy)
+                self.assertEqual(st, 200)
+                self.assertNotIn("priv", h_proxy["vaults"])
+                self.assertIn("pub", h_proxy["vaults"])
+                self.assertEqual(h_proxy["default_vault"], "pub")
 
-                    # 2. GET /v1/vaults & GET /v1/capabilities
-                    st, v_local = _http_req(f"{base}/v1/vaults")
-                    self.assertEqual(st, 200)
-                    self.assertEqual({x["id"] for x in v_local["vaults"]}, {"priv", "pub"})
-                    self.assertEqual(v_local["default"], "priv")
+                # 2. GET /v1/vaults
+                st, v_local = _http_req(f"{base}/v1/vaults")
+                self.assertEqual(st, 200)
+                self.assertEqual({x["id"] for x in v_local["vaults"]}, {"priv", "pub"})
+                self.assertEqual(v_local["default"], "priv")
 
-                    st, v_proxy = _http_req(f"{base}/v1/vaults", headers=proxy)
-                    self.assertEqual(st, 200)
-                    self.assertEqual({x["id"] for x in v_proxy["vaults"]}, {"pub"})
-                    self.assertEqual(v_proxy["default"], "pub")
+                st, v_proxy = _http_req(f"{base}/v1/vaults", headers=proxy)
+                self.assertEqual(st, 200)
+                self.assertEqual({x["id"] for x in v_proxy["vaults"]}, {"pub"})
+                self.assertEqual(v_proxy["default"], "pub")
 
-                    st, c_local = _http_req(f"{base}/v1/capabilities")
-                    self.assertEqual(st, 200)
-                    self.assertIn("priv", {x["id"] for x in c_local["vaults"]})
-
-                    st, c_proxy = _http_req(f"{base}/v1/capabilities", headers=proxy)
-                    self.assertEqual(st, 200)
-                    c_ids = {x["id"] for x in c_proxy["vaults"]}
-                    self.assertNotIn("priv", c_ids)
-                    self.assertNotIn("rem_priv", c_ids)
-                    self.assertIn("pub", c_ids)
-
-                    # 3. GET / POST / DELETE /mcp & /mcp/priv
-                    for route in ("/mcp", "/mcp/priv"):
-                        st_g, body_g = _http_req(f"{base}{route}", method="GET", headers=proxy)
-                        self.assertEqual(st_g, 403)
-                        self.assertEqual(body_g.get("code"), "PRIVATE_LOCAL_ONLY")
-                        st_d, body_d = _http_req(f"{base}{route}", method="DELETE", headers=proxy)
-                        self.assertEqual(st_d, 403)
-                        self.assertEqual(body_d.get("code"), "PRIVATE_LOCAL_ONLY")
-                        st_p, body_p = _http_req(
-                            f"{base}{route}",
-                            method="POST",
-                            body={"jsonrpc": "2.0", "id": 1, "method": "ping"},
-                            headers=proxy,
-                        )
-                        self.assertEqual(st_p, 403)
-                        self.assertEqual(body_p.get("code"), "PRIVATE_LOCAL_ONLY")
-                    st_ok, _ = _http_req(
-                        f"{base}/mcp/priv",
-                        method="POST",
-                        body={"jsonrpc": "2.0", "id": 1, "method": "ping"},
-                    )
-                    self.assertEqual(st_ok, 200)
-                    st_pub_mcp, _ = _http_req(
-                        f"{base}/mcp/pub",
+                # 3. GET / POST / DELETE /mcp & /mcp/priv
+                for route in ("/mcp", "/mcp/priv"):
+                    st_g, body_g = _http_req(f"{base}{route}", method="GET", headers=proxy)
+                    self.assertEqual(st_g, 403)
+                    self.assertEqual(body_g.get("code"), "PRIVATE_LOCAL_ONLY")
+                    st_d, body_d = _http_req(f"{base}{route}", method="DELETE", headers=proxy)
+                    self.assertEqual(st_d, 403)
+                    self.assertEqual(body_d.get("code"), "PRIVATE_LOCAL_ONLY")
+                    st_p, body_p = _http_req(
+                        f"{base}{route}",
                         method="POST",
                         body={"jsonrpc": "2.0", "id": 1, "method": "ping"},
                         headers=proxy,
                     )
-                    self.assertEqual(st_pub_mcp, 200)
+                    self.assertEqual(st_p, 403)
+                    self.assertEqual(body_p.get("code"), "PRIVATE_LOCAL_ONLY")
+                st_ok, _ = _http_req(
+                    f"{base}/mcp/priv",
+                    method="POST",
+                    body={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+                )
+                self.assertEqual(st_ok, 200)
+                st_pub_mcp, _ = _http_req(
+                    f"{base}/mcp/pub",
+                    method="POST",
+                    body={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+                    headers=proxy,
+                )
+                self.assertEqual(st_pub_mcp, 200)
 
-                    # 4. /v1/context (single + multi + proxy_remote), /v1/read, /v1/search, /v1/list
-                    for ep, payload in (
-                        ("/v1/context", {"vault": "priv", "question": "内部讨论"}),
-                        ("/v1/read", {"vault": "priv", "source": "sources/note.md"}),
-                        ("/v1/search", {"vault": "priv", "query": "内部"}),
-                        ("/v1/list", {"vault": "priv"}),
-                        ("/v1/visual", {"vault": "priv", "source": "sources/note.md"}),
-                    ):
-                        st_x, b_x = _http_req(f"{base}{ep}", method="POST", body=payload, headers=proxy)
-                        self.assertEqual(st_x, 403, ep)
-                        self.assertEqual(b_x.get("code"), "PRIVATE_LOCAL_ONLY", ep)
-
-                    if with_ask_manager:
-                        # Auto mode excludes private vault rather than 403ing whole request
-                        st_auto, b_auto = _http_req(
-                            f"{base}/v1/context",
-                            method="POST",
-                            body={"vaults": ["auto"], "question": "公开文档"},
-                            headers=proxy,
-                        )
-                        self.assertEqual(st_auto, 200)
-                        self.assertEqual(b_auto["vaults"], ["pub"])
-
-                        # Explicit private in multi_vault_context -> 403 PRIVATE_LOCAL_ONLY
-                        st_m, b_m = _http_req(
-                            f"{base}/v1/context",
-                            method="POST",
-                            body={"vaults": ["priv"], "question": "内部"},
-                            headers=proxy,
-                        )
-                        self.assertEqual(st_m, 403)
-                        self.assertEqual(b_m.get("code"), "PRIVATE_LOCAL_ONLY")
-
-                        # Remote private proxy -> 403 PRIVATE_LOCAL_ONLY
-                        st_rp, b_rp = _http_req(
-                            f"{base}/v1/context",
-                            method="POST",
-                            body={"vault": "rem_priv", "question": "远端"},
-                            headers=proxy,
-                        )
-                        self.assertEqual(st_rp, 403)
-                        self.assertEqual(b_rp.get("code"), "PRIVATE_LOCAL_ONLY")
-
-                        # 5. /v1/ask explicit private -> 403 PRIVATE_LOCAL_ONLY
-                        st_ask, b_ask = _http_req(
-                            f"{base}/v1/ask",
-                            method="POST",
-                            body={"vaults": ["priv"], "question": "内部"},
-                            headers=proxy,
-                        )
-                        self.assertEqual(st_ask, 403)
-                        self.assertEqual(b_ask.get("code"), "PRIVATE_LOCAL_ONLY")
-
-                        # 6. /v1/jobs/* GET / SSE / DELETE block private job on proxied request
-                        job = GatewayJob(
-                            job_id="job_priv_test",
-                            owner_uid="admin",
-                            session_id="s1",
-                            question="内部",
-                            topic="内部",
-                            requested_mode="fast",
-                            effective_mode="fast",
-                            vault_ids=["priv"],
-                            vault_names=["私有群库"],
-                            sensitive=True,
-                            ttl_sec=60.0,
-                            has_private_vault=True,
-                        )
-                        gw.ask_manager._jobs[job.job_id] = job
-                        st_jg, b_jg = _http_req(f"{base}/v1/jobs/{job.job_id}", headers=proxy)
-                        self.assertEqual(st_jg, 403)
-                        self.assertEqual(b_jg.get("code"), "PRIVATE_LOCAL_ONLY")
-                        st_je, b_je = _http_req(f"{base}/v1/jobs/{job.job_id}/events", headers=proxy)
-                        self.assertEqual(st_je, 403)
-                        self.assertEqual(b_je.get("code"), "PRIVATE_LOCAL_ONLY")
-                        st_jd, b_jd = _http_req(f"{base}/v1/jobs/{job.job_id}", method="DELETE", headers=proxy)
-                        self.assertEqual(st_jd, 403)
-                        self.assertEqual(b_jd.get("code"), "PRIVATE_LOCAL_ONLY")
-                        self.assertEqual(job.status, "running")
-                        # Direct loopback can still inspect & cancel
-                        st_jl, _ = _http_req(f"{base}/v1/jobs/{job.job_id}")
-                        self.assertEqual(st_jl, 200)
-                        st_jdl, _ = _http_req(f"{base}/v1/jobs/{job.job_id}", method="DELETE")
-                        self.assertEqual(st_jdl, 200)
-                        self.assertEqual(job.status, "cancelled")
-                finally:
-                    srv.shutdown()
-                    srv.server_close()
-                    gw.close()
-
-            _run_suite(with_ask_manager=False)
-            _run_suite(with_ask_manager=True)
+                # 4. /v1/context, /v1/read, /v1/search, /v1/list, /v1/visual
+                for ep, payload in (
+                    ("/v1/context", {"vault": "priv", "question": "内部讨论"}),
+                    ("/v1/read", {"vault": "priv", "source": "sources/note.md"}),
+                    ("/v1/search", {"vault": "priv", "query": "内部"}),
+                    ("/v1/list", {"vault": "priv"}),
+                    ("/v1/visual", {"vault": "priv", "source": "sources/note.md"}),
+                ):
+                    st_x, b_x = _http_req(f"{base}{ep}", method="POST", body=payload, headers=proxy)
+                    self.assertEqual(st_x, 403, ep)
+                    self.assertEqual(b_x.get("code"), "PRIVATE_LOCAL_ONLY", ep)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                gw.close()
 
 
 if __name__ == "__main__":

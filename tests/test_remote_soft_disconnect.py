@@ -203,11 +203,6 @@ class TestRemoteSoftDisconnect(unittest.TestCase):
         mem_vaults = _load_all_registered_vaults(self.cli_cfg)
         self.assertEqual([v["id"] for v in mem_vaults], ["wiki-remote"])
 
-        # Gateway context excludes disconnected vault
-        gw_remotes = self.state._get_gateway_remote_vaults()
-        self.assertIn("wiki-remote", gw_remotes)
-        self.assertNotIn("market", gw_remotes)
-
         # Assistant config reports disconnected=True, authorized=False
         asst_cfg = self.state.get_assistant_config(skip_remote_probe=False)
         m_asst = asst_cfg["vaults"]["market"]

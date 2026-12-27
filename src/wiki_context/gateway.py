@@ -19,7 +19,6 @@ import json
 import os
 import select
 import socket
-import sqlite3
 import threading
 import time
 from collections.abc import Iterator
@@ -27,7 +26,7 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import urlparse
 
 from . import __version__
 from .config import VaultConfig, compute_vault_policy_key, is_private_vault
@@ -47,30 +46,9 @@ MAX_VISUAL_META_HEADER_BYTES = 4096
 VALID_LLM_EGRESS_POLICIES = frozenset({"allow", "only_local", "forbid"})
 RESTRICTED_EGRESS = frozenset({"only_local", "forbid"})
 _EGRESS_PRECEDENCE = {"allow": 0, "": 0, "undeclared": 1, "only_local": 2, "forbid": 3}
-VALID_TOKEN_SCOPES = frozenset({"kb:context", "kb:ask", "kb:remote_proxy", "memory:read", "memory:write"})
-_TAILSCALE_CGNAT = ipaddress.ip_network("100.64.0.0/10")
-
-
-def _is_lan_client_ip(raw_ip: str) -> bool:
-    """True only for loopback, RFC1918 private LAN, or Tailscale CGNAT addresses."""
-    s = str(raw_ip or "").strip().split("%", 1)[0]
-    if not s:
-        return False
-    try:
-        ip = ipaddress.ip_address(s)
-    except ValueError:
-        return False
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
-    if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
-        return False
-    if ip.is_loopback:
-        return True
-    if isinstance(ip, ipaddress.IPv4Address):
-        return bool(ip.is_private or ip in _TAILSCALE_CGNAT)
-    return bool(ip.is_private)
+VALID_TOKEN_SCOPES = frozenset({"kb:context"})
 DEFAULT_FILE_TOKEN_SCOPES: tuple[str, ...] = ("kb:context",)
-DEFAULT_ENV_TOKEN_SCOPES: tuple[str, ...] = ("kb:context", "kb:ask")
+DEFAULT_ENV_TOKEN_SCOPES: tuple[str, ...] = ("kb:context",)
 
 
 def normalize_token_scopes(
@@ -582,9 +560,6 @@ class MultiVaultGateway:
         instance_id: str = "",
         fp: str = "",
         on_redeem_pairing: Callable[[str, str, str], dict[str, Any]] | None = None,
-        ask_manager: Any = None,
-        pair_request_manager: Any = None,
-        memory_engine: Any = None,
         enforce_sensitive_env: bool = True,
         config_dir: Path | str | None = None,
         watch_console_file: bool = False,
@@ -596,9 +571,6 @@ class MultiVaultGateway:
         self.instance_id = instance_id
         self.fp = fp
         self.on_redeem_pairing = on_redeem_pairing
-        self.ask_manager = ask_manager
-        self.pair_request_manager = pair_request_manager
-        self.memory_engine = memory_engine
         self._enforce_sensitive_env = bool(enforce_sensitive_env)
         self.config_dir: Path | None = Path(config_dir).expanduser().resolve() if config_dir else None
         self._watch_console_file = bool(watch_console_file and self.config_dir is not None)
@@ -811,11 +783,6 @@ class MultiVaultGateway:
                     to_close.close()
 
     def close(self) -> None:
-        if self.ask_manager is not None:
-            try:
-                self.ask_manager.close()
-            except Exception:
-                pass
         with self._lock:
             svcs = list(self.services.values())
             pending = list(self._pending_close.values())
@@ -920,30 +887,7 @@ class GatewayRoutesMixin:
             return True
         return False
 
-    def _send_sse_headers(self) -> None:
-        self.send_response(200)  # type: ignore[attr-defined]
-        self.send_header("Content-Type", "text/event-stream; charset=utf-8")  # type: ignore[attr-defined]
-        self.send_header("Cache-Control", "no-cache, no-transform")  # type: ignore[attr-defined]
-        self.send_header("X-Accel-Buffering", "no")  # type: ignore[attr-defined]
-        self.send_header("Connection", "close")  # type: ignore[attr-defined]
-        self.end_headers()  # type: ignore[attr-defined]
-        try:
-            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)  # type: ignore[attr-defined]
-        except OSError:
-            pass
-        self.close_connection = True
-
-    def _write_sse_event(self, seq_id: int, ev_name: str, payload: dict[str, Any] | None) -> None:
-        if ev_name == "ping":
-            self.wfile.write(b": ping\n\n")  # type: ignore[attr-defined]
-            self.wfile.flush()  # type: ignore[attr-defined]
-            return
-        data_s = json.dumps(payload or {}, ensure_ascii=False)
-        raw = f"id: {seq_id}\nevent: {ev_name}\ndata: {data_s}\n\n".encode("utf-8")
-        self.wfile.write(raw)  # type: ignore[attr-defined]
-        self.wfile.flush()  # type: ignore[attr-defined]
-
-    def _require_scope(self, auth_header: str, scope: str, *, spoken_hint: str = "") -> bool:
+    def _require_scope(self, auth_header: str, scope: str) -> bool:
         if self.gateway.tokens.token_has_scope(auth_header, scope):
             return True
         self._send_json(
@@ -951,7 +895,6 @@ class GatewayRoutesMixin:
             {
                 "code": "SCOPE_REQUIRED",
                 "error": f"Token lacks required scope '{scope}'",
-                "spoken_hint": spoken_hint or "当前令牌没有此操作权限。",
             },
         )
         return False
@@ -1210,258 +1153,10 @@ class GatewayRoutesMixin:
             self._send_json(200, {"default": eff_def, "vaults": visible})
             return True
 
-        if path == "/v1/capabilities":
-            self.gateway.reload_vaults_if_needed()
-            user = self._require_auth(path=path)
-            if user is None:
-                return True
-            auth_hdr = self.headers.get("Authorization") or ""  # type: ignore[attr-defined]
-            tok_pol = self.gateway.tokens.get_token_llm_egress_policy(auth_hdr)
-            tok_scopes = list(self.gateway.tokens.get_token_scopes(auth_hdr))
-            has_remote = "kb:remote_proxy" in tok_scopes
-            has_ask = "kb:ask" in tok_scopes
-            has_mem_read = "memory:read" in tok_scopes
-            has_mem_write = "memory:write" in tok_scopes
-            mem_engine = getattr(self.gateway, "memory_engine", None)
-            pair_mgr = getattr(self.gateway, "pair_request_manager", None)
-            mgr = getattr(self.gateway, "ask_manager", None)
-            if mgr is not None:
-                ask_ready, _ = mgr.is_ask_ready()
-                vaults = mgr.list_visible_vaults(
-                    user,
-                    token_egress_policy=tok_pol,
-                    has_remote_scope=has_remote,
-                    is_direct_loopback=direct_loopback,
-                )
-                limits = {
-                    "max_ask_inflight": mgr.max_inflight,
-                    "default_sync_deadline_ms": 6000,
-                    "job_ttl_sec": int(mgr.job_ttl_sec),
-                    "max_jobs_per_principal": mgr.max_jobs_per_principal,
-                }
-            else:
-                ask_ready = False
-                limits = {
-                    "max_ask_inflight": 0,
-                    "default_sync_deadline_ms": 6000,
-                    "job_ttl_sec": 600,
-                    "max_jobs_per_principal": 0,
-                }
-                with self.gateway._lock:
-                    items = list(self.gateway.services.items())
-                vaults = []
-                for vid, svc in items:
-                    if not user.can_access_vault(vid):
-                        continue
-                    is_sens = self.gateway.is_service_private(vid, svc)
-                    if is_sens and not direct_loopback:
-                        continue
-                    try:
-                        live_cfg = self.gateway.get_effective_vault_config(vid, svc)
-                    except Exception:
-                        continue
-                    try:
-                        st = svc.tool_status()
-                    except IndexUnavailableError:
-                        continue
-                    v_egress = resolve_vault_llm_egress(live_cfg.llm_egress, vault_sensitive=is_sens)
-                    eff_egress = resolve_effective_llm_egress(
-                        tok_pol,
-                        vault_sensitive=is_sens,
-                        vault_llm_egress=live_cfg.llm_egress,
-                    )
-                    dp_raw = getattr(live_cfg, "domain_profile", None)
-                    vaults.append({
-                        "id": vid,
-                        "name": live_cfg.name,
-                        "kind": "local",
-                        "layout": live_cfg.layout,
-                        "docs": st["docs"],
-                        "sections": st["sections"],
-                        "generation_id": st["generation_id"],
-                        "sensitive": is_sens,
-                        "vault_llm_egress": v_egress,
-                        "llm_egress": eff_egress,
-                        "domain_profile": dict(dp_raw) if isinstance(dp_raw, dict) else {},
-                        "supports_search": True,
-                        "supports_list": True,
-                        "supports_visual": True,
-                    })
-            self._send_json(
-                200,
-                {
-                    "protocol_version": "1.0",
-                    "engine_version": __version__,
-                    "instance_id": self.gateway.instance_id,
-                    "fp": self.gateway.fp,
-                    "features": {
-                        "context": True,
-                        "multi_vault_context": mgr is not None,
-                        "ask": bool(mgr is not None and has_ask),
-                        "ask_ready": bool(ask_ready and has_ask),
-                        "jobs": bool(mgr is not None and has_ask),
-                        "async_handoff": bool(mgr is not None and has_ask),
-                        "remote_proxy": bool(mgr is not None and has_remote),
-                        "thinking_modes": ["auto", "fast", "think", "deep"],
-                        "voice_profile": True,
-                    },
-                    "memory": {
-                        "enabled": mem_engine is not None,
-                        "read": bool(mem_engine is not None and has_mem_read),
-                        "write": bool(mem_engine is not None and has_mem_write),
-                    },
-                    "pairing": {
-                        "device_request": pair_mgr is not None,
-                    },
-                    "limits": limits,
-                    "principal": {
-                        "uid": user.uid,
-                        "groups": list(user.groups),
-                        "allowed_vaults": list(user.allowed_vaults),
-                        "scopes": tok_scopes,
-                        "llm_egress_policy": tok_pol or "undeclared",
-                    },
-                    "vaults": vaults,
-                },
-            )
-            return True
-
-        if path.startswith("/v1/pair/status/"):
-            client_ip = self._client_ip()
-            if not _is_lan_client_ip(client_ip):
-                self._send_json(403, {"error": f"Forbidden: pairing status only allowed from LAN (got '{client_ip}')"})
-                return True
-            pair_mgr = getattr(self.gateway, "pair_request_manager", None)
-            if pair_mgr is None:
-                self._send_json(404, {"error": "Device pairing request API is not enabled"})
-                return True
-            req_id = path[len("/v1/pair/status/"):].strip("/")
-            poll_secret = str(self.headers.get("X-Wctx-Poll-Secret") or "").strip()  # type: ignore[attr-defined]
-            try:
-                st_res = pair_mgr.poll_status(req_id, poll_secret)
-            except KeyError as exc:
-                self._send_json(404, {"error": str(exc)})
-                return True
-            except PermissionError as exc:
-                self._send_json(403, {"error": str(exc)})
-                return True
-            self._send_json(200, st_res)
-            return True
-
-        if path.startswith("/v1/jobs/"):
-            user = self._require_auth(path=path)
-            if user is None:
-                return True
-            auth_hdr = self.headers.get("Authorization") or ""  # type: ignore[attr-defined]
-            if not self._require_scope(auth_hdr, "kb:ask"):
-                return True
-            mgr = getattr(self.gateway, "ask_manager", None)
-            if mgr is None:
-                self._send_json(404, {"error": "Job API is not enabled on this gateway"})
-                return True
-            rest = path[len("/v1/jobs/") :]
-            if rest.endswith("/events"):
-                job_id = rest[: -len("/events")].strip("/")
-                job = mgr.get_job(job_id, owner_uid=user.uid) if job_id else None
-                if job is None:
-                    self._send_json(404, {"code": "JOB_NOT_FOUND", "error": f"Unknown job '{job_id}'"})
-                    return True
-                job_is_private = bool(getattr(job, "has_private_vault", False)) or any(
-                    self.gateway.is_vault_id_private(v) for v in getattr(job, "vault_ids", ())
-                )
-                if job_is_private and not direct_loopback:
-                    self._send_json(
-                        403,
-                        {
-                            "code": "PRIVATE_LOCAL_ONLY",
-                            "error": f"Job '{job_id}' references a private local-only vault",
-                        },
-                    )
-                    return True
-                qs = parse_qs(urlparse(getattr(self, "path", "")).query)
-                raw_last_id = (
-                    self.headers.get("Last-Event-ID")  # type: ignore[attr-defined]
-                    or (qs.get("after_seq", ["0"])[0])
-                    or "0"
-                )
-                try:
-                    after_seq = max(0, int(str(raw_last_id).strip()))
-                except ValueError:
-                    after_seq = 0
-                try:
-                    self._send_sse_headers()
-                    for seq_id, ev_name, payload in job.iter_events(
-                        after_seq=after_seq,
-                        ping_interval=1.0,
-                        check_closed=self._is_client_closed,
-                    ):
-                        self._write_sse_event(seq_id, ev_name, payload)
-                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
-                    self.close_connection = True
-                return True
-            job_id = rest.strip("/")
-            if "/" in job_id or not job_id:
-                return False
-            job = mgr.get_job(job_id, owner_uid=user.uid)
-            if job is None:
-                self._send_json(404, {"code": "JOB_NOT_FOUND", "error": f"Unknown job '{job_id}'"})
-                return True
-            job_is_private = bool(getattr(job, "has_private_vault", False)) or any(
-                self.gateway.is_vault_id_private(v) for v in getattr(job, "vault_ids", ())
-            )
-            if job_is_private and not direct_loopback:
-                self._send_json(
-                    403,
-                    {
-                        "code": "PRIVATE_LOCAL_ONLY",
-                        "error": f"Job '{job_id}' references a private local-only vault",
-                    },
-                )
-                return True
-            self._send_json(200, job.snapshot())
-            return True
-
         return False
 
     def try_gateway_delete(self, path: str) -> bool:
         direct_loopback = self._is_direct_loopback_request()
-        if path.startswith("/v1/jobs/"):
-            user = self._require_auth(path=path)
-            if user is None:
-                return True
-            auth_hdr = self.headers.get("Authorization") or ""  # type: ignore[attr-defined]
-            if not self._require_scope(auth_hdr, "kb:ask"):
-                return True
-            mgr = getattr(self.gateway, "ask_manager", None)
-            if mgr is None:
-                self._send_json(404, {"error": "Job API is not enabled on this gateway"})
-                return True
-            job_id = path[len("/v1/jobs/") :].strip("/")
-            if "/" in job_id or not job_id:
-                return False
-            job = mgr.get_job(job_id, owner_uid=user.uid)
-            if job is None:
-                self._send_json(404, {"code": "JOB_NOT_FOUND", "error": f"Unknown job '{job_id}'"})
-                return True
-            job_is_private = bool(getattr(job, "has_private_vault", False)) or any(
-                self.gateway.is_vault_id_private(v) for v in getattr(job, "vault_ids", ())
-            )
-            if job_is_private and not direct_loopback:
-                self._send_json(
-                    403,
-                    {
-                        "code": "PRIVATE_LOCAL_ONLY",
-                        "error": f"Job '{job_id}' references a private local-only vault",
-                    },
-                )
-                return True
-            job = mgr.cancel_job(job_id, owner_uid=user.uid)
-            if job is None:
-                self._send_json(404, {"code": "JOB_NOT_FOUND", "error": f"Unknown job '{job_id}'"})
-                return True
-            self._send_json(200, {"job_id": job.job_id, "status": job.status})
-            return True
-
         is_mcp, vid, mcp_svc = self._match_mcp_route(path)
         if is_mcp:
             user = self._require_auth(vault_id=vid, path=path)
@@ -1524,40 +1219,6 @@ class GatewayRoutesMixin:
             self._send_json(200, res)
             return True
 
-        if path == "/v1/pair/request":
-            client_ip = self._client_ip()
-            if not _is_lan_client_ip(client_ip):
-                self._send_json(403, {"error": f"Forbidden: pairing request only allowed from LAN (got '{client_ip}')"})
-                return True
-            pair_mgr = getattr(self.gateway, "pair_request_manager", None)
-            if pair_mgr is None:
-                self._send_json(404, {"error": "Device pairing request API is not enabled"})
-                return True
-            body, err = self._read_json_body()
-            if err is not None or not isinstance(body, dict):
-                self._send_json(400, {"error": err or "JSON object body required"})
-                return True
-            try:
-                created = pair_mgr.create_request(
-                    device_id=str(body.get("device_id") or ""),
-                    device_name=str(body.get("device_name") or ""),
-                    client_ip=client_ip,
-                    requested_scopes=body.get("scopes") if isinstance(body.get("scopes"), list) else None,
-                )
-            except RuntimeError as exc:
-                self._send_json(429, {"error": str(exc)})
-                return True
-            self._send_json(
-                201,
-                {
-                    **created,
-                    "host": socket.gethostname(),
-                    "instance_id": self.gateway.instance_id,
-                    "fp": self.gateway.fp,
-                },
-            )
-            return True
-
         is_mcp, mcp_vid, mcp_svc = self._match_mcp_route(path)
         if not is_mcp and path not in {
             "/v1/context",
@@ -1565,9 +1226,6 @@ class GatewayRoutesMixin:
             "/v1/search",
             "/v1/list",
             "/v1/visual",
-            "/v1/ask",
-            "/v1/memory/recall",
-            "/v1/memory/save",
         }:
             return False
 
@@ -1577,298 +1235,6 @@ class GatewayRoutesMixin:
         if user is None:
             return True
         auth_hdr = self.headers.get("Authorization") or ""  # type: ignore[attr-defined]
-
-        if path in {"/v1/memory/recall", "/v1/memory/save"}:
-            mem_engine = getattr(self.gateway, "memory_engine", None)
-            if mem_engine is None:
-                self._send_json(
-                    501,
-                    {
-                        "code": "MEMORY_UNAVAILABLE",
-                        "error": "Local memory engine is not enabled on this gateway",
-                        "spoken_hint": "当前本地网关未启用记忆功能。",
-                    },
-                )
-                return True
-            need_scope = "memory:read" if path == "/v1/memory/recall" else "memory:write"
-            if not self._require_scope(auth_hdr, need_scope, spoken_hint="当前令牌没有本地记忆权限。"):
-                return True
-            from .memory import is_incognito_active, is_project_private
-            from .gateway_ask import sanitize_for_speech
-
-            mem_root = getattr(mem_engine, "root_dir", None)
-            if mem_root is None:
-                mem_root = getattr(mem_engine, "memory_root", None)
-            if is_incognito_active(memory_root=mem_root):
-                self._send_json(
-                    403,
-                    {
-                        "code": "INCOGNITO_ACTIVE",
-                        "error": "Incognito privacy mode is active; local memory access paused",
-                        "spoken_hint": "本地现在开启了隐私无痕模式，暂时不读写记忆。",
-                    },
-                )
-                return True
-            body, err = self._read_json_body()
-            if err is not None or not isinstance(body, dict):
-                self._send_json(400, {"error": err or "JSON object body required"})
-                return True
-            cfg_dir_for_privacy = mem_root.parent if isinstance(mem_root, Path) else None
-            if path == "/v1/memory/recall":
-                q = str(body.get("query") or "").strip()
-                scope = str(body.get("scope") or "auto").strip().lower() or "auto"
-                if scope not in {"auto", "global", "project"}:
-                    scope = "auto"
-                try:
-                    limit = max(1, min(int(body.get("limit") or 5), 8))
-                except (TypeError, ValueError):
-                    limit = 5
-                try:
-                    hits = mem_engine.recall(
-                        query=q,
-                        scope=scope,
-                        limit=limit * 2,
-                        record_access=False,
-                    )
-                except (OSError, sqlite3.Error, ValueError) as exc:
-                    self._send_json(500, {"error": f"Memory recall failed: {exc}"})
-                    return True
-                items_out: list[dict[str, Any]] = []
-                speech_parts: list[str] = []
-                for note, score in hits:
-                    if (
-                        note.scope == "project"
-                        and note.project
-                        and is_project_private(note.project, config_dir=cfg_dir_for_privacy)
-                    ):
-                        continue
-                    clean_txt = apply_secret_scrub(str(note.text or ""))
-                    spoken = sanitize_for_speech(clean_txt, max_chars=90)
-                    if spoken and spoken not in speech_parts:
-                        speech_parts.append(spoken)
-                    items_out.append({
-                        "id": note.note_id,
-                        "kind": note.kind,
-                        "scope": note.scope,
-                        "text": clean_txt,
-                        "score": round(float(score), 3),
-                        "updated_at": str(getattr(note, "updated_at", "") or note.created_at or ""),
-                    })
-                    if len(items_out) >= limit:
-                        break
-                summary_speech = sanitize_for_speech("；".join(speech_parts[:3]), max_chars=170)
-                if not summary_speech:
-                    summary_speech = "本地记忆里暂时没找到相关的记录。"
-                if self.gateway.telemetry is not None:
-                    self.gateway.telemetry.record({
-                        "client": "http",
-                        "mode": "memory_recall",
-                        "principal_uid": user.uid,
-                        "vault_id": "__memory__",
-                        "tool": "memory_recall",
-                        "query": "",
-                        "omit_query": True,
-                        "elapsed_ms": 0.0,
-                        "is_error": False,
-                        "client_ip": client_ip,
-                    })
-                self._send_json(200, {
-                    "items": items_out,
-                    "count": len(items_out),
-                    "summary_speech": summary_speech,
-                })
-                return True
-
-            # POST /v1/memory/save
-            raw_text = str(body.get("text") or "").strip()
-            if not raw_text:
-                self._send_json(400, {"error": "text is required"})
-                return True
-            raw_tags = body.get("tags")
-            if raw_tags is not None and not isinstance(raw_tags, list):
-                self._send_json(400, {"error": "tags must be a list of strings"})
-                return True
-            clean_save_text = apply_secret_scrub(raw_text)[:1200]
-            kind = str(body.get("kind") or "fact").strip().lower() or "fact"
-            if kind not in {"profile", "preference", "rule", "decision", "fact", "procedure", "episode", "pin"}:
-                kind = "fact"
-            tags = [str(t).strip()[:32] for t in (raw_tags or []) if str(t).strip()][:8]
-            try:
-                note, _save_meta = mem_engine.save(
-                    clean_save_text,
-                    kind=kind,
-                    scope="global",
-                    tags=tags,
-                    author=user.uid,
-                )
-            except ValueError as exc:
-                self._send_json(400, {"error": str(exc)})
-                return True
-            except (OSError, sqlite3.Error) as exc:
-                self._send_json(500, {"error": f"Memory save failed: {exc}"})
-                return True
-            if self.gateway.telemetry is not None:
-                self.gateway.telemetry.record({
-                    "client": "http",
-                    "mode": "memory_save",
-                    "principal_uid": user.uid,
-                    "vault_id": "__memory__",
-                    "tool": "memory_save",
-                    "query": "",
-                    "omit_query": True,
-                    "elapsed_ms": 0.0,
-                    "is_error": False,
-                    "client_ip": client_ip,
-                })
-            self._send_json(200, {
-                "ok": True,
-                "id": note.note_id,
-                "kind": note.kind,
-                "speech": "好的，已经记在你的本地记忆里了。",
-            })
-            return True
-
-        if path == "/v1/ask":
-            if not self._require_scope(auth_hdr, "kb:ask", spoken_hint="当前令牌没有知识库问答权限。"):
-                return True
-            mgr = getattr(self.gateway, "ask_manager", None)
-            if mgr is None:
-                self._send_json(
-                    501,
-                    {
-                        "code": "ASK_UNAVAILABLE",
-                        "error": "Q&A engine is not enabled on this gateway",
-                        "spoken_hint": "当前网关未启用知识库问答功能。",
-                    },
-                )
-                return True
-            body, err = self._read_json_body()
-            if err is not None or not isinstance(body, dict):
-                self._send_json(
-                    400,
-                    {"code": "INVALID_REQUEST", "error": err or "JSON object body required", "spoken_hint": "请求格式不正确。"},
-                )
-                return True
-            tok_pol = self.gateway.tokens.get_token_llm_egress_policy(auth_hdr)
-            has_remote = self.gateway.tokens.token_has_scope(auth_hdr, "kb:remote_proxy")
-            status_code, started_obj = mgr.start_ask_job(
-                principal=user,
-                token_egress_policy=tok_pol,
-                has_remote_scope=has_remote,
-                body=body,
-                client_ip=client_ip,
-                is_direct_loopback=direct_loopback,
-            )
-            if status_code != 200:
-                self._send_json(status_code, started_obj)
-                return True
-
-            job = started_obj
-            lat_budget = body.get("latency_budget") if isinstance(body.get("latency_budget"), dict) else {}
-            raw_deadline = lat_budget.get("sync_deadline_ms")
-            try:
-                sync_deadline_ms = (
-                    max(10, min(60000, int(raw_deadline)))
-                    if raw_deadline is not None and not isinstance(raw_deadline, bool)
-                    else 6000
-                )
-            except (TypeError, ValueError):
-                sync_deadline_ms = 6000
-            allow_handoff = bool(lat_budget.get("allow_async_handoff", True))
-            accept_hdr = (self.headers.get("Accept") or "").lower()  # type: ignore[attr-defined]
-            want_sse = ("text/event-stream" in accept_hdr) or (body.get("stream") is True)
-            deep_handoff = bool(job.effective_mode == "deep" and allow_handoff and 15000 > sync_deadline_ms)
-            handoff_payload = {
-                "job_id": job.job_id,
-                "status": "running",
-                "topic": job.topic,
-                "poll_url": f"/v1/jobs/{job.job_id}",
-                "stream_url": f"/v1/jobs/{job.job_id}/events",
-                "spoken_hint": "这个问题需要仔细核对资料，我查好了再主动告诉你。",
-            }
-
-            if want_sse:
-                try:
-                    self._send_sse_headers()
-                    cursor = 0
-                    # Emit initial ack event (and any immediate events) before checking deep handoff
-                    for seq_id, ev_name, payload in job.iter_events(
-                        after_seq=0,
-                        ping_interval=1.0,
-                        deadline_at=job.created_at + (sync_deadline_ms / 1000.0),
-                        check_closed=self._is_client_closed,
-                    ):
-                        if ev_name == "_deadline":
-                            if allow_handoff:
-                                self._write_sse_event(cursor, "handoff", {**handoff_payload, "last_seq": cursor})
-                            else:
-                                job.cancel(reason="timeout")
-                                self._write_sse_event(
-                                    cursor,
-                                    "error",
-                                    {
-                                        "job_id": job.job_id,
-                                        "code": "TIMEOUT",
-                                        "error": "同步问答超时",
-                                        "retryable": True,
-                                        "spoken_hint": "等太久了，先不查了。",
-                                    },
-                                )
-                            return True
-                        if ev_name == "ping":
-                            self._write_sse_event(0, "ping", None)
-                            continue
-                        cursor = max(cursor, seq_id)
-                        self._write_sse_event(seq_id, ev_name, payload)
-                        if ev_name == "ack" and deep_handoff:
-                            self._write_sse_event(cursor, "handoff", {**handoff_payload, "last_seq": cursor})
-                            return True
-                        if ev_name in {"done", "error"}:
-                            return True
-                    if self._is_client_closed() and job.status == "running":
-                        job.cancel(reason="client_disconnected")
-                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
-                    self.close_connection = True
-                    if job.status == "running":
-                        job.cancel(reason="client_disconnected")
-                return True
-
-            # Non-streaming JSON mode
-            if deep_handoff:
-                self._send_json(202, handoff_payload)
-                return True
-            deadline_at = job.created_at + (sync_deadline_ms / 1000.0)
-            with job._cond:
-                while job.status == "running":
-                    rem = deadline_at - time.monotonic()
-                    if rem <= 0:
-                        break
-                    job._cond.wait(timeout=min(0.1, rem))
-                cur_status = job.status
-                cur_res = dict(job.result) if job.result is not None else None
-                cur_err = dict(job.error) if job.error is not None else None
-            if cur_status == "done" and cur_res is not None:
-                self._send_json(200, cur_res)
-                return True
-            if cur_status in {"failed", "cancelled"} and cur_err is not None:
-                http_err = 504 if cur_err.get("code") == "TIMEOUT" else (409 if cur_status == "cancelled" else 502)
-                self._send_json(http_err, cur_err)
-                return True
-            if allow_handoff:
-                self._send_json(202, handoff_payload)
-            else:
-                job.cancel(reason="timeout")
-                self._send_json(
-                    504,
-                    {
-                        "job_id": job.job_id,
-                        "code": "TIMEOUT",
-                        "error": "同步问答超时",
-                        "retryable": True,
-                        "spoken_hint": "等太久了，先不查了。",
-                    },
-                )
-            return True
 
         if not self._require_scope(auth_hdr, "kb:context"):
             return True
@@ -1926,54 +1292,6 @@ class GatewayRoutesMixin:
         body.pop("user", None)
         body.pop("groups", None)
         tok_pol = self.gateway.tokens.get_token_llm_egress_policy(auth_hdr)
-        has_remote = self.gateway.tokens.token_has_scope(auth_hdr, "kb:remote_proxy")
-        mgr = getattr(self.gateway, "ask_manager", None)
-
-        if path == "/v1/context" and "vaults" in body and mgr is not None:
-            t_call0 = time.perf_counter()
-            status, out = mgr.multi_vault_context(
-                body.get("vaults"),
-                body,
-                principal=user,
-                has_remote_scope=has_remote,
-                token_egress_policy=tok_pol,
-                is_direct_loopback=direct_loopback,
-            )
-            if self.gateway.telemetry is not None:
-                omit_q = (
-                    bool(body.get("omit_query"))
-                    or bool(out.get("sensitive"))
-                    or bool(out.get("force_omit_query"))
-                    or (str(out.get("llm_egress") or "") in RESTRICTED_EGRESS)
-                    or (tok_pol in RESTRICTED_EGRESS)
-                    or (status == 403)
-                )
-                err_code_out = str(out.get("code") or status)
-                self.gateway.telemetry.record({
-                    "client": "http",
-                    "mode": "http_multi",
-                    "principal_uid": user.uid,
-                    "vault_id": ",".join(out.get("vaults") or []) if isinstance(out.get("vaults"), list) else "multi",
-                    "tool": "wiki_context",
-                    "query": "" if omit_q else str(body.get("question") or ""),
-                    "omit_query": omit_q,
-                    "elapsed_ms": float(out.get("elapsed_ms") or round((time.perf_counter() - t_call0) * 1000.0, 2)),
-                    "wiki_count": int(out.get("wiki_count") or 0),
-                    "primary_count": int(out.get("primary_count") or 0),
-                    "memory_count": int(out.get("memory_count") or 0),
-                    "acl_filtered_count": int(out.get("acl_filtered_count") or 0),
-                    "hit_sources": [],
-                    "is_error": status >= 400,
-                    "error_text": (
-                        (f"REDACTED:{err_code_out}" if omit_q else str(out.get("error") or "")[:300])
-                        if status >= 400
-                        else ""
-                    ),
-                    "client_ip": client_ip,
-                })
-            self._send_json(status, out)
-            return True
-
         req_vid = str(body.pop("vault", "") or "").strip() or None
         with self.gateway.checkout_service(req_vid) as (vid, svc):
             return self._handle_v1_vault_request(
@@ -1984,8 +1302,6 @@ class GatewayRoutesMixin:
                 svc=svc,
                 user=user,
                 tok_pol=tok_pol,
-                has_remote=has_remote,
-                mgr=mgr,
                 direct_loopback=direct_loopback,
                 client_ip=client_ip,
             )
@@ -2000,55 +1316,9 @@ class GatewayRoutesMixin:
         svc: KBService | None,
         user: Principal,
         tok_pol: str,
-        has_remote: bool,
-        mgr: Any,
         direct_loopback: bool,
         client_ip: str,
     ) -> bool:
-        if svc is None and path == "/v1/context" and req_vid and mgr is not None:
-            t_call0 = time.perf_counter()
-            status, out = mgr.proxy_remote_context(
-                req_vid,
-                body,
-                principal=user,
-                has_remote_scope=has_remote,
-                token_egress_policy=tok_pol,
-                is_direct_loopback=direct_loopback,
-            )
-            if status != 404 and self.gateway.telemetry is not None:
-                omit_q = (
-                    bool(body.get("omit_query"))
-                    or bool(out.get("sensitive"))
-                    or bool(out.get("force_omit_query"))
-                    or (str(out.get("llm_egress") or "") in RESTRICTED_EGRESS)
-                    or (tok_pol in RESTRICTED_EGRESS)
-                    or (status == 403)
-                )
-                err_code_out = str(out.get("code") or status)
-                self.gateway.telemetry.record({
-                    "client": "http",
-                    "mode": "http_remote_proxy",
-                    "principal_uid": user.uid,
-                    "vault_id": req_vid,
-                    "tool": "wiki_context",
-                    "query": "" if omit_q else str(body.get("question") or ""),
-                    "omit_query": omit_q,
-                    "elapsed_ms": float(out.get("elapsed_ms") or round((time.perf_counter() - t_call0) * 1000.0, 2)),
-                    "wiki_count": int(out.get("wiki_count") or 0),
-                    "primary_count": int(out.get("primary_count") or 0),
-                    "memory_count": int(out.get("memory_count") or 0),
-                    "acl_filtered_count": int(out.get("acl_filtered_count") or 0),
-                    "hit_sources": [],
-                    "is_error": status >= 400,
-                    "error_text": (
-                        (f"REDACTED:{err_code_out}" if omit_q else str(out.get("error") or "")[:300])
-                        if status >= 400
-                        else ""
-                    ),
-                    "client_ip": client_ip,
-                })
-            self._send_json(status, out)
-            return True
         if svc is None:
             self._send_json(404, {"error": f"Unknown vault '{req_vid}'"})
             return True

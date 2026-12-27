@@ -191,8 +191,6 @@ class TestRemoteAccessRevoked(unittest.TestCase):
             [],
         )
         self.assertEqual([v["id"] for v in _load_all_registered_vaults(self.cli_cfg)], ["wiki-remote"])
-        self.assertIn("wiki-remote", self.state._get_gateway_remote_vaults())
-        self.assertNotIn("market", self.state._get_gateway_remote_vaults())
 
         # Assistant config reports access_revoked=True, online=False, authorized=False
         asst_cfg = self.state.get_assistant_config(skip_remote_probe=False)

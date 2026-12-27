@@ -5,7 +5,6 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
-  Clock,
   Code2,
   Copy,
   Eye,
@@ -18,7 +17,6 @@ import {
   RefreshCw,
   ScanSearch,
   Server,
-  Smartphone,
   Trash2,
   Unlink,
   Wifi,
@@ -29,7 +27,6 @@ import { BrandGlyph } from "../components/BrandIcons";
 import { copyToClipboard } from "../platform/adapter";
 import { buildPairingAgentPrompt, buildTokenAgentPrompt } from "../utils/agentInstallPrompt";
 import { formatShanghaiDateTime } from "../utils/time";
-import { formatVerifyCode } from "../utils/devicePairing";
 import {
   formatClientSyncBadge,
   isHubTopologyEffective,
@@ -55,7 +52,6 @@ import {
 import type {
   ClientInfo,
   ClientMcpTopology,
-  DevicePairRequest,
   LanGatewayStatus,
   LlmEgressPolicy,
   LogStatsResponse,
@@ -77,8 +73,6 @@ interface NetworkPageProps {
   clientMcpTopology?: ClientMcpTopology;
   mcpEngineStatus?: McpEngineStatus | null;
   focusPairSignal?: number;
-  pairRequests?: DevicePairRequest[];
-  onOpenPairModal?: (requestId?: string) => void;
   onRefresh: () => void;
   onToast: (kind: "success" | "error" | "info", msg: string) => void;
 }
@@ -95,8 +89,6 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
   clientMcpTopology = "legacy",
   mcpEngineStatus = null,
   focusPairSignal = 0,
-  pairRequests = [],
-  onOpenPairModal,
   onRefresh,
   onToast,
 }) => {
@@ -1052,52 +1044,6 @@ export const NetworkPage: React.FC<NetworkPageProps> = ({
                 </span>
               ))}
             </div>
-          )}
-
-          {pairRequests.length > 0 && (
-            <section className="space-y-2.5 rounded-xl border border-amber-300 bg-amber-50/75 p-4 text-xs dark:border-amber-700/80 dark:bg-amber-950/35">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2 text-[13px] font-bold text-amber-950 dark:text-amber-200">
-                  <span className="h-2 w-2 animate-pulse rounded-full bg-amber-500" />
-                  待审批的局域网设备配对请求（{pairRequests.length}）
-                </div>
-                <span className="text-[11px] text-amber-800 dark:text-amber-300">
-                  请核对设备屏幕上的 6 位验证码后授权连接
-                </span>
-              </div>
-              <div className="space-y-2">
-                {pairRequests.map((req) => (
-                  <div
-                    key={req.request_id}
-                    className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-200 bg-[var(--bg-surface)] px-3.5 py-2.5 dark:border-amber-800/70"
-                  >
-                    <div className="flex min-w-0 flex-wrap items-center gap-2.5">
-                      <Smartphone className="h-4 w-4 shrink-0 text-[var(--accent)]" />
-                      <span className="font-semibold text-[var(--ink-primary)]">
-                        {req.device_name || req.device_id}
-                      </span>
-                      <span className="font-mono text-[11px] text-[var(--ink-muted)]">
-                        {req.client_ip}
-                      </span>
-                      <span className="rounded-md bg-[var(--accent-soft)] px-2 py-0.5 font-mono text-xs font-bold tracking-widest text-[var(--accent)] tabular-nums">
-                        {formatVerifyCode(req.verify_code)}
-                      </span>
-                      <span className="inline-flex items-center gap-1 font-mono text-[11px] text-[var(--ink-muted)] tabular-nums">
-                        <Clock className="h-3 w-3" />
-                        {Math.max(0, Math.floor(req.expires_in))}s 后过期
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => onOpenPairModal?.(req.request_id)}
-                      className="rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)]"
-                    >
-                      核对并授权
-                    </button>
-                  </div>
-                ))}
-              </div>
-            </section>
           )}
 
           {/* Section 1 (Primary): Local AI Tools (Connected + Installed) */}

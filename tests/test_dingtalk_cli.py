@@ -208,16 +208,11 @@ class TestDingTalkCli(unittest.TestCase):
             "instance_id": "",
             "fp": "",
             "on_redeem_pairing": None,
-            "pair_request_manager": None,
-            "memory_engine": None,
-            "llm_runtime_provider": lambda: {},
-            "remote_vaults_provider": lambda: [],
         }
         with (
             mock.patch("wiki_context.cli.load_console_vault_map", return_value=({"dt-wiki-1": self.v_wiki}, self.cfg_dir / "tokens.json")),
             mock.patch("wiki_context.cli.build_standalone_gateway_context", return_value=fake_ctx),
             mock.patch("wiki_context.cli.MultiVaultGateway", return_value=fake_gw) as m_gw,
-            mock.patch("wiki_context.cli.GatewayAskManager"),
             mock.patch("wiki_context.cli.create_http_server", return_value=fake_srv),
         ):
             rc, _, err = self._run_cli(["gateway", "--config-dir", str(self.cfg_dir)])

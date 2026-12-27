@@ -66,19 +66,19 @@ class UserGroupsAndTokenAclTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.state.update_token(tid, allowed_vaults=["wiki-a"])
 
-    def test_empty_allowed_vaults_preserved_for_memory_only_and_rejected_for_kb(self) -> None:
-        # Memory-only token with explicit [] must stay [] (never widen to ["*"]).
-        mem_tok = self.state.create_token(
-            uid="watch",
+    def test_empty_allowed_vaults_preserved_for_scopeless_and_rejected_for_kb(self) -> None:
+        # Scopeless token with explicit [] must stay [] (never widen to ["*"]).
+        empty_tok = self.state.create_token(
+            uid="empty-scope",
             groups=["reader"],
             allowed_vaults=[],
-            scopes=["memory:read", "memory:write"],
+            scopes=[],
         )
-        self.assertEqual(mem_tok["record"]["allowed_vaults"], [])
-        mem_principal = self.state.token_registry.authenticate(f"Bearer {mem_tok['token']}")
-        self.assertIsNotNone(mem_principal)
-        self.assertEqual(mem_principal.allowed_vaults, ())
-        self.assertFalse(mem_principal.can_access_vault("wiki-a"))
+        self.assertEqual(empty_tok["record"]["allowed_vaults"], [])
+        empty_principal = self.state.token_registry.authenticate(f"Bearer {empty_tok['token']}")
+        self.assertIsNotNone(empty_principal)
+        self.assertEqual(empty_principal.allowed_vaults, ())
+        self.assertFalse(empty_principal.can_access_vault("wiki-a"))
 
         # KB-scoped token with explicit [] must raise ValueError.
         with self.assertRaises(ValueError):
@@ -96,9 +96,9 @@ class UserGroupsAndTokenAclTest(unittest.TestCase):
             self.state.update_token(kb_tid, allowed_vaults=[])
         self.assertEqual(self._row(kb_tid)["allowed_vaults"], ["wiki-a"])
 
-        # Promoting a memory-only [] token to kb:context without adding vaults must raise.
+        # Promoting a scopeless [] token to kb:context without adding vaults must raise.
         with self.assertRaises(ValueError):
-            self.state.update_token(mem_tok["record"]["id"], scopes=["kb:context", "memory:read"])
+            self.state.update_token(empty_tok["record"]["id"], scopes=["kb:context"])
 
     def test_save_group_vaults_validation_sync_and_no_legacy_all_escalation(self) -> None:
         for bad in (

@@ -34,7 +34,6 @@ from wiki_context.gateway import (  # noqa: E402
     resolve_effective_llm_egress,
     resolve_vault_llm_egress,
 )
-from wiki_context.gateway_ask import GatewayAskManager  # noqa: E402
 from wiki_context.indexer import rebuild_index  # noqa: E402
 from wiki_context.kb_hub import KBHubService, VaultRegistryEntry  # noqa: E402
 from wiki_context.memory import MemoryStore  # noqa: E402
@@ -228,14 +227,14 @@ class TestLiveRemoteFederationAndGateway(unittest.TestCase):
                             "uid": "hub_allow",
                             "token": "tok_allow",
                             "groups": ["all"],
-                            "scopes": ["kb:context", "kb:ask", "kb:remote_proxy"],
+                            "scopes": ["kb:context"],
                             "llm_egress_policy": "allow",
                         },
                         {
                             "uid": "hub_local",
                             "token": "tok_local",
                             "groups": ["all"],
-                            "scopes": ["kb:context", "kb:ask", "kb:remote_proxy"],
+                            "scopes": ["kb:context"],
                             "llm_egress_policy": "only_local",
                         },
                     ]
@@ -250,11 +249,6 @@ class TestLiveRemoteFederationAndGateway(unittest.TestCase):
                 tokens=reg,
                 telemetry=tel,
                 instance_id="gw-p1",
-            )
-            gw.ask_manager = GatewayAskManager(
-                gw,
-                llm_runtime_provider=lambda: {"ready": True, "base_url": "https://api.example.com/v1", "model": "gpt"},
-                remote_vaults_provider=lambda: {},
             )
             srv = create_http_server(gw, host="127.0.0.1", port=0)
             port = srv.server_address[1]
@@ -304,16 +298,6 @@ class TestLiveRemoteFederationAndGateway(unittest.TestCase):
                 self.assertTrue(by_id["rpub"]["supports_visual"])
                 self.assertEqual(by_id["ol"]["vault_llm_egress"], "only_local")
                 self.assertEqual(by_id["fb"]["vault_llm_egress"], "forbid")
-
-                # /v1/context with forbid vault -> force_omit_query=True, /v1/ask -> 403 EGRESS_FORBIDDEN
-                st_ask, ask_res = _http_json(
-                    f"{base}/v1/ask",
-                    token="tok_allow",
-                    method="POST",
-                    payload={"question": "secret question", "vaults": ["fb"]},
-                )
-                self.assertEqual(st_ask, 403)
-                self.assertEqual(ask_res.get("code"), "EGRESS_FORBIDDEN")
 
                 # Hub remote context (errata_only=True) returns errata_pins stamped with vault, zero insight notes
                 ctx = hub.tool_context({"question": "接触线拉出值上限", "vaults": ["rem-pub"]})

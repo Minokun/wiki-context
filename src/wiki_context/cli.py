@@ -27,7 +27,6 @@ from .discovery import LanDiscoveryResponder
 from .eval_harness import evaluate_vault
 from .freshness import check_vault_freshness, snapshot_wiki_hashes
 from .gateway import MultiVaultGateway, TokenRegistry, create_http_server, parse_vault_specs, selftest_gateway
-from .gateway_ask import GatewayAskManager
 from .indexer import check_index, rebuild_index
 from .lint import lint_vault
 from .mcp_server import KBService, run_stdio_server, scrub_secrets, selftest_mcp
@@ -365,14 +364,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_syn.add_argument("--apply", action="store_true", help="Write discovered groups into synonyms.json")
     p_syn.add_argument("--clean", action="store_true", help="Remove noisy unit/fragment entries from existing synonyms.json")
 
-    # pair (approve/reject LAN device pairing requests)
-    p_pair = sub.add_parser("pair", help="List, approve, or reject LAN device 6-digit pairing requests")
-    p_pair.add_argument("action", choices=["list", "approve", "reject"], nargs="?", default="list")
-    p_pair.add_argument("target", nargs="?", default="", help="6-digit verify code or request_id")
-    p_pair.add_argument("--vaults", nargs="*", default=None, help="Allowed vault IDs (default: all local vaults)")
-    p_pair.add_argument("--scopes", nargs="*", default=None, help="Allowed token scopes")
-    p_pair.add_argument("--config-dir", help="Console config directory (default: ~/.wiki-context)")
-
     # profile (inspect or AI-generate vault domain profile)
     p_prof = sub.add_parser("profile", help="Inspect or AI-generate a vault's domain profile in vault.json")
     p_prof.add_argument("--vault", default=".", help="Vault root path")
@@ -708,15 +699,8 @@ def main(argv: list[str] | None = None) -> int:
                 instance_id=gw_ctx["instance_id"],
                 fp=gw_ctx["fp"],
                 on_redeem_pairing=gw_ctx["on_redeem_pairing"],
-                pair_request_manager=gw_ctx["pair_request_manager"],
-                memory_engine=gw_ctx["memory_engine"],
                 config_dir=args.config_dir,
                 watch_console_file=(not bool(args.vault)),
-            )
-            gw.ask_manager = GatewayAskManager(
-                gw,
-                llm_runtime_provider=gw_ctx["llm_runtime_provider"],
-                remote_vaults_provider=gw_ctx["remote_vaults_provider"],
             )
             srv = create_http_server(gw, host=args.host, port=args.port, allow_zero_tokens=True)
             udp_resp = None
@@ -726,11 +710,7 @@ def main(argv: list[str] | None = None) -> int:
                     fp=gw_ctx["fp"],
                     host_label=socket.gethostname(),
                     get_gateway_port=lambda: srv.server_address[1],
-                    get_capabilities=lambda: (
-                        ["context", "ask", "jobs", "memory", "pair_request"]
-                        if gw.ask_manager.is_ask_ready()[0]
-                        else ["context", "memory", "pair_request"]
-                    ),
+                    get_capabilities=lambda: ["context"],
                 )
                 udp_resp.start()
             print(
@@ -1251,33 +1231,6 @@ def main(argv: list[str] | None = None) -> int:
                 ok = st.unregister_vault(args.id)
                 print(json.dumps({"removed": ok, "id": args.id}, ensure_ascii=False, indent=2))
                 return 0 if ok else 1
-            finally:
-                st.close()
-
-        if args.cmd == "pair":
-            st = ConsoleState(config_dir=args.config_dir)
-            try:
-                if args.action == "list":
-                    print(json.dumps(st.list_device_pair_requests(), ensure_ascii=False, indent=2))
-                    return 0
-                if args.action == "approve":
-                    if not args.target:
-                        raise ValueError("Usage: wctx pair approve <6-digit-code|request_id>")
-                    vaults_arg = args.vaults
-                    if vaults_arg is None:
-                        vaults_arg = [v["id"] for v in st.list_device_pair_requests().get("vaults") or []]
-                    res = st.approve_device_pair_request(
-                        args.target,
-                        allowed_vaults=vaults_arg,
-                        scopes=args.scopes,
-                    )
-                    print(json.dumps(res, ensure_ascii=False, indent=2))
-                    return 0
-                if not args.target:
-                    raise ValueError("Usage: wctx pair reject <6-digit-code|request_id>")
-                res = st.reject_device_pair_request(args.target)
-                print(json.dumps(res, ensure_ascii=False, indent=2))
-                return 0
             finally:
                 st.close()
 

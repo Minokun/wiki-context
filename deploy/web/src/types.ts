@@ -572,40 +572,6 @@ export interface NetworkDiscoveryResponse {
   }[];
 }
 
-export type DevicePairScope = "kb:context" | "kb:ask" | "memory:read" | "memory:write";
-
-export interface DevicePairRequest {
-  request_id: string;
-  device_id: string;
-  device_name: string;
-  client_ip: string;
-  verify_code: string;
-  requested_scopes: string[];
-  created_at: number;
-  expires_in: number;
-}
-
-export interface DevicePairVaultOption {
-  id: string;
-  name: string;
-  sensitive: boolean;
-}
-
-export interface DevicePairRequestsResponse {
-  requests: DevicePairRequest[];
-  vaults: DevicePairVaultOption[];
-}
-
-export interface ApproveDevicePairResponse {
-  ok: boolean;
-  request_id: string;
-  device_id: string;
-  device_name: string;
-  token_id: string;
-  allowed_vaults: string[];
-  scopes: string[];
-}
-
 export interface AssistantVaultAuth {
   kind?: "local" | "remote";
   name?: string;

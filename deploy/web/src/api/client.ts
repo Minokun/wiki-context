@@ -14,14 +14,12 @@ import type {
   AgentConversationDetail,
   AgentConversationSummary,
   AgentToolStep,
-  ApproveDevicePairResponse,
   AssistantCitation,
   AssistantConfigResponse,
   AssistantDoneMeta,
   AsyncJobRecord,
   CitationReadResponse,
   ClientMcpTopology,
-  DevicePairRequestsResponse,
   DingTalkConnectPayload,
   DingTalkGroupsResponse,
   DingTalkLoginStatusResponse,
@@ -1245,21 +1243,6 @@ export const api = {
       latency_ms: number;
       connected_vaults: { id: string; remote_vault_id: string; name: string }[];
     }>("/api/network/connect-code", payload),
-  listDevicePairRequests: () =>
-    requestJson<DevicePairRequestsResponse>("/api/network/pair-requests"),
-  approveDevicePairRequest: (
-    requestId: string,
-    payload: { allowed_vaults: string[]; scopes: string[]; llm_egress_policy?: LlmEgressPolicy | "" },
-  ) =>
-    requestJson<ApproveDevicePairResponse>(
-      `/api/network/pair-requests/${encodeURIComponent(requestId)}/approve`,
-      payload,
-    ),
-  rejectDevicePairRequest: (requestId: string) =>
-    requestJson<{ ok: boolean }>(
-      `/api/network/pair-requests/${encodeURIComponent(requestId)}/reject`,
-      {},
-    ),
   lanGatewayStart: (port = 8090) => requestJson<unknown>("/api/lan-gateway/start", { host: "0.0.0.0", port }),
   lanGatewayStop: () => requestJson<unknown>("/api/lan-gateway/stop", {}),
   probeRemote: (gateway_url: string, token: string) =>
