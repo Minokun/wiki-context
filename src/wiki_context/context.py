@@ -19,6 +19,7 @@ import math
 import os
 import re
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from statistics import median
@@ -192,6 +193,96 @@ def _blob_has_other_project(blob: str, markers: dict[str, set]) -> bool:
 
 def _track2_windowing_enabled() -> bool:
     return os.environ.get("WCTX_ENABLE_TRACK2_WINDOWING", "1").strip().lower() not in {"0", "false", "no"}
+
+
+_PINPOINT_FACT_QUERY_RE = re.compile(
+    r"(?:TB/T|GB/T|GB\s*5\d|EN\s*5\d|IEC\s*\d|ISO\s*\d|[A-Z]{2,}-\d+|第\s*\d+(?:\.\d+)*\s*条|"
+    r"表格|告警值|限界值|阈值|残余|力矩|电压|波长|防护等级|IP6\d|误差|±\d|°C|℃|M\d{2}|S_max)"
+)
+_PINPOINT_CODE_RE = re.compile(r"\b[A-Z]{2,}[0-9]+")
+_OVERVIEW_SYNTH_QUERY_RE = re.compile(
+    r"(?:总结|汇总|对比|区别|全流程|完整流程|概览|总览|怎么|如何|哪些情况|多久|能不能|怎么办|注意)"
+)
+_CJK_GENERIC_RM3_STOP = frozenset({
+    "概览", "关键", "安排", "来源", "核心", "结论", "说明", "机制", "系统", "平台", "方案",
+    "要求", "标准", "规则", "条款", "进行", "通过", "支持", "实现", "避免", "确保", "以及",
+    "必须", "需要", "可以", "时候", "什么", "怎么", "如何", "哪些", "这个", "那个", "所有",
+    "明确", "约束", "汇总", "记录", "阶段", "问题", "工作", "使用", "采用",
+})
+_CJK_FRAGMENT_MISSING_RE = re.compile(
+    r"(?:时候|多久|多少|哪些|怎么|如何|什么|哪个|哪里|哪儿|为什么|是不是|能不能|会不会|有没有|"
+    r"情况会|最容易|注意啥|^[的了着在把被给向对和及与或且]|"
+    r"[的了着在把被给向对和及与或且还都也就才]$)"
+)
+
+
+def _is_pinpoint_fact_query(q: str) -> bool:
+    """True when a query asks for exact standard clauses, codes, thresholds, units, or tables."""
+    s = str(q or "")
+    return bool(_PINPOINT_FACT_QUERY_RE.search(s) or _PINPOINT_CODE_RE.search(s))
+
+
+def _extract_wiki_rm3_terms(
+    wiki_hits: Sequence[dict[str, Any]],
+    primary_index: BM25Index,
+    *,
+    allow_vocab_lookup: bool,
+    exclude_tokens: set[str] | None = None,
+    max_terms: int = 8,
+) -> list[str]:
+    """Extract distinctive bridge terms from top-2 confident, ACL-approved Wiki hits."""
+    if not wiki_hits:
+        return []
+    top_sc = float(wiki_hits[0].get("score") or 0.0)
+    if top_sc < 6.0:
+        return []
+    excluded: set[str] = set(exclude_tokens or ())
+    tf: Counter[str] = Counter()
+    title_toks: set[str] = set()
+    body_toks: set[str] = set()
+    for wh in wiki_hits[:2]:
+        w_sc = float(wh.get("score") or 0.0)
+        if w_sc < 6.0 or w_sc < top_sc * 0.50:
+            continue
+        excluded.update(wh.get("matched") or ())
+        title_part = f"{wh.get('title') or ''} {wh.get('heading') or ''}"
+        t_list = tokenize(title_part)
+        b_list = tokenize(str(wh.get("text") or ""))
+        title_toks.update(t_list)
+        body_toks.update(b_list)
+        for t in (*t_list, *b_list):
+            if (
+                len(t) >= 2
+                and t not in excluded
+                and t not in _CJK_GENERIC_RM3_STOP
+                and not _CJK_FRAGMENT_MISSING_RE.search(t)
+                and not t.startswith("sources")
+            ):
+                tf[t] += 1
+    if not tf:
+        return []
+    scored: list[tuple[str, float]] = []
+    if allow_vocab_lookup and hasattr(primary_index, "tokens_df"):
+        dfs = primary_index.tokens_df(tf.keys())
+        n_src = getattr(primary_index, "_n_sources_cached", 0) or getattr(primary_index, "n_sources", 0) or 1
+        df_cap = max(15, int(n_src * 0.35))
+        for t, c in tf.items():
+            df = dfs.get(t, 0)
+            if df <= 0 or df > df_cap:
+                continue
+            idf = math.log(1 + (n_src - df + 0.5) / (df + 0.5))
+            boost = 1.35 if t in title_toks else 1.0
+            scored.append((t, idf * (1.0 + 0.3 * min(c, 3)) * boost))
+    else:
+        # ACL-restricted callers never probe global tokens_df (zero oracle leak).
+        # Prefer Wiki body terms over already-matched colloquial title terms to bridge into formal primary docs.
+        for t, c in tf.items():
+            in_body = t in body_toks
+            in_title_only = (t in title_toks) and not in_body
+            boost = 1.35 if in_body else (0.7 if in_title_only else 1.0)
+            scored.append((t, (1.0 + 0.3 * min(c, 3)) * boost))
+    scored.sort(key=lambda x: (-x[1], x[0]))
+    return [t for t, _ in scored[:max_terms]]
 
 
 def _default_scrub(text: str) -> str:
@@ -1514,6 +1605,67 @@ class ContextPackEngine:
         # Defense-in-depth assert: re-verify returned rows through Python AccessPolicy
         l2_candidates = [h for h in raw_l2 if allowed_l2(h.get("source") or "", hit=h)]
 
+        # ACL-safe Wiki-guided RM3 expansion for conceptual queries when L2 is weak or misses Wiki's primary sources
+        if (
+            wiki_candidates
+            and not _is_pinpoint_fact_query(q)
+            and float(wiki_candidates[0].get("score") or 0.0) >= 6.0
+            and len(wiki_candidates[0].get("matched") or ()) >= 2
+        ):
+            top_l2_sc_pre = float(l2_candidates[0].get("score") or 0.0) if l2_candidates else 0.0
+            top3_l2_srcs = {h.get("source") or "" for h in l2_candidates[:3] if h.get("source")}
+            top_w_sc_pre = float(wiki_candidates[0].get("score") or 0.0)
+            missing_wiki_src = False
+            for wh in wiki_candidates[:2]:
+                w_sc = float(wh.get("score") or 0.0)
+                if w_sc < 6.0 or w_sc < top_w_sc_pre * 0.50:
+                    continue
+                for r_src in (wh.get("sources") or ())[:12]:
+                    if isinstance(r_src, str):
+                        norm_r = self.cfg.normalize_source_ref(r_src)
+                        if allowed_l2(norm_r) and norm_r not in top3_l2_srcs:
+                            missing_wiki_src = True
+                            break
+                if missing_wiki_src:
+                    break
+            if (not l2_candidates) or top_l2_sc_pre < 16.0 or missing_wiki_src:
+                rm3_terms = _extract_wiki_rm3_terms(
+                    wiki_candidates,
+                    index,
+                    allow_vocab_lookup=acl_filter.allow_all,
+                    exclude_tokens=set(plan.weighted_tokens),
+                    max_terms=8,
+                )
+                if rm3_terms:
+                    rm3_weights = dict(plan.weighted_tokens)
+                    rm3_groups = list(plan.groups)
+                    for rt in rm3_terms:
+                        if rt not in rm3_weights:
+                            rm3_weights[rt] = 0.45
+                            rm3_groups.append({rt})
+                    rm3_raw = index.search_weighted(
+                        rm3_weights,
+                        rm3_groups,
+                        k=12,
+                        max_per_source=2,
+                        acl_filter=acl_filter,
+                        query_text=q,
+                    )
+                    seen_l2_keys = {
+                        (h.get("source") or "", h.get("line_start"))
+                        for h in l2_candidates
+                    }
+                    for rh in rm3_raw:
+                        rsrc = rh.get("source") or ""
+                        rkey = (rsrc, rh.get("line_start"))
+                        if rkey in seen_l2_keys or not allowed_l2(rsrc, hit=rh):
+                            continue
+                        rh_copy = dict(rh)
+                        rh_copy["via_wiki_rm3"] = True
+                        l2_candidates.append(rh_copy)
+                        seen_l2_keys.add(rkey)
+                    l2_candidates.sort(key=_hit_sort_key)
+
         # P-04: Demote textbook review/exam-question sections unless the user explicitly asks for exam questions
         if l2_candidates and not _QUERY_WANTS_EXAM_RE.search(q):
             for h in l2_candidates:
@@ -1701,7 +1853,7 @@ class ContextPackEngine:
             dist_core_toks = core_tok_set
 
         raw_l2_top_sc = float(l2_candidates[0].get("score") or 0.0) if l2_candidates else 0.0
-        if selected_wiki and raw_l2_top_sc >= 20.0:
+        if selected_wiki and raw_l2_top_sc >= 12.0:
             top_l2_srcs = {h.get("source") for h in l2_candidates[:3] if h.get("source")}
             high_idf_toks = (
                 {t for t in core_tok_set if q_idf_sample.get(t, 0.0) >= max(core_idfs) * 0.78}
@@ -1711,14 +1863,16 @@ class ContextPackEngine:
             kept_wiki: list[dict] = []
             for w in selected_wiki:
                 w_sc = float(w.get("score") or 0.0)
-                if w_sc >= raw_l2_top_sc * 0.22:
+                w_matched = set(w.get("matched") or ())
+                w_cov = (len(w_matched & core_tok_set) / max(1, len(core_tok_set))) if core_tok_set else 0.0
+                if w_sc >= 5.5 and (len(w_matched) >= 2 or w_cov >= 0.25):
                     kept_wiki.append(w)
                     continue
                 w_refs = {self.cfg.normalize_source_ref(r) for r in (w.get("sources") or ()) if isinstance(r, str)}
                 if w_refs & top_l2_srcs:
                     kept_wiki.append(w)
                     continue
-                if high_idf_toks and (set(w.get("matched") or ()) & high_idf_toks):
+                if high_idf_toks and (w_matched & high_idf_toks):
                     kept_wiki.append(w)
             selected_wiki = kept_wiki
 
@@ -1767,9 +1921,14 @@ class ContextPackEngine:
             720,
             plan.char_budget - 220 - len(selected_wiki) * 110 - target_l2_k * 90,
         )
-        wiki_char_budget = int(prov_wiki_usable * 0.24) if selected_wiki else 0
-        formatted_wiki = self._format_wiki_blocks(selected_wiki, plan, wiki_char_budget)
-        actual_wiki_chars = sum(len(w["content"]) + 90 for w in formatted_wiki)
+        if selected_wiki and _is_pinpoint_fact_query(q) and raw_l2_top_sc >= 10.0:
+            formatted_wiki = []
+            actual_wiki_chars = 0
+        else:
+            wiki_share = 0.28 if _OVERVIEW_SYNTH_QUERY_RE.search(q) else 0.24
+            wiki_char_budget = int(prov_wiki_usable * wiki_share) if selected_wiki else 0
+            formatted_wiki = self._format_wiki_blocks(selected_wiki, plan, wiki_char_budget)
+            actual_wiki_chars = sum(len(w["content"]) + 90 for w in formatted_wiki)
 
         avail_after_wiki = max(480, plan.char_budget - 220 - actual_wiki_chars)
         n_vault_sources = getattr(index, "_n_sources_cached", 0) or getattr(index, "n_sources", 0) or len(docs_by_src)
@@ -4140,6 +4299,15 @@ class ContextPackEngine:
             code_pat = rf"(?<![a-z0-9]){re.escape(low_lbl)}(?![a-z0-9])"
             if re.search(code_pat, text_lower):
                 return True
+            compact_code = re.sub(r"[.\-/+_\s]+", "", low_lbl)
+            if (
+                len(compact_code) >= 4
+                and re.fullmatch(r"[a-z0-9]+", compact_code)
+                and any(ch.isalpha() for ch in compact_code)
+                and any(ch.isdigit() for ch in compact_code)
+                and re.search(rf"(?<![a-z0-9]){re.escape(compact_code)}(?![a-z0-9])", compact_text)
+            ):
+                return True
             parts = [re.escape(p) for p in re.split(r"[.\-/+_\s]+", low_lbl) if p]
             if len(parts) > 1:
                 sep_pat = r"[.\-/+\s_]*".join(parts)
@@ -4155,6 +4323,14 @@ class ContextPackEngine:
         if low_lbl in text_lower:
             return True
         compact_lbl = re.sub(r"[.\-/+_\s]+", "", low_lbl)
+        if (
+            len(compact_lbl) >= 4
+            and re.fullmatch(r"[a-z0-9]+", compact_lbl)
+            and any(ch.isalpha() for ch in compact_lbl)
+            and any(ch.isdigit() for ch in compact_lbl)
+            and re.search(rf"(?<![a-z0-9]){re.escape(compact_lbl)}(?![a-z0-9])", compact_text)
+        ):
+            return True
         if len(compact_lbl) >= 3 and compact_lbl in compact_text:
             return True
         if any(s.lower() in text_lower for s in syns):
@@ -4221,7 +4397,7 @@ class ContextPackEngine:
         syn_book = getattr(self, "synonym_book", None)
         df_map: dict[str, int] = {}
         is_en_q = not CJK_RUN_RE.search(plan.question)
-        if allow_vocab_lookup and vault_gap_only_en and index is not None and is_en_q:
+        if allow_vocab_lookup and vault_gap_only_en and index is not None:
             df_map = index.tokens_df(t for _, tset in plan.core_concepts for t in tset)
         confirmed = confirmed_in_vault or set()
 
@@ -4265,6 +4441,21 @@ class ContextPackEngine:
                 else:
                     if not any(df_map.get(t, 0) == 0 for t in sig_toks):
                         continue
+            elif (
+                not is_en_q
+                and CJK_RUN_RE.fullmatch(lbl)
+                and not _STRUCTURED_STD_RE.fullmatch(lbl)
+                and not _TECH_CODE_RE.match(lbl)
+            ):
+                if _CJK_FRAGMENT_MISSING_RE.search(lbl):
+                    continue
+                if allow_vocab_lookup and vault_gap_only_en and index is not None and top_l2_score >= 10.0:
+                    cjk_toks = [t for t in tset if t not in _GENERIC_CORE_WORDS]
+                    if cjk_toks:
+                        hit_df = sum(1 for t in cjk_toks if df_map.get(t, 0) > 0)
+                        if (hit_df / len(cjk_toks)) >= 0.50:
+                            tier_b.append(lbl)
+                            continue
             tier_a.append(lbl)
         return tier_a, tier_b
 
