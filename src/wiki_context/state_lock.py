@@ -289,7 +289,7 @@ def clear_daemon_info(config_dir: Path) -> None:
 
 
 def resolve_external_tool(name: str) -> str | None:
-    """Locate CLI binaries (`pdftotext`, `pdftoppm`, `tailscale`, `soffice`, `dws`) across GUI & shell environments."""
+    """Locate CLI binaries (`pdftotext`, `pdftoppm`, `tailscale`, `soffice`, `dws`, `dwg2dxf`, `ODAFileConverter`) across GUI & shell environments."""
     clean = (name or "").strip()
     if not clean:
         return None
@@ -331,6 +331,11 @@ def resolve_external_tool(name: str) -> str | None:
                 Path("/Applications/LibreOffice.app/Contents/MacOS/soffice"),
                 Path.home() / "Applications" / "LibreOffice.app" / "Contents" / "MacOS" / "soffice",
             ])
+        elif clean == "ODAFileConverter":
+            candidates.extend([
+                Path("/Applications/ODAFileConverter.app/Contents/MacOS/ODAFileConverter"),
+                Path.home() / "Applications" / "ODAFileConverter.app" / "Contents" / "MacOS" / "ODAFileConverter",
+            ])
     elif os.name == "nt":
         exe = clean if clean.lower().endswith(".exe") else f"{clean}.exe"
         prog = Path(os.environ.get("ProgramFiles") or r"C:\Program Files")
@@ -362,6 +367,22 @@ def resolve_external_tool(name: str) -> str | None:
             candidates.extend([
                 local_app / "Programs" / "dws" / exe,
             ])
+        elif clean == "ODAFileConverter":
+            for base_prog in (prog, prog86):
+                oda_root = base_prog / "ODA"
+                try:
+                    if oda_root.is_dir():
+                        for sub in sorted(oda_root.glob("ODAFileConverter*"), reverse=True):
+                            candidates.append(sub / exe)
+                except OSError:
+                    pass
+        elif clean == "dwg2dxf":
+            candidates.extend([
+                prog / "LibreDWG" / exe,
+                prog86 / "LibreDWG" / exe,
+                Path(r"C:\ProgramData\chocolatey\bin") / exe,
+                Path.home() / "scoop" / "shims" / exe,
+            ])
         candidates.append(local_app / "Programs" / "WikiContext" / "bin" / exe)
     else:
         candidates.extend([
@@ -373,6 +394,11 @@ def resolve_external_tool(name: str) -> str | None:
             candidates.extend([
                 Path("/usr/lib/libreoffice/program/soffice"),
                 Path("/snap/bin/soffice"),
+            ])
+        elif clean == "ODAFileConverter":
+            candidates.extend([
+                Path("/usr/bin/ODAFileConverter"),
+                Path("/usr/local/bin/ODAFileConverter"),
             ])
 
     for cand in candidates:

@@ -15,6 +15,10 @@ Supported formats (zero third-party Python packages):
 - Rich & Web stdlib formats: `.html`/`.htm` (`html.parser`), `.eml` (`email`),
   `.ipynb` (`json`), `.srt`/`.vtt`/`.lrc` (timestamped blocks), `.rtf` + legacy
   `.doc`/`.xls`/`.ppt` (auto-detecting macOS `/usr/bin/textutil` or `soffice --headless`).
+- Mind maps & diagrams (zero-dependency): `.xmind` (ZEN JSON & legacy XML), `.mm` (FreeMind/Freeplane),
+  `.opml`, `.mmap` (MindManager), `.emmx` (EdrawMind), `.vsdx` (Visio), `.drawio` (diagrams.net).
+- CAD drawings: `.dxf` (pure Python ASCII DXF with GBK/MIF/%%c decoding), `.dwg` (auto-converts via
+  `WCTX_DWG_CONVERTER_CMD`, LibreDWG `dwg2dxf`, or `ODAFileConverter` into the DXF extractor).
 - Delimited & Plain text: `.csv`, `.tsv`, `.md`, `.markdown`, `.txt`, `.rst` with
   automatic UTF-8 / UTF-8-BOM / GB18030 / UTF-16 encoding detection.
 """
@@ -41,6 +45,16 @@ from pathlib import Path
 from typing import Iterator, Sequence
 
 from .axure_rp import extract_axure_rp
+from .cad_dwg import extract_dwg, extract_dxf
+from .mindmap_diagram import (
+    extract_drawio,
+    extract_edrawmind,
+    extract_freemind,
+    extract_mindmanager,
+    extract_opml,
+    extract_vsdx,
+    extract_xmind,
+)
 from .ooxml_patch import resolve_opc_target
 from .state_lock import resolve_external_tool
 
@@ -85,6 +99,8 @@ NATIVE_SUPPORTED_EXTS = frozenset({
     ".md", ".markdown", ".txt", ".rst", ".csv", ".tsv",
     ".html", ".htm", ".eml", ".ipynb", ".srt", ".vtt", ".lrc", ".svg",
     ".rtf", ".doc", ".xls", ".ppt", ".rp",
+    ".xmind", ".mm", ".opml", ".mmap", ".emmx", ".vsdx", ".drawio",
+    ".dxf", ".dwg",
 })
 
 
@@ -105,6 +121,24 @@ def extract_document(path: Path | str) -> ExtractedDocument:
         return _extract_pdf(p)
     if ext == ".rp":
         return extract_axure_rp(p)
+    if ext == ".xmind":
+        return extract_xmind(p)
+    if ext == ".mm":
+        return extract_freemind(p)
+    if ext == ".opml":
+        return extract_opml(p)
+    if ext == ".mmap":
+        return extract_mindmanager(p)
+    if ext == ".emmx":
+        return extract_edrawmind(p)
+    if ext == ".vsdx":
+        return extract_vsdx(p)
+    if ext == ".drawio":
+        return extract_drawio(p)
+    if ext == ".dxf":
+        return extract_dxf(p)
+    if ext == ".dwg":
+        return extract_dwg(p)
     if ext in {".csv", ".tsv"}:
         return _extract_delimited(p, delimiter="\t" if ext == ".tsv" else ",")
     if ext in {".html", ".htm"}:
