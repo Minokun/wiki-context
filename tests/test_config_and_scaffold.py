@@ -430,6 +430,8 @@ class TestConfigAndScaffold(unittest.TestCase):
                 _check_safe_target_dir(PurePosixPath(refused), home=posix_home)
 
     def test_windows_nsis_installer_hooks_configured(self):
+        import re
+
         repo_root = Path(__file__).resolve().parents[1]
         tauri_dir = repo_root / "deploy" / "desktop" / "src-tauri"
         conf = json.loads((tauri_dir / "tauri.conf.json").read_text(encoding="utf-8"))
@@ -438,17 +440,103 @@ class TestConfigAndScaffold(unittest.TestCase):
         self.assertTrue(hooks_path.is_file(), f"Missing NSIS hooks file: {hooks_path}")
 
         text = hooks_path.read_bytes().decode("ascii")
-        self.assertIn("!macro NSIS_HOOK_PREINSTALL", text)
-        self.assertIn("!macro NSIS_HOOK_PREUNINSTALL", text)
-        self.assertIn("wiki-context-desktop.exe", text)
-        self.assertIn("wctx.exe", text)
+        for macro_name in (
+            "NSIS_HOOK_PREINSTALL",
+            "NSIS_HOOK_POSTINSTALL",
+            "NSIS_HOOK_PREUNINSTALL",
+            "NSIS_HOOK_POSTUNINSTALL",
+        ):
+            self.assertIn(f"!macro {macro_name}", text)
 
-        lines = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.strip().startswith(";")]
-        push_cnt = sum(1 for ln in lines if ln.startswith("Push "))
-        pop_cnt = sum(1 for ln in lines if ln.startswith("Pop "))
-        exec_cnt = sum(1 for ln in lines if ln.startswith("nsExec::Exec "))
-        self.assertGreaterEqual(exec_cnt, 2)
-        self.assertEqual(push_cnt + exec_cnt, pop_cnt)
+        for token in (
+            "wiki-context-desktop.exe",
+            "wctx.exe",
+            "GetCurrentProcessId",
+            ".upgrading",
+            "wctx-shim-v2",
+            "VCRUNTIME140.dll",
+            ".upgrade-quarantine",
+            "Delete /REBOOTOK",
+            "taskkill.exe",
+            "tasklist.exe",
+        ):
+            self.assertIn(token, text, f"Missing required NSIS token: {token}")
+
+        # Verify no top-level Function blocks or unqualified NSIS labels inside macros
+        macro_blocks = re.findall(r"!macro\s+(\w+)(.*?)!macroend", text, flags=re.DOTALL)
+        self.assertGreaterEqual(len(macro_blocks), 8)
+        for line in text.splitlines():
+            stripped = line.strip()
+            self.assertFalse(
+                stripped.startswith("Function "),
+                f"Top-level Function not allowed in hooks.nsh: {stripped}",
+            )
+
+        total_pushes = total_execs = total_exec_stack = total_pops = 0
+        for mname, body in macro_blocks:
+            lines = [ln.strip() for ln in body.splitlines() if ln.strip() and not ln.strip().startswith(";")]
+            for ln in lines:
+                if re.match(r"^[A-Za-z_][A-Za-z0-9_]*:$", ln):
+                    self.fail(f"Unqualified NSIS label {ln!r} in macro {mname} may collide across sections")
+            push_cnt = sum(1 for ln in lines if ln.startswith("Push "))
+            pop_cnt = sum(1 for ln in lines if ln.startswith("Pop "))
+            exec_cnt = sum(1 for ln in lines if ln.startswith("nsExec::Exec "))
+            exec_stack_cnt = sum(1 for ln in lines if ln.startswith("nsExec::ExecToStack "))
+            self.assertEqual(
+                push_cnt + exec_cnt + 2 * exec_stack_cnt,
+                pop_cnt,
+                f"NSIS stack imbalance inside macro {mname}",
+            )
+            total_pushes += push_cnt
+            total_execs += exec_cnt
+            total_exec_stack += exec_stack_cnt
+            total_pops += pop_cnt
+
+        self.assertGreaterEqual(total_execs, 2)
+        self.assertEqual(total_pushes + total_execs + 2 * total_exec_stack, total_pops)
+
+        # Verify line-for-line parity between hooks.nsh wctx.cmd and sidecar.rs::render_windows_shim
+        nsh_shim_raw = re.findall(r"FileWrite \$0 `([^`]*)`", text)
+        self.assertGreater(len(nsh_shim_raw), 20)
+        nsh_shim_lines = []
+        for raw in nsh_shim_raw:
+            self.assertTrue(raw.endswith(r"$\r$\n"), f"Expected CRLF marker in hooks.nsh line: {raw!r}")
+            nsh_shim_lines.append(
+                raw[: -len(r"$\r$\n")].replace(r"$INSTDIR\resources\engine\wctx.exe", "<ENGINE_EXE>")
+            )
+
+        sidecar_text = (tauri_dir / "src" / "sidecar.rs").read_text(encoding="utf-8")
+        m_rs = re.search(
+            r"pub\(crate\) fn render_windows_shim\(engine_exe: &Path\) -> String \{(.*?)\];",
+            sidecar_text,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(m_rs, "Missing render_windows_shim in sidecar.rs")
+        rs_body = m_rs.group(1)
+        rs_lines = []
+        for ln in rs_body.splitlines():
+            s = ln.strip()
+            if s.startswith("format!("):
+                rs_lines.append('"<ENGINE_EXE>" %*')
+                continue
+            m_raw = re.match(r'^r#"(.*)"#\.to_string\(\),?$', s)
+            if m_raw:
+                rs_lines.append(m_raw.group(1))
+                continue
+            m_lit = re.match(r'^"((?:[^"\\]|\\.)*)"\.to_string\(\),?$', s)
+            if m_lit:
+                rs_lines.append(m_lit.group(1).replace(r"\"", '"').replace(r"\\", "\\"))
+
+        self.assertEqual(nsh_shim_lines, rs_lines, "hooks.nsh and sidecar.rs wctx.cmd templates drifted!")
+
+        joined_lower = "\n".join(rs_lines).lower()
+        self.assertNotIn("timeout ", joined_lower)
+        self.assertNotIn("timeout.exe", joined_lower)
+        self.assertIn(r'tasklist.exe" /fi "pid eq !wctx_pid!" /nh /fo csv ^<nul 2^>nul', joined_lower)
+        self.assertIn(r'ping.exe" -n 2 127.0.0.1 <nul >nul 2>&1', joined_lower)
+        args_idx = next(i for i, ln in enumerate(rs_lines) if "%*" in ln)
+        delayed_idx = next(i for i, ln in enumerate(rs_lines) if "EnableDelayedExpansion" in ln)
+        self.assertLess(args_idx, delayed_idx, "%* must stay outside EnableDelayedExpansion")
 
 
 if __name__ == "__main__":

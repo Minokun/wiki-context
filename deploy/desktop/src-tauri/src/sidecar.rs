@@ -32,6 +32,7 @@ pub struct SidecarState {
     config: Mutex<Option<BootstrapConfig>>,
     child: Mutex<Option<RunningChild>>,
     shutting_down: AtomicBool,
+    watchdog_running: AtomicBool,
     session_admin_token: String,
 }
 
@@ -44,6 +45,7 @@ impl SidecarState {
             config: Mutex::new(None),
             child: Mutex::new(None),
             shutting_down: AtomicBool::new(false),
+            watchdog_running: AtomicBool::new(false),
             session_admin_token: format!("adm_{tok}"),
         }
     }
@@ -67,6 +69,13 @@ impl SidecarState {
         // 2. Locate bundled --onedir engine or dev fallback
         let (cmd, base_args, shim_target) = resolve_engine_binary(app);
         if let Some(ref exe_path) = shim_target {
+            #[cfg(target_os = "windows")]
+            {
+                if let Some(bin_dir) = windows_shim_bin_dir() {
+                    let _ = cleanup_stale_upgrade_gate_in(&bin_dir, is_windows_pid_alive);
+                }
+                cleanup_quarantine_dir(exe_path);
+            }
             let _ = ensure_stable_shim(exe_path);
         }
 
@@ -186,9 +195,287 @@ impl SidecarState {
         }
     }
 
+    pub fn prepare_for_update(&self, app: &tauri::AppHandle) {
+        #[cfg(target_os = "windows")]
+        {
+            let (_, _, shim_target) = resolve_engine_binary(app);
+            if let Some(bin_dir) = windows_shim_bin_dir() {
+                let _ = arm_upgrade_gate_in(
+                    &bin_dir,
+                    shim_target.as_deref(),
+                    "launching",
+                    std::process::id(),
+                );
+            }
+            self.shutdown();
+            stop_external_wctx_processes();
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = app;
+            self.shutdown();
+        }
+    }
+
+    pub fn cancel_update_preparation(self: &Arc<Self>, app: &tauri::AppHandle) {
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(bin_dir) = windows_shim_bin_dir() {
+                let _ = clear_upgrade_gate_in(&bin_dir);
+            }
+        }
+        let was_down = self.shutting_down.swap(false, Ordering::SeqCst);
+        let has_child = self
+            .child
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false);
+        if !has_child {
+            let _ = self.start_or_attach(app);
+        }
+        if was_down {
+            spawn_watchdog(Arc::clone(self), app.clone());
+        }
+    }
+
     pub fn is_shutting_down(&self) -> bool {
         self.shutting_down.load(Ordering::SeqCst)
     }
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn windows_shim_bin_dir_from(local_app: &Path) -> PathBuf {
+    local_app.join("Programs").join("WikiContext").join("bin")
+}
+
+#[cfg(target_os = "windows")]
+fn windows_shim_bin_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .or_else(|| user_home_dir().map(|h| h.join("AppData").join("Local")))
+        .map(|local_app| windows_shim_bin_dir_from(&local_app))
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn upgrade_gate_path_in(bin_dir: &Path) -> PathBuf {
+    bin_dir.join(".upgrading")
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn render_windows_shim(engine_exe: &Path) -> String {
+    let lines = [
+        "@echo off".to_string(),
+        "rem wctx-shim-v2".to_string(),
+        r#"if exist "%~dp0.upgrading" call :wctx_wait_upgrade"#.to_string(),
+        format!("\"{}\" %*", engine_exe.display()),
+        "exit /b %ERRORLEVEL%".to_string(),
+        "".to_string(),
+        ":wctx_wait_upgrade".to_string(),
+        "setlocal EnableExtensions EnableDelayedExpansion".to_string(),
+        r#"set "WCTX_GATE=%~dp0.upgrading""#.to_string(),
+        "set /a WCTX_WAIT=0".to_string(),
+        "set /a WCTX_STALE=0".to_string(),
+        ":wctx_wait_loop".to_string(),
+        r#"if not exist "!WCTX_GATE!" goto :wctx_wait_done"#.to_string(),
+        "set /a WCTX_WAIT+=1".to_string(),
+        "if !WCTX_WAIT! GTR 90 goto :wctx_wait_done".to_string(),
+        r#"set "WCTX_PHASE=""#.to_string(),
+        r#"set "WCTX_PID=""#.to_string(),
+        "(".to_string(),
+        r#"  for /f "usebackq tokens=1,* delims==" %%A in ("!WCTX_GATE!") do ("#.to_string(),
+        r#"    if /i "%%A"=="PHASE" set "WCTX_PHASE=%%B""#.to_string(),
+        r#"    if /i "%%A"=="PID" set "WCTX_PID=%%B""#.to_string(),
+        "  )".to_string(),
+        ") 2>nul".to_string(),
+        r#"if not exist "!WCTX_GATE!" goto :wctx_wait_done"#.to_string(),
+        r#"if /i "!WCTX_PHASE!"=="launching" ("#.to_string(),
+        "  if !WCTX_WAIT! GEQ 20 (".to_string(),
+        r#"    del /f /q "!WCTX_GATE!" <nul >nul 2>&1"#.to_string(),
+        "    goto :wctx_wait_done".to_string(),
+        "  )".to_string(),
+        ") else if defined WCTX_PID (".to_string(),
+        r#"  if exist "%SystemRoot%\System32\tasklist.exe" ("#.to_string(),
+        "    set /a WCTX_MOD=WCTX_WAIT %% 3".to_string(),
+        "    if !WCTX_STALE! GEQ 1 set /a WCTX_MOD=1".to_string(),
+        "    if !WCTX_MOD! EQU 1 (".to_string(),
+        r#"      set "WCTX_ALIVE=""#.to_string(),
+        r#"      for /f "tokens=2 delims=," %%P in ('"%SystemRoot%\System32\tasklist.exe" /FI "PID eq !WCTX_PID!" /NH /FO CSV ^<nul 2^>nul') do ("#.to_string(),
+        r#"        if "%%~P"=="!WCTX_PID!" set "WCTX_ALIVE=1""#.to_string(),
+        "      )".to_string(),
+        "      if not defined WCTX_ALIVE (".to_string(),
+        "        set /a WCTX_STALE+=1".to_string(),
+        "        if !WCTX_STALE! GEQ 2 (".to_string(),
+        r#"          del /f /q "!WCTX_GATE!" <nul >nul 2>&1"#.to_string(),
+        "          goto :wctx_wait_done".to_string(),
+        "        )".to_string(),
+        "      ) else (".to_string(),
+        "        set /a WCTX_STALE=0".to_string(),
+        "      )".to_string(),
+        "    )".to_string(),
+        "  )".to_string(),
+        ")".to_string(),
+        r#""%SystemRoot%\System32\PING.EXE" -n 2 127.0.0.1 <nul >nul 2>&1"#.to_string(),
+        "goto :wctx_wait_loop".to_string(),
+        ":wctx_wait_done".to_string(),
+        "endlocal".to_string(),
+        "exit /b 0".to_string(),
+    ];
+    format!("{}\r\n", lines.join("\r\n"))
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn parse_upgrade_gate(content: &str) -> (Option<String>, Option<u32>) {
+    let mut phase = None;
+    let mut pid = None;
+    for raw in content.lines() {
+        let line = raw.trim();
+        if let Some((k, v)) = line.split_once('=') {
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("PHASE") && !val.is_empty() {
+                phase = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case("PID") && !val.is_empty() {
+                pid = val.parse::<u32>().ok();
+            }
+        }
+    }
+    (phase, pid)
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn write_shim_if_changed(shim_path: &Path, content: &str) -> std::io::Result<bool> {
+    if let Ok(existing) = fs::read_to_string(shim_path) {
+        if existing == content {
+            return Ok(false);
+        }
+    }
+    if let Some(parent) = shim_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(shim_path, content)?;
+    Ok(true)
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn arm_upgrade_gate_in(
+    bin_dir: &Path,
+    engine_exe: Option<&Path>,
+    phase: &str,
+    pid: u32,
+) -> std::io::Result<()> {
+    fs::create_dir_all(bin_dir)?;
+    if let Some(exe) = engine_exe {
+        let shim_path = bin_dir.join("wctx.cmd");
+        let shim_content = render_windows_shim(exe);
+        let _ = write_shim_if_changed(&shim_path, &shim_content)?;
+    }
+    let gate = upgrade_gate_path_in(bin_dir);
+    let body = format!("PHASE={phase}\r\nPID={pid}\r\n");
+    fs::write(&gate, body)
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn clear_upgrade_gate_in(bin_dir: &Path) -> std::io::Result<()> {
+    let gate = upgrade_gate_path_in(bin_dir);
+    match fs::remove_file(&gate) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn cleanup_stale_upgrade_gate_in(
+    bin_dir: &Path,
+    is_pid_alive: impl Fn(u32) -> bool,
+) -> std::io::Result<bool> {
+    let gate = upgrade_gate_path_in(bin_dir);
+    let raw = match fs::read_to_string(&gate) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => {
+            clear_upgrade_gate_in(bin_dir)?;
+            return Ok(true);
+        }
+    };
+    let (phase, pid) = parse_upgrade_gate(&raw);
+    let is_stale = match phase.as_deref() {
+        None => true,
+        Some(p) if p.eq_ignore_ascii_case("launching") => true,
+        Some(_) => match pid {
+            Some(id) if id > 0 => !is_pid_alive(id),
+            _ => true,
+        },
+    };
+    if is_stale {
+        clear_upgrade_gate_in(bin_dir)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn cleanup_quarantine_dir(engine_exe: &Path) {
+    let Some(engine_dir) = engine_exe.parent() else {
+        return;
+    };
+    let inst_dir = match engine_dir.parent() {
+        Some(p) if p.file_name().and_then(|n| n.to_str()).map(|s| s.eq_ignore_ascii_case("resources")).unwrap_or(false) => {
+            p.parent().unwrap_or(p)
+        }
+        Some(p) => p,
+        None => engine_dir,
+    };
+    let qdir = inst_dir.join(".upgrade-quarantine");
+    if !qdir.is_dir() {
+        return;
+    }
+    if let Ok(entries) = fs::read_dir(&qdir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                let _ = fs::remove_dir_all(&p);
+            } else {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
+    let _ = fs::remove_dir(&qdir);
+}
+
+#[cfg(target_os = "windows")]
+fn is_windows_pid_alive(pid: u32) -> bool {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = Command::new("tasklist.exe");
+    cmd.args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+    let Ok(out) = cmd.output() else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let needle = format!("\"{pid}\"");
+    text.lines().any(|line| {
+        let mut fields = line.split(',');
+        let _ = fields.next();
+        fields.next().map(|f| f.trim() == needle).unwrap_or(false)
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn stop_external_wctx_processes() {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let _ = Command::new("taskkill.exe")
+        .args(["/F", "/T", "/IM", "wctx.exe"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
 }
 
 pub fn user_home_dir() -> Option<PathBuf> {
@@ -291,15 +578,12 @@ fn resolve_engine_binary(app: &tauri::AppHandle) -> (String, Vec<String>, Option
 fn ensure_stable_shim(engine_exe: &Path) -> std::io::Result<()> {
     #[cfg(target_os = "windows")]
     {
-        let local_app = std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .or_else(|| user_home_dir().map(|h| h.join("AppData").join("Local")))
+        let bin_dir = windows_shim_bin_dir()
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "LOCALAPPDATA"))?;
-        let bin_dir = local_app.join("Programs").join("WikiContext").join("bin");
         fs::create_dir_all(&bin_dir)?;
         let shim = bin_dir.join("wctx.cmd");
-        let content = format!("@echo off\r\n\"{}\" %*\r\n", engine_exe.display());
-        fs::write(&shim, content)?;
+        let content = render_windows_shim(engine_exe);
+        let _ = write_shim_if_changed(&shim, &content)?;
         Ok(())
     }
     #[cfg(not(target_os = "windows"))]
@@ -364,6 +648,13 @@ pub fn http_request(
 }
 
 pub fn spawn_watchdog(state: Arc<SidecarState>, app: tauri::AppHandle) {
+    if state
+        .watchdog_running
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
     std::thread::spawn(move || {
         let mut restarts = 0u32;
         loop {
@@ -388,5 +679,127 @@ pub fn spawn_watchdog(state: Arc<SidecarState>, app: tauri::AppHandle) {
                 let _ = state.start_or_attach(&app);
             }
         }
+        state.watchdog_running.store(false, Ordering::SeqCst);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        arm_upgrade_gate_in, cleanup_quarantine_dir, cleanup_stale_upgrade_gate_in,
+        clear_upgrade_gate_in, parse_upgrade_gate, render_windows_shim, upgrade_gate_path_in,
+        windows_shim_bin_dir_from, write_shim_if_changed,
+    };
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_dir(prefix: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let tid = format!("{:?}", std::thread::current().id());
+        let clean_tid: String = tid.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+        let dir = std::env::temp_dir().join(format!("{prefix}-{nanos}-{clean_tid}"));
+        fs::create_dir_all(&dir).expect("mkdir");
+        dir
+    }
+
+    #[test]
+    fn windows_shim_template_enforces_batch_invariants() {
+        let exe = Path::new(r"C:\Users\Alice\AppData\Local\wiki-context\resources\engine\wctx.exe");
+        let shim = render_windows_shim(exe);
+        assert!(shim.contains("\r\n"));
+        assert!(shim.ends_with("\r\n"));
+        for line in shim.split("\r\n") {
+            assert!(!line.contains('\n') && !line.contains('\r'));
+        }
+        assert!(shim.starts_with("@echo off\r\nrem wctx-shim-v2\r\n"));
+
+        let args_pos = shim.find("\"%*\"").or_else(|| shim.find(" %*")).expect("%* line");
+        let delayed_pos = shim.find("EnableDelayedExpansion").expect("delayed expansion");
+        assert!(args_pos < delayed_pos, "%* must appear outside EnableDelayedExpansion");
+
+        let lower = shim.to_ascii_lowercase();
+        assert!(!lower.contains("timeout "));
+        assert!(!lower.contains("timeout.exe"));
+        assert!(lower.contains(r#"tasklist.exe" /fi "pid eq !wctx_pid!" /nh /fo csv ^<nul 2^>nul"#));
+        assert!(lower.contains(r#"ping.exe" -n 2 127.0.0.1 <nul >nul 2>&1"#));
+    }
+
+    #[test]
+    fn write_shim_if_changed_is_idempotent() {
+        let dir = make_temp_dir("wctx-shim-idem");
+        let shim_path = dir.join("wctx.cmd");
+        let content = render_windows_shim(Path::new(r"C:\App\resources\engine\wctx.exe"));
+        assert!(write_shim_if_changed(&shim_path, &content).expect("first write"));
+        assert!(!write_shim_if_changed(&shim_path, &content).expect("second write"));
+        assert!(write_shim_if_changed(&shim_path, "changed\r\n").expect("update write"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upgrade_gate_arm_parse_and_clear_roundtrip() {
+        let local_app = make_temp_dir("wctx-gate-rt");
+        let bin_dir = windows_shim_bin_dir_from(&local_app);
+        let exe = Path::new(r"C:\App\resources\engine\wctx.exe");
+        arm_upgrade_gate_in(&bin_dir, Some(exe), "installing", 4321).expect("arm");
+        assert!(bin_dir.join("wctx.cmd").is_file());
+        let gate_path = upgrade_gate_path_in(&bin_dir);
+        let raw = fs::read_to_string(&gate_path).expect("read gate");
+        let (phase, pid) = parse_upgrade_gate(&raw);
+        assert_eq!(phase.as_deref(), Some("installing"));
+        assert_eq!(pid, Some(4321));
+
+        clear_upgrade_gate_in(&bin_dir).expect("clear");
+        assert!(!gate_path.exists());
+        clear_upgrade_gate_in(&bin_dir).expect("double clear ok");
+        let _ = fs::remove_dir_all(&local_app);
+    }
+
+    #[test]
+    fn cleanup_stale_upgrade_gate_handles_all_states() {
+        let bin_dir = make_temp_dir("wctx-gate-stale");
+        let gate = upgrade_gate_path_in(&bin_dir);
+
+        // launching phase is always stale on desktop start
+        arm_upgrade_gate_in(&bin_dir, None, "launching", 100).expect("arm launching");
+        assert!(cleanup_stale_upgrade_gate_in(&bin_dir, |_| true).expect("clean launching"));
+        assert!(!gate.exists());
+
+        // installing with dead PID is stale
+        arm_upgrade_gate_in(&bin_dir, None, "installing", 200).expect("arm dead");
+        assert!(cleanup_stale_upgrade_gate_in(&bin_dir, |_| false).expect("clean dead"));
+        assert!(!gate.exists());
+
+        // installing with live PID is preserved
+        arm_upgrade_gate_in(&bin_dir, None, "installing", 300).expect("arm live");
+        assert!(!cleanup_stale_upgrade_gate_in(&bin_dir, |p| p == 300).expect("keep live"));
+        assert!(gate.exists());
+
+        // malformed gate is cleaned up
+        fs::write(&gate, "garbage\r\n").expect("write bad");
+        assert!(cleanup_stale_upgrade_gate_in(&bin_dir, |_| true).expect("clean bad"));
+        assert!(!gate.exists());
+
+        let _ = fs::remove_dir_all(&bin_dir);
+    }
+
+    #[test]
+    fn cleanup_quarantine_dir_leaves_engine_untouched() {
+        let inst_dir = make_temp_dir("wctx-quarantine");
+        let engine_dir = inst_dir.join("resources").join("engine");
+        let qdir = inst_dir.join(".upgrade-quarantine");
+        fs::create_dir_all(&engine_dir).expect("mkdir engine");
+        fs::create_dir_all(&qdir).expect("mkdir quarantine");
+        let engine_exe = engine_dir.join("wctx.exe");
+        fs::write(&engine_exe, b"exe").expect("write exe");
+        fs::write(qdir.join("VCRUNTIME140.dll.123.1.old"), b"old").expect("write old dll");
+
+        cleanup_quarantine_dir(&engine_exe);
+        assert!(!qdir.exists());
+        assert!(engine_exe.is_file());
+        let _ = fs::remove_dir_all(&inst_dir);
+    }
 }

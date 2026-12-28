@@ -292,8 +292,13 @@ fn get_bootstrap_config(state: tauri::State<'_, Arc<SidecarState>>) -> Result<Bo
 }
 
 #[tauri::command]
-fn prepare_for_update(state: tauri::State<'_, Arc<SidecarState>>) {
-    state.shutdown();
+fn prepare_for_update(app: tauri::AppHandle, state: tauri::State<'_, Arc<SidecarState>>) {
+    state.prepare_for_update(&app);
+}
+
+#[tauri::command]
+fn cancel_update_preparation(app: tauri::AppHandle, state: tauri::State<'_, Arc<SidecarState>>) {
+    SidecarState::cancel_update_preparation(state.inner(), &app);
 }
 
 #[tauri::command]
@@ -696,6 +701,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_bootstrap_config,
             prepare_for_update,
+            cancel_update_preparation,
             open_citation_window,
             open_ima_auth_window,
             open_directory,

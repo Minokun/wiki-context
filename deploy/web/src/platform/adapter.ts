@@ -523,7 +523,16 @@ export async function checkForAppUpdate(options?: {
       onProgress?.({ phase: "installing", downloaded, total, percent: 100 });
       const { invoke } = await import("@tauri-apps/api/core");
       await invoke("prepare_for_update");
-      await update.install();
+      try {
+        await update.install();
+      } catch (err) {
+        try {
+          await invoke("cancel_update_preparation");
+        } catch {
+          // best-effort rollback
+        }
+        throw err;
+      }
       const { relaunch } = await import("@tauri-apps/plugin-process");
       await relaunch();
     },
