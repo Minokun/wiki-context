@@ -20,8 +20,10 @@ import re
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlparse
 
 from .compiler import LLMCallable, LLM_PROVIDER_PRESETS, build_http_llm_caller, is_local_llm_url
+from .config import assert_vault_llm_allowed
 from .mcp_server import scrub_secrets
 from .memory import (
     CORE_MEMORY_KINDS,
@@ -33,6 +35,8 @@ from .memory import (
     _is_expired,
     _iso_utc,
     _utc_now,
+    is_project_private,
+    load_privacy_policy,
     note_file_sha256,
     resolve_project_key,
 )
@@ -60,8 +64,47 @@ VAULT_AUTOFILL_KINDS: tuple[str, ...] = (
 )
 
 
-def resolve_console_llm_params(config_dir: Path | str | None = None) -> dict[str, Any]:
-    """Read LLM configuration from `~/.wiki-context/console.json` + `llm_secret.json` + env."""
+def url_origin(url: str) -> tuple[str, str, int] | None:
+    """Return canonical ``(scheme, host, port)`` for an HTTP(S) URL, or ``None`` if invalid."""
+    raw = (url or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = urlparse(raw)
+    except ValueError:
+        return None
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").strip().lower()
+    if scheme not in {"http", "https"} or not host:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return (scheme, host, port)
+
+
+def _infer_privacy_config_dir(engine: MemoryEngine, config_dir: Path | str | None) -> Path | str | None:
+    if config_dir is not None:
+        return config_dir
+    if not engine.flat_layout and (engine.root_dir.parent / "console.json").is_file():
+        return engine.root_dir.parent
+    return None
+
+
+def resolve_console_llm_params(
+    config_dir: Path | str | None = None,
+    *,
+    base_url: str | None = None,
+) -> dict[str, Any]:
+    """Read LLM configuration from `~/.wiki-context/console.json` + `llm_secret.json` + env.
+
+    Verifies exact ``(scheme, host, port)`` origin match before reusing
+    ``llm_secret.json["api_key"]`` so saved credentials never leak to another
+    host, port, or scheme when ``base_url`` is changed or overridden.
+    """
     base = Path(config_dir or os.environ.get("WCTX_HOME") or (Path.home() / ".wiki-context")).expanduser().resolve()
     console_p = base / "console.json"
     secret_p = base / "llm_secret.json"
@@ -76,13 +119,16 @@ def resolve_console_llm_params(config_dir: Path | str | None = None) -> dict[str
             cfg = {}
 
     saved_key = ""
+    saved_key_url = ""
     if secret_p.is_file():
         try:
             sec = json.loads(secret_p.read_text(encoding="utf-8"))
             if isinstance(sec, dict):
                 saved_key = str(sec.get("api_key") or "").strip()
+                saved_key_url = str(sec.get("api_key_base_url") or sec.get("base_url") or "").strip()
         except (OSError, ValueError):
             saved_key = ""
+            saved_key_url = ""
 
     preset_map = {p["id"]: p for p in LLM_PROVIDER_PRESETS}
     provider = str(cfg.get("provider") or "deepseek").strip().lower()
@@ -90,21 +136,29 @@ def resolve_console_llm_params(config_dir: Path | str | None = None) -> dict[str
         provider = "custom"
     preset = preset_map[provider]
     protocol = str(cfg.get("protocol") or preset["protocol"] or "openai").strip().lower()
-    base_url = str(cfg.get("base_url") or preset["base_url"] or "https://api.deepseek.com/v1").strip().rstrip("/")
+    cfg_base_url = str(cfg.get("base_url") or preset["base_url"] or "https://api.deepseek.com/v1").strip().rstrip("/")
+    eff_base_url = str(base_url).strip().rstrip("/") if (base_url and str(base_url).strip()) else cfg_base_url
     model = str(cfg.get("model") or preset["model"] or "deepseek-chat").strip()
-    env_key = resolve_llm_api_key(base_url, protocol=protocol)
-    api_key = saved_key or env_key
-    key_optional = (provider == "local") or is_local_llm_url(base_url)
+
+    expected_origin = url_origin(saved_key_url) if saved_key_url else url_origin(cfg_base_url)
+    target_origin = url_origin(eff_base_url)
+    same_origin = bool(expected_origin is not None and target_origin is not None and expected_origin == target_origin)
+    eff_saved_key = saved_key if same_origin else ""
+
+    env_key = resolve_llm_api_key(eff_base_url, protocol=protocol)
+    api_key = eff_saved_key or env_key
+    key_optional = (provider == "local") or is_local_llm_url(eff_base_url)
 
     return {
         "provider": provider,
         "protocol": protocol,
-        "base_url": base_url,
+        "base_url": eff_base_url,
         "model": model,
         "api_key": api_key,
+        "api_key_origin_mismatch": bool(saved_key and not same_origin),
         "disable_thinking": bool(cfg.get("disable_thinking", provider == "local")),
         "max_tokens": max(512, min(8192, int(cfg.get("max_tokens") or 4096))),
-        "ready": bool(base_url and model and (api_key or key_optional)),
+        "ready": bool(eff_base_url and model and (api_key or key_optional)),
     }
 
 
@@ -190,21 +244,74 @@ def dream_memory(
     dry_run: bool = False,
     max_notes: int = 80,
     update_portrait: bool = False,
+    vault_id: str = "",
     on_progress: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Run sleep-time consolidation over a `MemoryEngine` (global or vault store)."""
-    lint_report = engine.lint_memory(apply_expire=not dry_run)
+    eff_cfg_dir = _infer_privacy_config_dir(engine, config_dir)
+    rt_cached: dict[str, Any] | None = None
+    if engine.flat_layout and engine.cfg is not None:
+        if llm_fn is None:
+            rt_cached = resolve_console_llm_params(config_dir=eff_cfg_dir, base_url=base_url)
+            eff_check_url = base_url or rt_cached["base_url"]
+        else:
+            eff_check_url = base_url or ""
+        assert_vault_llm_allowed(
+            engine.cfg,
+            eff_check_url,
+            vault_id=vault_id,
+            config_dir=eff_cfg_dir,
+        )
+
+    if not engine.flat_layout:
+        if load_privacy_policy(config_dir=eff_cfg_dir, memory_root=engine.root_dir).get("incognito_active"):
+            return {
+                "skipped": True,
+                "reason": "incognito mode active",
+                "dry_run": dry_run,
+                "processed_notes": 0,
+                "buckets": 0,
+                "enriched": [],
+                "merged": [],
+                "superseded_ids": [],
+                "conflicts": [],
+                "skipped_inactive_projects": [],
+                "skipped_private_projects": [],
+                "errors": [],
+                "noop": True,
+            }
 
     proj_filter = None
     if project:
         pk, _, _ = resolve_project_key(project)
         proj_filter = pk or project
 
+    if not engine.flat_layout and proj_filter:
+        if is_project_private(proj_filter, config_dir=eff_cfg_dir, project_path=project or ""):
+            return {
+                "skipped": True,
+                "reason": "project marked private in console.json",
+                "dry_run": dry_run,
+                "processed_notes": 0,
+                "buckets": 0,
+                "enriched": [],
+                "merged": [],
+                "superseded_ids": [],
+                "conflicts": [],
+                "skipped_inactive_projects": [],
+                "skipped_private_projects": [proj_filter],
+                "errors": [],
+                "noop": True,
+            }
+
+    lint_report = engine.lint_memory(apply_expire=not dry_run)
+
     active = engine.list_notes(
         status="active",
         scope=scope if (scope and scope != "all") else None,
         project=proj_filter,
     )
+    skipped_private_set: set[str] = set()
     if engine.flat_layout:
         # Never mutate source-anchored errata pins during automated memory consolidation
         eligible = [n for n in active if n.kind != "errata"]
@@ -218,14 +325,27 @@ def dream_memory(
         skipped_set: set[str] = set()
         eligible = []
         for n in active:
-            if n.scope == "project" and n.project in inactive_map:
-                skipped_set.add(n.project)
-                continue
+            if n.scope == "project" and n.project:
+                proj_path = str((n.extra_fm or {}).get("project_path") or "")
+                if is_project_private(n.project, config_dir=eff_cfg_dir, project_path=proj_path):
+                    skipped_private_set.add(n.project)
+                    continue
+                if n.project in inactive_map:
+                    skipped_set.add(n.project)
+                    continue
             eligible.append(n)
         skipped_inactive_projects = sorted(skipped_set)
     else:
-        eligible = list(active)
+        eligible = []
+        for n in active:
+            if n.scope == "project" and n.project:
+                proj_path = str((n.extra_fm or {}).get("project_path") or "")
+                if is_project_private(n.project, config_dir=eff_cfg_dir, project_path=proj_path):
+                    skipped_private_set.add(n.project)
+                    continue
+            eligible.append(n)
         skipped_inactive_projects = []
+    skipped_private_projects = sorted(skipped_private_set)
 
     eligible = eligible[: max(1, int(max_notes or 80))]
     if not eligible:
@@ -238,16 +358,17 @@ def dream_memory(
             "superseded_ids": [],
             "conflicts": [],
             "skipped_inactive_projects": skipped_inactive_projects,
+            "skipped_private_projects": skipped_private_projects,
             "lint": lint_report,
             "noop": True,
         }
 
     caller = llm_fn
     if caller is None:
-        rt = resolve_console_llm_params(config_dir=config_dir)
+        rt = rt_cached or resolve_console_llm_params(config_dir=eff_cfg_dir, base_url=base_url)
         eff_proto = protocol or rt["protocol"]
         eff_base = base_url or rt["base_url"]
-        eff_key = api_key or rt["api_key"]
+        eff_key = api_key if api_key is not None else rt["api_key"]
         eff_model = model or rt["model"]
         eff_think = disable_thinking or bool(rt.get("disable_thinking"))
         caller = build_http_llm_caller(
@@ -478,7 +599,7 @@ def dream_memory(
             protocol=protocol,
             disable_thinking=disable_thinking,
             max_tokens=min(2048, max_tokens),
-            config_dir=config_dir,
+            config_dir=eff_cfg_dir,
             dry_run=dry_run,
         )
 
@@ -491,6 +612,7 @@ def dream_memory(
         "superseded_ids": superseded_ids,
         "conflicts": conflicts_out,
         "skipped_inactive_projects": skipped_inactive_projects,
+        "skipped_private_projects": skipped_private_projects,
         "errors": errors,
         "lint": lint_report,
         "core_path": str(engine._core_path) if not engine.flat_layout else "",
@@ -829,7 +951,7 @@ def _generate_portrait_legacy(
     valid_ids = {n.note_id for n in confirmed}
     caller: LLMCallable | None = llm_fn
     if caller is None and use_llm:
-        rt = resolve_console_llm_params(config_dir=config_dir)
+        rt = resolve_console_llm_params(config_dir=config_dir, base_url=base_url)
         if model or base_url or api_key is not None or rt.get("ready"):
             caller = _resolve_autofill_caller(
                 llm_fn=None,
@@ -903,14 +1025,31 @@ def generate_portrait(
     if engine.flat_layout:
         return {"skipped": True, "reason": "portrait only supported for global memory"}
 
+    eff_cfg_dir = _infer_privacy_config_dir(engine, config_dir)
+    if load_privacy_policy(config_dir=eff_cfg_dir, memory_root=engine.root_dir).get("incognito_active"):
+        return {
+            "skipped": True,
+            "reason": "incognito mode active",
+            "portrait_path": str(engine.root_dir / "PORTRAIT.md"),
+            "wrote_portrait": False,
+            "wrote_state": False,
+        }
+
     now = _utc_now()
     now_iso = _iso_utc(now)
     scrubber = engine._scrub
-    confirmed = [
-        n
-        for n in engine.list_notes(status="active")
-        if n.trust_tier >= TRUST_TIER_CONFIRMED and not _is_expired(n.expires_at, now)
-    ]
+    skipped_private_set: set[str] = set()
+    confirmed: list[MemoryNote] = []
+    for n in engine.list_notes(status="active"):
+        if n.trust_tier < TRUST_TIER_CONFIRMED or _is_expired(n.expires_at, now):
+            continue
+        if n.scope == "project" and n.project:
+            proj_path = str((n.extra_fm or {}).get("project_path") or "")
+            if is_project_private(n.project, config_dir=eff_cfg_dir, project_path=proj_path):
+                skipped_private_set.add(n.project)
+                continue
+        confirmed.append(n)
+    skipped_private_projects = sorted(skipped_private_set)
     # Newest-first within kind/importance priority (fixes oldest-first [:40] eviction)
     confirmed.sort(
         key=lambda n: (
@@ -1086,7 +1225,7 @@ def generate_portrait(
 
     caller: LLMCallable | None = llm_fn
     if caller is None and use_llm and batch_notes:
-        rt = resolve_console_llm_params(config_dir=config_dir)
+        rt = resolve_console_llm_params(config_dir=eff_cfg_dir, base_url=base_url)
         if model or base_url or api_key is not None or rt.get("ready"):
             caller = _resolve_autofill_caller(
                 llm_fn=None,
@@ -1096,7 +1235,7 @@ def generate_portrait(
                 protocol=protocol,
                 disable_thinking=disable_thinking,
                 max_tokens=max_tokens,
-                config_dir=config_dir,
+                config_dir=eff_cfg_dir,
             )
 
     new_blocks: dict[str, list[dict[str, Any]]] = {
@@ -1382,6 +1521,7 @@ def generate_portrait(
         "evidence_ids": all_evidence_ids,
         "deferred_ids": deferred_ids,
         "unaddressed_ids": unaddressed_ids,
+        **({"skipped_private_projects": skipped_private_projects} if skipped_private_projects else {}),
         **({"warnings": warnings} if warnings else {}),
     }
 
@@ -1399,7 +1539,7 @@ def _resolve_autofill_caller(
 ) -> LLMCallable:
     if llm_fn is not None:
         return llm_fn
-    rt = resolve_console_llm_params(config_dir=config_dir)
+    rt = resolve_console_llm_params(config_dir=config_dir, base_url=base_url)
     eff_proto = protocol or rt["protocol"]
     eff_base = base_url or rt["base_url"]
     eff_key = api_key if api_key is not None else rt["api_key"]
@@ -1501,6 +1641,14 @@ def draft_memory_fields(
     if not clean_text:
         raise ValueError("Memory text must not be empty")
 
+    if is_global and config_dir is not None:
+        if load_privacy_policy(config_dir=config_dir).get("incognito_active"):
+            raise PermissionError("Incognito mode is active; outbound LLM autofill is blocked.")
+        if project:
+            pk, _, _ = resolve_project_key(project)
+            if is_project_private(pk or project, config_dir=config_dir, project_path=project):
+                raise PermissionError(f"Project '{project}' is marked private in console.json.")
+
     allowed = GLOBAL_AUTOFILL_KINDS if is_global else VAULT_AUTOFILL_KINDS
     default_kind = "fact" if is_global else "insight"
     hint_norm = (existing_kind or "").strip().lower()
@@ -1576,8 +1724,26 @@ def enrich_memory_note(
     disable_thinking: bool = False,
     max_tokens: int = 1024,
     config_dir: Path | str | None = None,
+    vault_id: str = "",
 ) -> dict[str, Any]:
     """Enrich an existing saved memory note non-destructively using LLM metadata inference."""
+    eff_cfg_dir = _infer_privacy_config_dir(engine, config_dir)
+    if engine.flat_layout and engine.cfg is not None:
+        if llm_fn is None:
+            rt_check = resolve_console_llm_params(config_dir=eff_cfg_dir, base_url=base_url)
+            eff_check_url = base_url or rt_check["base_url"]
+        else:
+            eff_check_url = base_url or ""
+        assert_vault_llm_allowed(
+            engine.cfg,
+            eff_check_url,
+            vault_id=vault_id,
+            config_dir=eff_cfg_dir,
+        )
+    elif not engine.flat_layout:
+        if load_privacy_policy(config_dir=eff_cfg_dir, memory_root=engine.root_dir).get("incognito_active"):
+            raise PermissionError("Incognito mode is active; outbound LLM enrichment is blocked.")
+
     note = engine.get_note(note_id)
     if note is None or not note.file_path.is_file():
         raise KeyError(f"Memory note '{note_id}' not found")
@@ -1586,6 +1752,10 @@ def enrich_memory_note(
     except OSError as exc:
         raise KeyError(f"Memory note '{note_id}' unreadable") from exc
     fresh_note = engine._parse_markdown_note(note.file_path) or note
+    if not engine.flat_layout and fresh_note.scope == "project" and fresh_note.project:
+        proj_path = str((fresh_note.extra_fm or {}).get("project_path") or "")
+        if is_project_private(fresh_note.project, config_dir=eff_cfg_dir, project_path=proj_path):
+            raise PermissionError(f"Project '{fresh_note.project}' is marked private in console.json.")
 
     draft = draft_memory_fields(
         fresh_note.text,
@@ -1600,7 +1770,7 @@ def enrich_memory_note(
         protocol=protocol,
         disable_thinking=disable_thinking,
         max_tokens=max_tokens,
-        config_dir=config_dir,
+        config_dir=eff_cfg_dir,
         scrub_fn=engine._scrub,
     )
 

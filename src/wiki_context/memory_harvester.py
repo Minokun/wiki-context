@@ -330,6 +330,30 @@ def parse_dsh_session_utterances(
     return utterances[-cap:], len(lines), meta
 
 
+def _extract_jsonl_cwd(jsonl_path: Path) -> str:
+    """Best-effort extraction of workspace ``cwd`` from the header lines of a JSONL session log."""
+    try:
+        with jsonl_path.open("r", encoding="utf-8", errors="replace") as fh:
+            for _ in range(5):
+                line = fh.readline(65536).strip()
+                if not line:
+                    continue
+                obj = json.loads(line)
+                if not isinstance(obj, dict):
+                    continue
+                cwd = str(obj.get("cwd") or "").strip()
+                if cwd:
+                    return cwd
+                payload = obj.get("payload")
+                if isinstance(payload, dict):
+                    p_cwd = str(payload.get("cwd") or "").strip()
+                    if p_cwd:
+                        return p_cwd
+    except (OSError, ValueError):
+        return ""
+    return ""
+
+
 def is_subagent_jsonl(jsonl_path: Path | str) -> bool:
     """Return True for internal Claude/Codex subagent transcripts that must not be harvested."""
     p = Path(jsonl_path)
@@ -513,6 +537,12 @@ def extract_candidates(
 
     caller = llm_fn
     if caller is None and use_llm:
+        if config_dir is not None and is_incognito_active(resolve_config_dir(config_dir) / "memory"):
+            return []
+        if project:
+            pk, _, _ = resolve_project_key(project)
+            if is_project_private(pk or project, config_dir=config_dir, project_path=project):
+                return []
         cfg = resolve_console_llm_params(config_dir)
         if cfg.get("ready"):
             caller = build_http_llm_caller(
@@ -819,6 +849,11 @@ def harvest_claude_transcript(
         return {"skipped": True, "reason": f"transcript not found: {tp}"}
     if is_subagent_jsonl(tp):
         return {"skipped": True, "reason": "subagent transcript"}
+    sess_cwd = _extract_jsonl_cwd(tp)
+    if sess_cwd:
+        sess_pk, _, _ = resolve_project_key(sess_cwd)
+        if is_project_private(sess_pk, config_dir=cfg_dir, project_path=sess_cwd):
+            return {"skipped": True, "reason": "project marked private in console.json"}
 
     mem_root.mkdir(parents=True, exist_ok=True)
     lock_path = mem_root / ".harvest.lock"
@@ -913,10 +948,17 @@ def harvest_codex_sessions(
             total_direct = 0
             total_rej = 0
             total_dup = 0
+            skipped_private = 0
             all_previews: list[dict[str, Any]] = []
             state_changed = False
 
             for fp in files:
+                sess_cwd = _extract_jsonl_cwd(fp)
+                if sess_cwd:
+                    sess_pk, _, _ = resolve_project_key(sess_cwd)
+                    if is_project_private(sess_pk, config_dir=cfg_dir, project_path=sess_cwd):
+                        skipped_private += 1
+                        continue
                 fkey = str(fp.resolve())
                 prev_offset = int((state["files"] or {}).get(fkey) or 0)
                 utterances, new_offset = parse_jsonl_utterances(fp, start_offset=prev_offset)
@@ -962,6 +1004,7 @@ def harvest_codex_sessions(
                 "queued_inbox": total_queued,
                 "saved_direct": total_direct,
                 "skipped_rejected": total_rej,
+                "skipped_private": skipped_private,
                 "duplicates": total_dup,
                 "dry_run": dry_run,
                 "previews": all_previews,
@@ -1044,11 +1087,11 @@ def harvest_dsh_sessions(
                 prev_line = int(prev.get("line_count") or 0) if prev else 0
                 utterances, new_line, meta = parse_dsh_session_utterances(fp, start_line=prev_line)
                 sess_cwd = str(meta.get("cwd") or "").strip()
-                sess_proj = explicit_proj
-                if not sess_proj and sess_cwd:
-                    pk, _, _ = resolve_project_key(sess_cwd)
-                    sess_proj = pk
-                if is_project_private(sess_proj, config_dir=cfg_dir, project_path=sess_cwd):
+                sess_cwd_pk = resolve_project_key(sess_cwd)[0] if sess_cwd else ""
+                sess_proj = explicit_proj or sess_cwd_pk
+                if is_project_private(sess_proj, config_dir=cfg_dir, project_path=sess_cwd) or (
+                    sess_cwd_pk and is_project_private(sess_cwd_pk, config_dir=cfg_dir, project_path=sess_cwd)
+                ):
                     skipped_private += 1
                     continue
 
@@ -1129,16 +1172,18 @@ def _read_new_git_commits(
     else:
         cmd.append(rev_range)
 
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5)
     if proc.returncode != 0 and last_sha:
         # Cursor SHA might have been rebased/gc'd; reset safely to recent commits
         proc = subprocess.run(
             ["git", "-C", str(repo_root), "log", "--no-merges", f"-n{max(1, int(max_commits))}", "--format=%H%x1f%s%x1f%b%x1e"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
         )
-    if proc.returncode != 0:
+    if proc.returncode != 0 or not proc.stdout:
         return [], last_sha
 
     records = [r.strip("\n\r ") for r in proc.stdout.split("\x1e") if r.strip()]
