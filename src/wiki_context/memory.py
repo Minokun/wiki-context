@@ -30,6 +30,16 @@ from typing import Any, Callable, Iterator, Sequence
 
 from .config import VaultConfig
 from .freshness import parse_wiki_frontmatter, split_frontmatter
+from .memory_temporal import (
+    coerce_occurred_iso,
+    extract_query_temporal_span,
+    is_date_only_str,
+    merge_occurred_spans,
+    note_event_span,
+    note_has_explicit_occurred,
+    parse_temporal_bound,
+    spans_overlap,
+)
 from .search import encode_fts_token, tokenize, tokenize_query
 from .state_lock import atomic_write_text, file_lock, replace_with_retry
 from .telemetry import apply_secret_scrub
@@ -40,6 +50,7 @@ from .time_utils import (
     parse_iso_shanghai,
     slug_shanghai,
     to_shanghai_iso,
+    today_shanghai,
 )
 
 MEMORY_SCHEMA_VERSION = 1
@@ -51,12 +62,24 @@ VALID_TRUST_TIERS = frozenset({TRUST_TIER_UNTRUSTED, TRUST_TIER_OBSERVED, TRUST_
 
 _SYSTEM_MARKDOWN_FILES = frozenset({"CORE.md", "PORTRAIT.md"})
 
+MAX_PROOF_REFS = 16
+MAX_EVOLUTION_ENTRIES = 2
+MAX_EVOLUTION_ENTRY_CHARS = 160
+
+_PROMOTED_V1_EXTRA_KEYS = frozenset({
+    "proof_count",
+    "proof_refs",
+    "evolution",
+    "occurred_start",
+    "occurred_end",
+})
+
 _STANDARD_FRONTMATTER_KEYS = frozenset({
     "id", "kind", "scope", "project", "agent", "status", "pinned", "importance",
     "trust_tier", "author", "created_at", "updated_at", "valid_from", "valid_until",
     "expires_at", "supersedes", "superseded_by", "consolidated_into", "why",
     "triggers", "entities", "tags", "related_sources", "rejected_options",
-})
+}) | _PROMOTED_V1_EXTRA_KEYS
 
 VALID_MEMORY_KINDS = frozenset({
     "profile",
@@ -575,6 +598,11 @@ class MemoryNote:
     trust_tier: int = TRUST_TIER_CONFIRMED
     rejected_options: tuple[str, ...] = ()
     extra_fm: dict[str, Any] = field(default_factory=dict)
+    proof_count: int = 1
+    proof_refs: tuple[str, ...] = ()
+    evolution: tuple[str, ...] = ()
+    occurred_start: str = ""
+    occurred_end: str = ""
 
     def to_dict(
         self,
@@ -613,6 +641,17 @@ class MemoryNote:
         }
         if self.rejected_options:
             out["rejected_options"] = list(self.rejected_options)
+        if self.proof_count > 1:
+            out["proof_count"] = int(self.proof_count)
+        if self.proof_refs:
+            out["proof_refs"] = list(self.proof_refs)
+        if self.evolution:
+            out["evolution"] = list(self.evolution)
+        if self.occurred_start:
+            # Keep normalized ISO verbatim (preserving .999999+08:00)
+            out["occurred_start"] = self.occurred_start
+        if self.occurred_end:
+            out["occurred_end"] = self.occurred_end
         if self.extra_fm:
             out["extra_fm"] = dict(self.extra_fm)
         if score is not None:
@@ -669,8 +708,136 @@ def _parse_bool(raw: Any, default: bool = False) -> bool:
     return default
 
 
+def _env_flag_enabled(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    s = str(raw).strip().lower()
+    if s in {"1", "true", "yes", "on"}:
+        return True
+    if s in {"0", "false", "no", "off"}:
+        return False
+    return default
+
+
+def _parse_proof_count(raw: Any, default: int = 1) -> int:
+    if isinstance(raw, bool):
+        return max(1, min(MAX_PROOF_REFS, int(default)))
+    if isinstance(raw, (int, float)):
+        try:
+            return max(1, min(MAX_PROOF_REFS, int(raw)))
+        except (ValueError, OverflowError):
+            return max(1, min(MAX_PROOF_REFS, int(default)))
+    s = str(raw or "").strip()
+    if not s:
+        return max(1, min(MAX_PROOF_REFS, int(default)))
+    try:
+        return max(1, min(MAX_PROOF_REFS, int(s)))
+    except ValueError:
+        try:
+            return max(1, min(MAX_PROOF_REFS, int(float(s))))
+        except ValueError:
+            return max(1, min(MAX_PROOF_REFS, int(default)))
+
+
+def _parse_str_tuple(raw: Any, *, limit: int = MAX_PROOF_REFS, max_len: int = 0) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    items: list[Any]
+    if isinstance(raw, (list, tuple)):
+        items = list(raw)
+    elif isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return ()
+        if s.startswith("["):
+            try:
+                loaded = json.loads(s)
+                items = list(loaded) if isinstance(loaded, list) else [s]
+            except ValueError:
+                items = [s]
+        else:
+            items = [s]
+    else:
+        return ()
+    out: list[str] = []
+    for item in items:
+        v = str(item or "").strip()
+        if not v:
+            continue
+        if max_len and len(v) > max_len:
+            v = v[: max(1, max_len - 1)].rstrip() + "…"
+        out.append(v)
+        if limit and len(out) >= limit:
+            break
+    return tuple(out)
+
+
+def _strip_promoted_extra_keys(extra_fm: dict[str, Any] | None) -> dict[str, Any]:
+    if not extra_fm:
+        return {}
+    return {
+        str(k).strip().lower(): v
+        for k, v in extra_fm.items()
+        if str(k).strip().lower() and str(k).strip().lower() not in _PROMOTED_V1_EXTRA_KEYS
+    }
+
+
+def _build_proof_ref(author: str, *, session_id: str = "", day: str = "") -> str:
+    sid = (session_id or "").strip()
+    if sid:
+        return hashlib.sha256(f"session:{sid}".encode("utf-8")).hexdigest()[:12]
+    actor = (author or "agent").strip().lower() or "agent"
+    d = (day or today_shanghai()).strip()[:10] or today_shanghai()
+    return hashlib.sha256(f"{actor}:{d}".encode("utf-8")).hexdigest()[:12]
+
+
+def _merge_proof(
+    existing_refs: Sequence[str],
+    existing_count: int,
+    new_ref: str,
+    *,
+    legacy_seed_ref: str = "",
+) -> tuple[tuple[str, ...], int]:
+    clean_existing = list(dict.fromkeys(str(r).strip() for r in existing_refs if str(r).strip()))
+    base_cnt = max(1, min(MAX_PROOF_REFS, int(existing_count or 1)))
+    if not _env_flag_enabled("WCTX_MEMORY_PROOF_COUNT", True):
+        return tuple(clean_existing[:MAX_PROOF_REFS]), base_cnt
+    if not clean_existing and legacy_seed_ref:
+        clean_existing.append(legacy_seed_ref)
+    nr = (new_ref or "").strip()
+    if nr and nr not in clean_existing and len(clean_existing) < MAX_PROOF_REFS:
+        clean_existing.append(nr)
+    cnt = min(MAX_PROOF_REFS, max(base_cnt, len(clean_existing)))
+    return tuple(clean_existing[:MAX_PROOF_REFS]), cnt
+
+
+def _append_evolution(
+    existing: Sequence[str],
+    *,
+    old_id: str,
+    old_text: str,
+    date_iso: str,
+    scrub_fn: Callable[[str], str] | None = None,
+) -> tuple[str, ...]:
+    base = [str(x).strip() for x in existing if str(x).strip()]
+    if not _env_flag_enabled("WCTX_MEMORY_EVOLUTION_TRAIL", True):
+        return tuple(base[-MAX_EVOLUTION_ENTRIES:])
+    scrubber = scrub_fn or (lambda s: s)
+    compact = re.sub(r"\s+", " ", scrubber((old_text or "").strip())).strip()
+    if not compact:
+        return tuple(base[-MAX_EVOLUTION_ENTRIES:])
+    day = (date_iso or today_shanghai()).strip()[:10] or today_shanghai()
+    entry = f"{day} ← {old_id}: {compact}"
+    if len(entry) > MAX_EVOLUTION_ENTRY_CHARS:
+        entry = entry[: MAX_EVOLUTION_ENTRY_CHARS - 1].rstrip() + "…"
+    if not base or base[-1] != entry:
+        base.append(entry)
+    return tuple(base[-MAX_EVOLUTION_ENTRIES:])
+
+
 def _parse_simple_note_frontmatter(fm: str) -> dict[str, Any]:
-    list_keys = {"related_sources", "tags", "triggers", "entities", "rejected_options"}
+    list_keys = {"related_sources", "tags", "triggers", "entities", "rejected_options", "proof_refs", "evolution"}
     scalar_keys = {
         "id",
         "kind",
@@ -691,6 +858,9 @@ def _parse_simple_note_frontmatter(fm: str) -> dict[str, Any]:
         "superseded_by",
         "consolidated_into",
         "why",
+        "proof_count",
+        "occurred_start",
+        "occurred_end",
     }
     extra_fm: dict[str, Any] = {}
     meta: dict[str, Any] = {
@@ -713,11 +883,16 @@ def _parse_simple_note_frontmatter(fm: str) -> dict[str, Any]:
         "superseded_by": "",
         "consolidated_into": "",
         "why": "",
+        "proof_count": None,
+        "occurred_start": "",
+        "occurred_end": "",
         "related_sources": [],
         "tags": [],
         "triggers": [],
         "entities": [],
         "rejected_options": [],
+        "proof_refs": [],
+        "evolution": [],
         "_extra_fm": extra_fm,
     }
     cur_list: str | None = None
@@ -793,6 +968,11 @@ def _serialize_note(
     triggers: Sequence[str] = (),
     entities: Sequence[str] = (),
     rejected_options: Sequence[str] = (),
+    proof_count: int = 1,
+    proof_refs: Sequence[str] = (),
+    evolution: Sequence[str] = (),
+    occurred_start: str = "",
+    occurred_end: str = "",
 ) -> str:
     lines = [
         "---",
@@ -845,6 +1025,21 @@ def _serialize_note(
         lines.append("rejected_options:")
         for item in rejected_options:
             lines.append(f"  - {_yaml_quote(item)}")
+    p_cnt = _parse_proof_count(proof_count, default=1)
+    if p_cnt > 1:
+        lines.append(f"proof_count: {p_cnt}")
+    if proof_refs:
+        lines.append("proof_refs:")
+        for item in proof_refs:
+            lines.append(f"  - {_yaml_quote(item)}")
+    if evolution:
+        lines.append("evolution:")
+        for item in evolution:
+            lines.append(f"  - {_yaml_quote(item)}")
+    if occurred_start:
+        lines.append(f"occurred_start: {_yaml_quote(occurred_start)}")
+    if occurred_end:
+        lines.append(f"occurred_end: {_yaml_quote(occurred_end)}")
 
     if extra_fm:
         for ek in sorted(extra_fm):
@@ -1221,7 +1416,31 @@ class MemoryEngine:
         trust_tier = _normalize_trust_tier(meta.get("trust_tier"), default=TRUST_TIER_CONFIRMED)
         proj_val = self._scrub(str(meta.get("project") or "").strip())
         agent_val = self._scrub(str(meta.get("agent") or "").strip())
-        extra_fm = dict(meta.get("_extra_fm") or {})
+        raw_extra_fm = dict(meta.get("_extra_fm") or {})
+        raw_p_cnt = meta.get("proof_count")
+        if raw_p_cnt is None or raw_p_cnt == "":
+            raw_p_cnt = raw_extra_fm.get("proof_count")
+        raw_p_refs = meta.get("proof_refs") or raw_extra_fm.get("proof_refs") or ()
+        raw_evo = meta.get("evolution") or raw_extra_fm.get("evolution") or ()
+        raw_occ_s = meta.get("occurred_start") or raw_extra_fm.get("occurred_start") or ""
+        raw_occ_e = meta.get("occurred_end") or raw_extra_fm.get("occurred_end") or ""
+        occ_start_val = coerce_occurred_iso(raw_occ_s, role="start", strict=False)
+        occ_end_val = coerce_occurred_iso(raw_occ_e, role="end", strict=False)
+        if occ_start_val and occ_end_val:
+            try:
+                if parse_temporal_bound(occ_end_val, role="end") < parse_temporal_bound(occ_start_val, role="start"):
+                    occ_end_val = ""
+            except ValueError:
+                occ_end_val = ""
+        proof_refs_tup = tuple(dict.fromkeys(_parse_str_tuple(raw_p_refs, limit=MAX_PROOF_REFS)))
+        proof_count_val = max(_parse_proof_count(raw_p_cnt, default=1), len(proof_refs_tup) or 1)
+        proof_count_val = min(MAX_PROOF_REFS, proof_count_val)
+        evolution_tup = _parse_str_tuple(
+            [self._scrub(str(x)) for x in _parse_str_tuple(raw_evo, limit=MAX_EVOLUTION_ENTRIES)],
+            limit=MAX_EVOLUTION_ENTRIES,
+            max_len=MAX_EVOLUTION_ENTRY_CHARS,
+        )
+        extra_fm = _strip_promoted_extra_keys(raw_extra_fm)
 
         default_imp = DEFAULT_IMPORTANCE_BY_KIND.get(kind, 0.7)
         imp = _clamp_importance(meta.get("importance"), default=default_imp)
@@ -1273,6 +1492,11 @@ class MemoryEngine:
             trust_tier=trust_tier,
             rejected_options=rejected_tup,
             extra_fm=extra_fm,
+            proof_count=proof_count_val,
+            proof_refs=proof_refs_tup,
+            evolution=evolution_tup,
+            occurred_start=occ_start_val,
+            occurred_end=occ_end_val,
         )
 
     @staticmethod
@@ -1401,7 +1625,12 @@ class MemoryEngine:
                 last_accessed_at TEXT NOT NULL DEFAULT '',
                 trust_tier INTEGER NOT NULL DEFAULT 2,
                 extra_fm_json TEXT NOT NULL DEFAULT '{}',
-                rejected_options_json TEXT NOT NULL DEFAULT '[]'
+                rejected_options_json TEXT NOT NULL DEFAULT '[]',
+                proof_count INTEGER NOT NULL DEFAULT 1,
+                proof_refs_json TEXT NOT NULL DEFAULT '[]',
+                evolution_json TEXT NOT NULL DEFAULT '[]',
+                occurred_start TEXT NOT NULL DEFAULT '',
+                occurred_end TEXT NOT NULL DEFAULT ''
             )
             """,
             "CREATE INDEX IF NOT EXISTS idx_mem_filter ON memories(status, scope, project, kind)",
@@ -1433,6 +1662,16 @@ class MemoryEngine:
             con.execute("ALTER TABLE memories ADD COLUMN extra_fm_json TEXT NOT NULL DEFAULT '{}'")
         if "rejected_options_json" not in cols:
             con.execute("ALTER TABLE memories ADD COLUMN rejected_options_json TEXT NOT NULL DEFAULT '[]'")
+        if "proof_count" not in cols:
+            con.execute("ALTER TABLE memories ADD COLUMN proof_count INTEGER NOT NULL DEFAULT 1")
+        if "proof_refs_json" not in cols:
+            con.execute("ALTER TABLE memories ADD COLUMN proof_refs_json TEXT NOT NULL DEFAULT '[]'")
+        if "evolution_json" not in cols:
+            con.execute("ALTER TABLE memories ADD COLUMN evolution_json TEXT NOT NULL DEFAULT '[]'")
+        if "occurred_start" not in cols:
+            con.execute("ALTER TABLE memories ADD COLUMN occurred_start TEXT NOT NULL DEFAULT ''")
+        if "occurred_end" not in cols:
+            con.execute("ALTER TABLE memories ADD COLUMN occurred_end TEXT NOT NULL DEFAULT ''")
 
     def _schema_ok(self, con: sqlite3.Connection) -> bool:
         try:
@@ -1479,6 +1718,7 @@ class MemoryEngine:
         note.access_count = acc_cnt
         note.last_accessed_at = last_acc
 
+        clean_extra = _strip_promoted_extra_keys(note.extra_fm)
         con.execute(
             """
             INSERT OR REPLACE INTO memories (
@@ -1487,8 +1727,10 @@ class MemoryEngine:
                 expires_at, supersedes, superseded_by, consolidated_into, why,
                 triggers_json, entities_json, tags_json, related_sources_json,
                 text, tokens_json, access_count, last_accessed_at,
-                trust_tier, extra_fm_json, rejected_options_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                trust_tier, extra_fm_json, rejected_options_json,
+                proof_count, proof_refs_json, evolution_json,
+                occurred_start, occurred_end
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 note.note_id,
@@ -1520,8 +1762,13 @@ class MemoryEngine:
                 acc_cnt,
                 last_acc,
                 _normalize_trust_tier(note.trust_tier),
-                json.dumps(note.extra_fm or {}, ensure_ascii=False),
+                json.dumps(clean_extra, ensure_ascii=False),
                 json.dumps(list(note.rejected_options), ensure_ascii=False),
+                _parse_proof_count(note.proof_count, default=1),
+                json.dumps(list(note.proof_refs[:MAX_PROOF_REFS]), ensure_ascii=False),
+                json.dumps(list(note.evolution[-MAX_EVOLUTION_ENTRIES:]), ensure_ascii=False),
+                coerce_occurred_iso(note.occurred_start, role="start", strict=False),
+                coerce_occurred_iso(note.occurred_end, role="end", strict=False),
             ),
         )
         con.execute("DELETE FROM fts_memories WHERE id=?", (note.note_id,))
@@ -1569,20 +1816,49 @@ class MemoryEngine:
             trust_tier_raw,
             extra_fm_json,
             rejected_options_json,
+            proof_count_raw,
+            proof_refs_json,
+            evolution_json,
+            occurred_start_raw,
+            occurred_end_raw,
         ) = row
         clean_text = self._scrub(str(text))
         clean_why = self._scrub(str(why or ""))
         tier = _normalize_trust_tier(trust_tier_raw, default=TRUST_TIER_CONFIRMED)
         try:
             raw_efm = json.loads(extra_fm_json or "{}")
-            extra_fm = raw_efm if isinstance(raw_efm, dict) else {}
+            raw_extra_fm = raw_efm if isinstance(raw_efm, dict) else {}
         except ValueError:
-            extra_fm = {}
+            raw_extra_fm = {}
         try:
             raw_rej = json.loads(rejected_options_json or "[]")
             rej_opts = tuple(self._scrub(str(r)) for r in raw_rej if str(r).strip()) if isinstance(raw_rej, list) else ()
         except ValueError:
             rej_opts = ()
+        p_refs = tuple(dict.fromkeys(_parse_str_tuple(proof_refs_json, limit=MAX_PROOF_REFS)))
+        if not p_refs and "proof_refs" in raw_extra_fm:
+            p_refs = tuple(dict.fromkeys(_parse_str_tuple(raw_extra_fm.get("proof_refs"), limit=MAX_PROOF_REFS)))
+        p_cnt = _parse_proof_count(proof_count_raw, default=1)
+        if p_cnt == 1 and "proof_count" in raw_extra_fm:
+            p_cnt = _parse_proof_count(raw_extra_fm.get("proof_count"), default=1)
+        p_cnt = min(MAX_PROOF_REFS, max(p_cnt, len(p_refs) or 1))
+        evo_raw_tup = _parse_str_tuple(evolution_json, limit=MAX_EVOLUTION_ENTRIES, max_len=MAX_EVOLUTION_ENTRY_CHARS)
+        if not evo_raw_tup and "evolution" in raw_extra_fm:
+            evo_raw_tup = _parse_str_tuple(raw_extra_fm.get("evolution"), limit=MAX_EVOLUTION_ENTRIES, max_len=MAX_EVOLUTION_ENTRY_CHARS)
+        evo_tup = tuple(self._scrub(x) for x in evo_raw_tup)
+        occ_s = coerce_occurred_iso(occurred_start_raw, role="start", strict=False)
+        if not occ_s and "occurred_start" in raw_extra_fm:
+            occ_s = coerce_occurred_iso(raw_extra_fm.get("occurred_start"), role="start", strict=False)
+        occ_e = coerce_occurred_iso(occurred_end_raw, role="end", strict=False)
+        if not occ_e and "occurred_end" in raw_extra_fm:
+            occ_e = coerce_occurred_iso(raw_extra_fm.get("occurred_end"), role="end", strict=False)
+        if occ_s and occ_e:
+            try:
+                if parse_temporal_bound(occ_e, role="end") < parse_temporal_bound(occ_s, role="start"):
+                    occ_e = ""
+            except ValueError:
+                occ_e = ""
+        extra_fm = _strip_promoted_extra_keys(raw_extra_fm)
         eff_pinned = bool(pinned) and (tier >= TRUST_TIER_CONFIRMED)
         return MemoryNote(
             note_id=str(note_id),
@@ -1615,6 +1891,11 @@ class MemoryEngine:
             trust_tier=tier,
             rejected_options=rej_opts,
             extra_fm=extra_fm,
+            proof_count=p_cnt,
+            proof_refs=p_refs,
+            evolution=evo_tup,
+            occurred_start=occ_s,
+            occurred_end=occ_e,
         )
 
     def _load_all_from_sql(self, con: sqlite3.Connection) -> dict[str, MemoryNote]:
@@ -1622,6 +1903,11 @@ class MemoryEngine:
         tier_sel = "trust_tier" if "trust_tier" in cols else "2 AS trust_tier"
         efm_sel = "extra_fm_json" if "extra_fm_json" in cols else "'{}' AS extra_fm_json"
         rej_sel = "rejected_options_json" if "rejected_options_json" in cols else "'[]' AS rejected_options_json"
+        pcnt_sel = "proof_count" if "proof_count" in cols else "1 AS proof_count"
+        prefs_sel = "proof_refs_json" if "proof_refs_json" in cols else "'[]' AS proof_refs_json"
+        evo_sel = "evolution_json" if "evolution_json" in cols else "'[]' AS evolution_json"
+        occs_sel = "occurred_start" if "occurred_start" in cols else "'' AS occurred_start"
+        occe_sel = "occurred_end" if "occurred_end" in cols else "'' AS occurred_end"
         rows = con.execute(
             f"""
             SELECT id, file_path, file_mtime_ns, kind, scope, project, agent, status,
@@ -1629,7 +1915,8 @@ class MemoryEngine:
                    expires_at, supersedes, superseded_by, consolidated_into, why,
                    triggers_json, entities_json, tags_json, related_sources_json,
                    text, tokens_json, access_count, last_accessed_at,
-                   {tier_sel}, {efm_sel}, {rej_sel}
+                   {tier_sel}, {efm_sel}, {rej_sel}, {pcnt_sel}, {prefs_sel}, {evo_sel},
+                   {occs_sel}, {occe_sel}
             FROM memories
             """
         ).fetchall()
@@ -1909,6 +2196,7 @@ class MemoryEngine:
         notes: Sequence[MemoryNote],
         now: dt.datetime,
         dormant_days: int = DEFAULT_PROJECT_DORMANT_DAYS,
+        as_of_active: bool = False,
     ) -> dict[str, Any]:
         raw = self._read_project_meta_raw(project_key)
         disp = project_display_name(str(raw.get("display_name") or project_key))
@@ -1916,6 +2204,12 @@ class MemoryEngine:
         if stored_status not in VALID_PROJECT_STATUSES:
             stored_status = "active"
         stored_reason = str(raw.get("status_reason") or "").strip()
+        status_updated_raw = str(raw.get("status_updated_at") or "").strip()
+        if as_of_active and stored_status in {"archived", "dormant"} and status_updated_raw:
+            parsed_su = _parse_iso_utc(status_updated_raw)
+            if parsed_su is not None and parsed_su > now:
+                stored_status = "active"
+                stored_reason = ""
 
         known_paths = [str(p).strip() for p in (raw.get("known_paths") or []) if str(p).strip()]
         existing_paths = [p for p in known_paths if Path(p).is_dir()]
@@ -1937,7 +2231,7 @@ class MemoryEngine:
             eff_status = "dormant"
             eff_reason = stored_reason or "manual_dormant"
         else:
-            if known_paths and not existing_paths:
+            if not as_of_active and known_paths and not existing_paths:
                 eff_status = "dormant"
                 eff_reason = "paths_missing"
             elif last_active_at:
@@ -1976,6 +2270,7 @@ class MemoryEngine:
         *,
         now: dt.datetime | None = None,
         dormant_days: int = DEFAULT_PROJECT_DORMANT_DAYS,
+        as_of_active: bool = False,
     ) -> dict[str, dict[str, Any]]:
         if self.flat_layout:
             return {}
@@ -2002,7 +2297,13 @@ class MemoryEngine:
                         break
 
         return {
-            pk: self._evaluate_project_lifecycle(pk, notes=pnotes, now=now_dt, dormant_days=dormant_days)
+            pk: self._evaluate_project_lifecycle(
+                pk,
+                notes=pnotes,
+                now=now_dt,
+                dormant_days=dormant_days,
+                as_of_active=as_of_active,
+            )
             for pk, pnotes in grouped.items()
         }
 
@@ -2155,6 +2456,11 @@ class MemoryEngine:
             triggers=note.triggers,
             entities=note.entities,
             rejected_options=note.rejected_options,
+            proof_count=note.proof_count,
+            proof_refs=note.proof_refs,
+            evolution=note.evolution,
+            occurred_start=note.occurred_start,
+            occurred_end=note.occurred_end,
         )
         atomic_write_text(note.file_path, payload)
         return int(note.file_path.stat().st_mtime_ns)
@@ -2219,8 +2525,9 @@ class MemoryEngine:
             lines.append("")
             for n in items[:30]:
                 scope_tag = f"{n.scope}:{n.project}" if (n.scope == "project" and n.project) else n.scope
+                proof_badge = f" (×{n.proof_count})" if n.proof_count >= 2 else ""
                 trig_s = f" *(triggers: {', '.join(n.triggers[:5])})*" if n.triggers else ""
-                lines.append(f"- **[{n.note_id} | {scope_tag}]** {n.text}{trig_s}")
+                lines.append(f"- **[{n.note_id} | {scope_tag}]**{proof_badge} {n.text}{trig_s}")
             lines.append("")
         return "\n".join(lines).rstrip() + "\n"
 
@@ -2727,6 +3034,11 @@ class MemoryEngine:
                                     trust_tier=old_note.trust_tier,
                                     rejected_options=old_note.rejected_options,
                                     extra_fm=old_note.extra_fm,
+                                    proof_count=old_note.proof_count,
+                                    proof_refs=old_note.proof_refs,
+                                    evolution=old_note.evolution,
+                                    occurred_start=old_note.occurred_start,
+                                    occurred_end=old_note.occurred_end,
                                 )
                                 upd_new = MemoryNote(
                                     note_id=new_note.note_id,
@@ -2759,6 +3071,17 @@ class MemoryEngine:
                                     trust_tier=max(new_note.trust_tier, TRUST_TIER_CONFIRMED),
                                     rejected_options=new_note.rejected_options,
                                     extra_fm=new_note.extra_fm,
+                                    proof_count=new_note.proof_count,
+                                    proof_refs=new_note.proof_refs,
+                                    evolution=_append_evolution(
+                                        new_note.evolution or old_note.evolution,
+                                        old_id=old_note.note_id,
+                                        old_text=old_note.text,
+                                        date_iso=now_iso,
+                                        scrub_fn=self._scrub,
+                                    ),
+                                    occurred_start=new_note.occurred_start,
+                                    occurred_end=new_note.occurred_end,
                                 )
                                 old_m = self._write_note_file(sup_old)
                                 new_m = self._write_note_file(upd_new)
@@ -2803,6 +3126,11 @@ class MemoryEngine:
                                     trust_tier=new_note.trust_tier,
                                     rejected_options=new_note.rejected_options,
                                     extra_fm=new_note.extra_fm,
+                                    proof_count=new_note.proof_count,
+                                    proof_refs=new_note.proof_refs,
+                                    evolution=new_note.evolution,
+                                    occurred_start=new_note.occurred_start,
+                                    occurred_end=new_note.occurred_end,
                                 )
                                 new_m = self._write_note_file(arc_new)
                                 self._upsert_sql_row(con, arc_new, new_m)
@@ -2861,6 +3189,8 @@ class MemoryEngine:
         pinned: bool | None = None,
         importance: float | None = None,
         expires_at: str = "",
+        occurred_start: str = "",
+        occurred_end: str = "",
         note_id: str = "",
         supersedes: str = "",
         auto_merge: bool = True,
@@ -2869,6 +3199,7 @@ class MemoryEngine:
         trust_tier: int | None = None,
         extra_fm: dict[str, Any] | None = None,
         rejected_options: Sequence[str] | None = None,
+        session_id: str = "",
         can_access_fn: Callable[[MemoryNote], bool] | None = None,
         can_write_sources_fn: Callable[[Sequence[str]], bool] | None = None,
     ) -> tuple[MemoryNote, dict[str, Any]]:
@@ -2895,6 +3226,11 @@ class MemoryEngine:
             if parsed_exp is None:
                 raise ValueError(f"Invalid ISO-8601 expires_at timestamp: '{expires_at}'")
             exp_str = iso_shanghai(parsed_exp)
+        occ_start_str = coerce_occurred_iso(occurred_start, role="start", strict=True) if (occurred_start or "").strip() else ""
+        occ_end_str = coerce_occurred_iso(occurred_end, role="end", strict=True) if (occurred_end or "").strip() else ""
+        if occ_start_str and occ_end_str:
+            if parse_temporal_bound(occ_end_str, role="end") < parse_temporal_bound(occ_start_str, role="start"):
+                raise ValueError(f"occurred_end ('{occurred_end}') must be >= occurred_start ('{occurred_start}')")
 
         default_kind = "insight" if self.flat_layout else "fact"
         k_norm = (kind or default_kind).strip().lower()
@@ -2970,7 +3306,23 @@ class MemoryEngine:
                         u_pinned = (bool(pinned) if pinned is not None else target.pinned) if u_tier >= TRUST_TIER_CONFIRMED else False
                         u_imp = _clamp_importance(importance, default=target.importance) if importance is not None else target.importance
                         u_exp = exp_str if expires_at else target.expires_at
+                        u_occ_s = occ_start_str if (occurred_start or "").strip() else target.occurred_start
+                        u_occ_e = occ_end_str if (occurred_end or "").strip() else target.occurred_end
+                        if u_occ_s and u_occ_e:
+                            if parse_temporal_bound(u_occ_e, role="end") < parse_temporal_bound(u_occ_s, role="start"):
+                                raise ValueError(f"occurred_end ('{u_occ_e}') must be >= occurred_start ('{u_occ_s}')")
                         u_extra = {**(target.extra_fm or {}), **eff_extra_fm}
+                        u_evo = (
+                            _append_evolution(
+                                target.evolution,
+                                old_id=target.note_id,
+                                old_text=target.text,
+                                date_iso=now_iso,
+                                scrub_fn=self._scrub,
+                            )
+                            if clean_text != target.text
+                            else target.evolution
+                        )
 
                         updated_note = MemoryNote(
                             note_id=target.note_id,
@@ -3011,6 +3363,11 @@ class MemoryEngine:
                             trust_tier=u_tier,
                             rejected_options=u_rejected,
                             extra_fm=u_extra,
+                            proof_count=target.proof_count,
+                            proof_refs=target.proof_refs,
+                            evolution=u_evo,
+                            occurred_start=u_occ_s,
+                            occurred_end=u_occ_e,
                         )
                         mtime_ns = self._write_note_file(updated_note)
                         self._begin_immediate(con)
@@ -3097,6 +3454,34 @@ class MemoryEngine:
                             merged_why = clean_why or merge_target.why
                             m_pinned = (merge_target.pinned or bool(pinned)) if m_tier >= TRUST_TIER_CONFIRMED else False
                             m_extra = {**(merge_target.extra_fm or {}), **eff_extra_fm}
+                            m_refs, m_cnt = _merge_proof(
+                                merge_target.proof_refs,
+                                merge_target.proof_count,
+                                _build_proof_ref(author_clean, session_id=session_id),
+                                legacy_seed_ref=_build_proof_ref(
+                                    merge_target.author,
+                                    day=(merge_target.created_at or now_iso)[:10],
+                                ),
+                            )
+                            m_evo = (
+                                _append_evolution(
+                                    merge_target.evolution,
+                                    old_id=merge_target.note_id,
+                                    old_text=merge_target.text,
+                                    date_iso=now_iso,
+                                    scrub_fn=self._scrub,
+                                )
+                                if merged_text != merge_target.text
+                                else merge_target.evolution
+                            )
+                            m_occ_s, m_occ_e = (
+                                merge_occurred_spans([
+                                    merge_target,
+                                    type("_Occ", (), {"occurred_start": occ_start_str, "occurred_end": occ_end_str})(),
+                                ])
+                                if (occ_start_str or occ_end_str)
+                                else (merge_target.occurred_start, merge_target.occurred_end)
+                            )
                             merged_note = MemoryNote(
                                 note_id=merge_target.note_id,
                                 kind=merge_target.kind,
@@ -3136,6 +3521,11 @@ class MemoryEngine:
                                 trust_tier=m_tier,
                                 rejected_options=merged_rejected,
                                 extra_fm=m_extra,
+                                proof_count=m_cnt,
+                                proof_refs=m_refs,
+                                evolution=m_evo,
+                                occurred_start=m_occ_s,
+                                occurred_end=m_occ_e,
                             )
                             mtime_ns = self._write_note_file(merged_note)
                             self._begin_immediate(con)
@@ -3207,6 +3597,22 @@ class MemoryEngine:
                         new_id = f"mem-{ts_slug}-{digest}"
                         out_path = target_dir / f"{new_id}.md"
 
+                    init_refs = (
+                        (_build_proof_ref(author_clean, session_id=session_id),)
+                        if _env_flag_enabled("WCTX_MEMORY_PROOF_COUNT", True)
+                        else ()
+                    )
+                    init_evo = (
+                        _append_evolution(
+                            old_target.evolution,
+                            old_id=old_target.note_id,
+                            old_text=old_target.text,
+                            date_iso=now_iso,
+                            scrub_fn=self._scrub,
+                        )
+                        if old_target is not None
+                        else ()
+                    )
                     new_note = MemoryNote(
                         note_id=new_id,
                         kind=k_norm,
@@ -3236,6 +3642,11 @@ class MemoryEngine:
                         trust_tier=eff_tier,
                         rejected_options=tuple(clean_rejected),
                         extra_fm=eff_extra_fm,
+                        proof_count=1,
+                        proof_refs=init_refs,
+                        evolution=init_evo,
+                        occurred_start=occ_start_str,
+                        occurred_end=occ_end_str,
                     )
                     rb_guard = _FileRollbackGuard() if old_target is not None else None
                     if rb_guard is not None:
@@ -3282,6 +3693,11 @@ class MemoryEngine:
                                 trust_tier=old_target.trust_tier,
                                 rejected_options=old_target.rejected_options,
                                 extra_fm=old_target.extra_fm,
+                                proof_count=old_target.proof_count,
+                                proof_refs=old_target.proof_refs,
+                                evolution=old_target.evolution,
+                                occurred_start=old_target.occurred_start,
+                                occurred_end=old_target.occurred_end,
                             )
                             old_mtime = self._write_note_file(sup_old)
                             self._upsert_sql_row(con, sup_old, old_mtime)
@@ -3389,7 +3805,11 @@ class MemoryEngine:
                         importance=target.importance,
                         updated_at=now_iso,
                         valid_from=target.valid_from or target.created_at,
-                        valid_until=now_iso if new_status in {"superseded", "archived"} else target.valid_until,
+                        valid_until=(
+                            (target.valid_until or now_iso)
+                            if new_status in {"superseded", "consolidated", "archived"}
+                            else ("" if new_status == "active" else target.valid_until)
+                        ),
                         expires_at=target.expires_at,
                         supersedes=target.supersedes,
                         superseded_by=superseded_by or target.superseded_by,
@@ -3402,6 +3822,11 @@ class MemoryEngine:
                         trust_tier=target.trust_tier,
                         rejected_options=target.rejected_options,
                         extra_fm=target.extra_fm,
+                        proof_count=target.proof_count,
+                        proof_refs=target.proof_refs,
+                        evolution=target.evolution,
+                        occurred_start=target.occurred_start,
+                        occurred_end=target.occurred_end,
                     )
                     mtime_ns = self._write_note_file(upd)
                     self._begin_immediate(con)
@@ -3440,6 +3865,8 @@ class MemoryEngine:
         pinned: bool | None = None,
         importance: float | None = None,
         expires_at: str | None = None,
+        occurred_start: str | None = None,
+        occurred_end: str | None = None,
         trust_tier: int | None = None,
         caller_trust_tier: int | None = None,
         extra_fm: dict[str, Any] | None = None,
@@ -3516,6 +3943,19 @@ class MemoryEngine:
                         if parsed_exp is None:
                             raise ValueError(f"Invalid expires_at: {expires_at}")
                         final_exp = iso_shanghai(parsed_exp)
+                    final_occ_s = (
+                        coerce_occurred_iso(occurred_start, role="start", strict=True)
+                        if occurred_start is not None
+                        else target.occurred_start
+                    )
+                    final_occ_e = (
+                        coerce_occurred_iso(occurred_end, role="end", strict=True)
+                        if occurred_end is not None
+                        else target.occurred_end
+                    )
+                    if final_occ_s and final_occ_e:
+                        if parse_temporal_bound(final_occ_e, role="end") < parse_temporal_bound(final_occ_s, role="start"):
+                            raise ValueError(f"occurred_end ('{final_occ_e}') must be >= occurred_start ('{final_occ_s}')")
                     final_extra = dict(target.extra_fm or {})
                     if extra_fm:
                         for k, v in extra_fm.items():
@@ -3527,6 +3967,22 @@ class MemoryEngine:
                     new_path = new_dir / target.file_path.name
                     cross_dir_move = new_path != target.file_path
 
+                    u_evo = (
+                        _append_evolution(
+                            target.evolution,
+                            old_id=target.note_id,
+                            old_text=target.text,
+                            date_iso=now_iso,
+                            scrub_fn=self._scrub,
+                        )
+                        if new_text != target.text
+                        else target.evolution
+                    )
+                    eff_vu = (
+                        (target.valid_until or now_iso)
+                        if new_status in {"superseded", "consolidated", "archived"}
+                        else ("" if new_status == "active" else target.valid_until)
+                    )
                     upd = MemoryNote(
                         note_id=target.note_id,
                         kind=new_kind,
@@ -3553,7 +4009,7 @@ class MemoryEngine:
                         importance=final_imp,
                         updated_at=now_iso,
                         valid_from=target.valid_from or target.created_at,
-                        valid_until=target.valid_until,
+                        valid_until=eff_vu,
                         expires_at=final_exp,
                         supersedes=target.supersedes,
                         superseded_by=target.superseded_by,
@@ -3566,6 +4022,11 @@ class MemoryEngine:
                         trust_tier=new_tier,
                         rejected_options=final_rejected,
                         extra_fm=final_extra,
+                        proof_count=target.proof_count,
+                        proof_refs=target.proof_refs,
+                        evolution=u_evo,
+                        occurred_start=final_occ_s,
+                        occurred_end=final_occ_e,
                     )
                     mtime_ns = self._write_note_file(upd)
                     self._begin_immediate(con)
@@ -3732,6 +4193,32 @@ class MemoryEngine:
                         new_id = f"mem-{ts_slug}-{digest}"
                         out_path = target_dir / f"{new_id}.md"
 
+                    src_sorted = sorted(
+                        src_notes,
+                        key=lambda sn: (sn.created_at or sn.updated_at or "", sn.note_id),
+                    )
+                    union_refs: list[str] = []
+                    for sn in src_sorted:
+                        sn_refs = list(sn.proof_refs)
+                        if not sn_refs and _env_flag_enabled("WCTX_MEMORY_PROOF_COUNT", True):
+                            sn_refs = [_build_proof_ref(sn.author, day=(sn.created_at or now_iso)[:10])]
+                        for r in sn_refs:
+                            if r and r not in union_refs and len(union_refs) < MAX_PROOF_REFS:
+                                union_refs.append(r)
+                    m_proof_cnt = min(
+                        MAX_PROOF_REFS,
+                        max(1, len(union_refs), max(sn.proof_count for sn in src_notes)),
+                    )
+                    m_evo: tuple[str, ...] = ()
+                    for sn in src_sorted:
+                        m_evo = _append_evolution(
+                            m_evo,
+                            old_id=sn.note_id,
+                            old_text=sn.text,
+                            date_iso=now_iso,
+                            scrub_fn=self._scrub,
+                        )
+                    m_occ_s, m_occ_e = merge_occurred_spans(src_sorted)
                     new_note = MemoryNote(
                         note_id=new_id,
                         kind=k_norm,
@@ -3755,6 +4242,11 @@ class MemoryEngine:
                         triggers=clean_triggers,
                         entities=clean_entities,
                         trust_tier=eff_tier,
+                        proof_count=m_proof_cnt,
+                        proof_refs=tuple(union_refs),
+                        evolution=m_evo,
+                        occurred_start=m_occ_s,
+                        occurred_end=m_occ_e,
                     )
                     rb_guard.track_created(out_path)
                     self._begin_immediate(con)
@@ -3798,6 +4290,11 @@ class MemoryEngine:
                                 trust_tier=sn.trust_tier,
                                 rejected_options=sn.rejected_options,
                                 extra_fm=sn.extra_fm,
+                                proof_count=sn.proof_count,
+                                proof_refs=sn.proof_refs,
+                                evolution=sn.evolution,
+                                occurred_start=sn.occurred_start,
+                                occurred_end=sn.occurred_end,
                             )
                             smtime = self._write_note_file(sup_sn)
                             self._upsert_sql_row(con, sup_sn, smtime)
@@ -3900,8 +4397,11 @@ class MemoryEngine:
         author: str = "harvester",
         importance: float | None = None,
         expires_at: str = "",
+        occurred_start: str = "",
+        occurred_end: str = "",
         extra_fm: dict[str, Any] | None = None,
         rejected_options: Sequence[str] | None = None,
+        session_id: str = "",
     ) -> tuple[MemoryNote | None, dict[str, Any]]:
         clean_text = self._scrub((text or "").strip())
         if not clean_text:
@@ -3924,6 +4424,11 @@ class MemoryEngine:
             if parsed_exp is None:
                 raise ValueError(f"Invalid ISO-8601 expires_at timestamp: '{expires_at}'")
             exp_str = iso_shanghai(parsed_exp)
+        in_occ_s = coerce_occurred_iso(occurred_start, role="start", strict=True) if (occurred_start or "").strip() else ""
+        in_occ_e = coerce_occurred_iso(occurred_end, role="end", strict=True) if (occurred_end or "").strip() else ""
+        if in_occ_s and in_occ_e:
+            if parse_temporal_bound(in_occ_e, role="end") < parse_temporal_bound(in_occ_s, role="start"):
+                raise ValueError(f"occurred_end ('{occurred_end}') must be >= occurred_start ('{occurred_start}')")
 
         default_kind = "insight" if self.flat_layout else "fact"
         k_norm = (kind or default_kind).strip().lower()
@@ -3975,6 +4480,11 @@ class MemoryEngine:
                     cand_id = f"inbox-{ts_slug}-{digest}"
                     out_path = self._inbox_dir / f"{cand_id}.md"
 
+                inbox_refs = (
+                    (_build_proof_ref(author_clean, session_id=session_id),)
+                    if _env_flag_enabled("WCTX_MEMORY_PROOF_COUNT", True)
+                    else ()
+                )
                 note = MemoryNote(
                     note_id=cand_id,
                     kind=k_norm,
@@ -4012,6 +4522,11 @@ class MemoryEngine:
                     trust_tier=TRUST_TIER_UNTRUSTED,
                     rejected_options=tuple(clean_rejected),
                     extra_fm=eff_extra,
+                    proof_count=1,
+                    proof_refs=inbox_refs,
+                    evolution=(),
+                    occurred_start=in_occ_s,
+                    occurred_end=in_occ_e,
                 )
                 self._write_note_file(note)
                 return note, {"action": "queued_inbox", "fingerprint": fp}
@@ -4073,6 +4588,36 @@ class MemoryEngine:
                             merged_why = src_note.why or merge_target.why
                             m_pinned = merge_target.pinned or ((not self.flat_layout) and (src_note.kind in CORE_MEMORY_KINDS))
                             m_extra = {**(merge_target.extra_fm or {}), **(src_note.extra_fm or {})}
+                            src_ref = (
+                                src_note.proof_refs[0]
+                                if src_note.proof_refs
+                                else _build_proof_ref(src_note.author, day=(src_note.created_at or now_iso)[:10])
+                            )
+                            m_refs, m_cnt = _merge_proof(
+                                merge_target.proof_refs,
+                                merge_target.proof_count,
+                                src_ref,
+                                legacy_seed_ref=_build_proof_ref(
+                                    merge_target.author,
+                                    day=(merge_target.created_at or now_iso)[:10],
+                                ),
+                            )
+                            m_evo = (
+                                _append_evolution(
+                                    merge_target.evolution,
+                                    old_id=merge_target.note_id,
+                                    old_text=merge_target.text,
+                                    date_iso=now_iso,
+                                    scrub_fn=self._scrub,
+                                )
+                                if merged_text != merge_target.text
+                                else merge_target.evolution
+                            )
+                            m_occ_s, m_occ_e = (
+                                merge_occurred_spans([merge_target, src_note])
+                                if (note_has_explicit_occurred(src_note) or note_has_explicit_occurred(merge_target))
+                                else ("", "")
+                            )
                             merged_note = MemoryNote(
                                 note_id=merge_target.note_id,
                                 kind=merge_target.kind,
@@ -4112,6 +4657,11 @@ class MemoryEngine:
                                 trust_tier=TRUST_TIER_CONFIRMED,
                                 rejected_options=merged_rejected,
                                 extra_fm=m_extra,
+                                proof_count=m_cnt,
+                                proof_refs=m_refs,
+                                evolution=m_evo,
+                                occurred_start=m_occ_s,
+                                occurred_end=m_occ_e,
                             )
                             mtime_ns = self._write_note_file(merged_note)
                             self._begin_immediate(con)
@@ -4179,6 +4729,17 @@ class MemoryEngine:
                         out_path = target_dir / f"{new_id}.md"
 
                     eff_pinned = (not self.flat_layout) and (src_note.kind in CORE_MEMORY_KINDS)
+                    app_evo = (
+                        _append_evolution(
+                            old_target.evolution,
+                            old_id=old_target.note_id,
+                            old_text=old_target.text,
+                            date_iso=now_iso,
+                            scrub_fn=self._scrub,
+                        )
+                        if old_target is not None
+                        else src_note.evolution
+                    )
                     approved_note = MemoryNote(
                         note_id=new_id,
                         kind=src_note.kind,
@@ -4208,6 +4769,11 @@ class MemoryEngine:
                         trust_tier=TRUST_TIER_CONFIRMED,
                         rejected_options=src_note.rejected_options,
                         extra_fm=dict(src_note.extra_fm or {}),
+                        proof_count=src_note.proof_count,
+                        proof_refs=src_note.proof_refs,
+                        evolution=app_evo,
+                        occurred_start=src_note.occurred_start,
+                        occurred_end=src_note.occurred_end,
                     )
                     rb_guard = _FileRollbackGuard() if old_target is not None else None
                     if rb_guard is not None:
@@ -4253,6 +4819,11 @@ class MemoryEngine:
                                 trust_tier=old_target.trust_tier,
                                 rejected_options=old_target.rejected_options,
                                 extra_fm=old_target.extra_fm,
+                                proof_count=old_target.proof_count,
+                                proof_refs=old_target.proof_refs,
+                                evolution=old_target.evolution,
+                                occurred_start=old_target.occurred_start,
+                                occurred_end=old_target.occurred_end,
                             )
                             old_m = self._write_note_file(sup_old)
                             self._upsert_sql_row(con, sup_old, old_m)
@@ -4379,22 +4950,51 @@ class MemoryEngine:
 
         return [k for k, _ in sorted(scores.items(), key=lambda kv: (kv[1], kv[0]))]
 
-    def _fts_probe_scores(self, con: sqlite3.Connection, query: str, *, limit: int = 80) -> dict[str, float]:
+    def _fts_probe_scores(
+        self,
+        con: sqlite3.Connection,
+        query: str,
+        *,
+        limit: int = 80,
+        allowed_ids: Sequence[str] | set[str] | frozenset[str] | None = None,
+    ) -> dict[str, float]:
         q_toks, q_groups = tokenize_query(query)
         if not q_toks:
             return {}
+        if allowed_ids is not None:
+            id_list = sorted({str(x) for x in allowed_ids if str(x)})
+            if not id_list:
+                return {}
+            chunks = [id_list[i:i + 500] for i in range(0, len(id_list), 500)]
+        else:
+            chunks = None
 
         def run_match(expr: str) -> list[tuple[str, float]]:
             if not expr.strip():
                 return []
-            try:
-                return con.execute(
-                    "SELECT id, bm25(fts_memories, 0.0, 2.2, 2.0, 1.8, 1.2) AS sc "
-                    "FROM fts_memories WHERE fts_memories MATCH ? ORDER BY sc LIMIT ?",
-                    (expr, limit),
-                ).fetchall()
-            except sqlite3.OperationalError:
-                return []
+            if chunks is None:
+                try:
+                    return con.execute(
+                        "SELECT id, bm25(fts_memories, 0.0, 2.2, 2.0, 1.8, 1.2) AS sc "
+                        "FROM fts_memories WHERE fts_memories MATCH ? ORDER BY sc LIMIT ?",
+                        (expr, limit),
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    return []
+            collected: list[tuple[str, float]] = []
+            for ch in chunks:
+                ph = ",".join("?" for _ in ch)
+                try:
+                    rows = con.execute(
+                        f"SELECT id, bm25(fts_memories, 0.0, 2.2, 2.0, 1.8, 1.2) AS sc "
+                        f"FROM fts_memories WHERE fts_memories MATCH ? AND id IN ({ph}) "
+                        f"ORDER BY sc LIMIT ?",
+                        (expr, *ch, limit),
+                    ).fetchall()
+                    collected.extend(rows)
+                except sqlite3.OperationalError:
+                    continue
+            return collected
 
         scores: dict[str, float] = {}
         if q_groups:
@@ -4412,6 +5012,9 @@ class MemoryEngine:
             for nid, sc in run_match(or_expr):
                 # Slightly discount pure-OR rescue vs AND hits
                 scores[str(nid)] = max(scores.get(str(nid), 0.0), max(0.08, -float(sc) * 0.85))
+        if len(scores) > limit:
+            top_items = sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]
+            return dict(top_items)
         return scores
 
     def _matches_scope_filter(
@@ -4455,24 +5058,50 @@ class MemoryEngine:
         include_history: bool = False,
         include_dormant: bool = False,
         min_score: float | None = None,
+        as_of: str = "",
+        time_from: str = "",
+        time_to: str = "",
+        temporal_boost: bool = False,
         dormant_days: int = DEFAULT_PROJECT_DORMANT_DAYS,
         limit: int = 12,
         record_access: bool = False,
     ) -> list[tuple[MemoryNote, float]]:
-        """Retrieve or list memories with Core-first ordering, project lifecycle filtering, and FTS5 ranking."""
+        """Retrieve or list memories with Core-first ordering, project lifecycle filtering, bi-temporal windows, and FTS5 ranking."""
+        temporal_on = _env_flag_enabled("WCTX_MEMORY_TEMPORAL", True)
+        as_of_s = (as_of or "").strip()
+        tf_s = (time_from or "").strip()
+        tt_s = (time_to or "").strip()
+        explicit_window = bool(as_of_s or tf_s or tt_s)
+        if explicit_window and not temporal_on:
+            raise ValueError("Temporal queries are disabled via WCTX_MEMORY_TEMPORAL=0")
+
+        eval_now = _utc_now()
+        if as_of_s:
+            eval_now = parse_temporal_bound(as_of_s, role="point")
+        win_start_dt = parse_temporal_bound(tf_s, role="start") if tf_s else None
+        win_end_dt = parse_temporal_bound(tt_s, role="end") if tt_s else None
+        if win_start_dt is not None and win_end_dt is not None and win_start_dt > win_end_dt:
+            raise ValueError(f"time_from ('{tf_s}') must be <= time_to ('{tt_s}')")
+
         notes_map = self._ensure_synced()
         if not notes_map:
             return []
 
-        now = _utc_now()
+        now = eval_now
         lim = max(1, min(int(limit or 12), 50))
         sc_filter = (scope or "auto").strip().lower()
         req_tags = {t.strip().lower() for t in (tags or ()) if str(t).strip()}
         req_kind = _canonical_kind(kind) if (kind and kind not in {"", "all"}) else ""
         q_clean = (query or "").strip()
+        as_of_strict = _env_flag_enabled("WCTX_MEMORY_AS_OF_STRICT", False)
 
         proj_lifecycles = (
-            self._collect_project_lifecycles(notes_map, now=now, dormant_days=dormant_days)
+            self._collect_project_lifecycles(
+                notes_map,
+                now=now,
+                dormant_days=dormant_days,
+                as_of_active=bool(as_of_s),
+            )
             if not self.flat_layout
             else {}
         )
@@ -4480,9 +5109,51 @@ class MemoryEngine:
         mentioned_note_ids: set[str] = set()
 
         def eligible(n: MemoryNote) -> bool:
-            if not include_history:
+            if as_of_s:
+                if _is_expired(n.expires_at, now):
+                    return False
+                vf_raw = (n.valid_from or n.created_at or "").strip()
+                if vf_raw:
+                    try:
+                        if parse_temporal_bound(vf_raw, role="start") > now:
+                            return False
+                    except ValueError:
+                        pass
+                vu_raw = (n.valid_until or "").strip()
+                if vu_raw:
+                    try:
+                        if is_date_only_str(vu_raw):
+                            vu_dt = parse_temporal_bound(vu_raw, role="end")
+                            if now > vu_dt:
+                                return False
+                        else:
+                            vu_dt = parse_temporal_bound(vu_raw, role="point")
+                            if now >= vu_dt:
+                                return False
+                    except ValueError:
+                        pass
+                elif n.status in {"superseded", "consolidated", "archived"} and not include_history:
+                    return False
+            elif not include_history:
                 if n.status != "active" or _is_expired(n.expires_at, now):
                     return False
+
+            if win_start_dt is not None or win_end_dt is not None:
+                ev_sp = note_event_span(n)
+                if ev_sp is None:
+                    if as_of_strict:
+                        return False
+                else:
+                    try:
+                        ev_s = parse_temporal_bound(ev_sp[0], role="start")
+                        ev_e = parse_temporal_bound(ev_sp[1], role="end")
+                        lo = win_start_dt if win_start_dt is not None else ev_s
+                        hi = win_end_dt if win_end_dt is not None else ev_e
+                        if not spans_overlap(ev_s, ev_e, lo, hi):
+                            return False
+                    except ValueError:
+                        if as_of_strict:
+                            return False
 
             if not self.flat_layout and n.scope == "project" and n.project:
                 pm = proj_lifecycles.get(n.project)
@@ -4541,18 +5212,55 @@ class MemoryEngine:
             pool.sort(key=bootstrap_key, reverse=True)
             picked = [(n, round(n.importance + (1.0 if n.pinned else 0.0), 4)) for n in pool[:lim]]
             if record_access and picked:
-                self._bump_access([n.note_id for n, _ in picked], now)
+                self._bump_access([n.note_id for n, _ in picked], _utc_now())
             return picked
 
         q_toks, q_groups = tokenize_query(q_clean)
         q_tok_set = set(q_toks)
         q_low = q_clean.lower()
+        pool_by_id = {n.note_id: n for n in pool}
+
+        temporal_boost_active = (
+            bool(temporal_boost)
+            and temporal_on
+            and _env_flag_enabled("WCTX_MEMORY_TEMPORAL_BOOST", False)
+            and (not explicit_window)
+        )
+        nl_span_bounds: tuple[dt.datetime, dt.datetime] | None = None
+        nl_temporal_match_ids: set[str] = set()
+        if temporal_boost_active:
+            q_span = extract_query_temporal_span(q_clean, now=now)
+            if q_span is not None:
+                try:
+                    nl_span_bounds = (
+                        parse_temporal_bound(q_span.start_iso, role="start"),
+                        parse_temporal_bound(q_span.end_iso, role="end"),
+                    )
+                except ValueError:
+                    nl_span_bounds = None
+
+        def _temporal_mult(n: MemoryNote) -> float:
+            if not temporal_boost_active or nl_span_bounds is None:
+                return 1.0
+            ev_sp = note_event_span(n)
+            if ev_sp is None:
+                return 1.0
+            try:
+                ev_s = parse_temporal_bound(ev_sp[0], role="start")
+                ev_e = parse_temporal_bound(ev_sp[1], role="end")
+            except ValueError:
+                return 1.0
+            if spans_overlap(ev_s, ev_e, nl_span_bounds[0], nl_span_bounds[1]):
+                nl_temporal_match_ids.add(n.note_id)
+                return 1.35
+            return 0.85
 
         if not self._db_path.is_file():
             return []
         try:
             with self._open_ro() as con:
-                fts_scores = self._fts_probe_scores(con, q_clean, limit=80)
+                fts_allowed = list(pool_by_id.keys()) if (explicit_window and len(pool_by_id) < len(notes_map)) else None
+                fts_scores = self._fts_probe_scores(con, q_clean, limit=80, allowed_ids=fts_allowed)
         except sqlite3.Error:
             return []
 
@@ -4568,16 +5276,27 @@ class MemoryEngine:
                 scope_aff = 1.05
             else:
                 scope_aff = 0.65
-            anchor_ts = _latest_activity_iso(n.last_accessed_at, n.updated_at, n.created_at)
+            if temporal_on and n.kind in {"episode", "decision"} and (n.occurred_end or n.occurred_start):
+                anchor_ts = n.occurred_end or n.occurred_start
+            else:
+                anchor_ts = _latest_activity_iso(n.last_accessed_at, n.updated_at, n.created_at)
             decay = _recency_decay(n.kind, anchor_ts, now, pinned=n.pinned)
             reinf = 1.0 + 0.05 * min(n.access_count, 6)
             p_status = (proj_lifecycles.get(n.project) or {}).get("status", "active") if (not self.flat_layout and n.scope == "project" and n.project) else "active"
             dormant_mult = 0.75 if p_status == "dormant" else 1.0
             return imp_factor, scope_aff, decay, reinf, dormant_mult
 
-        scored: list[tuple[MemoryNote, float]] = []
-        pool_by_id = {n.note_id: n for n in pool}
+        def _floor_for(n: MemoryNote) -> float:
+            if min_score is not None:
+                return max(0.0, float(min_score))
+            if include_history or explicit_window:
+                return 0.0
+            if (n.note_id in unlocked_dormant_ids) or (temporal_boost_active and n.note_id in nl_temporal_match_ids):
+                return 0.012
+            return DEFAULT_RECALL_MIN_SCORE
 
+        # Step 1: Build real_raw from chunked FTS5
+        real_raw: list[tuple[MemoryNote, float]] = []
         for nid, bm25_pos in fts_scores.items():
             n = pool_by_id.get(nid)
             if n is None:
@@ -4588,46 +5307,67 @@ class MemoryEngine:
             cov_mult = 1.0 + (1.2 * (hit_groups / len(q_groups)) if q_groups else 0.0)
             trigger_bonus = 1.25 if (q_tok_set & trig_toks) else (1.15 if (q_tok_set & ent_toks) else 1.0)
             imp_factor, scope_aff, decay, reinf, dormant_mult = _score_factors(n)
-            final_sc = bm25_pos * cov_mult * trigger_bonus * imp_factor * scope_aff * decay * reinf * dormant_mult
-            scored.append((n, final_sc))
+            t_mult = _temporal_mult(n)
+            final_sc = bm25_pos * cov_mult * trigger_bonus * imp_factor * scope_aff * decay * reinf * dormant_mult * t_mult
+            real_raw.append((n, final_sc))
 
-        # Exact substring fallback for short/punctuation tokens missed by FTS
-        if len(scored) < lim:
-            seen_hits = {n.note_id for n, _ in scored}
+        # Step 2: Filter real_kept by floor BEFORE checking fallback
+        real_raw_ids = {n.note_id for n, _ in real_raw}
+        real_kept = [(n, sc) for n, sc in real_raw if sc >= _floor_for(n)]
+
+        # Step 3: Exact substring fallback over pool \ real_raw
+        fb_kept: list[tuple[MemoryNote, float]] = []
+        seen_fb: set[str] = set()
+        if explicit_window or len(real_kept) < lim:
             for n in pool:
-                if n.note_id in seen_hits:
+                if n.note_id in real_raw_ids or n.note_id in seen_fb:
                     continue
                 hay = f"{n.text} {' '.join(n.triggers)} {' '.join(n.entities)} {' '.join(n.tags)} {n.why}".lower()
                 if q_low in hay:
                     imp_factor, scope_aff, decay, _reinf, dormant_mult = _score_factors(n)
-                    scored.append((n, 0.5 * imp_factor * scope_aff * decay * dormant_mult))
-                    seen_hits.add(n.note_id)
+                    t_mult = _temporal_mult(n)
+                    raw_fb_sc = 0.5 * imp_factor * scope_aff * decay * dormant_mult * t_mult
+                    if raw_fb_sc >= _floor_for(n):
+                        fb_kept.append((n, raw_fb_sc))
+                        seen_fb.add(n.note_id)
 
-        # If the user directly named a project in query (e.g. "回忆一下 old-crm") and FTS got zero hits
-        # inside that project, surface that project's top memories ranked by importance/activity.
+        # Step 4: Project-mention rescue (hit_projects computed from real_kept + fb_kept)
         if mentioned_note_ids:
-            hit_projects = {n.project for n, _ in scored if n.scope == "project" and n.project}
-            seen_hits = {n.note_id for n, _ in scored}
+            hit_projects = {n.project for n, _ in (*real_kept, *fb_kept) if n.scope == "project" and n.project}
+            seen_hits = real_raw_ids | seen_fb
             for n in pool:
                 if n.note_id in mentioned_note_ids and n.project not in hit_projects and n.note_id not in seen_hits:
                     imp_factor, scope_aff, decay, _reinf, dormant_mult = _score_factors(n)
-                    scored.append((n, 0.35 * imp_factor * scope_aff * decay * dormant_mult))
+                    t_mult = _temporal_mult(n)
+                    raw_resc_sc = 0.35 * imp_factor * scope_aff * decay * dormant_mult * t_mult
+                    if raw_resc_sc >= _floor_for(n):
+                        fb_kept.append((n, raw_resc_sc))
+                        seen_fb.add(n.note_id)
+                        seen_hits.add(n.note_id)
 
-        if min_score is not None:
-            eff_min = max(0.0, float(min_score))
-            if eff_min > 0.0:
-                scored = [(n, sc) for n, sc in scored if sc >= eff_min]
-        elif not include_history:
-            scored = [
-                (n, sc)
-                for n, sc in scored
-                if sc >= (0.012 if n.note_id in unlocked_dormant_ids else DEFAULT_RECALL_MIN_SCORE)
-            ]
+        # Step 5: Tier-aware fallback cap (monotone across mixed floors)
+        capped_fb: list[tuple[MemoryNote, float]] = []
+        for n, raw_sc in fb_kept:
+            nf = _floor_for(n)
+            min_real_tier = min((sc for rn, sc in real_kept if _floor_for(rn) >= nf), default=None)
+            if min_real_tier is not None:
+                sc = min(raw_sc, min(min_real_tier, max(nf, min_real_tier * 0.85)))
+            else:
+                sc = raw_sc
+            capped_fb.append((n, sc))
 
-        scored.sort(key=lambda x: (x[1], x[0].updated_at or x[0].created_at, x[0].note_id), reverse=True)
-        picked = scored[:lim]
+        # Step 6: Global monotone sort (score desc, real BM25 before fallback, timestamp desc, id desc)
+        combined: list[tuple[MemoryNote, float, int]] = (
+            [(n, sc, 1) for n, sc in real_kept]
+            + [(n, sc, 0) for n, sc in capped_fb]
+        )
+        combined.sort(
+            key=lambda x: (x[1], x[2], x[0].updated_at or x[0].created_at, x[0].note_id),
+            reverse=True,
+        )
+        picked = [(n, sc) for n, sc, _is_real in combined[:lim]]
         if record_access and picked:
-            self._bump_access([n.note_id for n, _ in picked], now)
+            self._bump_access([n.note_id for n, _ in picked], _utc_now())
         return picked
 
     def _bump_access(self, note_ids: Sequence[str], now: dt.datetime) -> None:
@@ -4796,6 +5536,20 @@ class MemoryEngine:
             and (_parse_iso_utc(n.updated_at or n.created_at) or now) < (now - dt.timedelta(days=45))
         ]
 
+        inverted_occurred: list[str] = []
+        for n in self.list_notes(status=None, include_expired=True):
+            if not n.file_path.is_file():
+                continue
+            try:
+                fm_raw, _ = split_frontmatter(n.file_path.read_text(encoding="utf-8", errors="replace"))
+                fm_meta = _parse_simple_note_frontmatter(fm_raw) if fm_raw else {}
+                raw_os = coerce_occurred_iso(fm_meta.get("occurred_start"), role="start", strict=False)
+                raw_oe = coerce_occurred_iso(fm_meta.get("occurred_end"), role="end", strict=False)
+                if raw_os and raw_oe and parse_temporal_bound(raw_oe, role="end") < parse_temporal_bound(raw_os, role="start"):
+                    inverted_occurred.append(n.note_id)
+            except (OSError, ValueError):
+                continue
+
         return {
             "total_indexed": notes_count,
             "active_count": len(active_notes),
@@ -4804,6 +5558,7 @@ class MemoryEngine:
             "thin_triggers": thin_triggers[:30],
             "duplicate_clusters": dup_clusters,
             "id_collisions": list(self._id_collisions),
+            "inverted_occurred": inverted_occurred,
             "dangling_sources": dangling_sources,
             "stale_episodes": stale_episodes[:30],
             "open_conflicts_count": len(self.list_conflicts(status="open")),
@@ -4974,12 +5729,15 @@ class MemoryStore:
         pinned: bool | None = None,
         importance: float | None = None,
         expires_at: str = "",
+        occurred_start: str = "",
+        occurred_end: str = "",
         note_id: str = "",
         supersedes: str = "",
         auto_merge: bool = True,
         auto_supersede: bool = False,
         guard_pinned_auto_supersede: bool = True,
         rejected_options: Sequence[str] | None = None,
+        session_id: str = "",
         can_access_fn: Callable[[MemoryNote], bool] | None = None,
         can_write_sources_fn: Callable[[Sequence[str]], bool] | None = None,
     ) -> MemoryNote:
@@ -4995,12 +5753,15 @@ class MemoryStore:
             pinned=pinned,
             importance=importance,
             expires_at=expires_at,
+            occurred_start=occurred_start,
+            occurred_end=occurred_end,
             note_id=note_id,
             supersedes=supersedes,
             auto_merge=auto_merge,
             auto_supersede=auto_supersede,
             guard_pinned_auto_supersede=guard_pinned_auto_supersede,
             rejected_options=rejected_options,
+            session_id=session_id,
             can_access_fn=can_access_fn,
             can_write_sources_fn=can_write_sources_fn,
         )
@@ -5020,12 +5781,15 @@ class MemoryStore:
         pinned: bool | None = None,
         importance: float | None = None,
         expires_at: str = "",
+        occurred_start: str = "",
+        occurred_end: str = "",
         note_id: str = "",
         supersedes: str = "",
         auto_merge: bool = True,
         auto_supersede: bool = False,
         guard_pinned_auto_supersede: bool = True,
         rejected_options: Sequence[str] | None = None,
+        session_id: str = "",
         can_access_fn: Callable[[MemoryNote], bool] | None = None,
         can_write_sources_fn: Callable[[Sequence[str]], bool] | None = None,
     ) -> tuple[MemoryNote, dict[str, Any]]:
@@ -5041,12 +5805,15 @@ class MemoryStore:
             pinned=pinned,
             importance=importance,
             expires_at=expires_at,
+            occurred_start=occurred_start,
+            occurred_end=occurred_end,
             note_id=note_id,
             supersedes=supersedes,
             auto_merge=auto_merge,
             auto_supersede=auto_supersede,
             guard_pinned_auto_supersede=guard_pinned_auto_supersede,
             rejected_options=rejected_options,
+            session_id=session_id,
             can_access_fn=can_access_fn,
             can_write_sources_fn=can_write_sources_fn,
         )
@@ -5058,6 +5825,10 @@ class MemoryStore:
         kind: str | None = None,
         tags: Sequence[str] | None = None,
         include_history: bool = False,
+        as_of: str = "",
+        time_from: str = "",
+        time_to: str = "",
+        temporal_boost: bool = False,
         limit: int = 12,
         policy=None,
         principal=None,
@@ -5069,6 +5840,10 @@ class MemoryStore:
             kind=kind,
             tags=tags,
             include_history=include_history,
+            as_of=as_of,
+            time_from=time_from,
+            time_to=time_to,
+            temporal_boost=temporal_boost,
             limit=limit * 2,
             record_access=record_access,
         )
@@ -5113,6 +5888,8 @@ class MemoryStore:
         pinned: bool | None = None,
         importance: float | None = None,
         expires_at: str | None = None,
+        occurred_start: str | None = None,
+        occurred_end: str | None = None,
     ) -> MemoryNote | None:
         return self.engine.update_note(
             note_id,
@@ -5127,6 +5904,8 @@ class MemoryStore:
             pinned=pinned,
             importance=importance,
             expires_at=expires_at,
+            occurred_start=occurred_start,
+            occurred_end=occurred_end,
         )
 
     def delete_note(self, note_id: str) -> bool:

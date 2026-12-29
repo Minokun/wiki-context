@@ -222,9 +222,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_m_save.add_argument("--rejected-option", action="append", default=[], help="Rejected alternative for decision episodes (repeatable)")
     p_m_save.add_argument("--pinned", action="store_true", default=None, help="Pin into Core Memory")
     p_m_save.add_argument("--expires-at", default="", help="ISO-8601 expiration timestamp (Asia/Shanghai, +08:00)")
+    p_m_save.add_argument("--occurred-start", default="", help="Optional event occurrence start (ISO-8601 or YYYY-MM-DD)")
+    p_m_save.add_argument("--occurred-end", default="", help="Optional event occurrence end (ISO-8601 or YYYY-MM-DD)")
     p_m_save.add_argument("--id", default="", help="Existing ID to update in-place")
     p_m_save.add_argument("--supersedes", default="", help="Existing ID replaced by this memory")
     p_m_save.add_argument("--no-auto-supersede", action="store_true", help="Do not auto-supersede detected outdated facts")
+    p_m_save.add_argument("--session-id", default="", help="Optional session ID for corroboration deduplication")
     p_m_save.add_argument("--author", default="cli", help="Author identifier")
     p_m_save.add_argument("--vault", help="Target a specific vault instead of global memory")
     p_m_save.add_argument("--config-dir", help="Config directory when using global memory")
@@ -239,6 +242,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_m_rec.add_argument("--include-history", action="store_true")
     p_m_rec.add_argument("--include-dormant", action="store_true", help="Include auto-dormant (>90d / deleted-dir) projects")
     p_m_rec.add_argument("--min-score", type=float, default=None, help="Minimum relevance score threshold")
+    p_m_rec.add_argument("--as-of", default="", help="Point-in-time snapshot (ISO-8601 or YYYY-MM-DD)")
+    p_m_rec.add_argument("--time-from", default="", help="Inclusive event window start (ISO-8601 or YYYY-MM-DD)")
+    p_m_rec.add_argument("--time-to", default="", help="Inclusive event window end (ISO-8601 or YYYY-MM-DD)")
+    p_m_rec.add_argument("--temporal-boost", action="store_true", help="Enable soft NL temporal boost (requires WCTX_MEMORY_TEMPORAL_BOOST=1)")
     p_m_rec.add_argument("--vault", help="Query a specific vault instead of global memory")
     p_m_rec.add_argument("--config-dir", help="Config directory when using global memory")
 
@@ -311,6 +318,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_m_portrait = mem_sub.add_parser("portrait", help="Inspect or generate standalone read-only PORTRAIT.md")
     p_m_portrait.add_argument("--generate", action="store_true", help="Synthesize PORTRAIT.md from confirmed memories")
     p_m_portrait.add_argument("--dry-run", action="store_true", help="Preview portrait without writing PORTRAIT.md")
+    p_m_portrait.add_argument("--force", action="store_true", help="Force re-evaluation of all confirmed notes")
     p_m_portrait.add_argument("--no-llm", action="store_true", help="Use deterministic zero-LLM summary fallback")
     p_m_portrait.add_argument("--model", help="Override LLM model")
     p_m_portrait.add_argument("--base-url", help="Override LLM base URL")
@@ -829,10 +837,13 @@ def main(argv: list[str] | None = None) -> int:
                     author=args.author,
                     pinned=args.pinned,
                     expires_at=args.expires_at,
+                    occurred_start=getattr(args, "occurred_start", ""),
+                    occurred_end=getattr(args, "occurred_end", ""),
                     note_id=args.id,
                     supersedes=args.supersedes,
                     auto_supersede=not getattr(args, "no_auto_supersede", False),
                     rejected_options=(args.rejected_option or None),
+                    session_id=getattr(args, "session_id", ""),
                 )
                 print(json.dumps({"saved": True, **meta, "memory": note.to_dict()}, ensure_ascii=False, indent=2))
                 return 0
@@ -850,6 +861,10 @@ def main(argv: list[str] | None = None) -> int:
                     include_history=args.include_history,
                     include_dormant=getattr(args, "include_dormant", False),
                     min_score=getattr(args, "min_score", None),
+                    as_of=getattr(args, "as_of", ""),
+                    time_from=getattr(args, "time_from", ""),
+                    time_to=getattr(args, "time_to", ""),
+                    temporal_boost=bool(getattr(args, "temporal_boost", False)),
                     limit=args.limit,
                     record_access=False,
                 )
@@ -954,6 +969,7 @@ def main(argv: list[str] | None = None) -> int:
                         config_dir=args.config_dir,
                         dry_run=args.dry_run,
                         use_llm=not bool(args.no_llm),
+                        force=bool(getattr(args, "force", False)),
                     )
                     print(json.dumps(rep, ensure_ascii=False, indent=2))
                     return 0

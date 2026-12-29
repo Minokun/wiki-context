@@ -13,9 +13,11 @@ Inspired by Claude Code AutoDream / Letta Sleep-Time Compute / Karpathy Wiki Lin
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable
 
@@ -35,7 +37,7 @@ from .memory import (
     resolve_project_key,
 )
 from .net import resolve_llm_api_key
-from .state_lock import atomic_write_text
+from .state_lock import atomic_write_text, file_lock
 from .time_utils import parse_iso_epoch, to_shanghai_iso
 
 _JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.I)
@@ -142,6 +144,9 @@ def _build_dream_prompts(
         "STRICT RULES:\n"
         "- Only reference exact `id` values present in the input list.\n"
         "- Do NOT output an `id` in both `enrich` and `merge`.\n"
+        "- Source-language preservation: write `merge.merged_text`, `merge.why`, and `enrich` items in the dominant\n"
+        "  language of their source notes (ZH stays ZH, EN stays EN). Keep proper nouns, paths, and code identifiers\n"
+        "  verbatim; never silently translate Chinese memories into English or vice versa.\n"
         "- Output valid JSON ONLY, no prose outside JSON."
     )
 
@@ -281,37 +286,11 @@ def dream_memory(
             if parsed_n is None:
                 continue
             if parsed_n.note_id != cand_n.note_id:
-                parsed_n = MemoryNote(
+                parsed_n = replace(
+                    parsed_n,
                     note_id=cand_n.note_id,
-                    kind=parsed_n.kind,
-                    status=parsed_n.status,
-                    author=parsed_n.author,
-                    created_at=parsed_n.created_at,
-                    related_sources=parsed_n.related_sources,
-                    tags=parsed_n.tags,
-                    text=parsed_n.text,
-                    file_path=parsed_n.file_path,
-                    tokens=parsed_n.tokens,
-                    scope=parsed_n.scope,
-                    project=parsed_n.project,
-                    agent=parsed_n.agent,
-                    pinned=parsed_n.pinned,
-                    importance=parsed_n.importance,
-                    updated_at=parsed_n.updated_at,
-                    valid_from=parsed_n.valid_from,
-                    valid_until=parsed_n.valid_until,
-                    expires_at=parsed_n.expires_at,
-                    supersedes=parsed_n.supersedes,
-                    superseded_by=parsed_n.superseded_by,
-                    consolidated_into=parsed_n.consolidated_into,
-                    why=parsed_n.why,
-                    triggers=parsed_n.triggers,
-                    entities=parsed_n.entities,
                     access_count=cand_n.access_count,
                     last_accessed_at=cand_n.last_accessed_at,
-                    trust_tier=parsed_n.trust_tier,
-                    rejected_options=parsed_n.rejected_options,
-                    extra_fm=parsed_n.extra_fm,
                 )
             if parsed_n.status != "active":
                 continue
@@ -521,14 +500,90 @@ def dream_memory(
     return out
 
 
+_PORTRAIT_SECTIONS: tuple[tuple[str, str], ...] = (
+    ("Boundaries & Rules", "boundaries"),
+    ("Preferences", "preferences"),
+    ("Working Style & Context", "working_style"),
+)
+_PORTRAIT_SECTION_KEYS = frozenset(k for _t, k in _PORTRAIT_SECTIONS)
+_PORTRAIT_EID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_PORTRAIT_BULLET_META_RE = re.compile(
+    r"<!--\s*blk:(b-[A-Za-z0-9_-]+)(?:\s+eids=([A-Za-z0-9_,\s-]*))?\s*-->"
+)
+_PORTRAIT_SUMMARY_EIDS_RE = re.compile(r"<!--\s*summary_eids=([A-Za-z0-9_,\s-]*)\s*-->")
+_PORTRAIT_EMPTY_SUMMARY = "(No confirmed memories yet.)"
+_PORTRAIT_MAX_PER_SECTION = 8
+_PORTRAIT_MAX_EIDS_PER_BULLET = 6
+_PORTRAIT_BATCH_SIZE = 24
+_PORTRAIT_SEED_MAX_OPS = 24
+_PORTRAIT_INC_MAX_OPS = 6
+
+
+def _portrait_env_enabled(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    s = str(raw).strip().lower()
+    if s in {"1", "true", "yes", "on"}:
+        return True
+    if s in {"0", "false", "no", "off"}:
+        return False
+    return default
+
+
+def _sanitize_portrait_text(text: str) -> str:
+    """Iteratively remove HTML comment markers to a fixed point before slicing."""
+    s = str(text or "")
+    while "<!--" in s or "-->" in s:
+        nxt = s.replace("<!--", " ").replace("-->", " ")
+        if nxt == s:
+            break
+        s = nxt
+    return re.sub(r"\s+", " ", s).strip()
+
+
 def _cap_portrait_summary(summary: str, max_chars: int = 350) -> str:
     cap = min(max(0, int(max_chars)), 350)
     if cap <= 0:
         return ""
-    s = re.sub(r"\s+", " ", (summary or "").strip())
+    s = _sanitize_portrait_text(summary)
     if len(s) <= cap:
         return s
     return s[: max(1, cap - 1)].rstrip() + "…"
+
+
+def _sha256_file_or_missing(path: Path) -> str:
+    if not path.is_file():
+        return "<MISSING>"
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return "<ERROR>"
+
+
+def _stable_block_id(section: str, seed: str) -> str:
+    return "b-" + hashlib.sha256(f"{section}:{seed}".encode("utf-8")).hexdigest()[:8]
+
+
+def _clean_portrait_eids(raw: Any, *, valid_ids: set[str] | None = None, limit: int = 24) -> list[str]:
+    if isinstance(raw, str):
+        parts = [p.strip() for p in raw.split(",")]
+    elif isinstance(raw, (list, tuple)):
+        parts = [str(p).strip() for p in raw]
+    else:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for p in parts:
+        if not p or p in seen or not _PORTRAIT_EID_RE.match(p):
+            continue
+        if valid_ids is not None and p not in valid_ids:
+            continue
+        seen.add(p)
+        out.append(p)
+        if limit and len(out) >= limit:
+            break
+    return out
 
 
 def read_portrait_summary(memory_root: Path | str, *, max_chars: int = 350) -> str:
@@ -543,9 +598,11 @@ def read_portrait_summary(memory_root: Path | str, *, max_chars: int = 350) -> s
         raw = portrait_p.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return ""
+    # Strip complete HTML comments BEFORE splitting on `## ` headings
+    cleaned_raw = re.sub(r"<!--.*?-->", "", raw, flags=re.DOTALL)
     in_summary = False
     buf: list[str] = []
-    for ln in raw.splitlines():
+    for ln in cleaned_raw.splitlines():
         s = ln.strip()
         if s.startswith("## "):
             if s.lower() == "## compact summary":
@@ -556,39 +613,139 @@ def read_portrait_summary(memory_root: Path | str, *, max_chars: int = 350) -> s
         elif in_summary:
             if s and not s.startswith(">"):
                 buf.append(s)
-    return _cap_portrait_summary(scrub_secrets(" ".join(buf)), max_chars=cap)
+    joined = " ".join(buf)
+    # Defense-in-depth against stray unclosed comment opener
+    if "<!--" in joined:
+        joined = joined.split("<!--", 1)[0]
+    joined = _sanitize_portrait_text(joined)
+    if not joined or joined == _PORTRAIT_EMPTY_SUMMARY:
+        return ""
+    return _cap_portrait_summary(scrub_secrets(joined), max_chars=cap)
+
+
+def _parse_portrait_markdown(raw: str) -> dict[str, Any]:
+    """Parse existing PORTRAIT.md inline Store of Record (bullets + blk IDs + summary_eids)."""
+    has_markers = bool(_PORTRAIT_SUMMARY_EIDS_RE.search(raw) or _PORTRAIT_BULLET_META_RE.search(raw))
+    last_updated = ""
+    m_lu = re.search(r">\s*Last updated:\s*([^|\n]+)", raw)
+    if m_lu:
+        last_updated = m_lu.group(1).strip()
+
+    title_to_key = {title.lower(): key for title, key in _PORTRAIT_SECTIONS}
+    blocks: dict[str, list[dict[str, Any]]] = {k: [] for _t, k in _PORTRAIT_SECTIONS}
+    summary_lines: list[str] = []
+    summary_eids: list[str] = []
+    cur_sec: str | None = None
+    in_summary = False
+
+    for raw_ln in raw.splitlines():
+        s = raw_ln.strip()
+        if s.startswith("## "):
+            heading = s[3:].strip().lower()
+            in_summary = heading == "compact summary"
+            cur_sec = title_to_key.get(heading)
+            continue
+        if in_summary:
+            sm = _PORTRAIT_SUMMARY_EIDS_RE.search(s)
+            if sm:
+                summary_eids = _clean_portrait_eids(sm.group(1), limit=24)
+                s = _PORTRAIT_SUMMARY_EIDS_RE.sub("", s).strip()
+            if s and not s.startswith(">"):
+                summary_lines.append(s)
+            continue
+        if cur_sec and s.startswith("- "):
+            line_body = s[2:].strip()
+            bm = _PORTRAIT_BULLET_META_RE.search(line_body)
+            blk_id = ""
+            eids: list[str] = []
+            if bm:
+                blk_id = bm.group(1)
+                eids = _clean_portrait_eids(bm.group(2) or "", limit=_PORTRAIT_MAX_EIDS_PER_BULLET)
+                line_body = _PORTRAIT_BULLET_META_RE.sub("", line_body).strip()
+            txt = _sanitize_portrait_text(line_body)[:160]
+            if txt:
+                blocks[cur_sec].append({
+                    "id": blk_id or _stable_block_id(cur_sec, ",".join(eids) or txt),
+                    "text": txt,
+                    "eids": eids,
+                })
+
+    summary_txt = " ".join(summary_lines)
+    if "<!--" in summary_txt:
+        summary_txt = summary_txt.split("<!--", 1)[0]
+    summary_txt = _sanitize_portrait_text(summary_txt)
+    if summary_txt == _PORTRAIT_EMPTY_SUMMARY:
+        summary_txt = ""
+    return {
+        "has_markers": has_markers,
+        "last_updated": last_updated,
+        "summary": summary_txt,
+        "summary_eids": summary_eids,
+        "blocks": blocks,
+    }
+
+
+def _portrait_block_union_eids(blocks: dict[str, list[dict[str, Any]]], summary_eids: list[str]) -> list[str]:
+    seen: set[str] = set()
+    for sec in _PORTRAIT_SECTION_KEYS:
+        for blk in blocks.get(sec, ()):
+            for eid in blk.get("eids", ()):
+                if eid:
+                    seen.add(eid)
+    for eid in summary_eids:
+        if eid:
+            seen.add(eid)
+    return sorted(seen)
 
 
 def _deterministic_portrait_data(confirmed_notes: list[MemoryNote], scrubber: Callable[[str], str]) -> dict[str, Any]:
-    working_style: list[str] = []
-    preferences: list[str] = []
-    boundaries: list[str] = []
-    evidence_ids: list[str] = []
+    blocks: dict[str, list[dict[str, Any]]] = {k: [] for _t, k in _PORTRAIT_SECTIONS}
+    summary_parts: list[str] = []
+    summary_eids: list[str] = []
     for n in confirmed_notes[:18]:
-        snippet = re.sub(r"\s+", " ", scrubber(n.text).strip())[:140]
+        snippet = _sanitize_portrait_text(scrubber(n.text))[:140]
         if not snippet:
             continue
-        evidence_ids.append(n.note_id)
-        if n.kind == "rule" and len(boundaries) < 5:
-            boundaries.append(snippet)
-        elif n.kind == "preference" and len(preferences) < 5:
-            preferences.append(snippet)
-        elif len(working_style) < 5:
-            working_style.append(snippet)
-
-    summary_parts = [*boundaries[:2], *preferences[:2], *working_style[:2]]
+        if n.kind == "rule":
+            sec = "boundaries"
+        elif n.kind == "preference":
+            sec = "preferences"
+        else:
+            sec = "working_style"
+        if len(blocks[sec]) < 5:
+            blocks[sec].append({
+                "id": _stable_block_id(sec, n.note_id),
+                "text": snippet,
+                "eids": [n.note_id],
+            })
+    for sec in ("boundaries", "preferences", "working_style"):
+        for blk in blocks[sec][:2]:
+            summary_parts.append(blk["text"])
+            for eid in blk["eids"]:
+                if eid not in summary_eids:
+                    summary_eids.append(eid)
     summary = _cap_portrait_summary("; ".join(summary_parts), max_chars=350)
     return {
         "summary": summary,
-        "working_style": working_style,
-        "preferences": preferences,
-        "boundaries": boundaries,
-        "evidence_ids": evidence_ids,
+        "summary_eids": summary_eids[:24],
+        "blocks": blocks,
+        "evidence_ids": _portrait_block_union_eids(blocks, summary_eids[:24]),
     }
 
 
 def _render_portrait_markdown(data: dict[str, Any], now_iso: str) -> str:
-    summary = _cap_portrait_summary(str(data.get("summary") or ""), max_chars=350)
+    raw_summary = _sanitize_portrait_text(str(data.get("summary") or ""))
+    summary = _cap_portrait_summary(raw_summary, max_chars=350)
+    summary_eids = _clean_portrait_eids(data.get("summary_eids") or (), limit=24)
+    blocks: dict[str, list[dict[str, Any]]] = data.get("blocks") or {}
+    if not blocks:
+        blocks = {k: [] for _t, k in _PORTRAIT_SECTIONS}
+        for _t, key in _PORTRAIT_SECTIONS:
+            for it in (data.get(key) or ())[:_PORTRAIT_MAX_PER_SECTION]:
+                txt = _sanitize_portrait_text(str(it))[:160]
+                if txt:
+                    blocks[key].append({"id": _stable_block_id(key, txt), "text": txt, "eids": []})
+
     lines = [
         "# User Portrait (`PORTRAIT.md`)",
         "",
@@ -596,64 +753,79 @@ def _render_portrait_markdown(data: dict[str, Any], now_iso: str) -> str:
         f"> Last updated: {now_iso} | Isolated from `CORE.md` & `memory.sqlite`; set `WCTX_PROFILE_INJECT=0` to disable injection.",
         "",
         "## Compact Summary",
-        summary or "(No confirmed memories yet.)",
+        summary or _PORTRAIT_EMPTY_SUMMARY,
+        f"<!-- summary_eids={','.join(summary_eids)} -->",
         "",
     ]
-    for title, key in (
-        ("Boundaries & Rules", "boundaries"),
-        ("Preferences", "preferences"),
-        ("Working Style & Context", "working_style"),
-    ):
-        items = [str(x).strip() for x in (data.get(key) or ()) if str(x).strip()]
+    for title, key in _PORTRAIT_SECTIONS:
+        items = blocks.get(key) or []
         if items:
             lines.append(f"## {title}")
-            for it in items[:8]:
-                lines.append(f"- {it}")
+            for blk in items[:_PORTRAIT_MAX_PER_SECTION]:
+                txt = _sanitize_portrait_text(str(blk.get("text") or ""))[:160]
+                if not txt:
+                    continue
+                bid = str(blk.get("id") or _stable_block_id(key, txt))
+                eids = _clean_portrait_eids(blk.get("eids") or (), limit=_PORTRAIT_MAX_EIDS_PER_BULLET)
+                lines.append(f"- {txt} <!-- blk:{bid} eids={','.join(eids)} -->")
             lines.append("")
-    eids = [str(x).strip() for x in (data.get("evidence_ids") or ()) if str(x).strip()]
-    if eids:
+    all_eids = _portrait_block_union_eids(blocks, summary_eids)
+    if all_eids:
         lines.append("## Evidence IDs")
-        lines.append(", ".join(f"`{eid}`" for eid in eids[:24]))
+        lines.append(", ".join(f"`{eid}`" for eid in all_eids[:48]))
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 
 
-def generate_portrait(
+def _load_portrait_state(state_path: Path) -> tuple[dict[str, str], str]:
+    if not state_path.is_file():
+        return {}, "<MISSING>"
+    try:
+        raw_bytes = state_path.read_bytes()
+        sha = hashlib.sha256(raw_bytes).hexdigest()
+        loaded = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+        if isinstance(loaded, dict) and isinstance(loaded.get("manifest"), dict):
+            return {
+                str(k): str(v)
+                for k, v in loaded["manifest"].items()
+                if str(k).strip() and str(v).strip()
+            }, sha
+        return {}, sha
+    except (OSError, ValueError):
+        return {}, _sha256_file_or_missing(state_path)
+
+
+def _derive_summary_from_blocks(blocks: dict[str, list[dict[str, Any]]]) -> tuple[str, list[str]]:
+    parts: list[str] = []
+    eids: list[str] = []
+    for sec in ("boundaries", "preferences", "working_style"):
+        for blk in (blocks.get(sec) or ())[:2]:
+            txt = _sanitize_portrait_text(str(blk.get("text") or ""))
+            if txt:
+                parts.append(txt)
+                for eid in blk.get("eids") or ():
+                    if eid not in eids:
+                        eids.append(eid)
+    return _cap_portrait_summary("; ".join(parts), max_chars=350), eids[:24]
+
+
+def _generate_portrait_legacy(
     engine: MemoryEngine,
     *,
-    llm_fn: LLMCallable | None = None,
-    model: str | None = None,
-    base_url: str | None = None,
-    api_key: str | None = None,
-    protocol: str = "openai",
-    disable_thinking: bool = False,
-    max_tokens: int = 1024,
-    config_dir: Path | str | None = None,
-    dry_run: bool = False,
-    use_llm: bool = True,
+    confirmed: list[MemoryNote],
+    llm_fn: LLMCallable | None,
+    model: str | None,
+    base_url: str | None,
+    api_key: str | None,
+    protocol: str,
+    disable_thinking: bool,
+    max_tokens: int,
+    config_dir: Path | str | None,
+    dry_run: bool,
+    use_llm: bool,
 ) -> dict[str, Any]:
-    """Synthesize standalone read-only `PORTRAIT.md` strictly from confirmed (`trust_tier>=2`) memories."""
-    if engine.flat_layout:
-        return {"skipped": True, "reason": "portrait only supported for global memory"}
-
-    now = _utc_now()
-    now_iso = _iso_utc(now)
+    now_iso = _iso_utc(_utc_now())
     scrubber = engine._scrub
-    confirmed = [
-        n
-        for n in engine.list_notes(status="active")
-        if n.trust_tier >= TRUST_TIER_CONFIRMED and not _is_expired(n.expires_at, now)
-    ]
-    confirmed.sort(
-        key=lambda n: (
-            {"rule": 0, "profile": 1, "preference": 2, "episode": 3}.get(n.kind, 4),
-            -n.importance,
-            parse_iso_epoch(n.updated_at or n.created_at),
-        )
-    )
-    if not confirmed:
-        return {"skipped": True, "reason": "no confirmed (trust_tier>=2) memories available"}
-
     valid_ids = {n.note_id for n in confirmed}
     caller: LLMCallable | None = llm_fn
     if caller is None and use_llm:
@@ -669,7 +841,6 @@ def generate_portrait(
                 max_tokens=max_tokens,
                 config_dir=config_dir,
             )
-
     portrait_data: dict[str, Any] | None = None
     if caller is not None:
         sys_p = (
@@ -679,38 +850,30 @@ def generate_portrait(
             '"preferences": [...], "working_style": [...], "evidence_ids": [...]}.'
         )
         items = [
-            {
-                "id": n.note_id,
-                "kind": n.kind,
-                "scope": n.scope,
-                "text": scrubber(n.text),
-                "why": scrubber(n.why),
-            }
+            {"id": n.note_id, "kind": n.kind, "scope": n.scope, "text": scrubber(n.text), "why": scrubber(n.why)}
             for n in confirmed[:40]
         ]
-        usr_p = "Confirmed memories:\n" + json.dumps(items, ensure_ascii=False, indent=2)
         try:
-            parsed = _extract_json_object(caller(sys_p, usr_p))
+            parsed = _extract_json_object(caller(sys_p, "Confirmed memories:\n" + json.dumps(items, ensure_ascii=False, indent=2)))
             raw_eids = [str(x).strip() for x in (parsed.get("evidence_ids") or ()) if str(x).strip() in valid_ids]
             portrait_data = {
                 "summary": _cap_portrait_summary(scrubber(str(parsed.get("summary") or "")), max_chars=350),
-                "boundaries": [scrubber(str(x).strip())[:160] for x in (parsed.get("boundaries") or ()) if str(x).strip()][:8],
-                "preferences": [scrubber(str(x).strip())[:160] for x in (parsed.get("preferences") or ()) if str(x).strip()][:8],
-                "working_style": [scrubber(str(x).strip())[:160] for x in (parsed.get("working_style") or ()) if str(x).strip()][:8],
-                "evidence_ids": raw_eids or [n.note_id for n in confirmed[:12]],
+                "summary_eids": raw_eids[:24],
+                "boundaries": [_sanitize_portrait_text(scrubber(str(x)))[:160] for x in (parsed.get("boundaries") or ()) if str(x).strip()][:8],
+                "preferences": [_sanitize_portrait_text(scrubber(str(x)))[:160] for x in (parsed.get("preferences") or ()) if str(x).strip()][:8],
+                "working_style": [_sanitize_portrait_text(scrubber(str(x)))[:160] for x in (parsed.get("working_style") or ()) if str(x).strip()][:8],
+                "evidence_ids": raw_eids,
             }
         except Exception:  # noqa: BLE001
             portrait_data = None
-
     if portrait_data is None or not portrait_data.get("summary"):
         portrait_data = _deterministic_portrait_data(confirmed, scrubber)
-
     md_text = _render_portrait_markdown(portrait_data, now_iso)
     portrait_path = engine.root_dir / "PORTRAIT.md"
     if not dry_run:
         engine.root_dir.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(portrait_path, md_text)
-
+        with file_lock(engine._lock_path, blocking=True):
+            atomic_write_text(portrait_path, md_text)
     return {
         "dry_run": dry_run,
         "portrait_path": str(portrait_path),
@@ -718,6 +881,508 @@ def generate_portrait(
         "summary_chars": len(portrait_data["summary"]),
         "confirmed_count": len(confirmed),
         "evidence_ids": portrait_data["evidence_ids"],
+    }
+
+
+def generate_portrait(
+    engine: MemoryEngine,
+    *,
+    llm_fn: LLMCallable | None = None,
+    model: str | None = None,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    protocol: str = "openai",
+    disable_thinking: bool = False,
+    max_tokens: int = 1024,
+    config_dir: Path | str | None = None,
+    dry_run: bool = False,
+    use_llm: bool = True,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Incrementally maintain standalone read-only `PORTRAIT.md` via block-ID delta-ops and CAS."""
+    if engine.flat_layout:
+        return {"skipped": True, "reason": "portrait only supported for global memory"}
+
+    now = _utc_now()
+    now_iso = _iso_utc(now)
+    scrubber = engine._scrub
+    confirmed = [
+        n
+        for n in engine.list_notes(status="active")
+        if n.trust_tier >= TRUST_TIER_CONFIRMED and not _is_expired(n.expires_at, now)
+    ]
+    # Newest-first within kind/importance priority (fixes oldest-first [:40] eviction)
+    confirmed.sort(
+        key=lambda n: (
+            {"rule": 0, "profile": 1, "preference": 2, "episode": 3}.get(n.kind, 4),
+            -n.importance,
+            -parse_iso_epoch(n.updated_at or n.created_at),
+            n.note_id,
+        )
+    )
+    if not _portrait_env_enabled("WCTX_PORTRAIT_DELTA_OPS", True):
+        if not confirmed:
+            return {"skipped": True, "reason": "no confirmed (trust_tier>=2) memories available"}
+        return _generate_portrait_legacy(
+            engine,
+            confirmed=confirmed,
+            llm_fn=llm_fn,
+            model=model,
+            base_url=base_url,
+            api_key=api_key,
+            protocol=protocol,
+            disable_thinking=disable_thinking,
+            max_tokens=max_tokens,
+            config_dir=config_dir,
+            dry_run=dry_run,
+            use_llm=use_llm,
+        )
+
+    portrait_path = engine.root_dir / "PORTRAIT.md"
+    state_path = engine.root_dir / ".index" / "portrait_state.json"
+    expected_portrait_sha = _sha256_file_or_missing(portrait_path)
+    existing_raw = ""
+    if portrait_path.is_file():
+        try:
+            existing_raw = portrait_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            existing_raw = ""
+    manifest, expected_state_sha = _load_portrait_state(state_path)
+
+    # Snapshot confirmed files BEFORE calling LLM (for resurrection-safe disk CAS)
+    snapshot_confirmed: dict[str, tuple[Path, str]] = {}
+    confirmed_sha8: dict[str, str] = {}
+    confirmed_by_id: dict[str, MemoryNote] = {}
+    for n in confirmed:
+        try:
+            fsha = note_file_sha256(n.file_path)
+        except OSError:
+            continue
+        snapshot_confirmed[n.note_id] = (n.file_path, fsha)
+        confirmed_sha8[n.note_id] = fsha[:8]
+        confirmed_by_id[n.note_id] = n
+
+    active_confirmed_ids = set(confirmed_by_id.keys())
+    parsed_existing = _parse_portrait_markdown(existing_raw) if existing_raw else {
+        "has_markers": False,
+        "last_updated": "",
+        "summary": "",
+        "summary_eids": [],
+        "blocks": {k: [] for _t, k in _PORTRAIT_SECTIONS},
+    }
+
+    # Always run deterministic prune first (works even with --no-llm, missing cache, or confirmed==[])
+    pruned_blocks: dict[str, list[dict[str, Any]]] = {k: [] for _t, k in _PORTRAIT_SECTIONS}
+    pruned_any = False
+    for _t, sec in _PORTRAIT_SECTIONS:
+        for blk in parsed_existing["blocks"].get(sec, ()):
+            raw_eids = list(blk.get("eids") or ())
+            kept_eids = [eid for eid in raw_eids if eid in active_confirmed_ids]
+            if parsed_existing["has_markers"] and not kept_eids:
+                pruned_any = True
+                continue
+            if len(kept_eids) != len(raw_eids):
+                pruned_any = True
+            if not parsed_existing["has_markers"] and not active_confirmed_ids:
+                pruned_any = True
+                continue
+            pruned_blocks[sec].append({
+                "id": blk["id"],
+                "text": _sanitize_portrait_text(blk["text"])[:160],
+                "eids": kept_eids,
+            })
+
+    raw_sum_eids = list(parsed_existing.get("summary_eids") or ())
+    kept_sum_eids = [eid for eid in raw_sum_eids if eid in active_confirmed_ids]
+    summary_pruned = len(kept_sum_eids) != len(raw_sum_eids)
+    summary_dirty = (
+        not parsed_existing["has_markers"]
+        or summary_pruned
+        or any(confirmed_sha8.get(eid) != manifest.get(eid) for eid in kept_sum_eids)
+    )
+    existing_summary = "" if summary_pruned else parsed_existing["summary"]
+    if summary_pruned or existing_summary != parsed_existing["summary"]:
+        pruned_any = True
+
+    if not confirmed:
+        # Empty confirmed set: prune stale portrait cleanly if needed, otherwise skip
+        had_content = bool(existing_raw and (any(parsed_existing["blocks"].values()) or parsed_existing["summary"]))
+        if not had_content and not portrait_path.is_file():
+            return {"skipped": True, "reason": "no confirmed (trust_tier>=2) memories available"}
+        empty_data = {
+            "summary": "",
+            "summary_eids": [],
+            "blocks": {k: [] for _t, k in _PORTRAIT_SECTIONS},
+            "evidence_ids": [],
+        }
+        md_text = _render_portrait_markdown(empty_data, now_iso)
+        wrote_p = False
+        wrote_s = False
+        if not dry_run:
+            engine.root_dir.mkdir(parents=True, exist_ok=True)
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            with file_lock(engine._lock_path, blocking=True):
+                if _sha256_file_or_missing(portrait_path) != expected_portrait_sha or _sha256_file_or_missing(state_path) != expected_state_sha:
+                    return {"cas_conflict": True, "wrote_portrait": False, "wrote_state": False, "portrait_path": str(portrait_path)}
+                if md_text != existing_raw:
+                    atomic_write_text(portrait_path, md_text)
+                    wrote_p = True
+                new_state_str = json.dumps({"manifest": {}, "last_evaluated_at": now_iso}, ensure_ascii=False, indent=2) + "\n"
+                cur_state_str = state_path.read_text(encoding="utf-8", errors="replace") if state_path.is_file() else ""
+                if new_state_str != cur_state_str:
+                    atomic_write_text(state_path, new_state_str)
+                    wrote_s = True
+        return {
+            "dry_run": dry_run,
+            "pruned_empty": True,
+            "noop": not had_content and not pruned_any,
+            "byte_identical": (not wrote_p) if not dry_run else (not had_content),
+            "wrote_portrait": wrote_p,
+            "wrote_state": wrote_s,
+            "portrait_path": str(portrait_path),
+            "summary": "",
+            "summary_chars": 0,
+            "confirmed_count": 0,
+            "evidence_ids": [],
+        }
+
+    # Determine dirty confirmed notes vs derived manifest
+    removed_manifest_ids = sorted(set(manifest.keys()) - active_confirmed_ids)
+    dirty_notes = [
+        n for n in confirmed
+        if force or (manifest.get(n.note_id) != confirmed_sha8.get(n.note_id))
+    ]
+    cited_ids = set(_portrait_block_union_eids(pruned_blocks, kept_sum_eids))
+    dirty_notes.sort(
+        key=lambda n: (
+            0 if n.note_id in cited_ids else 1,
+            {"rule": 0, "profile": 1, "preference": 2, "episode": 3}.get(n.kind, 4),
+            -parse_iso_epoch(n.updated_at or n.created_at),
+            n.note_id,
+        )
+    )
+    batch_notes = dirty_notes[:_PORTRAIT_BATCH_SIZE]
+    batch_ids = [n.note_id for n in batch_notes]
+
+    # Fast zero-LLM noop check when nothing changed and PORTRAIT.md already exists cleanly
+    if not dirty_notes and not pruned_any and not removed_manifest_ids and not force and portrait_path.is_file() and parsed_existing["has_markers"]:
+        return {
+            "dry_run": dry_run,
+            "noop": True,
+            "byte_identical": True,
+            "wrote_portrait": False,
+            "wrote_state": False,
+            "portrait_path": str(portrait_path),
+            "summary": existing_summary,
+            "summary_chars": len(existing_summary),
+            "confirmed_count": len(confirmed),
+            "evidence_ids": _portrait_block_union_eids(pruned_blocks, kept_sum_eids),
+            "deferred_ids": [],
+            "unaddressed_ids": [],
+        }
+
+    is_seed_mode = (not portrait_path.is_file()) or (not any(pruned_blocks.values()) and not existing_summary)
+    max_ops = _PORTRAIT_SEED_MAX_OPS if is_seed_mode else _PORTRAIT_INC_MAX_OPS
+
+    caller: LLMCallable | None = llm_fn
+    if caller is None and use_llm and batch_notes:
+        rt = resolve_console_llm_params(config_dir=config_dir)
+        if model or base_url or api_key is not None or rt.get("ready"):
+            caller = _resolve_autofill_caller(
+                llm_fn=None,
+                model=model,
+                base_url=base_url,
+                api_key=api_key,
+                protocol=protocol,
+                disable_thinking=disable_thinking,
+                max_tokens=max_tokens,
+                config_dir=config_dir,
+            )
+
+    new_blocks: dict[str, list[dict[str, Any]]] = {
+        sec: [dict(b, eids=list(b["eids"])) for b in pruned_blocks[sec]]
+        for _t, sec in _PORTRAIT_SECTIONS
+    }
+    new_summary = existing_summary
+    new_summary_eids = list(kept_sum_eids)
+    new_manifest = {k: v for k, v in manifest.items() if k in active_confirmed_ids}
+    deferred_ids: list[str] = []
+    unaddressed_ids: list[str] = []
+    warnings: list[str] = []
+    content_changed = pruned_any
+    llm_used = False
+
+    if caller is not None and batch_notes:
+        sys_p = (
+            "You maintain a standalone User Portrait (`PORTRAIT.md`) using block-ID DELTA OPERATIONS.\n"
+            "Do NOT output personality test labels (no MBTI / Big Five scores). Cite ONLY exact `id` values from the input.\n"
+            "Return STRICT JSON with keys:\n"
+            '- "ops": list of {"op": "add"|"update"|"remove", "section": "boundaries"|"preferences"|"working_style", '
+            '"block_id": "<existing b-... for update/remove>", "text": "<concise <=160 chars>", "eids": ["<note_id>", ...]}\n'
+            f"  (max {max_ops} mutation ops this run; <= {_PORTRAIT_MAX_PER_SECTION} bullets per section; <= {_PORTRAIT_MAX_EIDS_PER_BULLET} eids per bullet)\n"
+            '- "noop_ids": list of dirty note IDs reviewed and requiring no portrait change\n'
+            '- "set_summary": optional {"text": "<=350 chars concise summary>", "eids": ["<note_id>", ...]}\n'
+            "STRICT: output valid JSON ONLY."
+        )
+        usr_payload = {
+            "mode": "seed" if is_seed_mode else "delta",
+            "max_ops": max_ops,
+            "current_summary": {"text": new_summary, "eids": new_summary_eids},
+            "current_blocks": new_blocks,
+            "dirty_memories": [
+                {
+                    "id": n.note_id,
+                    "kind": n.kind,
+                    "scope": n.scope,
+                    "text": scrubber(n.text),
+                    "why": scrubber(n.why),
+                }
+                for n in batch_notes
+            ],
+        }
+        try:
+            parsed = _extract_json_object(caller(sys_p, json.dumps(usr_payload, ensure_ascii=False, indent=2)))
+            llm_used = True
+            raw_ops = parsed.get("ops") if isinstance(parsed.get("ops"), list) else []
+            explicit_noop_ids = {
+                eid for eid in _clean_portrait_eids(parsed.get("noop_ids") or (), valid_ids=set(batch_ids), limit=48)
+            }
+            applied_op_eids: set[str] = set()
+            clipped_op_eids: set[str] = set()
+            ops_applied = 0
+
+            for op_obj in raw_ops:
+                if not isinstance(op_obj, dict):
+                    continue
+                op_kind = str(op_obj.get("op") or "").strip().lower()
+                sec = str(op_obj.get("section") or "").strip().lower()
+                if sec not in _PORTRAIT_SECTION_KEYS:
+                    continue
+                op_eids = _clean_portrait_eids(op_obj.get("eids") or (), valid_ids=active_confirmed_ids, limit=_PORTRAIT_MAX_EIDS_PER_BULLET)
+                if ops_applied >= max_ops:
+                    clipped_op_eids.update(eid for eid in op_eids if eid in batch_ids)
+                    continue
+                if op_kind == "remove":
+                    bid = str(op_obj.get("block_id") or "").strip()
+                    before_len = len(new_blocks[sec])
+                    new_blocks[sec] = [b for b in new_blocks[sec] if b["id"] != bid]
+                    if len(new_blocks[sec]) != before_len:
+                        ops_applied += 1
+                        content_changed = True
+                        applied_op_eids.update(eid for eid in op_eids if eid in batch_ids)
+                elif op_kind == "update":
+                    bid = str(op_obj.get("block_id") or "").strip()
+                    txt = _sanitize_portrait_text(scrubber(str(op_obj.get("text") or "")))[:160]
+                    if not txt or not op_eids:
+                        continue
+                    for b in new_blocks[sec]:
+                        if b["id"] == bid:
+                            if b["text"] != txt or b["eids"] != op_eids:
+                                b["text"] = txt
+                                b["eids"] = op_eids
+                                content_changed = True
+                            ops_applied += 1
+                            applied_op_eids.update(eid for eid in op_eids if eid in batch_ids)
+                            break
+                elif op_kind == "add":
+                    txt = _sanitize_portrait_text(scrubber(str(op_obj.get("text") or "")))[:160]
+                    if not txt or not op_eids:
+                        continue
+                    if len(new_blocks[sec]) >= _PORTRAIT_MAX_PER_SECTION:
+                        clipped_op_eids.update(eid for eid in op_eids if eid in batch_ids)
+                        continue
+                    bid = _stable_block_id(sec, ",".join(op_eids) + ":" + txt[:32])
+                    existing_bids = {b["id"] for b in new_blocks[sec]}
+                    if bid in existing_bids:
+                        applied_op_eids.update(eid for eid in op_eids if eid in batch_ids)
+                        continue
+                    new_blocks[sec].append({"id": bid, "text": txt, "eids": op_eids})
+                    ops_applied += 1
+                    content_changed = True
+                    applied_op_eids.update(eid for eid in op_eids if eid in batch_ids)
+
+            raw_sum = parsed.get("set_summary")
+            if isinstance(raw_sum, dict):
+                s_eids = _clean_portrait_eids(raw_sum.get("eids") or (), valid_ids=active_confirmed_ids, limit=24)
+                s_txt = _cap_portrait_summary(scrubber(str(raw_sum.get("text") or "")), max_chars=350)
+                if s_txt and s_eids:
+                    if s_txt != new_summary or s_eids != new_summary_eids:
+                        new_summary = s_txt
+                        new_summary_eids = s_eids
+                        content_changed = True
+                    applied_op_eids.update(eid for eid in s_eids if eid in batch_ids)
+            elif isinstance(raw_sum, str) and raw_sum.strip():
+                s_eids = _portrait_block_union_eids(new_blocks, [])[:24]
+                s_txt = _cap_portrait_summary(scrubber(raw_sum), max_chars=350)
+                if s_txt and s_eids:
+                    if s_txt != new_summary or s_eids != new_summary_eids:
+                        new_summary = s_txt
+                        new_summary_eids = s_eids
+                        content_changed = True
+
+            # Advance manifest ONLY for reviewed/applied notes minus clipped overflow
+            if not raw_ops and not explicit_noop_ids:
+                # 0-op review without explicit noop_ids: mark batch reviewed to prevent infinite loop
+                advance_ids = set(batch_ids)
+            else:
+                advance_ids = (applied_op_eids | explicit_noop_ids) - clipped_op_eids
+                unaddressed = set(batch_ids) - (applied_op_eids | explicit_noop_ids | clipped_op_eids)
+                if unaddressed:
+                    unaddressed_ids = sorted(unaddressed)
+                    warnings.append(f"LLM omitted {len(unaddressed_ids)} dirty note(s); kept dirty for retry")
+            if clipped_op_eids:
+                deferred_ids = sorted(clipped_op_eids)
+            for nid in advance_ids:
+                if nid in confirmed_sha8:
+                    new_manifest[nid] = confirmed_sha8[nid]
+
+            set_summary_applied = isinstance(raw_sum, dict) and bool(raw_sum.get("text")) and bool(new_summary_eids)
+            if not set_summary_applied and (
+                summary_pruned
+                or not new_summary
+                or not parsed_existing["has_markers"]
+                or (ops_applied > 0 and summary_dirty)
+            ):
+                derived_s, derived_e = _derive_summary_from_blocks(new_blocks)
+                if derived_s != new_summary or derived_e != new_summary_eids:
+                    new_summary = derived_s
+                    new_summary_eids = derived_e
+                    content_changed = True
+        except Exception as exc:  # noqa: BLE001
+            warnings.append(f"Portrait delta-ops LLM failed: {exc}")
+            llm_used = False
+
+    if not llm_used:
+        if (not use_llm) or is_seed_mode:
+            det = _deterministic_portrait_data(confirmed, scrubber)
+            det_blocks = det["blocks"]
+            if det_blocks != new_blocks or det["summary"] != new_summary or det["summary_eids"] != new_summary_eids:
+                content_changed = True
+            new_blocks = det_blocks
+            new_summary = det["summary"]
+            new_summary_eids = det["summary_eids"]
+            if not use_llm:
+                for nid, sha8 in confirmed_sha8.items():
+                    new_manifest[nid] = sha8
+        elif summary_dirty:
+            derived_s, derived_e = _derive_summary_from_blocks(new_blocks)
+            if derived_s != new_summary or derived_e != new_summary_eids:
+                new_summary = derived_s
+                new_summary_eids = derived_e
+                content_changed = True
+
+    all_evidence_ids = _portrait_block_union_eids(new_blocks, new_summary_eids)
+    # Include un-advanced overflow in deferred_ids report
+    for n in dirty_notes[_PORTRAIT_BATCH_SIZE:]:
+        if n.note_id not in deferred_ids:
+            deferred_ids.append(n.note_id)
+
+    final_data = {
+        "summary": new_summary,
+        "summary_eids": new_summary_eids,
+        "blocks": new_blocks,
+        "evidence_ids": all_evidence_ids,
+    }
+    md_text = _render_portrait_markdown(final_data, now_iso)
+    # Byte-identical preservation when no content changed
+    if not content_changed and existing_raw and parsed_existing["has_markers"]:
+        md_text = existing_raw
+
+    wrote_portrait = False
+    wrote_state = False
+    if not dry_run:
+        engine.root_dir.mkdir(parents=True, exist_ok=True)
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        with file_lock(engine._lock_path, blocking=True):
+            # Dual-file CAS check
+            if (
+                _sha256_file_or_missing(portrait_path) != expected_portrait_sha
+                or _sha256_file_or_missing(state_path) != expected_state_sha
+            ):
+                return {
+                    "cas_conflict": True,
+                    "wrote_portrait": False,
+                    "wrote_state": False,
+                    "portrait_path": str(portrait_path),
+                    "reason": "portrait or state changed concurrently",
+                }
+            # Resurrection-safe confirmed-note disk CAS (ZERO engine.* sync calls inside lock)
+            commit_now = _utc_now()
+            verify_ids = set(all_evidence_ids) | set(batch_ids)
+            for vid in verify_ids:
+                snap = snapshot_confirmed.get(vid)
+                if snap is None:
+                    continue
+                vpath, vsha = snap
+                if not vpath.is_file():
+                    return {
+                        "cas_conflict": True,
+                        "wrote_portrait": False,
+                        "wrote_state": False,
+                        "portrait_path": str(portrait_path),
+                        "reason": f"confirmed note removed concurrently: {vid}",
+                    }
+                try:
+                    cur_sha = note_file_sha256(vpath)
+                except OSError:
+                    return {
+                        "cas_conflict": True,
+                        "wrote_portrait": False,
+                        "wrote_state": False,
+                        "portrait_path": str(portrait_path),
+                        "reason": f"confirmed note unreadable concurrently: {vid}",
+                    }
+                if cur_sha != vsha:
+                    return {
+                        "cas_conflict": True,
+                        "wrote_portrait": False,
+                        "wrote_state": False,
+                        "portrait_path": str(portrait_path),
+                        "reason": f"confirmed note modified concurrently: {vid}",
+                    }
+                parsed_v = engine._parse_markdown_note(vpath)
+                if (
+                    parsed_v is None
+                    or parsed_v.status != "active"
+                    or parsed_v.trust_tier < TRUST_TIER_CONFIRMED
+                    or _is_expired(parsed_v.expires_at, commit_now)
+                ):
+                    return {
+                        "cas_conflict": True,
+                        "wrote_portrait": False,
+                        "wrote_state": False,
+                        "portrait_path": str(portrait_path),
+                        "reason": f"confirmed note retired/downgraded/expired concurrently: {vid}",
+                    }
+
+            if md_text != existing_raw:
+                atomic_write_text(portrait_path, md_text)
+                wrote_portrait = True
+            cur_state_raw = state_path.read_text(encoding="utf-8", errors="replace") if state_path.is_file() else ""
+            if new_manifest != manifest or not state_path.is_file() or force:
+                new_state_raw = json.dumps(
+                    {"manifest": dict(sorted(new_manifest.items())), "last_evaluated_at": now_iso},
+                    ensure_ascii=False,
+                    indent=2,
+                ) + "\n"
+                if new_state_raw != cur_state_raw:
+                    atomic_write_text(state_path, new_state_raw)
+                    wrote_state = True
+
+    return {
+        "dry_run": dry_run,
+        "noop": (not content_changed) and (not dry_run and not wrote_portrait),
+        "byte_identical": (not wrote_portrait) if not dry_run else (not content_changed and bool(existing_raw)),
+        "wrote_portrait": wrote_portrait,
+        "wrote_state": wrote_state,
+        "portrait_path": str(portrait_path),
+        "summary": new_summary,
+        "summary_chars": len(new_summary),
+        "confirmed_count": len(confirmed),
+        "evidence_ids": all_evidence_ids,
+        "deferred_ids": deferred_ids,
+        "unaddressed_ids": unaddressed_ids,
+        **({"warnings": warnings} if warnings else {}),
     }
 
 

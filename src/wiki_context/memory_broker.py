@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -53,6 +54,14 @@ FUSION_TEXT_CHARS = 420
 
 _TRUE = {"1", "true", "yes", "on"}
 _FALSE = {"0", "false", "no", "off"}
+
+_FUSION_TRIVIAL_ACKS = frozenset({"ok", "yes", "no", "thx", "thanks", "好的", "收到", "继续", "行", "嗯"})
+_BARE_SLASH_CMD_RE = re.compile(r"^/[a-zA-Z0-9_-]+$")
+_BARE_URL_RE = re.compile(r"^https?://\S+$")
+
+
+def _fusion_noise_gate_enabled() -> bool:
+    return bool(_env_flag("WCTX_MEMORY_FUSION_NOISE_GATE"))
 
 
 def resolve_config_dir(config_dir: Path | str | None = None) -> Path:
@@ -240,12 +249,28 @@ class MemoryBroker:
             out.append((n, sc))
         return out
 
-    def _recall(self, query: str, *, scope: str, project: str = "", limit: int = 12) -> list[tuple[MemoryNote, float]]:
+    def _recall(
+        self,
+        query: str,
+        *,
+        scope: str,
+        project: str = "",
+        limit: int = 12,
+        temporal_boost: bool = False,
+    ) -> list[tuple[MemoryNote, float]]:
         eng = self.engine
         if eng is None:
             return []
         try:
-            return eng.recall(query, scope=scope, project=project, agent=self.client_name, limit=limit, record_access=False)
+            return eng.recall(
+                query,
+                scope=scope,
+                project=project,
+                agent=self.client_name,
+                limit=limit,
+                record_access=False,
+                temporal_boost=temporal_boost,
+            )
         except Exception:  # noqa: BLE001
             return []
 
@@ -284,9 +309,9 @@ class MemoryBroker:
         pk = (project_key or "").strip()
         if not pk and (workspace_path or "").strip():
             pk, _disp, _src = resolve_project_key(workspace_path.strip())
-        global_hits = self._filter(self._recall("", scope="global", limit=12), passive=True)
+        global_hits = self._filter(self._recall("", scope="global", limit=12, temporal_boost=False), passive=True)
         project_hits = (
-            self._filter(self._recall("", scope="project", project=pk, limit=12), passive=True)
+            self._filter(self._recall("", scope="project", project=pk, limit=12, temporal_boost=False), passive=True)
             if pk
             else []
         )
@@ -374,8 +399,14 @@ class MemoryBroker:
         q = (question or "").strip()
         if not q or not self.passive_allowed:
             return []
+        if _fusion_noise_gate_enabled() and (
+            q.lower() in _FUSION_TRIVIAL_ACKS
+            or _BARE_SLASH_CMD_RE.match(q)
+            or _BARE_URL_RE.match(q)
+        ):
+            return []
         pk = resolve_project_key(project)[0] if (project or "").strip() else ""
-        hits = self._filter(self._recall(q, scope="all", project=pk, limit=6), passive=True)
+        hits = self._filter(self._recall(q, scope="all", project=pk, limit=6, temporal_boost=False), passive=True)
         return [self.to_block(n, sc, max_text=FUSION_TEXT_CHARS) for n, sc in select_fusion(hits, max_notes=max_notes)]
 
     # -- Explicit search (vault `wiki_memory_recall` passthrough) ------------ #
