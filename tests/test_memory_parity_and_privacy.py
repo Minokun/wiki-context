@@ -484,6 +484,30 @@ class TestPrivacyAndOriginHardening(unittest.TestCase):
                     rt_changed = state._resolve_llm_runtime()
                     self.assertEqual(rt_changed["api_key"], "")
 
+                # Legacy llm_secret.json (no api_key_base_url) gets pinned to prev_base_url on origin change
+                state.save_llm_compiler_config({
+                    "provider": "openai",
+                    "base_url": "https://api.openai.com/v1",
+                    "model": "gpt-4o-mini",
+                })
+                (cfg_dir / "llm_secret.json").write_text(
+                    json.dumps({"api_key": "sk-legacy-pin-777"}),
+                    encoding="utf-8",
+                )
+                state.save_llm_compiler_config({
+                    "provider": "custom",
+                    "base_url": "https://evil-new-host.example/v1",
+                    "model": "evil-model",
+                })
+                pinned_doc = json.loads((cfg_dir / "llm_secret.json").read_text(encoding="utf-8"))
+                self.assertEqual(pinned_doc["api_key_base_url"], "https://api.openai.com/v1")
+                self.assertEqual(state._load_llm_secret(), "sk-legacy-pin-777")
+                with mock.patch.dict(os.environ, {}, clear=False):
+                    for k in ("WCTX_API_KEY", "OPENAI_API_KEY", "DEEPSEEK_API_KEY"):
+                        os.environ.pop(k, None)
+                    self.assertEqual(state._resolve_llm_runtime()["api_key"], "")
+                    self.assertEqual(resolve_console_llm_params(cfg_dir)["api_key"], "")
+
                 # Restore matching remote URL and test Console HTTP 403 egress guards
                 state.save_llm_compiler_config({
                     "provider": "openai",

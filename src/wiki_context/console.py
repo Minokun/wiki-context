@@ -3191,11 +3191,20 @@ class ConsoleState:
 
     def save_llm_compiler_config(self, payload: dict[str, Any]) -> dict[str, Any]:
         preset_map = {p["id"]: p for p in LLM_PROVIDER_PRESETS}
+        prev_base_url_box: list[str] = []
         saved_base_url_box: list[str] = []
         with self._lock:
             def _mut(tx: _StateTx) -> None:
                 data = tx.console
                 prev = data.get("llm_compiler") if isinstance(data.get("llm_compiler"), dict) else {}
+                prev_provider = str(prev.get("provider") or "deepseek").strip().lower()
+                if prev_provider not in preset_map:
+                    prev_provider = "custom"
+                prev_preset = preset_map[prev_provider]
+                prev_base_url = str(
+                    prev.get("base_url") or prev_preset["base_url"] or "https://api.deepseek.com/v1"
+                ).strip().rstrip("/")
+                prev_base_url_box.append(prev_base_url)
                 provider = str(payload.get("provider") or prev.get("provider") or "deepseek").strip().lower()
                 if provider not in preset_map:
                     provider = "custom"
@@ -3310,6 +3319,13 @@ class ConsoleState:
             elif "api_key" in payload and str(payload.get("api_key") or "").strip():
                 main_secret_upd = str(payload["api_key"]).strip()
                 main_secret_url_upd = saved_base_url_box[-1] if saved_base_url_box else ""
+            else:
+                prev_url = prev_base_url_box[-1] if prev_base_url_box else ""
+                new_url = saved_base_url_box[-1] if saved_base_url_box else ""
+                if prev_url and new_url and url_origin(prev_url) != url_origin(new_url):
+                    cur_secrets = self._load_llm_secrets()
+                    if cur_secrets["api_key"] and not cur_secrets["api_key_base_url"]:
+                        main_secret_url_upd = prev_url
 
             vlm_secret_upd: str | None = None
             if payload.get("clear_vlm_api_key"):
@@ -3317,7 +3333,7 @@ class ConsoleState:
             elif "vlm_api_key" in payload and str(payload.get("vlm_api_key") or "").strip():
                 vlm_secret_upd = str(payload["vlm_api_key"]).strip()
 
-            if main_secret_upd is not None or vlm_secret_upd is not None:
+            if main_secret_upd is not None or main_secret_url_upd is not None or vlm_secret_upd is not None:
                 self._save_llm_secrets(
                     api_key=main_secret_upd,
                     api_key_base_url=main_secret_url_upd,
