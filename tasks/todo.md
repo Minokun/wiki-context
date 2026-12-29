@@ -1,7 +1,58 @@
-# Active Roadmap (`v0.6.0`): ima 只读同步源 + 搜读写闭环升级
+# Active Backlog & User-Gated Items (Post-`v0.8.22`)
+
+> 架构与记忆规范：[docs/memory-architecture.md](docs/memory-architecture.md) | 统一 MCP Hub：[docs/unified-mcp-hub-proposal.md](docs/unified-mcp-hub-proposal.md) | `v0.6.0` 方案：[docs/ima-and-v060-proposal.md](docs/ima-and-v060-proposal.md)
+
+- [ ] **Remote gateway sync**：将远端共享网关节点同步升级至 `v0.8.22+` 版本并回归验证。
+- [ ] **Microsoft Store MSIX submission**：完成 Windows MSIX 打包签名、商店元数据与提交审核。
+- [ ] **PR-4b · `M7b` 30-session human blind eval**：使用 [examples/benchmark/run_memory_blind_eval.py](examples/benchmark/run_memory_blind_eval.py) 在 30 条真实会话上完成人工盲评（目标 `SNR >= 85%`、噪声 `< 10%`）。
+- [ ] **M4 · P2-1 & P2-2**：单文档/专题一键交互式思维导图视图（Mermaid/Markmap）；会议录音转纪要（本地 Whisper / 云端 ASR）自动落库。
+
+---
+
+# Completed (`v0.8.22+`): Evolution-Aware Bi-Temporal Memory, Delta-Ops Portrait & Hardening
+
+- [x] **Bi-temporal recall & bilingual NL span anchoring**：新增 `memory_temporal.py`（`occurred_start`/`occurred_end`、`as_of`/`time_from`/`time_to`、双阶段噪声掩码与 `(?<![本这上下])周报`/`周报(?!表)` 保护、仅内侧边界偏移安全裁剪、记忆化 `_temporal_status` + `min(now, span_end)` `floor=0.85` 衰减锚定、默认开启 `1.35x`/`0.85x` 与 `WCTX_MEMORY_FUSION_NOISE_GATE` 句法噪声门控）；移除 CLI `--temporal-boost` 与 MCP `temporal_boost` 暴露参数，保留环境变量兜底。
+- [x] **Inline evolution trail & `proof_count`**：在 `MEMORY_SCHEMA_VERSION=1` 幂等加列支持 `proof_count`、`proof_refs`（`<=16`）、`evolution`（`<=2` 条，`<=160` 字符）；修复 `valid_until` 生命周期并支持 `session_id` 去重强化；`lint_memory` 增加 `inverted_occurred` 校验；`memory_dream` 保持源语言输出。
+- [x] **Lock-protected delta-ops `PORTRAIT.md`**：基于块 ID 增量操作（`<!-- blk:b-... eids=... -->`、`summary_eids`、`.index/portrait_state.json` SHA-256 清单、确定性预剪枝、最新优先排序、不动点 HTML 注释剥离）与双文件 + 确认笔记磁盘 CAS 防并发复活；支持 `--force` / `--dry-run` / `--no-llm`。
+- [x] **RSI 闭环与单次封存留出验证（`autoresearch/rsi-261229-1435`）**：`memory-defaults-v1` 单次配对留出验证 `51.8833`（`top1=0.40`）→ **`100.0`**（`top1=1.00`, `mrr=1.00`, `noise_clean=1.00`, `trap_fp=0`, `p95=2.37 ms`），`holdout-ledger.json` 保持 `SINGLE_SHOT_SEALED`（`opens_count=1`），`autoresearch/sim/memory_defaults.json` 已发布。
+- [x] **Vault MCP、Console UI 对齐与隐私/凭据源加固**（`v0.8.22+` 集成收尾分支）：
+  - `mcp_server.py`：`wiki_memory_recall` 支持 `as_of`/`time_from`/`time_to`，`wiki_remember` 支持 `occurred_start`/`occurred_end`/`session_id`，返回字段补齐 `proof_count`/`evolution`/`occurred_*`。
+  - `console.py` & `MemoryPage.tsx`：`/api/memory/list` 时间筛选与字段对齐、`/api/memory/{create,update}` 事件时间编辑、新增 `GET/POST /api/memory/portrait` 与 `PORTRAIT.md` 可视化操作面板、`×{proof_count}` 徽章与可折叠演进轨迹。
+  - LLM 凭据源 `(scheme, host, port)` 精确匹配校验、库级 `assert_vault_llm_allowed()` 外发闸门、`dream`/`portrait`/`harvester` 遵守 `incognito` 与 `private_projects`；跨平台 CI 修复（Ubuntu/macOS/Windows 与 Python 3.11/3.12/3.14）。
+
+---
+
+# Completed (`v0.8.0` – `v0.8.21`): Connectors, Auth, Unified Hub & Native Extractors
+
+- [x] **`v0.8.21`**：Windows NSIS 升级门禁、文件锁释放校验与 MCP 自动恢复。
+- [x] **`v0.8.20`**：零依赖原生脑图/流程图提取器（`.xmind`、`.mm`、`.opml`、`.mmap`、`.emmx`、`.vsdx`、`.drawio`）及 CAD（纯 Python `.dxf` + 外部转换 `.dwg`）。
+- [x] **`v0.8.19`**：Web 控制台用户名/密码登录（`admin_auth.py`，PBKDF2-HMAC-SHA256、`0o600`、首登强改、重启持久 Cookie、CSRF 与 CLI 重置）；下线语音助手网关与局域网设备配对；双层 Wiki+L2 检索优化（自适应 Wiki 预算、ACL 安全 RM3 扩展、中文 `missing_concepts` 护栏）。
+- [x] **`v0.8.18`**：钉钉群聊时间窗口与 `.doc` 下载、CSRF 自动刷新、远端主机分组控制与异步 WebView2 窗口。
+- [x] **`v0.8.17`**：零依赖原生 Axure RP（`.rp`）原型文档提取器。
+- [x] **`v0.8.15` – `v0.8.16`**：Windows 安装目录安全校验修正与 NSIS 预安装/卸载停服钩子。
+- [x] **`v0.8.14`**：统一「添加知识库」选择器，集成 NAS、SVN 与飞书扫码只读连接器。
+- [x] **`v0.8.12` – `v0.8.13`**：单组 Token 权限、自定义分组库 UI 与 ACL 互通；远端未授权库自动撤权清理及重授权自动恢复。
+- [x] **`v0.8.10` – `v0.8.11`**：P0/P1 检索与无内容增量 FTS5、PDF 水印剥离与跨页表格拼接、远端软断开；RFC1918/ULA 内网私有 LLM 允许明文 HTTP 与免密访问。
+- [x] **`v0.8.8` – `v0.8.9`**：全链路同步进度（扫描/校验/提取/索引）与耗时计时；外发文案升级为「云端模型访问」并默认允许已升级远端库。
+- [x] **`v0.8.4` – `v0.8.7`**：钉钉连接器定时增量同步（`off/1h/1d/1w/1m`）、群聊与听记结构化归档、可选隐私隔离闸门、本地只读 `wiki-dingtalk` MCP 及真实 `dws-cli` 兼容修复。
+- [x] **`v0.8.2` – `v0.8.3`**：统一只读 `wiki-kb` MCP Hub、解耦 `wiki-memory`、远端 `/v1` 联邦与 19 客户端自动迁移；Web/DGX 自动更新（GitHub 镜像容灾与进程内无缝重启）。
+- [x] **`v0.8.0` – `v0.8.1`**：钉钉文档/表格/AI 表格/听记只读集成、跨库救援与引用置顶；问答库范围选择器折叠弹窗与知识库总览/单库检视器分离。
+
+---
+
+# Completed (`v0.7.0` – `v0.7.4`): Office Document Studio, Visual Assets & Hermes Client
+
+- [x] **`v0.7.4`**：Hermes Agent 客户端自动发现、无损 YAML 同步与自动触发规则。
+- [x] **`v0.7.3`**：定时更新提醒（24 小时延后/跳过防打扰）与问答侧栏可折叠。
+- [x] **`v0.7.1` – `v0.7.2`**：多轮对话历史预算保活、零差异索引空跑修复、DOCX/PPTX 逐项内嵌原图展示（`wctx-asset`）与按需 ZIP 静态服务。
+- [x] **`v0.7.0`**：Office 文档工作室 Agent、多模态 VLM 视觉质检、懒加载 Mermaid/图表/KaTeX/表格渲染器及沙箱化纯标准库 OOXML 模板与图表引擎。
+
+---
+
+# Completed (`v0.6.0` – `v0.6.1`): ima 只读同步源 + 搜读写闭环升级
 
 > 详细方案与架构设计：[docs/ima-and-v060-proposal.md](docs/ima-and-v060-proposal.md)
-> 当前状态：`v0.6.0`（**M1 + M2 + M3**）已完成开发、全量 Review 加固与回归验证（Python 300/300、Rust Tauri check/test、Web typecheck/build 均通过），下一步推进 `v0.6.x` **M4（P2-1 思维导图 + P2-2 会议录音转纪要）**。
+> 说明：`v0.6.1` 中实验性引入的语音助手网关与局域网 6 位配对码已在 `v0.8.19` 正式移除。
 
 - [x] **M1 · P0-1 问答「图文并茂」原图内嵌展示**：`assistant_tools.py` 透传并合并 `visual_assets` + `GET /api/assistant/visual-asset` 权限校验接口 + `VisualAssetStrip.tsx` & `AskHomePage.tsx` 回答内嵌缩略图与高清灯箱。
 - [x] **M1 · P0-2 问答「边问边记」一键沉淀**：`POST /api/assistant/save-note` 支持一键将问答结论带出处存为指定本地库 Markdown 笔记（严格写入 `wiki_root`，自动触发 `rebuild_index`）或写入第 4 层记忆，前端新增「沉淀」按钮与弹窗。
@@ -11,7 +62,7 @@
   - [x] 前端 `VaultsPage.tsx` 新增「连接腾讯 ima（只读同步）」入口与手动同步与断开控制。
 - [x] **M3 · P1-1 网页 / 公众号 URL 一键入库**：`src/wiki_context/web_import.py` + `POST /api/vaults/import-url` + 正文/公众号抽取转 Markdown + URL 哈希去重 + `VaultsPage.tsx` 批量粘贴链接入库弹窗。
 - [x] **M3 · P1-2 深度研究 / 复杂任务报告模式**：`deep_research_answer()` 三阶段编排（大纲与子问题拆解 → 多轮跨库深检 → 长报告综合）+ `src/wiki_context/report_export.py` + `POST /api/assistant/export-report`（Markdown / 纯标准库 Word `.docx`）+ 问答页「快速问答 / 深度报告」切换与一键导出按钮。
-- [ ] **M4 · P2-1 & P2-2（`v0.6.x`）**：单文档/专题一键交互式思维导图（Mermaid/Markmap）；会议录音转纪要（本地 Whisper / 云端 ASR）自动落库。
+- [x] **`v0.6.1` 稳定性加固**：问答运行循环收敛、SQLite 连接泄漏修复、内存/助理预算与独立网关配置加固（Python 300/300+ 全量通过）。
 
 ---
 

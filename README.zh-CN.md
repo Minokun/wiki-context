@@ -192,6 +192,13 @@
 3. **无锁高并发与原子热更新**：读线程通过 `threading.local()` + `?mode=ro&immutable=1` 打开分代快照 `gen-<id>/bm25.sqlite`；`wctx sync` 或 `wctx index` 发布新快照时原子替换 `current.json`，旧快照自动进入 30 秒优雅排空队列，服务全程零中断、零锁竞争。
 4. **纵深安全防护**：出站文本自动脱敏（拦截 `PRIVATE KEY`、`sk-...`、`AKIA...`、`Bearer`、`Cookie`）、`O_NOFOLLOW` 防符号链接越界读取、敏感库强校验开关（`sensitive: true`）以及 Token/ACL 保存即热生效。
 
+### `v0.8.x` 核心新特性
+
+1. **原生文档提取器扩展（`v0.8.17`–`v0.8.20`）**：零依赖支持 Axure RP 原型（`.rp`）、思维导图与工程流程图（`.xmind`、`.mm`、`.opml`、`.mmap`、`.emmx`、`.vsdx`、`.drawio`）及纯 Python ASCII DXF 图纸（`.dxf`，支持 GBK/MIF/`%%c` 解码），`.dwg` 自动调用 `WCTX_DWG_CONVERTER_CMD`、`dwg2dxf` 或 `ODAFileConverter` 转换。
+2. **Web 控制台账号密码登录（`v0.8.19`）**：内置零依赖 PBKDF2-HMAC-SHA256 认证（`admin_auth.json`，`0600` 权限），支持首次登录强制改密、重启持久 HMAC 会话 Cookie、CSRF 防护、按 IP 限流与 CLI 密码重置。
+3. **双时间轴与演进感知记忆（`v0.8.22+`）**：支持事件时间（`occurred_start`/`occurred_end`）、时点回放与区间查询（`as_of`/`time_from`/`time_to`）、默认开启的中英双语自然语言时间识别与仅内侧边界偏移安全裁剪、以区间终点锚定的衰减排序（`floor=0.85`）、内联 `evolution` 演进轨迹与 `proof_count` 强化计数、默认开启的句法融合噪声门控，以及单库 MCP 与控制台 UI 全链路对齐。
+4. **并发锁保护的增量 `PORTRAIT.md`（`v0.8.22+`）**：独立只读用户画像采用块 ID 增量操作、内联 `<!-- blk:... eids=... -->` 证据锚点、SHA-256 清单、确定性预剪枝与双文件 + 确认笔记磁盘 CAS，支持控制台一键增量更新、强制重建与无模型纯本地生成。
+
 ---
 
 ## 60 秒快速开始
@@ -790,6 +797,7 @@ pip install certifi
 
 ## 详细技术文档
 
+- [统一 Agent 记忆架构、双时间轴检索与增量画像 `PORTRAIT.md`（EN）](docs/memory-architecture.md)
 - [v0.5.12 → v0.6.x 问题诊断、已落地优化与后续演进方案（评审定稿）](docs/optimization-proposal-v0512.md)
 - [检索引擎技术先进性与核心突破报告（对比 Elasticsearch / 向量 RAG + 5 万切片实测）](docs/retrieval-breakthroughs.zh-CN.md)
 - [核心架构与五步确定性检索供料原理](docs/architecture.md)
