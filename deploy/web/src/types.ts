@@ -441,7 +441,38 @@ export interface MemoryItem {
   tags: string[];
   text: string;
   access_count?: number;
+  proof_count?: number;
+  evolution?: string[];
+  occurred_start?: string;
+  occurred_end?: string;
   file: string;
+}
+
+export interface MemoryPortraitInfo {
+  exists: boolean;
+  path: string;
+  content: string;
+  summary: string;
+  updated_at: string;
+  manifest?: Record<string, unknown> | null;
+}
+
+export interface MemoryPortraitReport extends MemoryPortraitInfo {
+  dry_run?: boolean;
+  noop?: boolean;
+  skipped?: boolean;
+  reason?: string;
+  cas_conflict?: boolean;
+  byte_identical?: boolean;
+  wrote_portrait?: boolean;
+  wrote_state?: boolean;
+  portrait_path?: string;
+  summary_chars?: number;
+  confirmed_count?: number;
+  evidence_ids?: string[];
+  deferred_ids?: string[];
+  unaddressed_ids?: string[];
+  warnings?: string[];
 }
 
 export interface MemoryCoreInfo {
