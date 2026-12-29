@@ -5248,21 +5248,39 @@ class MemoryEngine:
                 except ValueError:
                     nl_span_bounds = None
 
-        def _temporal_mult(n: MemoryNote) -> float:
+        t_status_cache: dict[str, str] = {}
+
+        def _temporal_status(n: MemoryNote) -> str:
+            """Memoized 'match' | 'mismatch' | 'none' check against extracted NL span."""
             if not temporal_boost_active or nl_span_bounds is None:
-                return 1.0
+                return "none"
+            cached = t_status_cache.get(n.note_id)
+            if cached is not None:
+                return cached
             ev_sp = note_event_span(n)
             if ev_sp is None:
-                return 1.0
+                t_status_cache[n.note_id] = "none"
+                return "none"
             try:
                 ev_s = parse_temporal_bound(ev_sp[0], role="start")
                 ev_e = parse_temporal_bound(ev_sp[1], role="end")
             except ValueError:
-                return 1.0
+                t_status_cache[n.note_id] = "none"
+                return "none"
             if spans_overlap(ev_s, ev_e, nl_span_bounds[0], nl_span_bounds[1]):
                 nl_temporal_match_ids.add(n.note_id)
+                t_status_cache[n.note_id] = "match"
+                return "match"
+            t_status_cache[n.note_id] = "mismatch"
+            return "mismatch"
+
+        def _temporal_mult(n: MemoryNote) -> float:
+            st = _temporal_status(n)
+            if st == "match":
                 return 1.35
-            return 0.85
+            if st == "mismatch":
+                return 0.85
+            return 1.0
 
         if not self._db_path.is_file():
             return []
@@ -5295,7 +5313,18 @@ class MemoryEngine:
                 anchor_ts = n.occurred_end or n.occurred_start
             else:
                 anchor_ts = _latest_activity_iso(n.last_accessed_at, n.updated_at, n.created_at)
-            decay = _recency_decay(n.kind, anchor_ts, now, pinned=n.pinned)
+            if temporal_boost_active and nl_span_bounds is not None and _temporal_status(n) == "match":
+                # Anchor decay to span end (never after now) with floor=0.85 to keep intra-window recency
+                # while eliminating cross-year age penalty on explicitly requested historical periods
+                decay = _recency_decay(
+                    n.kind,
+                    anchor_ts,
+                    min(now, nl_span_bounds[1]),
+                    pinned=n.pinned,
+                    floor=0.85,
+                )
+            else:
+                decay = _recency_decay(n.kind, anchor_ts, now, pinned=n.pinned)
             reinf = 1.0 + 0.05 * min(n.access_count, 6)
             p_status = (proj_lifecycles.get(n.project) or {}).get("status", "active") if (not self.flat_layout and n.scope == "project" and n.project) else "active"
             dormant_mult = 0.75 if p_status == "dormant" else 1.0
