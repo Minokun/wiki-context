@@ -5,8 +5,10 @@ import {
   type ExportArtifactFormat,
 } from "../platform/adapter";
 import { isStaleCsrfError } from "../utils/csrf";
+import { buildMemoryListQuery, type MemoryListTemporalParams } from "../utils/memoryHelpers";
 
 export { isStaleCsrfError };
+export type { MemoryListTemporalParams };
 import type {
   GroupVaultMap,
   AgentArtifactEvent,
@@ -51,6 +53,8 @@ import type {
   MemoryDreamReport,
   MemoryItem,
   MemoryLintReport,
+  MemoryPortraitInfo,
+  MemoryPortraitReport,
   MemoryProjectInfo,
   NasBrowseEntry,
   NasStatusResponse,
@@ -1450,7 +1454,15 @@ export const api = {
     }>("/api/clients/reload-stale", {}),
 
   // Memory
-  listMemory: (vault_id: string, status = "all", kind = "all", q = "", scope = "all", sort = "default") =>
+  listMemory: (
+    vault_id: string,
+    status = "all",
+    kind = "all",
+    q = "",
+    scope = "all",
+    sort = "default",
+    temporal?: MemoryListTemporalParams,
+  ) =>
     requestJson<{
       vault_id?: string;
       vault_name?: string;
@@ -1459,7 +1471,15 @@ export const api = {
       items?: MemoryItem[];
       notes?: MemoryItem[];
     }>(
-      `/api/memory/list?vault_id=${encodeURIComponent(vault_id)}&status=${encodeURIComponent(status)}&kind=${encodeURIComponent(kind)}&scope=${encodeURIComponent(scope)}&q=${encodeURIComponent(q)}&sort=${encodeURIComponent(sort)}`,
+      `/api/memory/list?${buildMemoryListQuery({
+        vault_id,
+        status,
+        kind,
+        scope,
+        q,
+        sort,
+        temporal,
+      })}`,
     ),
   createMemory: (payload: {
     vault_id: string;
@@ -1474,6 +1494,8 @@ export const api = {
     why?: string;
     pinned?: boolean;
     expires_at?: string;
+    occurred_start?: string;
+    occurred_end?: string;
     supersedes?: string;
     auto_supersede?: boolean;
   }) =>
@@ -1501,12 +1523,20 @@ export const api = {
     why?: string;
     pinned?: boolean;
     expires_at?: string;
+    occurred_start?: string;
+    occurred_end?: string;
   }) => requestJson<MemoryItem>("/api/memory/update", payload),
   deleteMemory: (vault_id: string, note_id: string) =>
     requestJson<{ deleted: boolean }>("/api/memory/delete", { vault_id, note_id }),
   importMemory: (vault_id: string, items: unknown[]) =>
     requestJson<{ imported_count: number }>("/api/memory/import", { vault_id, items }),
   getMemoryCore: () => requestJson<MemoryCoreInfo>("/api/memory/core"),
+  getMemoryPortrait: () => requestJson<MemoryPortraitInfo>("/api/memory/portrait"),
+  generateMemoryPortrait: (payload?: {
+    force?: boolean;
+    dry_run?: boolean;
+    no_llm?: boolean;
+  }) => requestJson<MemoryPortraitReport>("/api/memory/portrait", payload || {}),
   saveMemorySettings: (memory_mcp_enabled: boolean, sync_clients = false) =>
     requestJson<{ memory_mcp_enabled: boolean; sync_results?: unknown[] }>("/api/memory/settings", {
       memory_mcp_enabled,

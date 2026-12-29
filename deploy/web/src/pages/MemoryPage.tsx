@@ -2,20 +2,29 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   Archive,
+  Calendar,
   Check,
   ChevronDown,
   ChevronRight,
   Edit3,
   Eye,
   FolderArchive,
+  History,
   Plus,
   RefreshCw,
   Sparkles,
   Trash2,
   Upload,
+  UserCheck,
   X,
 } from "lucide-react";
 import { api } from "../api/client";
+import { MemoryPortraitPanel } from "../components/MemoryPortraitPanel";
+import {
+  formatOccurredRange,
+  formatProofBadge,
+  toDateInputValue,
+} from "../utils/memoryHelpers";
 import { formatShanghaiDateTime } from "../utils/time";
 import type {
   ClientInfo,
@@ -24,6 +33,7 @@ import type {
   MemoryDreamReport,
   MemoryItem,
   MemoryLintReport,
+  MemoryPortraitInfo,
   MemoryProjectInfo,
   VaultInfo,
 } from "../types";
@@ -119,12 +129,18 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({
   const [kindFilter, setKindFilter] = useState("all");
   const [sortBy, setSortBy] = useState<MemorySortOption>("updated_desc");
   const [queryText, setQueryText] = useState("");
+  const [asOf, setAsOf] = useState("");
+  const [timeFrom, setTimeFrom] = useState("");
+  const [timeTo, setTimeTo] = useState("");
   const [loading, setLoading] = useState(false);
 
   const [mcpEnabled, setMcpEnabled] = useState(memoryMcpEnabled);
   const [memoryRoot, setMemoryRoot] = useState("");
   const [coreMd, setCoreMd] = useState("");
   const [showCore, setShowCore] = useState(false);
+  const [portrait, setPortrait] = useState<MemoryPortraitInfo | null>(null);
+  const [showPortrait, setShowPortrait] = useState(false);
+  const [expandedEvolutionIds, setExpandedEvolutionIds] = useState<Record<string, boolean>>({});
 
   const [editingId, setEditingId] = useState<string | null>(null);
   const [formKind, setFormKind] = useState("auto");
@@ -135,6 +151,10 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({
   const [formWhy, setFormWhy] = useState("");
   const [formTags, setFormTags] = useState("");
   const [formSources, setFormSources] = useState("");
+  const [formOccurredStart, setFormOccurredStart] = useState("");
+  const [formOccurredEnd, setFormOccurredEnd] = useState("");
+  const [origOccurredStartDate, setOrigOccurredStartDate] = useState("");
+  const [origOccurredEndDate, setOrigOccurredEndDate] = useState("");
   const [formPinned, setFormPinned] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [aiFilledText, setAiFilledText] = useState("");
@@ -179,7 +199,7 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({
   const loadMemories = useCallback(async () => {
     setLoading(true);
     try {
-      const [res, coreRes, cflRes, projRes] = await Promise.all([
+      const [res, coreRes, cflRes, projRes, portraitRes] = await Promise.all([
         api.listMemory(
           targetId,
           statusFilter,
@@ -187,10 +207,16 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({
           queryText,
           isGlobal ? scopeFilter : "all",
           sortBy,
+          {
+            as_of: asOf || undefined,
+            time_from: timeFrom || undefined,
+            time_to: timeTo || undefined,
+          },
         ),
         api.getMemoryCore().catch(() => null),
         api.listMemoryConflicts(targetId, "open").catch(() => null),
         isGlobal ? api.listMemoryProjects().catch(() => null) : Promise.resolve(null),
+        isGlobal ? api.getMemoryPortrait().catch(() => null) : Promise.resolve(null),
       ]);
       setItems(Array.isArray(res.items) ? res.items : Array.isArray(res.notes) ? res.notes : []);
       setCounts(res.counts || {});
@@ -209,16 +235,33 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({
       } else if (!isGlobal) {
         setProjects([]);
       }
+      if (isGlobal) {
+        setPortrait(portraitRes);
+      } else {
+        setPortrait(null);
+      }
     } catch (e) {
       onToast("error", e instanceof Error ? e.message : String(e));
     } finally {
       setLoading(false);
     }
-  }, [targetId, statusFilter, kindFilter, queryText, isGlobal, scopeFilter, sortBy, onToast]);
+  }, [
+    targetId,
+    statusFilter,
+    kindFilter,
+    queryText,
+    isGlobal,
+    scopeFilter,
+    sortBy,
+    asOf,
+    timeFrom,
+    timeTo,
+    onToast,
+  ]);
 
   useEffect(() => {
     void loadMemories();
-  }, [targetId, statusFilter, kindFilter, scopeFilter, sortBy]);
+  }, [targetId, statusFilter, kindFilter, scopeFilter, sortBy, asOf, timeFrom, timeTo]);
 
   const resetForm = () => {
     setEditingId(null);
@@ -230,6 +273,10 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({
     setFormWhy("");
     setFormTags("");
     setFormSources("");
+    setFormOccurredStart("");
+    setFormOccurredEnd("");
+    setOrigOccurredStartDate("");
+    setOrigOccurredEndDate("");
     setFormPinned(false);
     setShowAdvanced(false);
     setAiFilledText("");
@@ -247,6 +294,12 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({
     setFormWhy(m.why || "");
     setFormTags((m.tags || []).join(", "));
     setFormSources((m.related_sources || []).join(", "));
+    const occStart = toDateInputValue(m.occurred_start);
+    const occEnd = toDateInputValue(m.occurred_end);
+    setFormOccurredStart(occStart);
+    setFormOccurredEnd(occEnd);
+    setOrigOccurredStartDate(occStart);
+    setOrigOccurredEndDate(occEnd);
     setFormPinned(Boolean(m.pinned));
     setShowAdvanced(true);
     setAiFilledText("");
@@ -291,6 +344,10 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({
   const handleSubmit = async () => {
     const rawText = formText.trim();
     if (!rawText) return;
+    if (formOccurredStart && formOccurredEnd && formOccurredStart > formOccurredEnd) {
+      onToast("error", "事件开始日期不能晚于结束日期");
+      return;
+    }
     setBusy("save");
     try {
       if (editingId) {
@@ -304,6 +361,12 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({
           triggers: splitCsv(formTriggers),
           why: formWhy.trim(),
           tags: splitCsv(formTags),
+          ...(formOccurredStart !== origOccurredStartDate
+            ? { occurred_start: formOccurredStart.trim() }
+            : {}),
+          ...(formOccurredEnd !== origOccurredEndDate
+            ? { occurred_end: formOccurredEnd.trim() }
+            : {}),
           ...(isGlobal ? { pinned: formPinned } : { related_sources: splitCsv(formSources) }),
         });
         onToast("success", "已更新记忆");
@@ -327,6 +390,8 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({
           triggers: manualTriggers,
           why: formWhy.trim() || undefined,
           tags: manualTags,
+          ...(formOccurredStart.trim() ? { occurred_start: formOccurredStart.trim() } : {}),
+          ...(formOccurredEnd.trim() ? { occurred_end: formOccurredEnd.trim() } : {}),
           ...(isGlobal
             ? { pinned: formPinned ? true : undefined }
             : { related_sources: splitCsv(formSources) }),
@@ -579,6 +644,20 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({
               <Eye className="h-3.5 w-3.5" />
               {showCore ? "收起 CORE.md" : "查看 CORE.md"}
             </button>
+            {isGlobal && (
+              <button
+                type="button"
+                onClick={() => setShowPortrait((v) => !v)}
+                className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
+                  showPortrait
+                    ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                    : "border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--ink-secondary)] hover:bg-[var(--bg-muted)]"
+                }`}
+              >
+                <UserCheck className="h-3.5 w-3.5" />
+                {showPortrait ? "收起画像" : "查看画像"}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setShowImport((v) => !v)}
@@ -607,6 +686,8 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({
                 setDreamReport(null);
                 if (next !== "__global__") {
                   setShowProjects(false);
+                  setShowPortrait(false);
+                  setPortrait(null);
                 }
               }}
               className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-semibold text-[var(--ink-primary)]"
@@ -709,6 +790,18 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({
               {coreMd || "暂无核心记忆"}
             </pre>
           </div>
+        )}
+
+        {isGlobal && (
+          <MemoryPortraitPanel
+            portrait={portrait}
+            expanded={showPortrait}
+            onToggleExpanded={() => setShowPortrait((v) => !v)}
+            llmReady={Boolean(llmCompiler?.ready)}
+            onOpenAgentConfig={onOpenAgentConfig}
+            onPortraitUpdated={(next) => setPortrait(next)}
+            onToast={onToast}
+          />
         )}
 
         {showImport && (
@@ -1098,6 +1191,8 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({
                 (formTriggers.trim() ? 1 : 0) +
                 (formWhy.trim() ? 1 : 0) +
                 (formTags.trim() ? 1 : 0) +
+                (formOccurredStart.trim() ? 1 : 0) +
+                (formOccurredEnd.trim() ? 1 : 0) +
                 (!isGlobal && formSources.trim() ? 1 : 0) +
                 (isGlobal && formPinned ? 1 : 0);
               return (
@@ -1135,6 +1230,48 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({
                         placeholder="原因 / 纠偏背景（可选）"
                         className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs text-[var(--ink-primary)]"
                       />
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                        <label className="space-y-1 text-[11px] text-[var(--ink-secondary)]">
+                          <span className="flex items-center justify-between">
+                            <span>事件开始日期（可选）</span>
+                            {formOccurredStart && (
+                              <button
+                                type="button"
+                                onClick={() => setFormOccurredStart("")}
+                                className="text-[10.5px] text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                              >
+                                清空
+                              </button>
+                            )}
+                          </span>
+                          <input
+                            type="date"
+                            value={formOccurredStart}
+                            onChange={(e) => setFormOccurredStart(e.target.value)}
+                            className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--ink-primary)]"
+                          />
+                        </label>
+                        <label className="space-y-1 text-[11px] text-[var(--ink-secondary)]">
+                          <span className="flex items-center justify-between">
+                            <span>事件结束日期（可选）</span>
+                            {formOccurredEnd && (
+                              <button
+                                type="button"
+                                onClick={() => setFormOccurredEnd("")}
+                                className="text-[10.5px] text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                              >
+                                清空
+                              </button>
+                            )}
+                          </span>
+                          <input
+                            type="date"
+                            value={formOccurredEnd}
+                            onChange={(e) => setFormOccurredEnd(e.target.value)}
+                            className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--ink-primary)]"
+                          />
+                        </label>
+                      </div>
                       {!isGlobal && (
                         <input
                           value={formSources}
@@ -1249,6 +1386,62 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({
               />
             </div>
 
+            <div className="flex flex-wrap items-center gap-2 rounded-lg border border-[var(--border-default)] bg-[var(--bg-subtle)]/60 px-2.5 py-2 text-[11px]">
+              <span className="inline-flex items-center gap-1 font-medium text-[var(--ink-secondary)]">
+                <Calendar className="h-3.5 w-3.5 text-[var(--ink-muted)]" />
+                时间筛选
+              </span>
+              <label className="inline-flex items-center gap-1.5 text-[var(--ink-secondary)]" title="只看该日期及之前生效的记忆">
+                <span>当时视角</span>
+                <input
+                  type="date"
+                  aria-label="当时视角日期"
+                  value={asOf}
+                  onChange={(e) => setAsOf(e.target.value)}
+                  className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] text-[var(--ink-primary)]"
+                />
+              </label>
+              <label className="inline-flex items-center gap-1.5 text-[var(--ink-secondary)]" title="筛选事件时间不早于该日期的记忆">
+                <span>事件起</span>
+                <input
+                  type="date"
+                  aria-label="事件开始日期筛选"
+                  value={timeFrom}
+                  onChange={(e) => setTimeFrom(e.target.value)}
+                  className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] text-[var(--ink-primary)]"
+                />
+              </label>
+              <label className="inline-flex items-center gap-1.5 text-[var(--ink-secondary)]" title="筛选事件时间不晚于该日期的记忆">
+                <span>事件止</span>
+                <input
+                  type="date"
+                  aria-label="事件结束日期筛选"
+                  value={timeTo}
+                  onChange={(e) => setTimeTo(e.target.value)}
+                  className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] text-[var(--ink-primary)]"
+                />
+              </label>
+              {(asOf || timeFrom || timeTo) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAsOf("");
+                    setTimeFrom("");
+                    setTimeTo("");
+                  }}
+                  className="ml-auto inline-flex items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] text-[var(--ink-secondary)] hover:bg-[var(--bg-muted)]"
+                >
+                  <X className="h-3 w-3" />
+                  清空时间
+                </button>
+              )}
+              {timeFrom && timeTo && timeFrom > timeTo && (
+                <span className="w-full text-[11px] text-amber-700 dark:text-amber-300">
+                  开始日期晚于结束日期，请核对时间范围
+                </span>
+              )}
+            </div>
+
             {loading ? (
               <div className="rounded-xl border border-[var(--border-default)] p-8 text-center text-xs text-[var(--ink-muted)]">
                 加载中...
@@ -1259,7 +1452,12 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({
               </div>
             ) : (
               <div className="space-y-2.5">
-                {items.map((m) => (
+                {items.map((m) => {
+                  const proofBadge = formatProofBadge(m.proof_count);
+                  const occurredLabel = formatOccurredRange(m.occurred_start, m.occurred_end);
+                  const evolutionList = Array.isArray(m.evolution) ? m.evolution : [];
+                  const evoOpen = Boolean(expandedEvolutionIds[m.note_id]);
+                  return (
                   <div
                     key={m.note_id}
                     title={m.note_id}
@@ -1280,6 +1478,23 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({
                         >
                           {KIND_LABELS[m.kind] || m.kind}
                         </span>
+                        {proofBadge && (
+                          <span
+                            title={`已被独立印证 ${m.proof_count} 次`}
+                            className="rounded-full bg-emerald-100 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300"
+                          >
+                            {proofBadge}
+                          </span>
+                        )}
+                        {occurredLabel && (
+                          <span
+                            title={`事件发生时间：${m.occurred_start || "未指定"} ~ ${m.occurred_end || "未指定"}`}
+                            className="inline-flex items-center gap-1 rounded bg-sky-50 px-1.5 py-0.5 text-[11px] text-sky-800 dark:bg-sky-950/50 dark:text-sky-300"
+                          >
+                            <Calendar className="h-3 w-3" />
+                            {occurredLabel}
+                          </span>
+                        )}
                         {m.scope && m.scope !== "vault" && (
                           <span className="rounded bg-[var(--bg-muted)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--ink-secondary)]">
                             {m.scope}
@@ -1419,8 +1634,40 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({
                         ))}
                       </div>
                     )}
+                    {evolutionList.length > 0 && (
+                      <div className="mt-2 border-t border-[var(--border-subtle)] pt-2">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedEvolutionIds((prev) => ({
+                              ...prev,
+                              [m.note_id]: !prev[m.note_id],
+                            }))
+                          }
+                          className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+                        >
+                          {evoOpen ? (
+                            <ChevronDown className="h-3 w-3" />
+                          ) : (
+                            <ChevronRight className="h-3 w-3" />
+                          )}
+                          <History className="h-3 w-3 text-[var(--ink-muted)]" />
+                          演变记录（{evolutionList.length}）
+                        </button>
+                        {evoOpen && (
+                          <ul className="mt-1.5 space-y-1 border-l-2 border-[var(--border-default)] pl-3 text-[11px] text-[var(--ink-secondary)]">
+                            {evolutionList.map((entry, idx) => (
+                              <li key={`${m.note_id}-evo-${idx}`} className="leading-relaxed">
+                                {entry}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    )}
                   </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>
