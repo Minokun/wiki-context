@@ -39,6 +39,7 @@ from .memory_temporal import (
     note_has_explicit_occurred,
     parse_temporal_bound,
     spans_overlap,
+    strip_query_temporal_span,
 )
 from .search import encode_fts_token, tokenize, tokenize_query
 from .state_lock import atomic_write_text, file_lock, replace_with_retry
@@ -5061,7 +5062,7 @@ class MemoryEngine:
         as_of: str = "",
         time_from: str = "",
         time_to: str = "",
-        temporal_boost: bool = False,
+        temporal_boost: bool = True,
         dormant_days: int = DEFAULT_PROJECT_DORMANT_DAYS,
         limit: int = 12,
         record_access: bool = False,
@@ -5223,11 +5224,13 @@ class MemoryEngine:
         temporal_boost_active = (
             bool(temporal_boost)
             and temporal_on
-            and _env_flag_enabled("WCTX_MEMORY_TEMPORAL_BOOST", False)
+            and _env_flag_enabled("WCTX_MEMORY_TEMPORAL_BOOST", True)
             and (not explicit_window)
         )
+        q_span = None
         nl_span_bounds: tuple[dt.datetime, dt.datetime] | None = None
         nl_temporal_match_ids: set[str] = set()
+        fts_query = q_clean
         if temporal_boost_active:
             q_span = extract_query_temporal_span(q_clean, now=now)
             if q_span is not None:
@@ -5236,6 +5239,12 @@ class MemoryEngine:
                         parse_temporal_bound(q_span.start_iso, role="start"),
                         parse_temporal_bound(q_span.end_iso, role="end"),
                     )
+                    stripped_q = strip_query_temporal_span(q_clean, q_span)
+                    if stripped_q and stripped_q != q_clean:
+                        fts_query = stripped_q
+                        q_toks, q_groups = tokenize_query(fts_query)
+                        q_tok_set = set(q_toks)
+                        q_low = fts_query.lower()
                 except ValueError:
                     nl_span_bounds = None
 
@@ -5260,7 +5269,13 @@ class MemoryEngine:
         try:
             with self._open_ro() as con:
                 fts_allowed = list(pool_by_id.keys()) if (explicit_window and len(pool_by_id) < len(notes_map)) else None
-                fts_scores = self._fts_probe_scores(con, q_clean, limit=80, allowed_ids=fts_allowed)
+                fts_scores = self._fts_probe_scores(con, fts_query, limit=80, allowed_ids=fts_allowed)
+                if not fts_scores and fts_query != q_clean:
+                    fts_query = q_clean
+                    q_toks, q_groups = tokenize_query(q_clean)
+                    q_tok_set = set(q_toks)
+                    q_low = q_clean.lower()
+                    fts_scores = self._fts_probe_scores(con, q_clean, limit=80, allowed_ids=fts_allowed)
         except sqlite3.Error:
             return []
 
@@ -5828,7 +5843,7 @@ class MemoryStore:
         as_of: str = "",
         time_from: str = "",
         time_to: str = "",
-        temporal_boost: bool = False,
+        temporal_boost: bool = True,
         limit: int = 12,
         policy=None,
         principal=None,

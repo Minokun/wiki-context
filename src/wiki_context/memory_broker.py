@@ -61,7 +61,8 @@ _BARE_URL_RE = re.compile(r"^https?://\S+$")
 
 
 def _fusion_noise_gate_enabled() -> bool:
-    return bool(_env_flag("WCTX_MEMORY_FUSION_NOISE_GATE"))
+    flag = _env_flag("WCTX_MEMORY_FUSION_NOISE_GATE")
+    return True if flag is None else flag
 
 
 def resolve_config_dir(config_dir: Path | str | None = None) -> Path:

@@ -211,10 +211,6 @@ MEMORY_TOOLS_SPEC: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Optional inclusive event window end (ISO-8601 or YYYY-MM-DD).",
                 },
-                "temporal_boost": {
-                    "type": "boolean",
-                    "description": "Opt-in soft boost for natural-language temporal cues (only active when WCTX_MEMORY_TEMPORAL_BOOST=1).",
-                },
                 "limit": {
                     "type": "integer",
                     "description": "Max items to return (default 12, max 50).",
@@ -779,7 +775,7 @@ class GlobalMemoryService:
         as_of = str(args.get("as_of") or "").strip()
         time_from = str(args.get("time_from") or "").strip()
         time_to = str(args.get("time_to") or "").strip()
-        temporal_boost = bool(args.get("temporal_boost"))
+        temporal_boost = True if "temporal_boost" not in args else bool(args.get("temporal_boost"))
         include_vaults = True if args.get("include_vaults") is None else bool(args.get("include_vaults"))
         vault_filter = str(args.get("vault") or "").strip()
         limit = max(1, min(int(args.get("limit") or 12), 50))

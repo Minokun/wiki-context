@@ -245,7 +245,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_m_rec.add_argument("--as-of", default="", help="Point-in-time snapshot (ISO-8601 or YYYY-MM-DD)")
     p_m_rec.add_argument("--time-from", default="", help="Inclusive event window start (ISO-8601 or YYYY-MM-DD)")
     p_m_rec.add_argument("--time-to", default="", help="Inclusive event window end (ISO-8601 or YYYY-MM-DD)")
-    p_m_rec.add_argument("--temporal-boost", action="store_true", help="Enable soft NL temporal boost (requires WCTX_MEMORY_TEMPORAL_BOOST=1)")
     p_m_rec.add_argument("--vault", help="Query a specific vault instead of global memory")
     p_m_rec.add_argument("--config-dir", help="Config directory when using global memory")
 
@@ -864,7 +863,6 @@ def main(argv: list[str] | None = None) -> int:
                     as_of=getattr(args, "as_of", ""),
                     time_from=getattr(args, "time_from", ""),
                     time_to=getattr(args, "time_to", ""),
-                    temporal_boost=bool(getattr(args, "temporal_boost", False)),
                     limit=args.limit,
                     record_access=False,
                 )

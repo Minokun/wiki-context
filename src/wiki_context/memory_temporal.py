@@ -39,7 +39,7 @@ _CJK_NON_TEMPORAL_COMPOUND_RE = re.compile(
     r"(?:目前|提前|售前|当前|空前|删去|除去|失去|免去|抹去|省去|减去|"
     r"年龄|年轻(?!量|化|微)|年薪|年税|年假|年度|年报(?!了|的|过)|"
     r"如今|当今|脚本|根本|版本|原本|样本|副本|成本|文本|账本|读本|"
-    r"月份|月度|月报|月票|月亮|月球|周围|周期|周边|周转|周报|周年)"
+    r"月份|月度|月报|月票|月亮|月球|周围|周期|周边|周转|(?<![本这上下])周报|周年)"
 )
 
 _CN_DIGIT_MAP: dict[str, int] = {
@@ -61,6 +61,8 @@ class TemporalSpan:
     end_iso: str
     confidence: float
     matched_text: str
+    start_idx: int = -1
+    end_idx: int = -1
 
 
 def format_shanghai_iso(ts: dt.datetime) -> str:
@@ -298,6 +300,8 @@ def extract_query_temporal_span(query: str, *, now: dt.datetime | None = None) -
             end_iso=format_shanghai_iso(e_dt),
             confidence=conf,
             matched_text=q[m.start():m.end()],
+            start_idx=m.start(),
+            end_idx=m.end(),
         )
 
     # 1. Compound relative-year + quarter ("去年Q2", "今年三季度", "last year's Q2")
@@ -466,3 +470,36 @@ def extract_query_temporal_span(query: str, *, now: dt.datetime | None = None) -
             return _emit(s_dt, e_dt, 0.86, m)
 
     return None
+
+
+_STRIP_EDGE_CONNECTORS_ZH_RE = re.compile(r"^(?:的|期间|前后|之间|左右)+|(?:的|期间|前后|之间|左右)+$")
+_STRIP_EDGE_PREPS_EN_RE = re.compile(r"^(?:from|in|on|during|for|of|since|at)\b\s*|\s*\b(?:from|in|on|during|for|of|since|at)$", re.I)
+
+
+def strip_query_temporal_span(query: str, span: TemporalSpan | None) -> str:
+    """Strip a matched temporal span using exact offsets without truncating CJK words.
+
+    Falls back to the original query when stripping leaves fewer than 2 non-space chars.
+    """
+    q = (query or "").strip()
+    if not q or span is None or not span.matched_text:
+        return q
+    if 0 <= span.start_idx < span.end_idx <= len(q):
+        start_i, end_i = span.start_idx, span.end_idx
+    else:
+        start_i = q.find(span.matched_text)
+        if start_i < 0:
+            return q
+        end_i = start_i + len(span.matched_text)
+    before = q[:start_i].strip(" \t\r\n,.;:!?，。；：！？、/|-")
+    after = q[end_i:].strip(" \t\r\n,.;:!?，。；：！？、/|-")
+    before = _STRIP_EDGE_PREPS_EN_RE.sub("", before).strip()
+    after = _STRIP_EDGE_PREPS_EN_RE.sub("", after).strip()
+    after = re.sub(r"^(?:的|期间|前后|之间|左右)+", "", after).strip()
+    before = re.sub(r"(?:的|期间|前后|之间|左右)+$", "", before).strip()
+    cleaned = f"{before} {after}".strip() if (before and after) else (before or after)
+    cleaned = _STRIP_EDGE_CONNECTORS_ZH_RE.sub("", cleaned).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if len(re.sub(r"\s+", "", cleaned)) < 2:
+        return q
+    return cleaned
