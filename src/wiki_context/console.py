@@ -546,8 +546,23 @@ from .lint import lint_vault
 from .indexer import compute_vault_storage_bytes, rebuild_index
 from .mcp_server import _is_catalog_ref, scrub_secrets
 from .net import describe_trust_store, is_private_or_local_llm_url, resolve_llm_api_key, validate_llm_base_url
-from .memory import MemoryEngine, MemoryNote, MemoryStore, resolve_project_key, resolve_project_local_path
-from .memory_dream import draft_memory_fields, dream_memory, enrich_memory_note
+from .memory import (
+    MemoryEngine,
+    MemoryNote,
+    MemoryStore,
+    is_project_private,
+    load_privacy_policy,
+    resolve_project_key,
+    resolve_project_local_path,
+)
+from .memory_dream import (
+    draft_memory_fields,
+    dream_memory,
+    enrich_memory_note,
+    generate_portrait,
+    read_portrait_summary,
+    url_origin,
+)
 from .ops import detect_stale_mcp_processes, run_doctor
 from .office_preview import inspect_office_file, render_office_preview
 from .ooxml_builder import build_docx, build_pptx, build_xlsx
@@ -2617,20 +2632,28 @@ class ConsoleState:
     # -- Built-in AI Compiler Agent & LLM Credentials ----------------------- #
 
     def _load_llm_secrets(self) -> dict[str, str]:
+        empty = {
+            "api_key": "",
+            "api_key_base_url": "",
+            "vlm_api_key": "",
+            "assistant_api_key": "",
+            "assistant_vlm_api_key": "",
+        }
         if not self.llm_secret_file.is_file():
-            return {"api_key": "", "vlm_api_key": "", "assistant_api_key": "", "assistant_vlm_api_key": ""}
+            return empty
         try:
             d = json.loads(self.llm_secret_file.read_text(encoding="utf-8"))
             if isinstance(d, dict):
                 return {
                     "api_key": str(d.get("api_key") or "").strip(),
+                    "api_key_base_url": str(d.get("api_key_base_url") or d.get("base_url") or "").strip(),
                     "vlm_api_key": str(d.get("vlm_api_key") or "").strip(),
                     "assistant_api_key": str(d.get("assistant_api_key") or "").strip(),
                     "assistant_vlm_api_key": str(d.get("assistant_vlm_api_key") or "").strip(),
                 }
         except (OSError, ValueError):
             pass
-        return {"api_key": "", "vlm_api_key": "", "assistant_api_key": "", "assistant_vlm_api_key": ""}
+        return empty
 
     def _load_llm_secret(self) -> str:
         return self._load_llm_secrets()["api_key"]
@@ -2639,6 +2662,7 @@ class ConsoleState:
         self,
         *,
         api_key: str | None = None,
+        api_key_base_url: str | None = None,
         vlm_api_key: str | None = None,
         assistant_api_key: str | None = None,
         assistant_vlm_api_key: str | None = None,
@@ -2646,6 +2670,12 @@ class ConsoleState:
         with file_lock(self.state_lock_file, blocking=True):
             cur = self._load_llm_secrets()
             next_main = cur["api_key"] if api_key is None else api_key.strip()
+            if not next_main:
+                next_main_url = ""
+            elif api_key_base_url is not None:
+                next_main_url = api_key_base_url.strip().rstrip("/")
+            else:
+                next_main_url = cur["api_key_base_url"]
             next_vlm = cur["vlm_api_key"] if vlm_api_key is None else vlm_api_key.strip()
             next_asst = cur["assistant_api_key"] if assistant_api_key is None else assistant_api_key.strip()
             next_asst_vlm = (
@@ -2656,6 +2686,7 @@ class ConsoleState:
                 {
                     "version": 1,
                     "api_key": next_main,
+                    "api_key_base_url": next_main_url,
                     "vlm_api_key": next_vlm,
                     "assistant_api_key": next_asst,
                     "assistant_vlm_api_key": next_asst_vlm,
@@ -2682,6 +2713,7 @@ class ConsoleState:
             cfg = data.get("llm_compiler") if isinstance(data.get("llm_compiler"), dict) else {}
             secrets_map = self._load_llm_secrets()
             saved_key = secrets_map["api_key"]
+            saved_key_url = secrets_map["api_key_base_url"]
             vlm_saved_key = secrets_map["vlm_api_key"]
 
         preset_map = {p["id"]: p for p in LLM_PROVIDER_PRESETS}
@@ -2708,11 +2740,15 @@ class ConsoleState:
         skip_csv = cfg["skip_csv"] if isinstance(cfg.get("skip_csv"), bool) else True
         project_rollup = cfg["project_rollup"] if isinstance(cfg.get("project_rollup"), bool) else True
 
+        expected_key_origin = url_origin(saved_key_url) if saved_key_url else url_origin(base_url)
+        cur_origin = url_origin(base_url)
+        key_origin_ok = bool(expected_key_origin is not None and cur_origin is not None and expected_key_origin == cur_origin)
+        eff_saved_key = saved_key if key_origin_ok else ""
         env_key = resolve_llm_api_key(base_url, protocol=protocol)
 
-        eff_key = saved_key or env_key
+        eff_key = eff_saved_key or env_key
         key_optional = (provider == "local") or is_private_or_local_llm_url(base_url)
-        key_source = "saved" if saved_key else ("env" if env_key else ("local" if key_optional else "none"))
+        key_source = "saved" if eff_saved_key else ("env" if env_key else ("local" if key_optional else "none"))
         main_ready = bool(base_url and model and (eff_key or key_optional))
 
         supports_vision = bool(cfg.get("supports_vision", False))
@@ -2725,7 +2761,9 @@ class ConsoleState:
         asr_cmd = str(cfg.get("asr_cmd") or "").strip()
 
         vlm_eff_base = vlm_base_url or base_url
-        vlm_same_endpoint = (not vlm_base_url) or (vlm_base_url == base_url)
+        vlm_same_endpoint = (not vlm_base_url) or (
+            url_origin(vlm_base_url) is not None and url_origin(vlm_base_url) == cur_origin
+        )
         vlm_env_key = resolve_llm_api_key(vlm_eff_base, protocol=vlm_protocol, vlm=True) if vlm_eff_base else ""
         vlm_eff_key = vlm_saved_key or vlm_env_key or (eff_key if vlm_same_endpoint else "")
         vlm_key_optional = bool(vlm_eff_base and is_private_or_local_llm_url(vlm_eff_base))
@@ -2813,9 +2851,11 @@ class ConsoleState:
             disable_thinking = bool(acfg.get("disable_thinking", provider == "local"))
 
             env_key = resolve_llm_api_key(base_url, protocol=protocol) if base_url else ""
-            # Reuse compiler saved key only if explicitly pointing to the exact same base_url and no dedicated key saved
+            # Reuse compiler saved key only if explicitly pointing to the exact same (scheme, host, port) origin
             same_as_compiler = bool(
-                base_url and base_url == str(compiler_rt.get("base_url") or "").strip().rstrip("/")
+                base_url
+                and url_origin(base_url) is not None
+                and url_origin(base_url) == url_origin(str(compiler_rt.get("base_url") or ""))
             )
             eff_key = saved_asst_key or env_key or (str(compiler_rt.get("api_key") or "") if same_as_compiler else "")
             key_optional = (provider == "local") or (bool(base_url) and is_private_or_local_llm_url(base_url))
@@ -3151,10 +3191,20 @@ class ConsoleState:
 
     def save_llm_compiler_config(self, payload: dict[str, Any]) -> dict[str, Any]:
         preset_map = {p["id"]: p for p in LLM_PROVIDER_PRESETS}
+        prev_base_url_box: list[str] = []
+        saved_base_url_box: list[str] = []
         with self._lock:
             def _mut(tx: _StateTx) -> None:
                 data = tx.console
                 prev = data.get("llm_compiler") if isinstance(data.get("llm_compiler"), dict) else {}
+                prev_provider = str(prev.get("provider") or "deepseek").strip().lower()
+                if prev_provider not in preset_map:
+                    prev_provider = "custom"
+                prev_preset = preset_map[prev_provider]
+                prev_base_url = str(
+                    prev.get("base_url") or prev_preset["base_url"] or "https://api.deepseek.com/v1"
+                ).strip().rstrip("/")
+                prev_base_url_box.append(prev_base_url)
                 provider = str(payload.get("provider") or prev.get("provider") or "deepseek").strip().lower()
                 if provider not in preset_map:
                     provider = "custom"
@@ -3254,6 +3304,7 @@ class ConsoleState:
                     "asr_cmd": asr_cmd,
                     "updated_at": _now_iso(),
                 }
+                saved_base_url_box.append(base_url)
 
             self._mutate_state(_mut)
             self._compile_plan_cache.clear()
@@ -3261,10 +3312,20 @@ class ConsoleState:
             self._tool_support_cache.clear()
 
             main_secret_upd: str | None = None
+            main_secret_url_upd: str | None = None
             if payload.get("clear_api_key"):
                 main_secret_upd = ""
+                main_secret_url_upd = ""
             elif "api_key" in payload and str(payload.get("api_key") or "").strip():
                 main_secret_upd = str(payload["api_key"]).strip()
+                main_secret_url_upd = saved_base_url_box[-1] if saved_base_url_box else ""
+            else:
+                prev_url = prev_base_url_box[-1] if prev_base_url_box else ""
+                new_url = saved_base_url_box[-1] if saved_base_url_box else ""
+                if prev_url and new_url and url_origin(prev_url) != url_origin(new_url):
+                    cur_secrets = self._load_llm_secrets()
+                    if cur_secrets["api_key"] and not cur_secrets["api_key_base_url"]:
+                        main_secret_url_upd = prev_url
 
             vlm_secret_upd: str | None = None
             if payload.get("clear_vlm_api_key"):
@@ -3272,8 +3333,12 @@ class ConsoleState:
             elif "vlm_api_key" in payload and str(payload.get("vlm_api_key") or "").strip():
                 vlm_secret_upd = str(payload["vlm_api_key"]).strip()
 
-            if main_secret_upd is not None or vlm_secret_upd is not None:
-                self._save_llm_secrets(api_key=main_secret_upd, vlm_api_key=vlm_secret_upd)
+            if main_secret_upd is not None or main_secret_url_upd is not None or vlm_secret_upd is not None:
+                self._save_llm_secrets(
+                    api_key=main_secret_upd,
+                    api_key_base_url=main_secret_url_upd,
+                    vlm_api_key=vlm_secret_upd,
+                )
 
         rt_after = self._resolve_llm_runtime()
         if rt_after.get("ready"):
@@ -11102,7 +11167,7 @@ class ConsoleState:
         cfg: VaultConfig = info["cfg"]
         max_bytes = max(1024 * 1024, int(cfg.max_source_bytes or 50 * 1024 * 1024))
         try:
-            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
             fd = os.open(str(fpath), flags)
             try:
                 st = os.fstat(fd)
@@ -12672,6 +12737,10 @@ class ConsoleState:
             "tags": list(n.tags),
             "text": n.text,
             "access_count": n.access_count,
+            "proof_count": int(getattr(n, "proof_count", 1) or 1),
+            "evolution": list(getattr(n, "evolution", ()) or ()),
+            "occurred_start": str(getattr(n, "occurred_start", "") or ""),
+            "occurred_end": str(getattr(n, "occurred_end", "") or ""),
             "file": str(n.file_path),
         }
 
@@ -12692,25 +12761,65 @@ class ConsoleState:
         scope: str = "all",
         query: str = "",
         sort: str = "default",
+        as_of: str = "",
+        time_from: str = "",
+        time_to: str = "",
     ) -> dict[str, Any]:
         eng, vname, notes_dir = self._memory_engine_for(vault_id)
-        st_arg = None if status in {"", "all"} else status
-        sc_arg = None if scope in {"", "all"} else scope
-        notes = eng.list_notes(status=st_arg, scope=sc_arg, include_expired=True, sort=sort)
-        q_low = query.strip().lower()
+        as_of_s = (as_of or "").strip()
+        tf_s = (time_from or "").strip()
+        tt_s = (time_to or "").strip()
         filtered: list[dict[str, Any]] = []
-        for n in notes:
-            if kind not in {"", "all"} and n.kind != kind:
-                continue
-            if q_low:
-                hay = (
-                    f"{n.note_id} {n.text} {n.why} {n.project} "
-                    f"{' '.join(n.triggers)} {' '.join(n.entities)} "
-                    f"{' '.join(n.tags)} {' '.join(n.related_sources)}"
-                ).lower()
-                if q_low not in hay:
+        if as_of_s or tf_s or tt_s:
+            sc_arg = "vault" if eng.flat_layout else ("all" if scope in {"", "all"} else scope)
+            kd_arg = None if kind in {"", "all"} else kind
+            inc_hist = status in {"", "all", "superseded", "consolidated", "archived"}
+            hits = eng.recall(
+                query.strip(),
+                scope=sc_arg,
+                kind=kd_arg,
+                include_history=inc_hist,
+                include_dormant=True,
+                as_of=as_of_s,
+                time_from=tf_s,
+                time_to=tt_s,
+                limit=50,
+                record_access=False,
+            )
+            notes_t = [n for n, _sc in hits]
+            if status in {"superseded", "consolidated", "archived"}:
+                notes_t = [n for n in notes_t if n.status == status]
+            sort_mode = (sort or "default").strip().lower()
+            if not query.strip() and sort_mode in {"updated_desc", "time_desc", "updated_asc", "time_asc", "created_desc", "created_asc"}:
+                rev = sort_mode.endswith("_desc")
+                if sort_mode.startswith("created_"):
+                    notes_t.sort(
+                        key=lambda x: (parse_iso_epoch(x.created_at), parse_iso_epoch(x.updated_at or x.created_at), x.note_id),
+                        reverse=rev,
+                    )
+                else:
+                    notes_t.sort(
+                        key=lambda x: (parse_iso_epoch(x.updated_at or x.created_at), parse_iso_epoch(x.created_at), x.note_id),
+                        reverse=rev,
+                    )
+            filtered = [self._serialize_note_item(n) for n in notes_t]
+        else:
+            st_arg = None if status in {"", "all"} else status
+            sc_arg = None if scope in {"", "all"} else scope
+            notes = eng.list_notes(status=st_arg, scope=sc_arg, include_expired=True, sort=sort)
+            q_low = query.strip().lower()
+            for n in notes:
+                if kind not in {"", "all"} and n.kind != kind:
                     continue
-            filtered.append(self._serialize_note_item(n))
+                if q_low:
+                    hay = (
+                        f"{n.note_id} {n.text} {n.why} {n.project} "
+                        f"{' '.join(n.triggers)} {' '.join(n.entities)} "
+                        f"{' '.join(n.tags)} {' '.join(n.related_sources)}"
+                    ).lower()
+                    if q_low not in hay:
+                        continue
+                filtered.append(self._serialize_note_item(n))
 
         counts = {"active": 0, "superseded": 0, "consolidated": 0, "archived": 0, "errata": 0, "pinned": 0}
         for n in eng.list_notes(status=None, include_expired=True):
@@ -12745,6 +12854,8 @@ class ConsoleState:
         why: str = "",
         pinned: bool | None = None,
         expires_at: str = "",
+        occurred_start: str = "",
+        occurred_end: str = "",
         supersedes: str = "",
         auto_supersede: bool = True,
         author: str = "console",
@@ -12769,6 +12880,8 @@ class ConsoleState:
             why=why,
             pinned=pinned,
             expires_at=expires_at,
+            occurred_start=occurred_start,
+            occurred_end=occurred_end,
             supersedes=supersedes,
             auto_supersede=auto_supersede,
             author=author or "console",
@@ -12803,6 +12916,8 @@ class ConsoleState:
         why: str | None = None,
         pinned: bool | None = None,
         expires_at: str | None = None,
+        occurred_start: str | None = None,
+        occurred_end: str | None = None,
     ) -> dict[str, Any]:
         eng, _, _ = self._memory_engine_for(vault_id)
         proj_val = project
@@ -12823,6 +12938,8 @@ class ConsoleState:
             why=why,
             pinned=pinned,
             expires_at=expires_at,
+            occurred_start=occurred_start,
+            occurred_end=occurred_end,
         )
         if updated is None:
             raise KeyError(f"Memory note '{note_id}' not found")
@@ -12887,6 +13004,89 @@ class ConsoleState:
         eng, _, _ = self._memory_engine_for(vault_id or "__global__")
         return eng.resolve_conflict(conflict_id, decision, reason=reason)
 
+    def get_memory_portrait(self) -> dict[str, Any]:
+        eng = self._global_memory_engine()
+        portrait_p = eng.root_dir / "PORTRAIT.md"
+        state_p = eng.root_dir / ".index" / "portrait_state.json"
+        exists = portrait_p.is_file()
+        content = ""
+        if exists:
+            try:
+                content = portrait_p.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                content = ""
+        manifest_obj: dict[str, Any] | None = None
+        if state_p.is_file():
+            try:
+                loaded = json.loads(state_p.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(loaded, dict):
+                    manifest_obj = loaded
+            except (OSError, ValueError):
+                manifest_obj = None
+        summary = read_portrait_summary(eng.root_dir) if exists else ""
+        updated_at = ""
+        if content:
+            m_lu = re.search(r">\s*Last updated:\s*([^|\n]+)", content)
+            if m_lu:
+                raw_lu = m_lu.group(1).strip()
+                updated_at = to_shanghai_iso(raw_lu) or raw_lu
+        if not updated_at and isinstance(manifest_obj, dict):
+            raw_le = str(manifest_obj.get("last_evaluated_at") or "").strip()
+            if raw_le:
+                updated_at = to_shanghai_iso(raw_le) or raw_le
+        return {
+            "exists": exists,
+            "path": str(portrait_p),
+            "content": content,
+            "summary": summary,
+            "updated_at": updated_at,
+            "manifest": manifest_obj,
+        }
+
+    def generate_memory_portrait(
+        self,
+        *,
+        force: bool = False,
+        dry_run: bool = False,
+        no_llm: bool = False,
+    ) -> dict[str, Any]:
+        eng = self._global_memory_engine()
+        use_llm = not bool(no_llm)
+        llm_kwargs: dict[str, Any] = {}
+        eff_use_llm = False
+        if use_llm:
+            rt = self._resolve_llm_runtime()
+            if rt.get("ready"):
+                eff_use_llm = True
+                llm_kwargs = {
+                    "model": rt["model"],
+                    "base_url": rt["base_url"],
+                    "api_key": rt.get("api_key") or "",
+                    "protocol": rt["protocol"],
+                    "disable_thinking": bool(rt.get("disable_thinking")),
+                    "max_tokens": min(2048, int(rt.get("max_tokens") or 1024)),
+                }
+        rep = generate_portrait(
+            eng,
+            config_dir=self.config_dir,
+            dry_run=dry_run,
+            use_llm=eff_use_llm,
+            force=force,
+            **llm_kwargs,
+        )
+        fresh = self.get_memory_portrait()
+        if dry_run:
+            return {
+                **fresh,
+                **rep,
+                "exists": fresh["exists"],
+                "path": fresh["path"],
+                "content": fresh["content"],
+                "updated_at": fresh["updated_at"],
+                "manifest": fresh["manifest"],
+            }
+        return {**rep, **fresh}
+
     def dream_memories(
         self,
         vault_id: str,
@@ -12899,6 +13099,8 @@ class ConsoleState:
         if not rt.get("ready"):
             raise ValueError("尚未配置整理大模型（请先在「整理模型设置」中配置 API Key 与模型）")
         eng, vname, _ = self._memory_engine_for(vault_id)
+        if eng.flat_layout and eng.cfg is not None:
+            assert_vault_llm_allowed(eng.cfg, rt["base_url"], vault_id=vault_id, config_dir=self.config_dir)
         rep = dream_memory(
             eng,
             model=rt["model"],
@@ -12911,6 +13113,7 @@ class ConsoleState:
             scope=scope,
             project=project,
             dry_run=dry_run,
+            vault_id=vault_id,
         )
         rep["vault_id"] = vault_id
         rep["vault_name"] = vname
@@ -12929,6 +13132,17 @@ class ConsoleState:
         if not rt.get("ready"):
             raise ValueError("尚未配置整理大模型（请先在「整理模型设置」中配置 API Key 与模型）")
         is_global = vault_id in {"__global__", "global", "wiki-memory", ""}
+        if not is_global:
+            eng, _, _ = self._memory_engine_for(vault_id)
+            if eng.cfg is not None:
+                assert_vault_llm_allowed(eng.cfg, rt["base_url"], vault_id=vault_id, config_dir=self.config_dir)
+        else:
+            if load_privacy_policy(config_dir=self.config_dir).get("incognito_active"):
+                raise PermissionError("隐私模式已开启，已阻止调用外部大模型自动补全记忆")
+            if project:
+                pk, _, _ = resolve_project_key(project)
+                if is_project_private(pk or project, config_dir=self.config_dir, project_path=project):
+                    raise PermissionError(f"项目 '{project}' 已标记为隐私项目，已阻止调用大模型自动补全")
         return draft_memory_fields(
             text,
             is_global=is_global,
@@ -12958,6 +13172,8 @@ class ConsoleState:
         if not rt.get("ready"):
             raise ValueError("尚未配置整理大模型（请先在「整理模型设置」中配置 API Key 与模型）")
         eng, _, _ = self._memory_engine_for(vault_id)
+        if eng.flat_layout and eng.cfg is not None:
+            assert_vault_llm_allowed(eng.cfg, rt["base_url"], vault_id=vault_id, config_dir=self.config_dir)
         res = enrich_memory_note(
             eng,
             note_id,
@@ -12971,6 +13187,7 @@ class ConsoleState:
             disable_thinking=bool(rt.get("disable_thinking")),
             max_tokens=min(1024, int(rt.get("max_tokens") or 1024)),
             config_dir=self.config_dir,
+            vault_id=vault_id,
         )
         out = self._serialize_note_item(res["note"])
         out["ai_draft"] = res["draft"]
@@ -16049,13 +16266,29 @@ def create_console_server(
                         sc_f = (qs.get("scope") or ["all"])[0]
                         q_f = (qs.get("q") or [""])[0]
                         sort_f = (qs.get("sort") or ["default"])[0]
+                        as_of_f = (qs.get("as_of") or [""])[0]
+                        tf_f = (qs.get("time_from") or [""])[0]
+                        tt_f = (qs.get("time_to") or [""])[0]
                         self._send_json(
                             200,
-                            state.list_memories(vid, status=st_f, kind=kd_f, scope=sc_f, query=q_f, sort=sort_f),
+                            state.list_memories(
+                                vid,
+                                status=st_f,
+                                kind=kd_f,
+                                scope=sc_f,
+                                query=q_f,
+                                sort=sort_f,
+                                as_of=as_of_f,
+                                time_from=tf_f,
+                                time_to=tt_f,
+                            ),
                         )
                         return
                     if path == "/api/memory/core":
                         self._send_json(200, state.get_global_memory_core())
+                        return
+                    if path == "/api/memory/portrait":
+                        self._send_json(200, state.get_memory_portrait())
                         return
                     if path == "/api/memory/projects":
                         dd_raw = (qs.get("dormant_days") or ["90"])[0]
@@ -18078,6 +18311,8 @@ def create_console_server(
                         why=str(body.get("why") or ""),
                         pinned=body.get("pinned") if isinstance(body.get("pinned"), bool) else None,
                         expires_at=str(body.get("expires_at") or ""),
+                        occurred_start=str(body.get("occurred_start") or ""),
+                        occurred_end=str(body.get("occurred_end") or ""),
                         supersedes=str(body.get("supersedes") or ""),
                         auto_supersede=bool(body.get("auto_supersede", True)),
                         author=str(body.get("author") or "console"),
@@ -18101,6 +18336,8 @@ def create_console_server(
                         why=body.get("why"),
                         pinned=body.get("pinned") if isinstance(body.get("pinned"), bool) else None,
                         expires_at=body.get("expires_at"),
+                        occurred_start=body.get("occurred_start"),
+                        occurred_end=body.get("occurred_end"),
                     )
                     self._send_json(200, res)
                     return
@@ -18173,35 +18410,60 @@ def create_console_server(
                     self._send_json(200, res)
                     return
 
+                if path == "/api/memory/portrait":
+                    try:
+                        res = state.generate_memory_portrait(
+                            force=bool(body.get("force", False)),
+                            dry_run=bool(body.get("dry_run", False)),
+                            no_llm=bool(body.get("no_llm", False)),
+                        )
+                    except PermissionError as exc:
+                        self._send_json(403, {"error": str(exc)})
+                        return
+                    self._send_json(200, res)
+                    return
+
                 if path == "/api/memory/dream":
-                    res = state.dream_memories(
-                        str(body.get("vault_id") or "__global__"),
-                        dry_run=bool(body.get("dry_run", False)),
-                        scope=body.get("scope"),
-                        project=body.get("project"),
-                    )
+                    try:
+                        res = state.dream_memories(
+                            str(body.get("vault_id") or "__global__"),
+                            dry_run=bool(body.get("dry_run", False)),
+                            scope=body.get("scope"),
+                            project=body.get("project"),
+                        )
+                    except PermissionError as exc:
+                        self._send_json(403, {"error": str(exc)})
+                        return
                     self._send_json(200, res)
                     return
 
                 if path == "/api/memory/autofill":
-                    res = state.autofill_memory(
-                        str(body.get("vault_id") or "__global__"),
-                        text=str(body.get("text") or ""),
-                        scope=str(body.get("scope") or ""),
-                        project=str(body.get("project") or ""),
-                        existing_kind=str(body.get("existing_kind") or ""),
-                    )
+                    try:
+                        res = state.autofill_memory(
+                            str(body.get("vault_id") or "__global__"),
+                            text=str(body.get("text") or ""),
+                            scope=str(body.get("scope") or ""),
+                            project=str(body.get("project") or ""),
+                            existing_kind=str(body.get("existing_kind") or ""),
+                        )
+                    except PermissionError as exc:
+                        self._send_json(403, {"error": str(exc)})
+                        return
                     self._send_json(200, res)
                     return
 
                 if path == "/api/memory/enrich":
-                    res = state.enrich_memory(
-                        str(body.get("vault_id") or "__global__"),
-                        str(body.get("note_id") or ""),
-                        auto_kind=bool(body.get("auto_kind", True)),
-                        auto_pinned=bool(body.get("auto_pinned", True)),
-                        overwrite_existing=bool(body.get("overwrite_existing", False)),
-                    )
+                    try:
+                        res = state.enrich_memory(
+                            str(body.get("vault_id") or "__global__"),
+                            str(body.get("note_id") or ""),
+                            auto_kind=bool(body.get("auto_kind", True)),
+                            auto_pinned=bool(body.get("auto_pinned", True)),
+                            overwrite_existing=bool(body.get("overwrite_existing", False)),
+                        )
+                    except PermissionError as exc:
+                        self._send_json(403, {"error": str(exc)})
+                        return
                     self._send_json(200, res)
                     return
 
