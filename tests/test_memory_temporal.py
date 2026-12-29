@@ -475,6 +475,73 @@ class TestBiTemporalRecallAndParity(unittest.TestCase):
         self.assertEqual(scores3, sorted(scores3, reverse=True))
         self.assertLess(ids3.index(n_fb2.note_id), ids3.index(n_boost.note_id))
 
+    def test_default_on_stripping_intra_window_and_no_ui_switches(self) -> None:
+        from wiki_context.memory_mcp import MEMORY_TOOLS_SPEC
+        from wiki_context.memory_temporal import strip_query_temporal_span
+
+        # Inner-edge-only offset-safe stripping preserves CJK words & outer EN prepositions
+        strip_cases = [
+            ("2026年 内部网络", "内部网络"),
+            ("去年 中间件故障", "中间件故障"),
+            ("去年 初始化异常", "初始化异常"),
+            ("去年 前后端联调", "前后端联调"),
+            ("今年 左右声道问题", "左右声道问题"),
+            ("2026年 期间费用核算", "期间费用核算"),
+            ("2026年 的确出错", "的确出错"),
+            ("2026-06-01 log in", "log in"),
+            ("2026-06-01 turn on", "turn on"),
+            ("去年Q2的故障", "故障"),
+            ("check `2026-06-01` for 2026-06-01 outage", "check `2026-06-01` outage"),
+            ("上周报表导出修复", "报表导出修复"),
+        ]
+        for q, expected in strip_cases:
+            sp = extract_query_temporal_span(q, now=FIXED_NOW)
+            assert sp is not None, f"Expected span for {q!r}"
+            self.assertEqual(strip_query_temporal_span(q, sp), expected, f"Mismatch for {q!r}")
+
+        # 周报 masking: 上周报表 parses 上周, while 本周报模板 and 周转周报模板 stay masked
+        self.assertIsNotNone(extract_query_temporal_span("上周报表导出修复", now=FIXED_NOW))
+        self.assertIsNone(extract_query_temporal_span("本周报模板", now=FIXED_NOW))
+        self.assertIsNone(extract_query_temporal_span("周转周报模板", now=FIXED_NOW))
+
+        # Default-ON temporal recall (no env var, no kwarg) preserves intra-window recency order
+        os.environ.pop("WCTX_MEMORY_TEMPORAL_BOOST", None)
+        mem_root = self.root / "mem_def_on"
+        eng = MemoryEngine(mem_root, flat_layout=False)
+        for i in range(12):
+            eng.save(f"Background catalog entry {i} for idf stability", kind="fact", scope="global", auto_merge=False)
+        n_jan, _ = eng.save(
+            "Gateway latency tuning reduced p99 in winter.",
+            kind="episode",
+            scope="global",
+            auto_merge=False,
+            occurred_start="2026-01-05",
+            occurred_end="2026-01-05",
+        )
+        n_dec, _ = eng.save(
+            "Gateway latency tuning reduced p99 in winter.",
+            kind="episode",
+            scope="global",
+            auto_merge=False,
+            occurred_start="2026-12-20",
+            occurred_end="2026-12-20",
+        )
+        hits = eng.recall("今年 gateway latency tuning", scope="all", limit=5, record_access=False)
+        self.assertEqual([n.note_id for n, _ in hits[:2]], [n_dec.note_id, n_jan.note_id])
+        self.assertGreater(hits[0][1], hits[1][1])
+
+        # MCP schema no longer exposes opt-in temporal_boost; CLI recall no longer exposes --temporal-boost
+        rec_tool = next(t for t in MEMORY_TOOLS_SPEC if t["name"] == "memory_recall")
+        self.assertNotIn("temporal_boost", rec_tool["inputSchema"]["properties"])
+        cfg_dir = self.root / "cfg_noswitch"
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cli_main(["memory", "recall", "gateway", "--config-dir", str(cfg_dir)])
+        self.assertEqual(rc, 0)
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                cli_main(["memory", "recall", "gateway", "--temporal-boost", "--config-dir", str(cfg_dir)])
+
 
 if __name__ == "__main__":
     unittest.main()

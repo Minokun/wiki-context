@@ -39,7 +39,7 @@ _CJK_NON_TEMPORAL_COMPOUND_RE = re.compile(
     r"(?:目前|提前|售前|当前|空前|删去|除去|失去|免去|抹去|省去|减去|"
     r"年龄|年轻(?!量|化|微)|年薪|年税|年假|年度|年报(?!了|的|过)|"
     r"如今|当今|脚本|根本|版本|原本|样本|副本|成本|文本|账本|读本|"
-    r"月份|月度|月报|月票|月亮|月球|周围|周期|周边|周转|(?<![本这上下])周报|周年)"
+    r"月份|月度|月报|月票|月亮|月球|周围|周期|周边|周转|(?:(?<![本这上下])周报|周报(?!表))|周年)"
 )
 
 _CN_DIGIT_MAP: dict[str, int] = {
@@ -472,13 +472,14 @@ def extract_query_temporal_span(query: str, *, now: dt.datetime | None = None) -
     return None
 
 
-_STRIP_EDGE_CONNECTORS_ZH_RE = re.compile(r"^(?:的|期间|前后|之间|左右)+|(?:的|期间|前后|之间|左右)+$")
-_STRIP_EDGE_PREPS_EN_RE = re.compile(r"^(?:from|in|on|during|for|of|since|at)\b\s*|\s*\b(?:from|in|on|during|for|of|since|at)$", re.I)
+_INNER_PREPS_BEFORE_RE = re.compile(r"(?:\s+|^)(?:from|in|on|during|for|of|since|at)$", re.I)
+_INNER_PREPS_AFTER_RE = re.compile(r"^(?:from|in|on|during|for|of|since|at)(?:\s+|$)", re.I)
 
 
 def strip_query_temporal_span(query: str, span: TemporalSpan | None) -> str:
-    """Strip a matched temporal span using exact offsets without truncating CJK words.
+    """Strip a matched temporal span using exact offsets and inner edges only.
 
+    Never strips outer query edges or multi-char CJK words like 前后端/左右/期间/的确.
     Falls back to the original query when stripping leaves fewer than 2 non-space chars.
     """
     q = (query or "").strip()
@@ -491,14 +492,13 @@ def strip_query_temporal_span(query: str, span: TemporalSpan | None) -> str:
         if start_i < 0:
             return q
         end_i = start_i + len(span.matched_text)
-    before = q[:start_i].strip(" \t\r\n,.;:!?，。；：！？、/|-")
-    after = q[end_i:].strip(" \t\r\n,.;:!?，。；：！？、/|-")
-    before = _STRIP_EDGE_PREPS_EN_RE.sub("", before).strip()
-    after = _STRIP_EDGE_PREPS_EN_RE.sub("", after).strip()
-    after = re.sub(r"^(?:的|期间|前后|之间|左右)+", "", after).strip()
-    before = re.sub(r"(?:的|期间|前后|之间|左右)+$", "", before).strip()
+    before = q[:start_i].rstrip(" \t\r\n,.;:!?，。；：！？、/|-").lstrip()
+    after = q[end_i:].lstrip(" \t\r\n,.;:!?，。；：！？、/|-").rstrip()
+    before = _INNER_PREPS_BEFORE_RE.sub("", before).strip()
+    after = _INNER_PREPS_AFTER_RE.sub("", after).strip()
+    before = re.sub(r"的$", "", before).strip()
+    after = re.sub(r"^的(?!确)", "", after).strip()
     cleaned = f"{before} {after}".strip() if (before and after) else (before or after)
-    cleaned = _STRIP_EDGE_CONNECTORS_ZH_RE.sub("", cleaned).strip()
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     if len(re.sub(r"\s+", "", cleaned)) < 2:
         return q

@@ -521,7 +521,7 @@ console.log("DSH_PLUGIN_OK");
         svc.tool_forget({"id": saved["id"], "reason": "cleanup"})
         self.assertEqual(pushed, [])
 
-    def test_fusion_syntactic_noise_gate_default_off(self) -> None:
+    def test_fusion_syntactic_noise_gate_default_on(self) -> None:
         from unittest.mock import patch
 
         eng, _pk, nid = self._seed_memory()
@@ -536,30 +536,33 @@ console.log("DSH_PLUGIN_OK");
         )
         broker = MemoryBroker(self.wctx_home)
         prev = os.environ.get("WCTX_MEMORY_FUSION_NOISE_GATE")
+        noisy_cases = ("", "   ", "/help", "/status-all", "https://example.com/a/b", "ok", "OK", "thx", "继续", "好的")
         try:
-            # Default OFF: trivial inputs still reach _recall (no short-circuit)
+            # Default ON (unset): drops noisy inputs without calling _recall — NO word/CJK length floors
             os.environ.pop("WCTX_MEMORY_FUSION_NOISE_GATE", None)
-            self.assertEqual([b["id"] for b in broker.fusion_lookup(EVA_QUESTION)], [nid])
-            self.assertTrue(broker.fusion_lookup("Redis 端口"))
             with patch.object(broker, "_recall", wraps=broker._recall) as spy:
-                broker.fusion_lookup("/help")
-                self.assertTrue(spy.called)
-
-            # Flag=0 matches baseline
-            os.environ["WCTX_MEMORY_FUSION_NOISE_GATE"] = "0"
-            self.assertEqual([b["id"] for b in broker.fusion_lookup(EVA_QUESTION)], [nid])
-            self.assertTrue(broker.fusion_lookup("Redis 端口"))
-            with patch.object(broker, "_recall", wraps=broker._recall) as spy:
-                broker.fusion_lookup("继续")
-                self.assertTrue(spy.called)
-
-            # Flag=1 drops empty, bare slash cmd, bare URL, exact trivial acks — NO word/CJK length floors
-            os.environ["WCTX_MEMORY_FUSION_NOISE_GATE"] = "1"
-            with patch.object(broker, "_recall", wraps=broker._recall) as spy:
-                for noisy in ("", "   ", "/help", "/status-all", "https://example.com/a/b", "ok", "OK", "thx", "继续", "好的"):
+                for noisy in noisy_cases:
                     self.assertEqual(broker.fusion_lookup(noisy), [], f"Expected noisy query dropped: {noisy!r}")
                 self.assertFalse(spy.called)
             # Real short CJK/mixed technical queries MUST stay 100% intact
+            self.assertEqual([b["id"] for b in broker.fusion_lookup(EVA_QUESTION)], [nid])
+            self.assertTrue(broker.fusion_lookup("Redis 端口"))
+
+            # Explicit flag=1 matches default-ON behavior
+            os.environ["WCTX_MEMORY_FUSION_NOISE_GATE"] = "1"
+            with patch.object(broker, "_recall", wraps=broker._recall) as spy:
+                for noisy in noisy_cases:
+                    self.assertEqual(broker.fusion_lookup(noisy), [], f"Expected noisy query dropped: {noisy!r}")
+                self.assertFalse(spy.called)
+            self.assertEqual([b["id"] for b in broker.fusion_lookup(EVA_QUESTION)], [nid])
+            self.assertTrue(broker.fusion_lookup("Redis 端口"))
+
+            # Emergency rollback flag=0 disables the gate so trivial inputs reach _recall
+            os.environ["WCTX_MEMORY_FUSION_NOISE_GATE"] = "0"
+            with patch.object(broker, "_recall", wraps=broker._recall) as spy:
+                broker.fusion_lookup("/help")
+                broker.fusion_lookup("继续")
+                self.assertEqual(spy.call_count, 2)
             self.assertEqual([b["id"] for b in broker.fusion_lookup(EVA_QUESTION)], [nid])
             self.assertTrue(broker.fusion_lookup("Redis 端口"))
         finally:
