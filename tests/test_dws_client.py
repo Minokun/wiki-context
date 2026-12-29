@@ -688,6 +688,7 @@ class TestDwsClientSecurity(unittest.TestCase):
         mgr.shutdown()
         mgr2.shutdown()
 
+    @unittest.skipIf(os.name == "nt", "POSIX os.killpg/getpgrp semantics")
     def test_terminate_pid_group_refuses_self_and_init(self) -> None:
         with mock.patch("os.killpg") as killpg_mock, mock.patch("os.kill") as kill_mock:
             _terminate_pid_group(None, None)

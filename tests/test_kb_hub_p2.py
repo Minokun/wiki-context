@@ -89,7 +89,11 @@ class TestClientsHubMigration(unittest.TestCase):
                 {"server_name": "wiki-memory", "mode": "memory", "config_dir": str(cfg_dir)},
             ]
 
-            with mock.patch.dict(os.environ, {"USER": "os_leak_user"}, clear=True):
+            clean_env = {"USER": "os_leak_user"}
+            for _k in ("HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "LOCALAPPDATA", "APPDATA", "SYSTEMROOT"):
+                if _k in os.environ:
+                    clean_env[_k] = os.environ[_k]
+            with mock.patch.dict(os.environ, clean_env, clear=True):
                 for spec in CLIENT_SPECS:
                     cpath = spec.config_path(home)
                     cpath.parent.mkdir(parents=True, exist_ok=True)

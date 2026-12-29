@@ -85,7 +85,7 @@ def file_lock(
                 except BlockingIOError as exc:
                     if not blocking or time.monotonic() >= deadline:
                         raise RuntimeError(busy_message) from exc
-                    time.sleep(0.025)
+                    time.sleep(0.004)
         else:
             assert msvcrt is not None
             fh.seek(0, os.SEEK_END)
@@ -102,7 +102,7 @@ def file_lock(
                 except OSError as exc:
                     if not blocking or time.monotonic() >= deadline:
                         raise RuntimeError(busy_message) from exc
-                    time.sleep(0.025)
+                    time.sleep(0.004)
         yield
     finally:
         if locked:

@@ -172,14 +172,13 @@ class TestOfficePreview(unittest.TestCase):
             with (
                 mock.patch("wiki_context.office_preview.resolve_external_tool", side_effect=lambda n: f"/mock/{n}"),
                 mock.patch("wiki_context.office_preview.subprocess.Popen", return_value=_SlowProc()),
-                mock.patch("wiki_context.office_preview.os.killpg" if os.name != "nt" else "wiki_context.office_preview.subprocess.Popen") as kill_mock,
+                mock.patch("wiki_context.office_preview.os.killpg" if os.name != "nt" else "wiki_context.office_preview._kill_process_group") as kill_mock,
             ):
                 res = render_office_preview(docx_p, output_dir=root / "previews", aid="doc-to", rev=0, timeout_sec=0.2)
                 self.assertFalse(res["ok"])
                 self.assertTrue(res["degraded"])
                 self.assertEqual(res["reason"], "soffice_timeout")
-                if os.name != "nt":
-                    kill_mock.assert_called_once()
+                kill_mock.assert_called_once()
 
     def test_soffice_candidate_resolution_doctor_and_pyproject(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -190,7 +189,7 @@ class TestOfficePreview(unittest.TestCase):
             home_dir.mkdir()
 
             def _only_libreoffice_app(path_obj: Path) -> bool:
-                return str(path_obj) == "/Applications/LibreOffice.app/Contents/MacOS/soffice"
+                return path_obj.as_posix() == "/Applications/LibreOffice.app/Contents/MacOS/soffice"
 
             with (
                 mock.patch("wiki_context.state_lock.shutil.which", return_value=None),
@@ -199,7 +198,8 @@ class TestOfficePreview(unittest.TestCase):
                 mock.patch("wiki_context.state_lock.os.access", return_value=True),
             ):
                 found = resolve_external_tool("soffice")
-                self.assertEqual(found, "/Applications/LibreOffice.app/Contents/MacOS/soffice")
+                self.assertIsNotNone(found)
+                self.assertEqual(Path(found).as_posix(), "/Applications/LibreOffice.app/Contents/MacOS/soffice")
 
             doc = run_doctor(config_dir=cfg_dir, client_home=home_dir)
             self.assertIn("soffice", doc["tools"])

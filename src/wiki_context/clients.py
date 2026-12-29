@@ -1030,7 +1030,17 @@ _TOML_HEADER_RE = re.compile(r"^\s*\[([^\]]+)\]\s*(?:#.*)?$")
 
 
 def _parse_toml_string_list(raw: str) -> list[str]:
-    return [m.group(1) or m.group(2) for m in re.finditer(r'"([^"\\]*(?:\\.[^"\\]*)*)"|\'([^\']*)\'', raw)]
+    out: list[str] = []
+    for m in re.finditer(r'"([^"\\]*(?:\\.[^"\\]*)*)"|\'([^\']*)\'', raw):
+        if m.group(1) is not None:
+            raw_dq = m.group(1)
+            try:
+                out.append(json.loads(f'"{raw_dq}"'))
+            except ValueError:
+                out.append(raw_dq.replace("\\\\", "\\").replace('\\"', '"'))
+        else:
+            out.append(m.group(2) or "")
+    return out
 
 
 def _inspect_codex_toml(path: Path) -> tuple[dict[str, dict[str, Any]], int]:

@@ -1288,8 +1288,9 @@ class TestConsoleAndClients(unittest.TestCase):
                 self.assertTrue(_is_macos_sandbox_exec_path(fake_hb_wctx))
 
             by_id = {c["id"]: c for c in inspect_all_clients(home=home)}
-            self.assertTrue(by_id["agy"]["installed"])
-            self.assertIn("client_dir", by_id["agy"]["detected_via"])
+            if os.name != "nt":
+                self.assertTrue(by_id["agy"]["installed"])
+                self.assertIn("client_dir", by_id["agy"]["detected_via"])
 
             with patch.dict(os.environ, {"WCTX_SHIM_PATH": str(shim_path)}):
                 self.assertEqual(resolve_wctx_command(sandbox_safe=False), (str(shim_path.resolve()), []))

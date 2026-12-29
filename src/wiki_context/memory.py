@@ -1326,49 +1326,71 @@ class MemoryEngine:
 
     # -- Filesystem scanning & Markdown parsing ----------------------------- #
 
-    def _iter_markdown_files(self) -> list[Path]:
-        if not self.root_dir.is_dir():
-            return []
-        files: list[Path] = []
-        if self.flat_layout:
-            for p in sorted(self.root_dir.glob("*.md")):
-                if p.is_file() and not p.is_symlink() and p.name not in _SYSTEM_MARKDOWN_FILES:
-                    files.append(p)
-            return files
+    def _scan_markdown_entries(self) -> list[tuple[str, str, int, int]]:
+        """Fast `os.scandir` scan returning `(rel_posix, abs_path, mtime_ns, size)` in stable order."""
+        root_s = str(self.root_dir)
+        out: list[tuple[str, str, int, int]] = []
 
-        for sub in ("global",):
-            d = self.root_dir / sub
-            if d.is_dir() and not d.is_symlink():
-                for p in sorted(d.glob("*.md")):
-                    if p.is_file() and not p.is_symlink():
-                        files.append(p)
-        for bucket in ("projects", "agents"):
-            bdir = self.root_dir / bucket
-            if bdir.is_dir() and not bdir.is_symlink():
-                for child in sorted(bdir.iterdir()):
-                    if child.is_dir() and not child.is_symlink():
-                        for p in sorted(child.glob("*.md")):
-                            if p.is_file() and not p.is_symlink():
-                                files.append(p)
-        for p in sorted(self.root_dir.glob("*.md")):
-            if p.is_file() and not p.is_symlink() and p.name not in _SYSTEM_MARKDOWN_FILES:
-                files.append(p)
-        return files
-
-    def _compute_disk_signature(self) -> tuple[str, list[tuple[Path, int]]]:
-        files = self._iter_markdown_files()
-        entries: list[tuple[Path, int]] = []
-        parts: list[str] = []
-        for p in files:
+        def _scan_dir(dir_s: str, rel_prefix: str, *, skip_system: bool = False) -> None:
             try:
-                st = p.stat()
+                with os.scandir(dir_s) as it:
+                    batch: list[tuple[str, str, int, int]] = []
+                    for entry in it:
+                        name = entry.name
+                        if not name.endswith(".md"):
+                            continue
+                        if skip_system and name in _SYSTEM_MARKDOWN_FILES:
+                            continue
+                        try:
+                            if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                                continue
+                            st = entry.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        batch.append((f"{rel_prefix}{name}", entry.path, int(st.st_mtime_ns), int(st.st_size)))
+            except OSError:
+                return
+            if batch:
+                batch.sort(key=lambda item: item[0])
+                out.extend(batch)
+
+        if not os.path.isdir(root_s):
+            return []
+        if self.flat_layout:
+            _scan_dir(root_s, "", skip_system=True)
+            return out
+
+        global_s = os.path.join(root_s, "global")
+        if os.path.isdir(global_s) and not os.path.islink(global_s):
+            _scan_dir(global_s, "global/")
+        for bucket in ("projects", "agents"):
+            b_s = os.path.join(root_s, bucket)
+            if not (os.path.isdir(b_s) and not os.path.islink(b_s)):
+                continue
+            try:
+                with os.scandir(b_s) as it:
+                    children = sorted(
+                        (e.name, e.path)
+                        for e in it
+                        if not e.is_symlink() and e.is_dir(follow_symlinks=False)
+                    )
             except OSError:
                 continue
-            mtime_ns = int(st.st_mtime_ns)
-            entries.append((p, mtime_ns))
-            rel = p.relative_to(self.root_dir).as_posix()
-            parts.append(f"{rel}:{mtime_ns}:{st.st_size}")
-        sig = hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest() if parts else "empty"
+            for cname, cpath in children:
+                _scan_dir(cpath, f"{bucket}/{cname}/")
+        _scan_dir(root_s, "", skip_system=True)
+        return out
+
+    def _iter_markdown_files(self) -> list[Path]:
+        return [Path(abs_p) for _rel, abs_p, _m, _sz in self._scan_markdown_entries()]
+
+    def _compute_disk_signature(self, *, include_entries: bool = True) -> tuple[str, list[tuple[Path, int]]]:
+        scanned = self._scan_markdown_entries()
+        if not scanned:
+            return "empty", []
+        parts = [f"{rel}:{mtime_ns}:{sz}" for rel, _abs_p, mtime_ns, sz in scanned]
+        sig = hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
+        entries = [(Path(abs_p), mtime_ns) for _rel, abs_p, mtime_ns, _sz in scanned] if include_entries else []
         return sig, entries
 
     def _parse_markdown_note(self, path: Path) -> MemoryNote | None:
@@ -2039,7 +2061,7 @@ class MemoryEngine:
             return self._sync_locked_attempt(sig, disk_entries, force_rebuild=True)
 
     def _ensure_synced(self) -> dict[str, MemoryNote]:
-        sig, _ = self._compute_disk_signature()
+        sig, _ = self._compute_disk_signature(include_entries=False)
         with self._lock:
             if self._cached_sig == sig and self._db_path.is_file():
                 return dict(self._notes_by_id)

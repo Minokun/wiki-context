@@ -831,8 +831,11 @@ class SessionWorkspaceManager:
                     f"Source path '{resolved_src}' is outside allowed roots"
                 )
 
+        if raw_src.is_symlink():
+            raise WorkspaceSecurityError(f"Refusing to follow symlink source '{raw_src}'")
         o_nofollow = getattr(os, "O_NOFOLLOW", 0)
-        flags = os.O_RDONLY | o_nofollow
+        o_binary = getattr(os, "O_BINARY", 0)
+        flags = os.O_RDONLY | o_nofollow | o_binary
         try:
             fd = os.open(str(raw_src), flags)
         except OSError as exc:
