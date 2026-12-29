@@ -184,6 +184,13 @@ Query: *"What is the Kafka partition retention period for billing events?"* (whe
 - **Lock-Free Concurrency & Atomic Hot Reload**: Readers open versioned `gen-<id>/bm25.sqlite` snapshots via `?mode=ro&immutable=1` on thread-local connections. Publishing a new index atomically swaps `current.json` and drains old snapshots over a 30-second grace window with zero dropped requests.
 - **Defense-in-Depth Security**: Automatic credential scrubbing (`PRIVATE KEY`, `sk-...`, `AKIA...`, `Bearer`, `Cookie`) before snippets leave the server, `O_NOFOLLOW` symlink-safe file reads, sensitive-vault guardrails (`sensitive: true`), and multi-vault Streamable HTTP RBAC.
 
+### What's New in `v0.8.x`
+
+- **Expanded Native Extractors (`v0.8.17`–`v0.8.20`)**: Zero-dependency extraction for Axure RP prototypes (`.rp`), mind maps and diagrams (`.xmind`, `.mm`, `.opml`, `.mmap`, `.emmx`, `.vsdx`, `.drawio`), and ASCII DXF CAD drawings (`.dxf`, with GBK/MIF/`%%c` decoding), plus `.dwg` conversion via `WCTX_DWG_CONVERTER_CMD`, LibreDWG `dwg2dxf`, or `ODAFileConverter`.
+- **Console Password Auth (`v0.8.19`)**: PBKDF2-HMAC-SHA256 username/password login for remote Web Console sessions (`admin_auth.json`, `0600`) with mandatory first-login password change, restart-persistent HMAC cookies, CSRF protection, per-IP rate limiting, and CLI password reset.
+- **Bi-Temporal & Evolution-Aware Memory (`v0.8.22+`)**: Event timestamps (`occurred_start`/`occurred_end`), point-in-time and range recall (`as_of`/`time_from`/`time_to`), default-ON bilingual (ZH/EN) NL span extraction with inner-edge-only offset-safe stripping and span-end-anchored recency decay (`floor=0.85`), compact inline `evolution` trails and `proof_count` reinforcement, a default-ON syntactic fusion noise gate, and vault MCP / Console UI parity.
+- **Lock-Protected Delta-Ops `PORTRAIT.md` (`v0.8.22+`)**: Standalone read-only user portrait maintained incrementally via block-ID delta operations, inline `<!-- blk:... eids=... -->` citations, SHA-256 manifest state, deterministic pruning, dual-file + confirmed-note disk CAS, and `--no-llm` / `--force` / `--dry-run` Console controls.
+
 ---
 
 ## 60-Second Quickstart
@@ -782,6 +789,7 @@ Resolution order: `WCTX_CA_BUNDLE` → `SSL_CERT_FILE` → bundled `certifi` →
 
 ## Documentation
 
+- [Unified Agent Memory v2, Bi-Temporal Recall & Delta-Ops Portrait](docs/memory-architecture.md)
 - [v0.5.12 → v0.6.x Optimization Architecture Spec & Roadmap (Reviewed, ZH)](docs/optimization-proposal-v0512.md)
 - [Retrieval Engine Technical Advancement & Breakthroughs (vs. Elasticsearch / Vector RAG)](docs/retrieval-breakthroughs.md)
 - [Architecture & 5-Step Retrieval Design](docs/architecture.md)
