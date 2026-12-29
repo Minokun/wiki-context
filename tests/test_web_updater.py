@@ -163,7 +163,7 @@ class TestVersionAndRestartHelpers(unittest.TestCase):
                 "--allow-remote-admin",
                 "--watch-stdin-eof",
                 "--vault",
-                "kb1=/data/kb1",
+                f"kb1={Path('/data/kb1')}",
             ],
         )
 

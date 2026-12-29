@@ -16,6 +16,8 @@ import time
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Callable, Sequence
+from urllib.parse import urlparse
+from urllib.request import url2pathname
 
 from . import __version__
 from .config import VaultConfig, compute_vault_policy_key
@@ -636,7 +638,12 @@ class GlobalMemoryService:
             first = roots[0]
             uri = str(first.get("uri") or "") if isinstance(first, dict) else ""
             if uri.startswith("file://"):
-                self._init_root_hint = uri[7:]
+                parsed = urlparse(uri)
+                if parsed.scheme == "file":
+                    netloc = f"//{parsed.netloc}" if parsed.netloc and parsed.netloc.lower() != "localhost" else ""
+                    self._init_root_hint = url2pathname(f"{netloc}{parsed.path}")
+                else:
+                    self._init_root_hint = uri[7:]
 
     def _resolve_project_with_path(self, explicit_project: str | None = None) -> tuple[str, str, str, str]:
         if explicit_project and explicit_project.strip():

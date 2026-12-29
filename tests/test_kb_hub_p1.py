@@ -473,6 +473,7 @@ class TestLiveRemoteFederationAndGateway(unittest.TestCase):
 
 
 class TestOpsStaleProcessRegex(unittest.TestCase):
+    @unittest.skipIf(sys.platform == "win32", "ps-based stale process scan is POSIX-only")
     def test_detect_stale_mcp_processes_matches_hub_memory_and_legacy_serve(self) -> None:
         fake_ps = "\n".join([
             "101 Mon Dec 20 10:00:00 2026 /usr/local/bin/wctx serve --vault /tmp/a",

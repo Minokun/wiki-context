@@ -500,104 +500,106 @@ class TestNasSvnSync(unittest.TestCase):
             tmp_path = Path(td)
             cfg_dir = tmp_path / "cfg"
             cs = ConsoleState(config_dir=cfg_dir, client_home=tmp_path / "home", enable_watcher=False)
-
-            syno_st = _SynologyState()
-            syno_srv, syno_url = _start_synology_mock(syno_st)
-            dav_st = _DavState("/svn/pm")
-            dav_srv, dav_url = _start_dav_mock(dav_st)
             try:
-                # Save TWO NAS servers simultaneously
-                res94 = cs.save_nas_connection(
-                    name="NAS服务器A",
-                    base_url=syno_url,
-                    protocol="auto",
-                    username="tester",
-                    password='secret"123',
-                    insecure_tls=True,
-                )
-                res95 = cs.save_nas_connection(
-                    name="NAS服务器B",
-                    base_url=syno_url,
-                    protocol="synology",
-                    username="tester",
-                    password='secret"123',
-                    insecure_tls=True,
-                )
-                assert res94["protocol"] == "synology"
-                assert res94["connection_id"] != res95["connection_id"]
+                syno_st = _SynologyState()
+                syno_srv, syno_url = _start_synology_mock(syno_st)
+                dav_st = _DavState("/svn/pm")
+                dav_srv, dav_url = _start_dav_mock(dav_st)
+                try:
+                    # Save TWO NAS servers simultaneously
+                    res94 = cs.save_nas_connection(
+                        name="NAS服务器A",
+                        base_url=syno_url,
+                        protocol="auto",
+                        username="tester",
+                        password='secret"123',
+                        insecure_tls=True,
+                    )
+                    res95 = cs.save_nas_connection(
+                        name="NAS服务器B",
+                        base_url=syno_url,
+                        protocol="synology",
+                        username="tester",
+                        password='secret"123',
+                        insecure_tls=True,
+                    )
+                    assert res94["protocol"] == "synology"
+                    assert res94["connection_id"] != res95["connection_id"]
 
-                # File permissions must be 0600 on Unix
-                nas_file = cfg_dir / "nas_connections.json"
-                if os.name != "nt":
-                    assert stat.S_IMODE(os.stat(nas_file).st_mode) == 0o600
+                    # File permissions must be 0600 on Unix
+                    nas_file = cfg_dir / "nas_connections.json"
+                    if os.name != "nt":
+                        assert stat.S_IMODE(os.stat(nas_file).st_mode) == 0o600
 
-                # Public status masks passwords
-                pub = cs.get_nas_status()
-                assert len(pub["connections"]) == 2
-                assert 'secret"123' not in json.dumps(pub)
-                assert all(c["has_password"] and c["password_masked"] == "••••" for c in pub["connections"])
+                    # Public status masks passwords
+                    pub = cs.get_nas_status()
+                    assert len(pub["connections"]) == 2
+                    assert 'secret"123' not in json.dumps(pub)
+                    assert all(c["has_password"] and c["password_masked"] == "••••" for c in pub["connections"])
 
-                # Connect NAS folder & sync
-                conn_res = cs.connect_nas_folder(
-                    connection_id=res94["connection_id"],
-                    remote_path="/营销部",
-                    vault_name="NAS-共享目录",
-                    sync_now=True,
-                    async_sync=False,
-                )
-                assert conn_res["created"] is True
-                vid = conn_res["vault_id"]
-                assert conn_res["sync_result"]["downloaded"] == 2
+                    # Connect NAS folder & sync
+                    conn_res = cs.connect_nas_folder(
+                        connection_id=res94["connection_id"],
+                        remote_path="/营销部",
+                        vault_name="NAS-共享目录",
+                        sync_now=True,
+                        async_sync=False,
+                    )
+                    assert conn_res["created"] is True
+                    vid = conn_res["vault_id"]
+                    assert conn_res["sync_result"]["downloaded"] == 2
 
-                # Must block deleting connection while still bound
-                with self.assertRaisesRegex(ValueError, "仍绑定知识库"):
+                    # Must block deleting connection while still bound
+                    with self.assertRaisesRegex(ValueError, "仍绑定知识库"):
+                        cs.delete_nas_connection(res94["connection_id"])
+
+                    # Read-only guard rejects URL/raw content import
+                    with self.assertRaises(ValueError):
+                        cs.import_vault_content(vault_id=vid, content="<p>hi</p>", title="t")
+
+                    # Edit connection without password preserves existing password
+                    cs.save_nas_connection(
+                        connection_id=res94["connection_id"],
+                        name="NAS服务器A-改名",
+                        base_url=syno_url,
+                        protocol="synology",
+                        username="tester",
+                        password="",
+                        insecure_tls=True,
+                    )
+                    assert cs._get_nas_connection(res94["connection_id"])["password"] == 'secret"123'
+
+                    # Disconnect vault, then delete succeeds
+                    cs.disconnect_nas_vault(vault_id=vid)
                     cs.delete_nas_connection(res94["connection_id"])
+                    assert len(cs.get_nas_status()["connections"]) == 1
 
-                # Read-only guard rejects URL/raw content import
-                with self.assertRaises(ValueError):
-                    cs.import_vault_content(vault_id=vid, content="<p>hi</p>", title="t")
-
-                # Edit connection without password preserves existing password
-                cs.save_nas_connection(
-                    connection_id=res94["connection_id"],
-                    name="NAS服务器A-改名",
-                    base_url=syno_url,
-                    protocol="synology",
-                    username="tester",
-                    password="",
-                    insecure_tls=True,
-                )
-                assert cs._get_nas_connection(res94["connection_id"])["password"] == 'secret"123'
-
-                # Disconnect vault, then delete succeeds
-                cs.disconnect_nas_vault(vault_id=vid)
-                cs.delete_nas_connection(res94["connection_id"])
-                assert len(cs.get_nas_status()["connections"]) == 1
-
-                # SVN multi-connection CRUD + connect + overview fields
-                svn_res = cs.save_svn_connection(
-                    name="过程库",
-                    repo_url=dav_url,
-                    username="",
-                    password="",
-                    insecure_tls=True,
-                )
-                assert svn_res["revision"] == "100"
-                svn_conn = cs.connect_svn_path(
-                    connection_id=svn_res["connection_id"],
-                    remote_path="项目A",
-                    vault_name="SVN项目A",
-                    sync_now=True,
-                    async_sync=False,
-                )
-                assert svn_conn["sync_result"]["downloaded"] == 1
-                ov = cs.list_vaults_detailed()
-                svn_entry = next(v for v in ov if v["id"] == svn_conn["vault_id"])
-                assert svn_entry["source_type"] == "svn"
-                assert svn_entry["svn_revision"] == "100"
-                assert svn_entry["svn_last_synced_at"]
-                with self.assertRaisesRegex(ValueError, "仍绑定知识库"):
-                    cs.delete_svn_connection(svn_res["connection_id"])
+                    # SVN multi-connection CRUD + connect + overview fields
+                    svn_res = cs.save_svn_connection(
+                        name="过程库",
+                        repo_url=dav_url,
+                        username="",
+                        password="",
+                        insecure_tls=True,
+                    )
+                    assert svn_res["revision"] == "100"
+                    svn_conn = cs.connect_svn_path(
+                        connection_id=svn_res["connection_id"],
+                        remote_path="项目A",
+                        vault_name="SVN项目A",
+                        sync_now=True,
+                        async_sync=False,
+                    )
+                    assert svn_conn["sync_result"]["downloaded"] == 1
+                    ov = cs.list_vaults_detailed()
+                    svn_entry = next(v for v in ov if v["id"] == svn_conn["vault_id"])
+                    assert svn_entry["source_type"] == "svn"
+                    assert svn_entry["svn_revision"] == "100"
+                    assert svn_entry["svn_last_synced_at"]
+                    with self.assertRaisesRegex(ValueError, "仍绑定知识库"):
+                        cs.delete_svn_connection(svn_res["connection_id"])
+                finally:
+                    syno_srv.shutdown()
+                    dav_srv.shutdown()
             finally:
-                syno_srv.shutdown()
-                dav_srv.shutdown()
+                cs.close()

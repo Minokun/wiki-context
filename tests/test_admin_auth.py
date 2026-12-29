@@ -9,6 +9,7 @@ import hashlib
 import json
 import re
 import stat
+import sys
 import tempfile
 import threading
 import unittest
@@ -16,6 +17,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SRC = ROOT / "src"
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
 
 from wiki_context.cli import main as cli_main
 from wiki_context.console import ConsoleState, create_console_server

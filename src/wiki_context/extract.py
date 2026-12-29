@@ -2101,6 +2101,8 @@ def _extract_pdf(path: Path) -> ExtractedDocument:
             [pdftotext, "-layout", "-enc", "UTF-8", str(path), "-"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=60,
             check=False,
         )
@@ -2124,6 +2126,8 @@ def _extract_pdf(path: Path) -> ExtractedDocument:
                     [pdftotext, "-layout", "-enc", "UTF-8", str(cleaned_pdf), "-"],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=60,
                     check=False,
                 )
@@ -2154,6 +2158,8 @@ def _extract_pdf(path: Path) -> ExtractedDocument:
                     [pdfinfo, str(path)],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=15,
                     check=False,
                 )

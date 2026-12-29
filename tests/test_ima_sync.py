@@ -178,41 +178,44 @@ class TestImaSync(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             state = ConsoleState(config_dir=root / "cfg")
-            self.addCleanup(state.close)
-            with patch("wiki_context.console.ImaClient", return_value=fake_client):
-                saved = state.save_ima_credentials("sample-cid-1001", "sample-val-2002", verify=True)
-                self.assertTrue(saved["has_credentials"])
-                self.assertIn("****", saved["api_key_masked"])
+            try:
+                with patch("wiki_context.console.ImaClient", return_value=fake_client):
+                    saved = state.save_ima_credentials("sample-cid-1001", "sample-val-2002", verify=True)
+                    self.assertTrue(saved["has_credentials"])
+                    self.assertIn("****", saved["api_key_masked"])
 
-                cred_path = root / "cfg" / "ima_credentials.json"
-                self.assertTrue(cred_path.exists())
-                mode = stat.S_IMODE(os.stat(cred_path).st_mode)
-                self.assertEqual(mode, 0o600)
+                    cred_path = root / "cfg" / "ima_credentials.json"
+                    self.assertTrue(cred_path.exists())
+                    if os.name != "nt":
+                        mode = stat.S_IMODE(os.stat(cred_path).st_mode)
+                        self.assertEqual(mode, 0o600)
 
-                kbs_res = state.list_ima_kbs()
-                kbs = kbs_res["kbs"]
-                self.assertEqual(len(kbs), 1)
-                self.assertEqual(kbs[0]["kb_id"], "kb_001")
-                self.assertEqual(kbs[0]["connected_vault_id"], "")
+                    kbs_res = state.list_ima_kbs()
+                    kbs = kbs_res["kbs"]
+                    self.assertEqual(len(kbs), 1)
+                    self.assertEqual(kbs[0]["kb_id"], "kb_001")
+                    self.assertEqual(kbs[0]["connected_vault_id"], "")
 
-                conn = state.connect_ima_kb(kb_id="kb_001", kb_name="微信收藏与技术笔记", sync_now=True, async_sync=False)
-                vid = conn["vault_id"]
-                self.assertIn("ima", vid)
-                self.assertEqual(conn["sync_result"]["synced"], 2)
+                    conn = state.connect_ima_kb(kb_id="kb_001", kb_name="微信收藏与技术笔记", sync_now=True, async_sync=False)
+                    vid = conn["vault_id"]
+                    self.assertIn("ima", vid)
+                    self.assertEqual(conn["sync_result"]["synced"], 2)
 
-                kbs_after = state.list_ima_kbs()["kbs"]
-                self.assertEqual(kbs_after[0]["connected_vault_id"], vid)
+                    kbs_after = state.list_ima_kbs()["kbs"]
+                    self.assertEqual(kbs_after[0]["connected_vault_id"], vid)
 
-                detailed = state.list_vaults_detailed()
-                matched = [v for v in detailed if v["id"] == vid]
-                self.assertEqual(len(matched), 1)
-                self.assertEqual(matched[0]["source_type"], "ima")
-                self.assertEqual(matched[0]["ima_kb_id"], "kb_001")
-                self.assertGreaterEqual(matched[0]["docs"], 2)
+                    detailed = state.list_vaults_detailed()
+                    matched = [v for v in detailed if v["id"] == vid]
+                    self.assertEqual(len(matched), 1)
+                    self.assertEqual(matched[0]["source_type"], "ima")
+                    self.assertEqual(matched[0]["ima_kb_id"], "kb_001")
+                    self.assertGreaterEqual(matched[0]["docs"], 2)
 
-                cleared = state.clear_ima_credentials()
-                self.assertFalse(cleared["has_credentials"])
-                self.assertFalse(cred_path.exists())
+                    cleared = state.clear_ima_credentials()
+                    self.assertFalse(cleared["has_credentials"])
+                    self.assertFalse(cred_path.exists())
+            finally:
+                state.close()
 
     def test_update_time_zero_folder_move_and_watcher_isolation(self) -> None:
         client = _FakeImaClient()
@@ -258,15 +261,17 @@ class TestImaSync(unittest.TestCase):
 
             # Console watcher trigger must NOT hit remote ima API
             state = ConsoleState(config_dir=root / "cfg2")
-            self.addCleanup(state.close)
-            with patch("wiki_context.console.ImaClient", return_value=client):
-                state.save_ima_credentials("sample-cid-1001", "sample-val-2002", verify=True)
-                conn = state.connect_ima_kb(kb_id="kb_001", kb_name="测试ima", sync_now=False, async_sync=False)
-            asst_cfg = state.get_assistant_config()
-            self.assertTrue(asst_cfg["vaults"][conn["vault_id"]]["enabled"])
-            with patch("wiki_context.console.sync_ima_kb_to_vault") as m_ima:
-                state.sync_registered_vault(conn["vault_id"], trigger="watcher")
-                m_ima.assert_not_called()
+            try:
+                with patch("wiki_context.console.ImaClient", return_value=client):
+                    state.save_ima_credentials("sample-cid-1001", "sample-val-2002", verify=True)
+                    conn = state.connect_ima_kb(kb_id="kb_001", kb_name="测试ima", sync_now=False, async_sync=False)
+                asst_cfg = state.get_assistant_config()
+                self.assertTrue(asst_cfg["vaults"][conn["vault_id"]]["enabled"])
+                with patch("wiki_context.console.sync_ima_kb_to_vault") as m_ima:
+                    state.sync_registered_vault(conn["vault_id"], trigger="watcher")
+                    m_ima.assert_not_called()
+            finally:
+                state.close()
 
     def test_stub_items_marked_with_sync_quality_and_persisted(self) -> None:
         client = _FakeImaClient()
@@ -424,30 +429,32 @@ class TestImaSync(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             state = ConsoleState(config_dir=root / "cfg")
-            self.addCleanup(state.close)
-            with patch("wiki_context.console.ImaClient", return_value=fake_client):
-                state.save_ima_credentials("sample-cid-1001", "sample-val-2002", verify=True)
-                conn = state.connect_ima_kb(
-                    kb_id="kb_001",
-                    kb_name="未索引测试库",
-                    sync_now=False,
-                    async_sync=False,
-                )
-            vid = conn["vault_id"]
-            vpath = Path(conn["path"])
+            try:
+                with patch("wiki_context.console.ImaClient", return_value=fake_client):
+                    state.save_ima_credentials("sample-cid-1001", "sample-val-2002", verify=True)
+                    conn = state.connect_ima_kb(
+                        kb_id="kb_001",
+                        kb_name="未索引测试库",
+                        sync_now=False,
+                        async_sync=False,
+                    )
+                vid = conn["vault_id"]
+                vpath = Path(conn["path"])
 
-            # Freshly initialized vault with no index yet must list cleanly as ready=False, docs=0
-            listed = [v for v in state.list_vaults_detailed() if v["id"] == vid]
-            self.assertEqual(len(listed), 1)
-            self.assertFalse(listed[0]["ready"])
-            self.assertEqual(listed[0]["docs"], 0)
+                # Freshly initialized vault with no index yet must list cleanly as ready=False, docs=0
+                listed = [v for v in state.list_vaults_detailed() if v["id"] == vid]
+                self.assertEqual(len(listed), 1)
+                self.assertFalse(listed[0]["ready"])
+                self.assertEqual(listed[0]["docs"], 0)
 
-            # Even if registered in gateway before index exists, list_vaults_detailed must not raise
-            state.gateway.upsert_vault(vid, vpath)
-            listed_after_upsert = [v for v in state.list_vaults_detailed() if v["id"] == vid]
-            self.assertEqual(len(listed_after_upsert), 1)
-            self.assertFalse(listed_after_upsert[0]["ready"])
-            self.assertEqual(listed_after_upsert[0]["docs"], 0)
+                # Even if registered in gateway before index exists, list_vaults_detailed must not raise
+                state.gateway.upsert_vault(vid, vpath)
+                listed_after_upsert = [v for v in state.list_vaults_detailed() if v["id"] == vid]
+                self.assertEqual(len(listed_after_upsert), 1)
+                self.assertFalse(listed_after_upsert[0]["ready"])
+                self.assertEqual(listed_after_upsert[0]["docs"], 0)
+            finally:
+                state.close()
 
     def test_rate_limit_retry_anti_bot_perm_fastfail_and_compiler_skip_stubs(self) -> None:
         import io

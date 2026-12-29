@@ -848,7 +848,8 @@ class TestAssistantConsoleService(unittest.TestCase):
         conv_id = next(p["conv_id"] for n, p in evs if n == "meta")
         conv_file = self.cfg_dir / "conversations" / f"{conv_id}.json"
         self.assertTrue(conv_file.is_file())
-        self.assertEqual(stat.S_IMODE(conv_file.stat().st_mode), 0o600)
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(conv_file.stat().st_mode), 0o600)
         doc = json.loads(conv_file.read_text(encoding="utf-8"))
         self.assertEqual(doc["turns"][0]["status"], "done")
         for c in doc["turns"][0]["citations"]:
@@ -1430,26 +1431,32 @@ class TestAssistantConsoleService(unittest.TestCase):
 
         # Test forbid & undeclared remote vaults do NOT auto-enable, while only_local auto-enables only under local LLM
         state2 = ConsoleState(config_dir=self.root / "cfg_auto_remote", client_home=self.fake_home, enable_watcher=False)
-        self.addCleanup(state2.close)
-        state2.save_llm_compiler_config({"provider": "local", "base_url": self.llm.base_url, "model": "mock-agent", "api_key": "sk-local"})
-        state2.connect_remote_gateway(gateway_url=self.spy_gw.base_url, token="tok_forbid", selected_remote_ids=["rem_pub"])
-        cfg2_forbid = state2.get_assistant_config()
-        self.assertFalse(cfg2_forbid["vaults"]["rem_pub"]["enabled"])
+        try:
+            state2.save_llm_compiler_config({"provider": "local", "base_url": self.llm.base_url, "model": "mock-agent", "api_key": "sk-local"})
+            state2.connect_remote_gateway(gateway_url=self.spy_gw.base_url, token="tok_forbid", selected_remote_ids=["rem_pub"])
+            cfg2_forbid = state2.get_assistant_config()
+            self.assertFalse(cfg2_forbid["vaults"]["rem_pub"]["enabled"])
+        finally:
+            state2.close()
 
         state3 = ConsoleState(config_dir=self.root / "cfg_auto_undec", client_home=self.fake_home, enable_watcher=False)
-        self.addCleanup(state3.close)
-        state3.save_llm_compiler_config({"provider": "local", "base_url": self.llm.base_url, "model": "mock-agent", "api_key": "sk-local"})
-        state3.connect_remote_gateway(gateway_url=self.spy_gw.base_url, token="tok_legacy", selected_remote_ids=["rem_pub"])
-        cfg3_undec = state3.get_assistant_config()
-        self.assertFalse(cfg3_undec["vaults"]["rem_pub"]["enabled"])
+        try:
+            state3.save_llm_compiler_config({"provider": "local", "base_url": self.llm.base_url, "model": "mock-agent", "api_key": "sk-local"})
+            state3.connect_remote_gateway(gateway_url=self.spy_gw.base_url, token="tok_legacy", selected_remote_ids=["rem_pub"])
+            cfg3_undec = state3.get_assistant_config()
+            self.assertFalse(cfg3_undec["vaults"]["rem_pub"]["enabled"])
+        finally:
+            state3.close()
 
         state4 = ConsoleState(config_dir=self.root / "cfg_auto_local_only", client_home=self.fake_home, enable_watcher=False)
-        self.addCleanup(state4.close)
-        state4.save_llm_compiler_config({"provider": "local", "base_url": self.llm.base_url, "model": "mock-agent", "api_key": "sk-local"})
-        state4.connect_remote_gateway(gateway_url=self.spy_gw.base_url, token="tok_local", selected_remote_ids=["rem_pub"])
-        cfg4_local = state4.get_assistant_config()
-        self.assertTrue(cfg4_local["vaults"]["rem_pub"]["enabled"])
-        self.assertTrue(cfg4_local["vaults"]["rem_pub"]["authorized"])
+        try:
+            state4.save_llm_compiler_config({"provider": "local", "base_url": self.llm.base_url, "model": "mock-agent", "api_key": "sk-local"})
+            state4.connect_remote_gateway(gateway_url=self.spy_gw.base_url, token="tok_local", selected_remote_ids=["rem_pub"])
+            cfg4_local = state4.get_assistant_config()
+            self.assertTrue(cfg4_local["vaults"]["rem_pub"]["enabled"])
+            self.assertTrue(cfg4_local["vaults"]["rem_pub"]["authorized"])
+        finally:
+            state4.close()
 
     def test_w2_vlm_runtime_persistence_isolation_and_sensitive_dual_guard(self) -> None:
         self._api("/api/assistant/config", {"vault_id": "local-ok", "enabled": True})

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import os
 import sqlite3
 import sys
 import tempfile
@@ -76,9 +77,10 @@ def _capture_three_channels() -> Iterator[dict[str, list]]:
 
 
 class SQLiteResourceGuardTests(unittest.TestCase):
+    @unittest.skipIf(sys.version_info < (3, 13), "CPython < 3.13 does not emit ResourceWarning for unclosed sqlite3.Connection")
     def test_counter_example_unclosed_sqlite_connect_detected(self) -> None:
         """Self-proof #1: deliberately leaking sqlite3.connect must be caught by Channel A/B."""
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=(os.name == "nt")) as td:
             db_path = Path(td) / "leak.sqlite"
 
             def _leak_connection() -> None:

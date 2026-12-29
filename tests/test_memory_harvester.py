@@ -736,7 +736,10 @@ class MemoryHarvesterTests(unittest.TestCase):
         self.assertEqual(c_injected, c_http)
 
     def test_harvest_dsh_zstd_sessions_incremental_and_filters_noise(self) -> None:
-        from compression import zstd
+        try:
+            from compression import zstd
+        except ImportError:
+            self.skipTest("compression.zstd requires Python 3.14+ stdlib")
         from wiki_context.memory_harvester import harvest_dsh_sessions, parse_dsh_session_utterances
 
         cfg_dir = self.root / "wctx_dsh_harv"

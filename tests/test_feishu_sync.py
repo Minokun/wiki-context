@@ -426,63 +426,66 @@ class TestFeishuSync(unittest.TestCase):
                     return FeishuClient(app_id, app_secret, api_base_override=base, request_interval=0.0, **kw)
 
                 cs = ConsoleState(config_dir=tmp_path / "cfg", client_home=tmp_path / "home", enable_watcher=False)
-                res_save = cs.save_feishu_connection(
-                    name="研发飞书",
-                    domain="feishu",
-                    app_id="cli_test",
-                    app_secret="sec_test",
-                    client_factory=factory,
-                )
-                cid = res_save["connection_id"]
-                if os.name != "nt":
-                    assert stat.S_IMODE(os.stat(tmp_path / "cfg" / "feishu_connections.json").st_mode) == 0o600
+                try:
+                    res_save = cs.save_feishu_connection(
+                        name="研发飞书",
+                        domain="feishu",
+                        app_id="cli_test",
+                        app_secret="sec_test",
+                        client_factory=factory,
+                    )
+                    cid = res_save["connection_id"]
+                    if os.name != "nt":
+                        assert stat.S_IMODE(os.stat(tmp_path / "cfg" / "feishu_connections.json").st_mode) == 0o600
 
-                # Public status masks secrets
-                pub = cs.get_feishu_status(redirect_uri="http://127.0.0.1:8765/api/integrations/feishu/oauth/callback")
-                assert "sec_test" not in json.dumps(pub)
-                assert pub["connections"][0]["app_id_masked"]
+                    # Public status masks secrets
+                    pub = cs.get_feishu_status(redirect_uri="http://127.0.0.1:8765/api/integrations/feishu/oauth/callback")
+                    assert "sec_test" not in json.dumps(pub)
+                    assert pub["connections"][0]["app_id_masked"]
 
-                # Start OAuth and complete once -> replay MUST fail
-                oauth = cs.start_feishu_oauth(
-                    connection_id=cid,
-                    redirect_uri="http://127.0.0.1:8765/api/integrations/feishu/oauth/callback",
-                    client_factory=factory,
-                )
-                cb = cs.complete_feishu_oauth(oauth["state"], "good_code", client_factory=factory)
-                assert cb["user_name"] == "王五"
-                with self.assertRaisesRegex(FeishuSyncError, "已失效或已被使用"):
-                    cs.complete_feishu_oauth(oauth["state"], "good_code", client_factory=factory)
+                    # Start OAuth and complete once -> replay MUST fail
+                    oauth = cs.start_feishu_oauth(
+                        connection_id=cid,
+                        redirect_uri="http://127.0.0.1:8765/api/integrations/feishu/oauth/callback",
+                        client_factory=factory,
+                    )
+                    cb = cs.complete_feishu_oauth(oauth["state"], "good_code", client_factory=factory)
+                    assert cb["user_name"] == "王五"
+                    with self.assertRaisesRegex(FeishuSyncError, "已失效或已被使用"):
+                        cs.complete_feishu_oauth(oauth["state"], "good_code", client_factory=factory)
 
-                # Single-use refresh token rotation under lock persists rotated token immediately
-                conn_before = cs._get_feishu_connection(cid)
-                assert conn_before["refresh_token"] == "rt_v1"
-                cli_rot = cs._make_feishu_client(cid, client_factory=factory)
-                new_tok = cli_rot._get_user_token(force_refresh=True)
-                assert new_tok == "u-at-2"
-                conn_after = cs._get_feishu_connection(cid)
-                assert conn_after["refresh_token"] == "rt_v2"
-                assert "rt_v2" not in json.dumps(cs.get_feishu_status())
+                    # Single-use refresh token rotation under lock persists rotated token immediately
+                    conn_before = cs._get_feishu_connection(cid)
+                    assert conn_before["refresh_token"] == "rt_v1"
+                    cli_rot = cs._make_feishu_client(cid, client_factory=factory)
+                    new_tok = cli_rot._get_user_token(force_refresh=True)
+                    assert new_tok == "u-at-2"
+                    conn_after = cs._get_feishu_connection(cid)
+                    assert conn_after["refresh_token"] == "rt_v2"
+                    assert "rt_v2" not in json.dumps(cs.get_feishu_status())
 
-                # Connect space + sync + read-only guard + delete guard
-                conn_v = cs.connect_feishu_space(
-                    connection_id=cid,
-                    space_id="sp1",
-                    vault_name="研发知识库",
-                    sync_now=True,
-                    async_sync=False,
-                    client_factory=factory,
-                )
-                vid = conn_v["vault_id"]
-                with self.assertRaisesRegex(ValueError, "仍绑定知识库"):
-                    cs.delete_feishu_connection(cid)
-                with self.assertRaises(ValueError):
-                    cs.import_vault_content(vault_id=vid, content="<p>x</p>", title="t")
+                    # Connect space + sync + read-only guard + delete guard
+                    conn_v = cs.connect_feishu_space(
+                        connection_id=cid,
+                        space_id="sp1",
+                        vault_name="研发知识库",
+                        sync_now=True,
+                        async_sync=False,
+                        client_factory=factory,
+                    )
+                    vid = conn_v["vault_id"]
+                    with self.assertRaisesRegex(ValueError, "仍绑定知识库"):
+                        cs.delete_feishu_connection(cid)
+                    with self.assertRaises(ValueError):
+                        cs.import_vault_content(vault_id=vid, content="<p>x</p>", title="t")
 
-                ov = cs.list_vaults_detailed()
-                entry = next(v for v in ov if v["id"] == vid)
-                assert entry["source_type"] == "feishu"
-                assert entry["feishu_last_synced_at"]
-                assert entry["feishu_stub_count"] == 1
+                    ov = cs.list_vaults_detailed()
+                    entry = next(v for v in ov if v["id"] == vid)
+                    assert entry["source_type"] == "feishu"
+                    assert entry["feishu_last_synced_at"]
+                    assert entry["feishu_stub_count"] == 1
+                finally:
+                    cs.close()
             finally:
                 srv.shutdown()
 
@@ -599,80 +602,82 @@ class TestFeishuQrLogin(unittest.TestCase):
             srv, base, st = _start_feishu_qr_mock()
             try:
                 cs = ConsoleState(config_dir=tmp_path / "cfg", client_home=tmp_path / "home", enable_watcher=False)
+                try:
+                    # 1. Full 2-step QR flow (app registration -> device auth -> succeeded)
+                    snap0 = cs.start_feishu_qr_login(
+                        domain="feishu",
+                        accounts_base_override=base,
+                        api_base_override=base,
+                        poll_interval_override=0.05,
+                    )
+                    assert snap0["mode"] == "full"
+                    assert snap0["state"] == "awaiting_app_scan"
+                    assert snap0["step"] == 1
+                    assert snap0["total_steps"] == 2
+                    assert snap0["qr_svg_data_uri"].startswith("data:image/svg+xml;base64,")
+                    assert "reg_dc_1" not in json.dumps(snap0)
 
-                # 1. Full 2-step QR flow (app registration -> device auth -> succeeded)
-                snap0 = cs.start_feishu_qr_login(
-                    domain="feishu",
-                    accounts_base_override=base,
-                    api_base_override=base,
-                    poll_interval_override=0.05,
-                )
-                assert snap0["mode"] == "full"
-                assert snap0["state"] == "awaiting_app_scan"
-                assert snap0["step"] == 1
-                assert snap0["total_steps"] == 2
-                assert snap0["qr_svg_data_uri"].startswith("data:image/svg+xml;base64,")
-                assert "reg_dc_1" not in json.dumps(snap0)
+                    deadline = time.monotonic() + 12.0
+                    final = snap0
+                    saw_step2 = False
+                    while time.monotonic() < deadline:
+                        cur = cs.get_feishu_qr_login_status(snap0["session_id"])
+                        if cur["state"] == "awaiting_user_scan" and cur["step"] == 2:
+                            saw_step2 = True
+                            assert cur["qr_svg_data_uri"].startswith("data:image/svg+xml;base64,")
+                            assert "dev_dc_2" not in json.dumps(cur)
+                            assert "sec_qr_secret" not in json.dumps(cur)
+                        if cur["state"] == "succeeded":
+                            final = cur
+                            break
+                        time.sleep(0.05)
 
-                deadline = time.monotonic() + 12.0
-                final = snap0
-                saw_step2 = False
-                while time.monotonic() < deadline:
-                    cur = cs.get_feishu_qr_login_status(snap0["session_id"])
-                    if cur["state"] == "awaiting_user_scan" and cur["step"] == 2:
-                        saw_step2 = True
-                        assert cur["qr_svg_data_uri"].startswith("data:image/svg+xml;base64,")
-                        assert "dev_dc_2" not in json.dumps(cur)
-                        assert "sec_qr_secret" not in json.dumps(cur)
-                    if cur["state"] == "succeeded":
-                        final = cur
-                        break
-                    time.sleep(0.05)
+                    assert saw_step2 is True
+                    assert final["state"] == "succeeded"
+                    assert final["user_name"] == "赵六"
+                    assert "u_qr_at" not in json.dumps(final)
+                    assert "u_qr_rt" not in json.dumps(final)
+                    assert "sec_qr_secret" not in json.dumps(final)
+                    if os.name != "nt":
+                        assert stat.S_IMODE(os.stat(tmp_path / "cfg" / "feishu_connections.json").st_mode) == 0o600
+                    cid = final["connection_id"]
+                    assert cid
+                    assert final["status"]["connections"][0]["has_user_auth"] is True
+                    assert final["status"]["connections"][0]["user_name"] == "赵六"
 
-                assert saw_step2 is True
-                assert final["state"] == "succeeded"
-                assert final["user_name"] == "赵六"
-                assert "u_qr_at" not in json.dumps(final)
-                assert "u_qr_rt" not in json.dumps(final)
-                assert "sec_qr_secret" not in json.dumps(final)
-                if os.name != "nt":
-                    assert stat.S_IMODE(os.stat(tmp_path / "cfg" / "feishu_connections.json").st_mode) == 0o600
-                cid = final["connection_id"]
-                assert cid
-                assert final["status"]["connections"][0]["has_user_auth"] is True
-                assert final["status"]["connections"][0]["user_name"] == "赵六"
+                    # 2. Existing app 1-step user_only QR flow + cancel
+                    st["dev_polls"] = 0
+                    st["slow_once"] = False
+                    u_snap = cs.start_feishu_qr_login(
+                        connection_id=cid,
+                        accounts_base_override=base,
+                        api_base_override=base,
+                        poll_interval_override=0.2,
+                    )
+                    assert u_snap["mode"] == "user_only"
+                    assert u_snap["step"] == 1
+                    assert u_snap["total_steps"] == 1
+                    assert cs.cancel_feishu_qr_login(u_snap["session_id"])["cancelled"] == 1
+                    assert cs.get_feishu_qr_login_status(u_snap["session_id"])["state"] == "cancelled"
 
-                # 2. Existing app 1-step user_only QR flow + cancel
-                st["dev_polls"] = 0
-                st["slow_once"] = False
-                u_snap = cs.start_feishu_qr_login(
-                    connection_id=cid,
-                    accounts_base_override=base,
-                    api_base_override=base,
-                    poll_interval_override=0.2,
-                )
-                assert u_snap["mode"] == "user_only"
-                assert u_snap["step"] == 1
-                assert u_snap["total_steps"] == 1
-                assert cs.cancel_feishu_qr_login(u_snap["session_id"])["cancelled"] == 1
-                assert cs.get_feishu_qr_login_status(u_snap["session_id"])["state"] == "cancelled"
-
-                # 3. Denied outcome maps cleanly to failed
-                st["deny_mode"] = True
-                d_snap = cs.start_feishu_qr_login(
-                    domain="feishu",
-                    accounts_base_override=base,
-                    api_base_override=base,
-                    poll_interval_override=0.05,
-                )
-                deadline = time.monotonic() + 3.0
-                while time.monotonic() < deadline:
-                    cur = cs.get_feishu_qr_login_status(d_snap["session_id"])
-                    if cur["state"] == "failed":
-                        assert "用户拒绝" in cur["error"]
-                        break
-                    time.sleep(0.05)
-                else:
-                    self.fail("expected denied QR session to reach failed state")
+                    # 3. Denied outcome maps cleanly to failed
+                    st["deny_mode"] = True
+                    d_snap = cs.start_feishu_qr_login(
+                        domain="feishu",
+                        accounts_base_override=base,
+                        api_base_override=base,
+                        poll_interval_override=0.05,
+                    )
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline:
+                        cur = cs.get_feishu_qr_login_status(d_snap["session_id"])
+                        if cur["state"] == "failed":
+                            assert "用户拒绝" in cur["error"]
+                            break
+                        time.sleep(0.05)
+                    else:
+                        self.fail("expected denied QR session to reach failed state")
+                finally:
+                    cs.close()
             finally:
                 srv.shutdown()

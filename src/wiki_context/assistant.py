@@ -12,6 +12,7 @@ import functools
 import http.client
 import json
 import math
+import os
 import queue
 import re
 import socket
@@ -87,11 +88,16 @@ def is_local_llm_url(url: str) -> bool:
 
 
 def _shutdown_socket(sock: socket.socket) -> None:
-    """Best-effort half-duplex/full-duplex shutdown used to unblock stdlib I/O."""
+    """Best-effort shutdown used to unblock stdlib I/O (closes on Windows Winsock)."""
     try:
         sock.shutdown(socket.SHUT_RDWR)
     except OSError:
         pass
+    if os.name == "nt":
+        try:
+            sock.close()
+        except OSError:
+            pass
 
 
 class CancelToken:
