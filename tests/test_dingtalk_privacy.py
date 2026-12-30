@@ -197,8 +197,8 @@ class TestContextMcpAndHubPrivacy(unittest.TestCase):
         self.assertEqual(len(HUB_TOOLS_SPEC), 7)
         compact = json.dumps(HUB_TOOLS_SPEC, ensure_ascii=False, separators=(",", ":"))
         default = json.dumps(HUB_TOOLS_SPEC, ensure_ascii=False)
-        self.assertEqual(len(compact), 3640)
-        self.assertEqual(len(default), 3926)
+        self.assertEqual(len(compact), 3760)
+        self.assertEqual(len(default), 4046)
         for tool in HUB_TOOLS_SPEC:
             self.assertIs(tool["annotations"]["openWorldHint"], False)
 

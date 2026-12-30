@@ -53,7 +53,7 @@ from .policy import IMAGE_EXTS, mirror_skip_reason
 from .search import is_excluded_source
 from .synonym_miner import _valid_term as _valid_synonym_term
 from .telemetry import scrub_telemetry_text
-from .time_utils import hm_shanghai, iso_shanghai, today_shanghai
+from .time_utils import hm_shanghai, iso_shanghai, parse_iso_epoch, today_shanghai
 
 LLMCallable = Callable[[str, str], str]
 
@@ -1362,6 +1362,8 @@ def plan_compilation(
         norm_rel = src_rel.replace("\\", "/").lstrip("/")
         if norm_rel in ima_stub_rels or norm_rel in dingtalk_stub_rels:
             continue
+        if str(entry.get("enrich_state") or "").strip().lower() == "pending":
+            continue
         m_rel = str(entry.get("mirror") or f"{src_rel}.md").lstrip("/")
         m_path = cfg.mirrors_root / m_rel
         if not m_path.is_file() or mirror_skip_reason(m_path, m_rel, cfg=cfg, manifest_entry=entry) is not None:
@@ -1422,9 +1424,9 @@ def plan_compilation(
         is_zh=(cfg.layout == "zh"),
     )
     raw_stale_pages = check_vault_freshness(cfg.root, only_stale=True)
+    seen_stale = {s["page"] for s in raw_stale_pages}
     # Force-invalidate non-digest wiki pages compiled under an older redaction_epoch
     if cfg.redaction_epoch > 0 and cfg.wiki_root.is_dir():
-        seen_stale = {s["page"] for s in raw_stale_pages}
         for wp_ep in _iter_wiki_md_files(cfg.wiki_root):
             rel_ep = wp_ep.relative_to(cfg.wiki_root).as_posix()
             if rel_ep in seen_stale or is_digest_page(rel_ep):
@@ -1440,6 +1442,52 @@ def plan_compilation(
                     "sources": meta_ep["sources"],
                 })
                 seen_stale.add(rel_ep)
+    # Force-invalidate wiki pages whose sources finished async OCR/VLM enrichment after compile
+    enriched_epoch_by_src: dict[str, float] = {}
+    for s_rel, s_entry in manifest.items():
+        if not isinstance(s_entry, dict):
+            continue
+        if str(s_entry.get("enrich_state") or "").strip().lower() != "done":
+            continue
+        enr_at = parse_iso_epoch(str(s_entry.get("enriched_at") or ""))
+        if enr_at > 0.0:
+            norm_sref = cfg.normalize_source_ref(f"{cfg.source_prefix}{s_rel.lstrip('/')}")
+            enriched_epoch_by_src[norm_sref] = enr_at
+    if enriched_epoch_by_src and cfg.wiki_root.is_dir():
+        for wp_enr in _iter_wiki_md_files(cfg.wiki_root):
+            rel_enr = wp_enr.relative_to(cfg.wiki_root).as_posix()
+            if rel_enr in seen_stale or is_digest_page(rel_enr):
+                continue
+            try:
+                wp_mtime = float(wp_enr.stat().st_mtime)
+            except OSError:
+                continue
+            raw_enr = wp_enr.read_text(encoding="utf-8", errors="replace")
+            fm_enr, _ = split_frontmatter(raw_enr)
+            meta_enr = parse_wiki_frontmatter(fm_enr)
+            if not meta_enr["sources"]:
+                continue
+            hit_newer = False
+            for ref_item in meta_enr["sources"]:
+                if not isinstance(ref_item, str):
+                    continue
+                clean_ref = clean_source_ref(ref_item)
+                if not cfg.is_source_ref(clean_ref):
+                    continue
+                norm_ref = cfg.normalize_source_ref(clean_ref)
+                enr_ts = enriched_epoch_by_src.get(norm_ref, 0.0)
+                if enr_ts > wp_mtime + 1.0:
+                    hit_newer = True
+                    break
+            if hit_newer:
+                raw_stale_pages.append({
+                    "page": rel_enr,
+                    "source": f"{cfg.wiki_dir}/{rel_enr}",
+                    "state": "stale",
+                    "sources": meta_enr["sources"],
+                    "reason": "enriched_after_compile",
+                })
+                seen_stale.add(rel_enr)
     eligible_stale_pages: list[dict] = []
     skipped_reviewed_pages: list[str] = []
     skipped_missing_pages: list[str] = []

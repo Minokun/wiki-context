@@ -1429,21 +1429,44 @@ class GatewayRoutesMixin:
             )
             accept_hdr = str(self.headers.get("Accept") or "").lower()  # type: ignore[attr-defined]
             prefer_json = "application/json" in accept_hdr and "image/" not in accept_hdr
-            blocks = res if isinstance(res, list) else []
+            egress_meta = {
+                "vault_llm_egress": v_egress,
+                "llm_egress": eff_egress,
+                "force_omit_query": bool(req_omit_q),
+                "sensitive": bool(is_sens),
+            }
+            blocks = [dict(b) if isinstance(b, dict) else b for b in (res if isinstance(res, list) else [])]
             img_blk = next((b for b in blocks if isinstance(b, dict) and b.get("type") == "image" and b.get("data")), None)
             txt_blk = next((b for b in blocks if isinstance(b, dict) and b.get("type") == "text" and b.get("text")), None)
+            meta_obj: dict[str, Any] = {}
+            if txt_blk is not None:
+                try:
+                    parsed_t = json.loads(str(txt_blk["text"]))
+                    if isinstance(parsed_t, dict):
+                        meta_obj = dict(parsed_t)
+                    else:
+                        meta_obj = {"text": str(txt_blk["text"])}
+                except ValueError:
+                    meta_obj = {"text": str(txt_blk["text"])}
+                meta_obj.update(egress_meta)
+                txt_blk["text"] = json.dumps(meta_obj, ensure_ascii=False)
+            else:
+                meta_obj = dict(egress_meta)
+                blocks.insert(0, {"type": "text", "text": json.dumps(meta_obj, ensure_ascii=False)})
             if img_blk is not None and not prefer_json:
                 try:
                     img_bytes = base64.b64decode(str(img_blk["data"]), validate=False)
                 except Exception:
                     img_bytes = b""
-                meta_obj: Any = {}
-                if txt_blk is not None:
-                    try:
-                        meta_obj = json.loads(str(txt_blk["text"]))
-                    except ValueError:
-                        meta_obj = {"text": str(txt_blk["text"])}
-                meta_hdr_bytes = json.dumps(meta_obj, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+                hdr_obj = dict(meta_obj)
+                meta_hdr_bytes = json.dumps(hdr_obj, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+                if len(meta_hdr_bytes) > MAX_VISUAL_META_HEADER_BYTES:
+                    for trim_key in ("available_assets", "external_images", "text", "caption"):
+                        if trim_key in hdr_obj and trim_key not in egress_meta:
+                            hdr_obj.pop(trim_key, None)
+                            meta_hdr_bytes = json.dumps(hdr_obj, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+                            if len(meta_hdr_bytes) <= MAX_VISUAL_META_HEADER_BYTES:
+                                break
                 if img_bytes and len(img_bytes) <= MAX_VISUAL_IMAGE_BYTES and len(meta_hdr_bytes) <= MAX_VISUAL_META_HEADER_BYTES:
                     mime = str(img_blk.get("mimeType") or "image/png")
                     self._send_bytes(
@@ -1453,7 +1476,8 @@ class GatewayRoutesMixin:
                         extra_headers={"X-WCTX-Visual-Meta": meta_hdr_bytes.decode("ascii")},
                     )
                     return True
-            json_raw = json.dumps({"content": blocks}, ensure_ascii=False).encode("utf-8")
+            json_payload = {"content": blocks, **egress_meta}
+            json_raw = json.dumps(json_payload, ensure_ascii=False).encode("utf-8")
             if len(json_raw) > MAX_VISUAL_JSON_BYTES:
                 self._send_json(413, {"code": "VISUAL_TOO_LARGE", "error": "Visual payload exceeds 6MB JSON limit"})
                 return True

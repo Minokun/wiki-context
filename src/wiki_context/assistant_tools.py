@@ -37,7 +37,7 @@ from .assistant import (
     memory_hit_source,
     order_wiki_and_primary_hits,
 )
-from .net import ssl_context, validate_llm_base_url
+from .net import build_safe_llm_opener, ssl_context, validate_llm_base_url
 from .state_lock import resolve_external_tool
 from .sync import HttpVLMProvider
 from .telemetry import apply_secret_scrub
@@ -114,7 +114,9 @@ def validate_sensitive_pool_selection(selected_vaults: list[dict[str, Any]]) -> 
     ]
     remote_restricted = [
         v for v in remote_vaults
-        if bool(v.get("sensitive")) or _vault_egress_of(v) in RESTRICTED_EGRESS
+        if bool(v.get("sensitive"))
+        or _vault_egress_of(v) in RESTRICTED_EGRESS
+        or _eff_egress_of(v) in RESTRICTED_EGRESS
     ]
 
     eff_list = [_eff_egress_of(v) for v in selected_vaults if isinstance(v, dict)]
@@ -731,7 +733,12 @@ def _invoke_vlm_bypass(
             if provider.api_key:
                 headers["Authorization"] = f"Bearer {provider.api_key}"
         req = urllib.request.Request(endpoint, data=payload, headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=VLM_BYPASS_TIMEOUT_SEC, context=ssl_context()) as resp:
+        opener, _pinned_ip = build_safe_llm_opener(
+            endpoint,
+            require_loopback=bool(getattr(provider, "require_loopback", False)),
+            ssl_ctx=ssl_context(),
+        )
+        with opener.open(req, timeout=VLM_BYPASS_TIMEOUT_SEC) as resp:
             body = json.loads(resp.read().decode("utf-8"))
         if provider.protocol == "anthropic":
             blocks = body.get("content") or []
@@ -1134,6 +1141,8 @@ class AgentToolExecutor:
         remote_search_fn: Callable[[str, str, int, str | None, bool, CancelToken], dict[str, Any]] | None = None,
         local_errata_fn: Callable[[str, str], list[dict[str, Any]]] | None = None,
         local_visual_fn: Callable[[str, str, str | None, int | None], Any] | None = None,
+        remote_visual_fn: Callable[[str, str, str | None, int | None, bool, CancelToken], Any] | None = None,
+        main_llm_base_url: str = "",
         office_inspect_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         doc_draft_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         doc_patch_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
@@ -1156,6 +1165,7 @@ class AgentToolExecutor:
         self._vlm_config = dict(vlm_config) if isinstance(vlm_config, dict) else {}
         self._vlm_provider = vlm_provider
         self._effective_vlm_base_url = str(effective_vlm_base_url or "").strip()
+        self._main_llm_base_url = str(main_llm_base_url or "").strip()
         self._allowed_tools = (
             frozenset(allowed_tools) if allowed_tools is not None else AGENT_ALL_ALLOWED_TOOLS
         )
@@ -1167,6 +1177,7 @@ class AgentToolExecutor:
         self._remote_search_fn = remote_search_fn
         self._local_errata_fn = local_errata_fn
         self._local_visual_fn = local_visual_fn
+        self._remote_visual_fn = remote_visual_fn
         self._office_inspect_fn = office_inspect_fn
         self._dingtalk_live_fn = dingtalk_live_fn
         self._dingtalk_profile_label = str(dingtalk_profile_label or "").strip()
@@ -1831,42 +1842,38 @@ class AgentToolExecutor:
             "added_tokens": estimate_tokens(entry_txt),
         }
 
+    @staticmethod
+    def _evaluate_visual_egress(
+        target_url: str,
+        *,
+        vault_egress: str,
+        eff_egress: str,
+        is_sensitive: bool,
+        undeclared_confirmed: bool,
+        is_remote: bool,
+    ) -> str | None:
+        """Fail-closed egress policy check for visual inspection (both pre-fetch and post-fetch/pre-LLM)."""
+        valid_vals = {"allow", "only_local", "forbid", "undeclared"}
+        v_eg = str(vault_egress or "").strip().lower()
+        e_eg = str(eff_egress or "").strip().lower()
+        if is_remote and (v_eg not in valid_vals or e_eg not in valid_vals):
+            return "远端视觉响应缺失有效 egress 策略元数据，已按 fail-closed 拒绝 (403)"
+        if e_eg == "forbid" or v_eg == "forbid":
+            return "该知识库策略禁止向大模型发送图像 (forbid, 403)"
+        if e_eg == "undeclared" and not undeclared_confirmed:
+            return "该远端知识库未声明云端大模型访问策略 (undeclared, 403)"
+        if is_sensitive or e_eg == "only_local" or v_eg == "only_local":
+            if not target_url or not is_local_llm_url(target_url):
+                return "敏感会话/仅本机知识库禁止将图片发送至非本机回环大模型 (403)"
+        return None
+
     def _prepare_kb_inspect_visual(self, args: dict[str, Any], cancel_token: CancelToken) -> dict[str, Any]:
+        from .gateway import RESTRICTED_EGRESS, merge_llm_egress
+
         vault_id = str(args.get("vault") or "").strip()
         vmeta = self.vault_meta[vault_id]
         vault_name = str(vmeta.get("name") or vault_id)
-        if vmeta.get("kind") == "remote":
-            return {
-                "direct_result": {
-                    "tool_text": f"Error (403): 远端知识库 '{vault_name}' 禁止调用 kb_inspect_visual 读图。",
-                    "error": "远端库禁止调用 kb_inspect_visual",
-                    "code": 403,
-                    "hits_count": 0,
-                }
-            }
-
-        is_sens = bool(self.session_is_sensitive or vmeta.get("sensitive") or self.force_omit_query)
-        eff_vlm_url = self._resolve_effective_vlm_base_url()
-        if is_sens and (not eff_vlm_url or not is_local_llm_url(eff_vlm_url)):
-            return {
-                "direct_result": {
-                    "tool_text": "Error (403): 敏感会话/敏感知识库禁止将图片发送至非本机回环大模型。",
-                    "error": "敏感库禁止向非本机模型发送图片 (403)",
-                    "code": 403,
-                    "hits_count": 0,
-                }
-            }
-
-        vlm_prov = self._get_vlm_provider()
-        can_vlm_bypass = bool(self.vlm_ready and vlm_prov is not None)
-        if not self.supports_vision and not can_vlm_bypass:
-            return {
-                "direct_result": {
-                    "tool_text": "Error: 当前未配置支持视觉的主模型或独立 VLM 旁路，无法读取图像。",
-                    "error": "未配置视觉模型或 VLM 旁路",
-                    "hits_count": 0,
-                }
-            }
+        is_remote = vmeta.get("kind") == "remote"
 
         source = str(args.get("source") or "").strip().replace("\\", "/")
         if not source or ".." in source.split("/"):
@@ -1885,23 +1892,107 @@ class AgentToolExecutor:
                 return {"direct_result": {"tool_text": "Error: page_num must be >= 0 (0-based).", "error": "page_num 必须 >= 0", "hits_count": 0}}
 
         req_asset = str(args.get("asset") or "").strip()
+        is_rp_text_export = source.lower().endswith(".rp") and (
+            req_asset.lower().endswith((".svg", ".html"))
+            or req_asset.lower() in {"svg", "html"}
+        )
+
+        is_sens = bool(self.session_is_sensitive or vmeta.get("sensitive") or self.force_omit_query)
+        eff_vlm_url = self._resolve_effective_vlm_base_url()
+        vlm_prov = self._get_vlm_provider()
+        can_vlm_bypass = bool(self.vlm_ready and vlm_prov is not None)
+        initial_target_url = (
+            eff_vlm_url
+            if (not self.supports_vision and can_vlm_bypass)
+            else (self._main_llm_base_url or eff_vlm_url)
+        )
+        pre_vault_eg = str(vmeta.get("vault_llm_egress") or vmeta.get("llm_egress") or ("only_local" if vmeta.get("sensitive") else ("undeclared" if is_remote else "allow"))).strip().lower()
+        pre_eff_eg = str(vmeta.get("llm_egress") or pre_vault_eg).strip().lower()
+        undeclared_confirmed = bool(vmeta.get("undeclared_confirmed", False))
+
+        # Point 1: Pre-fetch egress fence
+        if is_remote:
+            if not vmeta.get("supports_visual"):
+                return {
+                    "direct_result": {
+                        "tool_text": f"Error (403): 远端知识库 '{vault_name}' 不支持或未授权 kb_inspect_visual 读图。",
+                        "error": "远端库不支持或未授权读图",
+                        "code": 403,
+                        "hits_count": 0,
+                    }
+                }
+            if self._remote_visual_fn is None:
+                return {
+                    "direct_result": {
+                        "tool_text": f"Error (403): 远端知识库 '{vault_name}' 未配置远程读图通道。",
+                        "error": "未配置 remote_visual_fn",
+                        "code": 403,
+                        "hits_count": 0,
+                    }
+                }
+            if not is_rp_text_export:
+                pre_deny = self._evaluate_visual_egress(
+                    initial_target_url,
+                    vault_egress=pre_vault_eg,
+                    eff_egress=pre_eff_eg,
+                    is_sensitive=is_sens,
+                    undeclared_confirmed=undeclared_confirmed,
+                    is_remote=True,
+                )
+                if pre_deny:
+                    return {
+                        "direct_result": {
+                            "tool_text": f"Error (403): {pre_deny}",
+                            "error": pre_deny,
+                            "code": 403,
+                            "hits_count": 0,
+                        }
+                    }
+        elif not is_rp_text_export and is_sens and (not initial_target_url or not is_local_llm_url(initial_target_url)):
+            return {
+                "direct_result": {
+                    "tool_text": "Error (403): 敏感会话/敏感知识库禁止将图片发送至非本机回环大模型。",
+                    "error": "敏感库禁止向非本机模型发送图片 (403)",
+                    "code": 403,
+                    "hits_count": 0,
+                }
+            }
+
+        if not is_rp_text_export and not self.supports_vision and not can_vlm_bypass:
+            return {
+                "direct_result": {
+                    "tool_text": "Error: 当前未配置支持视觉的主模型或独立 VLM 旁路，无法读取图像。",
+                    "error": "未配置视觉模型或 VLM 旁路",
+                    "hits_count": 0,
+                }
+            }
+
         eff_asset = req_asset or (f"page-{page_num + 1:03d}.png" if page_num is not None else "")
         focus_question = str(args.get("focus_question") or "").strip()
 
-        if self._local_visual_fn is None:
-            return {"direct_result": {"tool_text": "Error: local_visual_fn is not configured.", "error": "本地视觉读取回调未配置", "hits_count": 0}}
-
-        try:
-            lock = self._local_vault_locks.get(vault_id)
-            if lock is not None:
-                with lock:
+        if is_remote:
+            assert self._remote_visual_fn is not None
+            omit_q = bool(self.force_omit_query or is_sens or pre_eff_eg in RESTRICTED_EGRESS)
+            try:
+                raw = self._remote_visual_fn(vault_id, source, eff_asset or None, page_num, omit_q, cancel_token)
+            except AssistantCancelled:
+                raise
+            except Exception as exc:
+                return {"direct_result": {"tool_text": f"读取远端视觉资产失败：{exc}", "error": str(exc), "hits_count": 0}}
+        else:
+            if self._local_visual_fn is None:
+                return {"direct_result": {"tool_text": "Error: local_visual_fn is not configured.", "error": "本地视觉读取回调未配置", "hits_count": 0}}
+            try:
+                lock = self._local_vault_locks.get(vault_id)
+                if lock is not None:
+                    with lock:
+                        raw = self._local_visual_fn(vault_id, source, eff_asset or None, page_num)
+                else:
                     raw = self._local_visual_fn(vault_id, source, eff_asset or None, page_num)
-            else:
-                raw = self._local_visual_fn(vault_id, source, eff_asset or None, page_num)
-        except AssistantCancelled:
-            raise
-        except Exception as exc:
-            return {"direct_result": {"tool_text": f"读取视觉资产失败：{exc}", "error": str(exc), "hits_count": 0}}
+            except AssistantCancelled:
+                raise
+            except Exception as exc:
+                return {"direct_result": {"tool_text": f"读取视觉资产失败：{exc}", "error": str(exc), "hits_count": 0}}
 
         if isinstance(raw, tuple) and len(raw) == 2:
             raw = raw[0]
@@ -1912,6 +2003,15 @@ class AgentToolExecutor:
         meta_info: dict[str, Any] = {}
 
         if isinstance(raw, dict):
+            if raw.get("code") == "VISUAL_BUSY":
+                return {
+                    "direct_result": {
+                        "tool_text": "远端视觉渲染繁忙 (429 VISUAL_BUSY)，请稍后重试或改用文字检索。",
+                        "error": "VISUAL_BUSY",
+                        "code": 429,
+                        "hits_count": 0,
+                    }
+                }
             if raw.get("error"):
                 err_s = str(raw["error"])
                 return {"direct_result": {"tool_text": f"读取视觉资产出错：{err_s}", "error": err_s, "hits_count": 0}}
@@ -1961,6 +2061,22 @@ class AgentToolExecutor:
                     pass
 
         if not img_bytes:
+            if isinstance(raw, list):
+                text_parts = [
+                    str(blk.get("text") or "")
+                    for blk in raw
+                    if isinstance(blk, dict) and blk.get("type") == "text" and blk.get("text")
+                ]
+                if text_parts:
+                    joined = "\n\n".join(text_parts)
+                    if len(joined) > 60000:
+                        joined = joined[:60000] + "\n...（内容较长已截断，建议通过控制台「导出离线 HTML/SVG」或 `wctx rp-export` 获取完整文件）"
+                    return {
+                        "direct_result": {
+                            "tool_text": joined,
+                            "hits_count": 1,
+                        }
+                    }
             return {"direct_result": {"tool_text": f"未找到 {source} 的可用视觉图像。", "error": "无可用图像数据", "hits_count": 0}}
 
         prep = prepare_visual_image_bytes(img_bytes, mime)
@@ -1974,6 +2090,46 @@ class AgentToolExecutor:
         use_vlm_bypass = (not self.supports_vision and can_vlm_bypass) or (
             prep["resize_tool_missing"] and prep["exceeds_soft_threshold"] and can_vlm_bypass
         )
+        # Point 2: Post-fetch / Pre-LLM egress fence (fail closed on missing live egress meta or mid-turn tightening)
+        if is_remote and not is_rp_text_export:
+            live_v_eg = meta_info.get("vault_llm_egress")
+            live_e_eg = meta_info.get("llm_egress")
+            if not isinstance(live_v_eg, str) or not isinstance(live_e_eg, str):
+                # Discard fetched image bytes before any LLM/VLM egress
+                img_bytes = None
+                eff_bytes = b""
+                return {
+                    "direct_result": {
+                        "tool_text": "Error (403): 远端视觉响应缺失实时 egress 策略元数据，已拒绝发送图像至大模型。",
+                        "error": "缺失实时 egress 元数据 (403)",
+                        "code": 403,
+                        "hits_count": 0,
+                    }
+                }
+            merged_eff = merge_llm_egress(pre_eff_eg, live_e_eg)
+            merged_v = merge_llm_egress(pre_vault_eg, live_v_eg)
+            live_sens = is_sens or bool(meta_info.get("sensitive") is True)
+            final_target_url = eff_vlm_url if use_vlm_bypass else (self._main_llm_base_url or eff_vlm_url)
+            post_deny = self._evaluate_visual_egress(
+                final_target_url,
+                vault_egress=merged_v,
+                eff_egress=merged_eff,
+                is_sensitive=live_sens,
+                undeclared_confirmed=undeclared_confirmed,
+                is_remote=True,
+            )
+            if post_deny:
+                img_bytes = None
+                eff_bytes = b""
+                return {
+                    "direct_result": {
+                        "tool_text": f"Error (403): {post_deny}",
+                        "error": post_deny,
+                        "code": 403,
+                        "hits_count": 0,
+                    }
+                }
+
         if use_vlm_bypass:
             if cancel_token.is_cancelled:
                 raise AssistantCancelled("请求已取消")

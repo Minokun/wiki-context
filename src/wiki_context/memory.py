@@ -245,6 +245,8 @@ def _default_memory_scrub(text: str) -> str:
 def load_privacy_policy(
     config_dir: Path | str | None = None,
     memory_root: Path | str | None = None,
+    *,
+    strict: bool = False,
 ) -> dict[str, Any]:
     """Load privacy settings from ``console.json`` and ``incognito.json``."""
     cfg_dir = (
@@ -264,15 +266,17 @@ def load_privacy_policy(
     if console_p.is_file():
         try:
             data = json.loads(console_p.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                raw_pp = data.get("private_projects")
-                if isinstance(raw_pp, list):
-                    private_projects = [str(x).strip() for x in raw_pp if str(x).strip()]
-                raw_pv = data.get("private_vaults")
-                if isinstance(raw_pv, list):
-                    private_vaults = [str(x).strip() for x in raw_pv if str(x).strip()]
-        except (OSError, ValueError):
-            pass
+            if not isinstance(data, dict):
+                raise ValueError("console.json root must be an object")
+            raw_pp = data.get("private_projects")
+            if isinstance(raw_pp, list):
+                private_projects = [str(x).strip() for x in raw_pp if str(x).strip()]
+            raw_pv = data.get("private_vaults")
+            if isinstance(raw_pv, list):
+                private_vaults = [str(x).strip() for x in raw_pv if str(x).strip()]
+        except (OSError, ValueError) as exc:
+            if strict:
+                raise ValueError(f"Corrupt or unreadable console.json: {exc}") from exc
 
     incognito_active = False
     incognito_expires_at = ""
@@ -322,8 +326,17 @@ def is_project_private(
     return False
 
 
-def is_vault_private(vault_id: str, *, config_dir: Path | str | None = None, vault_path: str = "") -> bool:
-    pol = load_privacy_policy(config_dir=config_dir)
+def is_vault_private(
+    vault_id: str,
+    *,
+    config_dir: Path | str | None = None,
+    vault_path: str = "",
+    fail_closed: bool = False,
+) -> bool:
+    try:
+        pol = load_privacy_policy(config_dir=config_dir, strict=fail_closed)
+    except (OSError, ValueError):
+        return True if fail_closed else False
     blocked = {v.strip().lower() for v in pol.get("private_vaults", ()) if v.strip()}
     if not blocked:
         return False

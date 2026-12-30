@@ -74,6 +74,7 @@ import {
   resolveAskLayoutMode,
   shouldOfferStudioHydration,
 } from "../utils/documentStudio";
+import { resolveModalHydration } from "../utils/modalHydration";
 
 interface ResearchPlanEditorCardProps {
   heading: string;
@@ -483,6 +484,7 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
   const isComposingRef = useRef(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const llmDlgRef = useRef<HTMLDialogElement | null>(null);
+  const llmFormHydratedRef = useRef(false);
   const saveDlgRef = useRef<HTMLDialogElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const citationCardRefs = useRef<Record<string, HTMLDivElement | null>>({});
@@ -496,21 +498,31 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
     const dlg = llmDlgRef.current;
     if (!dlg) return;
     if (llmModalOpen) {
-      setLlmMode(assistantConfig?.llm_mode === "custom" ? "custom" : "inherit");
-      setLlmProtocol(assistantConfig?.protocol === "anthropic" ? "anthropic" : "openai");
-      setLlmBaseUrl(assistantConfig?.base_url || "");
-      setLlmModel(assistantConfig?.model || "");
-      setLlmApiKey("");
-      setLlmClearKey(false);
-      setLlmDisableThinking(Boolean(assistantConfig?.disable_thinking));
-      setLlmSupportsVision(Boolean(assistantConfig?.supports_vision));
-      setLlmVlmMode(String(assistantConfig?.vlm_mode || "inherit_compiler"));
-      setLlmTestMsg(null);
       if (!dlg.open) dlg.showModal();
     } else if (dlg.open) {
       dlg.close();
     }
-  }, [llmModalOpen, assistantConfig]);
+  }, [llmModalOpen]);
+
+  useEffect(() => {
+    const { shouldHydrate, nextHydrated } = resolveModalHydration({
+      open: llmModalOpen,
+      alreadyHydrated: llmFormHydratedRef.current,
+      hasData: Boolean(assistantConfig) || !configLoading,
+    });
+    llmFormHydratedRef.current = nextHydrated;
+    if (!shouldHydrate) return;
+    setLlmMode(assistantConfig?.llm_mode === "custom" ? "custom" : "inherit");
+    setLlmProtocol(assistantConfig?.protocol === "anthropic" ? "anthropic" : "openai");
+    setLlmBaseUrl(assistantConfig?.base_url || "");
+    setLlmModel(assistantConfig?.model || "");
+    setLlmApiKey("");
+    setLlmClearKey(false);
+    setLlmDisableThinking(Boolean(assistantConfig?.disable_thinking));
+    setLlmSupportsVision(Boolean(assistantConfig?.supports_vision));
+    setLlmVlmMode(String(assistantConfig?.vlm_mode || "inherit_compiler"));
+    setLlmTestMsg(null);
+  }, [llmModalOpen, assistantConfig, configLoading]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -900,10 +912,14 @@ export const AskHomePage: React.FC<AskHomePageProps> = ({
     const readRes = liveRead?.result;
     const badge = classifyCitationBadge(cit.source, cit.layer);
     const baseName = cit.source.split("/").pop() || cit.source;
-    const vaultKind = assistantConfig?.vaults?.[cit.vault_id]?.kind;
+    const vInfo = assistantConfig?.vaults?.[cit.vault_id];
+    const vaultKind = vInfo?.kind;
     const canOpenNative =
       cit.layer !== "memory" && !cit.source.startsWith("补充/") && vaultKind !== "remote";
-    const showVlmDeepRead = vaultKind !== "remote" && isSparsePdfCitation(cit);
+    const showVlmDeepRead = Boolean(
+      (vaultKind !== "remote" || (vInfo?.supports_visual && vInfo?.remote_visual_allowed)) &&
+        isSparsePdfCitation(cit),
+    );
     const originSources = Array.isArray(cit.origin_sources) ? cit.origin_sources.filter(Boolean) : [];
     const badgeCls =
       badge.kind === "pdf"

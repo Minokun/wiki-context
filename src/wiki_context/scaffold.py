@@ -459,6 +459,9 @@ def onboard_folder(
     layout: str | None = None,
     adopt_loose_files: bool = True,
     run_sync: bool = True,
+    config_dir: Path | str | None = None,
+    vault_id: str | None = None,
+    enrich_mode: str = "sync",
 ) -> dict:
     """Initialize a new folder, adopt a raw document folder, or register an existing vault safely."""
     from .indexer import rebuild_index
@@ -536,7 +539,13 @@ def onboard_folder(
 
     sync_report: dict = {}
     if run_sync:
-        sync_report = sync_vault(root, rebuild=True)
+        sync_report = sync_vault(
+            root,
+            rebuild=True,
+            config_dir=config_dir,
+            vault_id=vault_id,
+            enrich_mode=enrich_mode,  # type: ignore[arg-type]
+        )
     else:
         cfg_now = VaultConfig.load(root)
         if not (cfg_now.index_root / "current.json").is_file():
@@ -564,6 +573,9 @@ def create_managed_vault(
     layout: str | None = None,
     source_mounts: dict[str, Path | str] | None = None,
     run_sync: bool = True,
+    config_dir: Path | str | None = None,
+    vault_id: str | None = None,
+    enrich_mode: str = "sync",
 ) -> dict:
     """Create a managed workspace under ``workspace_dir`` pointing read-only at ``source_dir``.
 
@@ -599,7 +611,13 @@ def create_managed_vault(
 
     sync_report: dict = {}
     if run_sync:
-        sync_report = sync_vault(ws, rebuild=True)
+        sync_report = sync_vault(
+            ws,
+            rebuild=True,
+            config_dir=config_dir,
+            vault_id=vault_id,
+            enrich_mode=enrich_mode,  # type: ignore[arg-type]
+        )
     else:
         cfg_now = VaultConfig.load(ws)
         if not (cfg_now.index_root / "current.json").is_file():
@@ -720,6 +738,9 @@ def mount_source_folder(
     *,
     mount_name: str | None = None,
     run_sync: bool = True,
+    config_dir: Path | str | None = None,
+    vault_id: str | None = None,
+    enrich_mode: str = "sync",
 ) -> dict:
     """Zero-copy read-only mount an external folder under ``vault.json`` ``source_mounts``."""
     from .sync import sync_vault
@@ -767,7 +788,17 @@ def mount_source_folder(
     raw_cfg["source_mounts"] = mounts
     atomic_write_text(cfg_file, json.dumps(raw_cfg, ensure_ascii=False, indent=2) + "\n")
 
-    sync_rep = sync_vault(vroot, rebuild=True) if run_sync else {}
+    sync_rep = (
+        sync_vault(
+            vroot,
+            rebuild=True,
+            config_dir=config_dir,
+            vault_id=vault_id,
+            enrich_mode=enrich_mode,  # type: ignore[arg-type]
+        )
+        if run_sync
+        else {}
+    )
     return {
         "vault": cfg.name,
         "mode": "mount",
@@ -946,6 +977,9 @@ def relink_source_path(
     *,
     mount_name: str | None = None,
     run_sync: bool = True,
+    config_dir: Path | str | None = None,
+    vault_id: str | None = None,
+    enrich_mode: str = "sync",
 ) -> dict:
     """Update external ``sources_path`` (or a ``source_mounts`` entry) when the user moved/renamed their folder."""
     from .sync import sync_vault
@@ -1000,7 +1034,17 @@ def relink_source_path(
     atomic_write_text(cfg_file, json.dumps(raw_cfg, ensure_ascii=False, indent=2) + "\n")
     cfg_after = VaultConfig.load(vroot)
     pruned_missing = _prune_missing_mirrors_for_root(cfg_after, mount_name=clean_mount, new_dir=new_dir)
-    sync_rep = sync_vault(vroot, rebuild=True) if run_sync else {}
+    sync_rep = (
+        sync_vault(
+            vroot,
+            rebuild=True,
+            config_dir=config_dir,
+            vault_id=vault_id,
+            enrich_mode=enrich_mode,  # type: ignore[arg-type]
+        )
+        if run_sync
+        else {}
+    )
     return {
         "vault": cfg_after.name,
         "mount_name": clean_mount,
@@ -1017,6 +1061,9 @@ def import_external_folder(
     *,
     target_subfolder: str | None = None,
     run_sync: bool = True,
+    config_dir: Path | str | None = None,
+    vault_id: str | None = None,
+    enrich_mode: str = "sync",
 ) -> dict:
     """Attach an external folder: zero-copy read-only mount on external-source vaults, or copy on in-place vaults."""
     from .sync import sync_vault
@@ -1028,6 +1075,9 @@ def import_external_folder(
             external_folder,
             mount_name=target_subfolder,
             run_sync=run_sync,
+            config_dir=config_dir,
+            vault_id=vault_id,
+            enrich_mode=enrich_mode,
         )
 
     vroot = cfg.root.resolve()
@@ -1060,7 +1110,17 @@ def import_external_folder(
         shutil.copy2(src_file, dst_file)
         copied_files.append(f"{sub}/{rel.as_posix()}")
 
-    sync_rep = sync_vault(vroot, rebuild=True) if run_sync else {}
+    sync_rep = (
+        sync_vault(
+            vroot,
+            rebuild=True,
+            config_dir=config_dir,
+            vault_id=vault_id,
+            enrich_mode=enrich_mode,  # type: ignore[arg-type]
+        )
+        if run_sync
+        else {}
+    )
     return {
         "vault": cfg.name,
         "mode": "copy",

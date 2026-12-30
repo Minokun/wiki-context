@@ -20,12 +20,15 @@ platform bundle -> OS store) and exposes it as a ready ``ssl.SSLContext``.
 
 from __future__ import annotations
 
+import http.client
 import ipaddress
 import os
 import socket
 import ssl
 import sys
 import time
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -308,28 +311,76 @@ _PRIVATE_LAN_NETWORKS = (
     ipaddress.ip_network("fc00::/7"),
 )
 
+_CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+
+
+def _parse_ip_unwrapped(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    h = (host or "").strip().lower()
+    if h.startswith("[") and h.endswith("]"):
+        h = h[1:-1]
+    if not h or "%" in h:
+        return None
+    try:
+        addr = ipaddress.ip_address(h)
+    except ValueError:
+        return None
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped
+    return addr
+
+
+def _is_cgnat_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    return isinstance(addr, ipaddress.IPv4Address) and (addr in _CGNAT_NETWORK)
+
+
+def _is_disallowed_ssrf_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Reject link-local/metadata (169.254.0.0/16, fe80::/10), unspecified, and multicast IPs."""
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return bool(addr.is_link_local or addr.is_unspecified or addr.is_multicast)
+
 
 def is_loopback_host(host: str) -> bool:
-    """Return True when ``host`` is a local loopback address."""
-    return (host or "").strip().lower() in _LOOPBACK_HOSTS
-
-
-def is_private_lan_host(host: str) -> bool:
-    """Return True when ``host`` is an RFC1918 IPv4 or IPv6 ULA literal address."""
+    """Return True for exact ``localhost`` or loopback IP literals (127/8, ::1, ::ffff:127/8)."""
     h = (host or "").strip().lower()
     if h.startswith("[") and h.endswith("]"):
         h = h[1:-1]
     if not h or "%" in h:
         return False
+    if h == "localhost":
+        return True
+    addr = _parse_ip_unwrapped(h)
+    return bool(addr is not None and addr.is_loopback)
+
+
+def is_local_llm_url(url: str) -> bool:
+    """Return True when ``url`` points to a local loopback LLM/VLM inference endpoint."""
+    raw = (url or "").strip()
+    if not raw:
+        return False
     try:
-        addr = ipaddress.ip_address(h)
+        host = (urlparse(raw).hostname or "").strip().lower()
     except ValueError:
         return False
-    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-        addr = addr.ipv4_mapped
+    return is_loopback_host(host)
+
+
+def is_private_lan_host(host: str) -> bool:
+    """Return True when ``host`` is an RFC1918 IPv4 or IPv6 ULA literal address."""
+    addr = _parse_ip_unwrapped(host)
+    if addr is None:
+        return False
     if addr.is_loopback or addr.is_link_local or addr.is_unspecified or addr.is_multicast:
         return False
     return any(addr in net for net in _PRIVATE_LAN_NETWORKS)
+
+
+def _is_private_or_cgnat_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if _is_disallowed_ssrf_ip(addr):
+        return False
+    if addr.is_loopback:
+        return True
+    return _is_cgnat_ip(addr) or any(addr in net for net in _PRIVATE_LAN_NETWORKS)
 
 
 def is_local_or_private_host(host: str) -> bool:
@@ -347,6 +398,224 @@ def is_private_or_local_llm_url(url: str) -> bool:
     except ValueError:
         return False
     return is_local_or_private_host(host)
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Disallow HTTP 3xx redirects so outbound endpoints cannot bypass host/SSRF checks."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        try:
+            fp.close()
+        except Exception:
+            pass
+        raise RuntimeError(f"拒绝 HTTP {code} 重定向（Redirect blocked by SSRF policy）")
+
+
+def validate_service_base_url(
+    url: str,
+    *,
+    allow_hosts_env: str = "",
+    allow_insecure_lan_http: bool = True,
+    allow_insecure_http: bool = False,
+) -> str:
+    """Validate a non-LLM service URL (OCR HTTP server or remote gateway).
+
+    Never reads ``WCTX_ALLOWED_LLM_HOSTS``. Allows plaintext ``http://`` for
+    loopback, RFC1918/ULA/CGNAT IPs, explicit ``allow_insecure_http=True``, or
+    non-IP intranet hostnames when ``allow_insecure_lan_http=True`` (post-DNS
+    IP verification is enforced by ``resolve_and_pin_host()`` at connect time).
+    """
+    raw = (url or "").strip()
+    if not raw:
+        raise ValueError("Service endpoint URL must not be empty")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise ValueError("Service endpoint URL must not contain control characters")
+    parsed = urlparse(raw)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").strip().lower()
+    if scheme not in {"http", "https"} or not host:
+        raise ValueError(f"Invalid service endpoint URL (expected http:// or https://): {raw}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Service endpoint URL must not embed username/password credentials")
+    if "%" in host:
+        raise ValueError("Service endpoint URL host must not contain IPv6 zone identifier")
+
+    addr = _parse_ip_unwrapped(host)
+    if addr is not None and _is_disallowed_ssrf_ip(addr):
+        raise ValueError(f"Service endpoint IP '{host}' is disallowed by SSRF policy")
+
+    if scheme == "http" and not allow_insecure_http:
+        if addr is not None:
+            if not _is_private_or_cgnat_ip(addr):
+                raise ValueError(
+                    f"Refusing plaintext HTTP service request to public IP '{host}'. Use https://."
+                )
+        elif not is_loopback_host(host) and not allow_insecure_lan_http:
+            raise ValueError(
+                f"Refusing plaintext HTTP service request to non-local host '{host}'. Use https://."
+            )
+
+    if allow_hosts_env:
+        raw_allowlist = os.environ.get(allow_hosts_env, "").strip()
+        if raw_allowlist and not is_loopback_host(host):
+            allowed_hosts = {h.strip().lower() for h in raw_allowlist.split(",") if h.strip()}
+            if host not in allowed_hosts:
+                raise ValueError(
+                    f"Service endpoint host '{host}' is not permitted by {allow_hosts_env}"
+                )
+    return raw.rstrip("/")
+
+
+def resolve_and_pin_host(
+    url: str,
+    *,
+    require_loopback: bool = False,
+    require_private_or_loopback: bool = False,
+) -> tuple[str, str, int]:
+    """Resolve ``url`` hostname once and validate EVERY returned IP against SSRF rules.
+
+    Returns ``(hostname, pinned_ip, port)`` suitable for TCP pinning while keeping
+    the original hostname for HTTP ``Host`` headers and TLS SNI.
+    """
+    parsed = urlparse((url or "").strip())
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").strip()
+    if scheme not in {"http", "https"} or not host:
+        raise ValueError(f"Invalid URL for host pinning: {url}")
+    if "%" in host:
+        raise ValueError("Host must not contain IPv6 zone identifier")
+    port = parsed.port or (443 if scheme == "https" else 80)
+
+    literal_addr = _parse_ip_unwrapped(host)
+    if literal_addr is not None:
+        resolved_ips = [literal_addr]
+        pinned_ip = str(literal_addr)
+    else:
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise ValueError(f"Failed to resolve host '{host}': {exc}") from exc
+        resolved_ips = []
+        seen_s: set[str] = set()
+        for info in infos:
+            sockaddr = info[4]
+            if not sockaddr:
+                continue
+            ip_s = str(sockaddr[0])
+            parsed_ip = _parse_ip_unwrapped(ip_s)
+            if parsed_ip is None:
+                continue
+            norm_s = str(parsed_ip)
+            if norm_s not in seen_s:
+                seen_s.add(norm_s)
+                resolved_ips.append(parsed_ip)
+        if not resolved_ips:
+            raise ValueError(f"Host '{host}' resolved to no usable IP addresses")
+        pinned_ip = str(resolved_ips[0])
+
+    for addr in resolved_ips:
+        if _is_disallowed_ssrf_ip(addr):
+            raise ValueError(f"Host '{host}' resolved to disallowed IP '{addr}' (SSRF policy)")
+        if require_loopback and not addr.is_loopback:
+            raise ValueError(f"Host '{host}' resolved to non-loopback IP '{addr}'")
+        if require_private_or_loopback and not _is_private_or_cgnat_ip(addr):
+            raise ValueError(f"Host '{host}' resolved to public IP '{addr}' (private/loopback required)")
+    return host, pinned_ip, port
+
+
+class PinnedHTTPConnection(http.client.HTTPConnection):
+    """HTTP connection pinned to a pre-validated IP while preserving original ``Host``."""
+
+    def __init__(self, *args: Any, pinned_ip: str | None = None, **kwargs: Any) -> None:
+        self._pinned_ip = pinned_ip
+        super().__init__(*args, **kwargs)
+
+    def connect(self) -> None:
+        target_host = self._pinned_ip or self.host
+        self.sock = self._create_connection((target_host, self.port), self.timeout, self.source_address)
+        if self._tunnel_host:
+            self._tunnel()
+
+
+class PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPS connection pinned to a pre-validated IP while preserving ``Host`` & TLS SNI."""
+
+    def __init__(self, *args: Any, pinned_ip: str | None = None, **kwargs: Any) -> None:
+        self._pinned_ip = pinned_ip
+        super().__init__(*args, **kwargs)
+
+    def connect(self) -> None:
+        target_host = self._pinned_ip or self.host
+        self.sock = self._create_connection((target_host, self.port), self.timeout, self.source_address)
+        if self._tunnel_host:
+            self._tunnel()
+        server_hostname = self._tunnel_host if self._tunnel_host else self.host
+        self.sock = self._context.wrap_socket(self.sock, server_hostname=server_hostname)
+
+
+class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, pinned_ip: str | None = None) -> None:
+        super().__init__()
+        self._pinned_ip = pinned_ip
+
+    def http_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        def _factory(*args: Any, **kwargs: Any) -> PinnedHTTPConnection:
+            return PinnedHTTPConnection(*args, pinned_ip=self._pinned_ip, **kwargs)
+
+        return self.do_open(_factory, req)
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, *, context: Any, pinned_ip: str | None = None) -> None:
+        super().__init__(context=context)
+        self._pinned_ip = pinned_ip
+
+    def https_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        def _factory(*args: Any, **kwargs: Any) -> PinnedHTTPSConnection:
+            return PinnedHTTPSConnection(*args, pinned_ip=self._pinned_ip, **kwargs)
+
+        return self.do_open(_factory, req, context=self._context)
+
+
+def build_safe_opener(
+    url: str,
+    *,
+    require_loopback: bool = False,
+    require_private_or_loopback: bool = False,
+    ssl_ctx: Any = None,
+) -> tuple[urllib.request.OpenerDirector, str]:
+    """Build a redirect-blocking, DNS-pinned stdlib ``OpenerDirector`` for ``url``."""
+    _host, pinned_ip, _port = resolve_and_pin_host(
+        url,
+        require_loopback=require_loopback,
+        require_private_or_loopback=require_private_or_loopback,
+    )
+    pinned_addr = _parse_ip_unwrapped(pinned_ip)
+    disable_proxy = bool(pinned_addr is not None and _is_private_or_cgnat_ip(pinned_addr))
+    proxy_handler = urllib.request.ProxyHandler({}) if disable_proxy else urllib.request.ProxyHandler()
+    ctx = ssl_ctx if ssl_ctx is not None else ssl_context()
+    opener = urllib.request.build_opener(
+        proxy_handler,
+        _NoRedirectHandler(),
+        _PinnedHTTPHandler(pinned_ip=pinned_ip),
+        _PinnedHTTPSHandler(context=ctx, pinned_ip=pinned_ip),
+    )
+    return opener, pinned_ip
+
+
+def build_safe_llm_opener(
+    url: str,
+    *,
+    require_loopback: bool = False,
+    ssl_ctx: Any = None,
+) -> tuple[urllib.request.OpenerDirector, str]:
+    """Thin alias for outbound LLM/VLM calls using ``build_safe_opener``."""
+    return build_safe_opener(
+        url,
+        require_loopback=require_loopback,
+        require_private_or_loopback=False,
+        ssl_ctx=ssl_ctx,
+    )
 
 
 def validate_llm_base_url(url: str, *, allow_insecure_http: bool = False) -> str:

@@ -86,6 +86,7 @@ export interface LlmCompilerStatus {
   has_vlm_api_key?: boolean;
   vlm_api_key_masked?: string;
   vlm_key_optional?: boolean;
+  ocr_http_url?: string;
   ocr_cmd?: string;
   ocr_ready?: boolean;
   asr_cmd?: string;
@@ -146,6 +147,8 @@ export interface VaultInfo {
   stale_count?: number;
   unsynced_count?: number;
   unsynced_sample?: string[];
+  enrich_pending_count?: number;
+  enrich_profile?: string;
   cluster_count?: number;
   compile_job?: AsyncJobRecord;
   sync_job?: AsyncJobRecord;
@@ -614,6 +617,8 @@ export interface AssistantVaultAuth {
   domain_profile?: DomainProfile;
   manual_description?: string;
   supports_search?: boolean;
+  supports_visual?: boolean;
+  remote_visual_allowed?: boolean;
   undeclared_confirmed?: boolean;
   needs_undeclared_confirm?: boolean;
   online?: boolean;
@@ -1037,12 +1042,76 @@ export interface CitationReadResponse {
   highlight_start?: number | null;
   highlight_end?: number | null;
   has_original_file?: boolean;
-  source_file_kind?: "pdf" | "image" | "markdown" | "text" | "office" | "other" | string;
+  source_file_kind?: "pdf" | "image" | "markdown" | "text" | "office" | "axure" | "other" | string;
   source_file_name?: string;
   origin_sources?: string[];
   can_open_native?: boolean;
   pdftoppm_available?: boolean;
   is_remote?: boolean;
+  error?: string;
+}
+
+export interface RpSitemapNode {
+  page_id: string;
+  page_idx: number | null;
+  title: string;
+  children: RpSitemapNode[];
+}
+
+export interface RpDynamicPanelState {
+  idx: number;
+  id: string;
+  name: string;
+}
+
+export interface RpDynamicPanelInfo {
+  id: string;
+  name: string;
+  states: RpDynamicPanelState[];
+}
+
+export interface RpLinkItem {
+  kind: "page" | "url";
+  target_page_idx?: number;
+  url?: string;
+  label?: string;
+}
+
+export interface RpLinkHotspot extends RpLinkItem {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  nx: number;
+  ny: number;
+  nw: number;
+  nh: number;
+}
+
+export interface RpPageSummary {
+  page_idx: number;
+  page_id: string;
+  title: string;
+  trail: string[];
+  bounds: { x: number; y: number; w: number; h: number };
+  dynamic_panels: RpDynamicPanelInfo[];
+  annotations: string[];
+  links: RpLinkItem[];
+  link_hotspots: RpLinkHotspot[];
+  widget_count: number;
+}
+
+export interface RpPreviewResponse {
+  status: string;
+  kind?: string;
+  file_name?: string;
+  title?: string;
+  container?: string;
+  axure_version?: string;
+  page_count?: number;
+  sitemap?: RpSitemapNode[];
+  pages?: RpPageSummary[];
+  warnings?: string[];
   error?: string;
 }
 

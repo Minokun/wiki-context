@@ -5,10 +5,17 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::Manager;
 use tauri_plugin_autostart::ManagerExt;
 
-fn show_main_window(app: &tauri::AppHandle) {
-    if let Some(win) = app.get_webview_window("main") {
+pub fn show_main_window(app: &tauri::AppHandle) {
+    #[cfg(target_os = "macos")]
+    let _ = app.show();
+    let target = app
+        .get_webview_window("main")
+        .or_else(|| app.webview_windows().into_values().next());
+    if let Some(win) = target {
+        if win.is_minimized().unwrap_or(false) {
+            let _ = win.unminimize();
+        }
         let _ = win.show();
-        let _ = win.unminimize();
         let _ = win.set_focus();
     }
 }

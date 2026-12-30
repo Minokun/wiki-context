@@ -336,7 +336,7 @@ class TestExtractAndSync(unittest.TestCase):
                 def __exit__(self, *_args):
                     return False
 
-            def fake_urlopen(req, **_kwargs):
+            def fake_open(req, **_kwargs):
                 seen_reqs.append((
                     req.full_url,
                     {k.lower(): v for k, v in req.header_items()},
@@ -346,7 +346,11 @@ class TestExtractAndSync(unittest.TestCase):
                     return _FakeResp({"content": [{"type": "text", "text": "Anthropic OCR text"}]})
                 return _FakeResp({"choices": [{"message": {"content": "OpenAI OCR text"}}]})
 
-            with mock.patch("wiki_context.sync.urllib.request.urlopen", side_effect=fake_urlopen):
+            class _FakeOpener:
+                def open(self, req, **kwargs):
+                    return fake_open(req, **kwargs)
+
+            with mock.patch("wiki_context.sync.build_safe_llm_opener", return_value=(_FakeOpener(), "1.2.3.4")):
                 oa = HttpVLMProvider(model="gpt-4o-mini", api_key="sk-oa", base_url="https://api.openai.com/v1", protocol="openai")
                 self.assertEqual(oa.caption_image(img), "OpenAI OCR text")
                 ant = HttpVLMProvider(model="claude-sonnet-4-20250514", api_key="sk-ant", base_url="https://api.anthropic.com/v1", protocol="anthropic")

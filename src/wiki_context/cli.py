@@ -90,6 +90,16 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--all-images", action="store_true", help="Include image files via VLM/OCR/visual-asset provider")
     p_sync.add_argument("--ocr-cmd", help="External OCR command template (e.g. 'marker_single {input}')")
     p_sync.add_argument("--asr-cmd", help="External ASR command template for audio/video (or set WCTX_ASR_CMD)")
+    p_sync.add_argument("--enrich", choices=["sync", "async", "none"], default="sync", help="Visual/OCR enrichment mode (default: sync)")
+    p_sync.add_argument("--enrich-profile", choices=["vlm_guarded", "tiered_http", "skeleton_only"], default=None, help="Override vault enrich_profile")
+
+    # enrich
+    p_enr = sub.add_parser("enrich", help="Drain async OCR/VLM visual enrichment queue for a vault")
+    p_enr.add_argument("--vault", default=".", help="Vault root path (default: .)")
+    p_enr.add_argument("--once", action="store_true", help="Reconcile and drain queue once, then exit")
+    p_enr.add_argument("--profile", choices=["vlm_guarded", "tiered_http", "skeleton_only"], default=None, help="Override vault enrich_profile")
+    p_enr.add_argument("--max-batches", type=int, default=0, help="Maximum batches to process (0 = all due)")
+    p_enr.add_argument("--no-rebuild", action="store_true", help="Skip forced FTS5 rebuild after committing pages")
 
     # index
     p_idx = sub.add_parser("index", help="Build or verify the versioned SQLite FTS5 index")
@@ -495,6 +505,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_dt_dig.add_argument("--dry-run", action="store_true", help="Preview digest plan without invoking LLM or writing files")
     p_dt_dig.add_argument("--config-dir", help="wctx config directory containing console.json (default: ~/.wiki-context)")
 
+    # rp-export (export Axure RP .rp prototype to interactive HTML / per-page SVGs)
+    p_rp = sub.add_parser("rp-export", help="Export an Axure RP (.rp) prototype to offline HTML and/or per-page SVG files")
+    p_rp.add_argument("input", help="Path to source .rp file")
+    p_rp.add_argument("-o", "--output", required=True, help="Output file (.html/.svg) or directory")
+    p_rp.add_argument("--format", choices=["html", "svg", "both"], default="html", help="Export format (default: html)")
+    p_rp.add_argument("--page", type=int, default=None, help="Optional 0-based page index (for single-page SVG/HTML export)")
+
     return p
 
 
@@ -581,9 +598,26 @@ def main(argv: list[str] | None = None) -> int:
                 ocr_cmd=args.ocr_cmd,
                 asr_cmd=args.asr_cmd,
                 config_dir=wctx_home,
+                enrich_mode=args.enrich,
+                enrich_profile=args.enrich_profile,
             )
             print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0
+
+        if args.cmd == "enrich":
+            from .enrichment import process_vault_enrichment_once
+
+            wctx_home = Path(os.environ.get("WCTX_HOME") or (Path.home() / ".wiki-context")).expanduser().resolve()
+            res = process_vault_enrichment_once(
+                args.vault,
+                config_dir=wctx_home,
+                enrich_profile=args.profile,
+                drain=True,
+                max_batches=args.max_batches,
+                force_rebuild=not args.no_rebuild,
+            )
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0 if res.get("ok", False) else 1
 
         if args.cmd == "index":
             if args.check:
@@ -1489,6 +1523,18 @@ def main(argv: list[str] | None = None) -> int:
                     "results": results_sync,
                 }, ensure_ascii=False, indent=2))
                 return 1 if any_failed else 0
+
+        if args.cmd == "rp-export":
+            from .axure_render import export_rp_visuals
+
+            rep_rp = export_rp_visuals(
+                args.input,
+                args.output,
+                fmt=args.format,
+                page_idx=args.page,
+            )
+            print(json.dumps(rep_rp, ensure_ascii=False, indent=2))
+            return 0
 
         if args.cmd == "admin":
             cfg_base = args.config_dir or os.environ.get("WCTX_HOME") or (Path.home() / ".wiki-context")

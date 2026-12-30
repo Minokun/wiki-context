@@ -1865,6 +1865,11 @@ export const VaultsPage: React.FC<VaultsPageProps> = ({
                             {formatRemoteHostBadge(v)}
                           </span>
                         )}
+                        {v.kind === "local" && (v.enrich_pending_count || 0) > 0 && (
+                          <span className="shrink-0 whitespace-nowrap rounded bg-violet-500/15 px-1.5 py-0.5 text-[11px] font-semibold text-violet-700 dark:text-violet-300">
+                            视觉/OCR 队列 · {v.enrich_pending_count} 份待识别
+                          </span>
+                        )}
                               {v.kind === "local" && v.source_type === "ima" && (
                                 <span className="shrink-0 whitespace-nowrap rounded bg-sky-500/15 px-1.5 py-0.5 text-[11px] font-semibold text-sky-700 dark:text-sky-300">
                                   ima 只读同步

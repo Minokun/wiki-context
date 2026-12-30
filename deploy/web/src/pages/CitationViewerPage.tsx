@@ -12,6 +12,7 @@ import {
   FileText,
   FolderOpen,
   Image as ImageIcon,
+  Layers,
   Loader2,
   MapPin,
   RefreshCw,
@@ -21,6 +22,7 @@ import {
 } from "lucide-react";
 import { api } from "../api/client";
 import { OfficeInspectStructuredView } from "../components/DocumentStudioPane";
+import { RpPrototypeViewer } from "../components/RpPrototypeViewer";
 import { SafeMarkdownView } from "../components/SafeMarkdownView";
 import { copyToClipboard } from "../platform/adapter";
 import type { CitationReadResponse, OfficePreviewResponse } from "../types";
@@ -39,7 +41,7 @@ interface InitialCitationParams {
   originSources: string[];
 }
 
-type ViewerMode = "pdf_page" | "pdf_embed" | "image" | "office" | "rendered" | "raw";
+type ViewerMode = "pdf_page" | "pdf_embed" | "image" | "office" | "axure" | "rendered" | "raw";
 
 function parseIntParam(raw: string | null): number | null {
   if (raw === null || raw.trim() === "") return null;
@@ -179,6 +181,7 @@ export const CitationViewerPage: React.FC = () => {
     const kind = String(resp.source_file_kind || "").toLowerCase();
     const hasOrig = Boolean(resp.has_original_file);
     const isOfficeExt = /\.(docx|xlsx|pptx)$/i.test(activeSource);
+    const isAxureExt = /\.rp$/i.test(activeSource);
     if (kind === "pdf" && hasOrig) {
       const resolvedP = resp.resolved_page_num ?? (isViewingOriginSwitch ? 0 : initial.pageNum ?? 0);
       if (resolvedP !== null && resolvedP !== undefined && pageNum === null) {
@@ -187,6 +190,8 @@ export const CitationViewerPage: React.FC = () => {
       setViewMode(resp.pdftoppm_available ? "pdf_page" : "pdf_embed");
     } else if (kind === "image" && hasOrig) {
       setViewMode("image");
+    } else if ((kind === "axure" || isAxureExt) && hasOrig) {
+      setViewMode("axure");
     } else if ((kind === "office" || isOfficeExt) && hasOrig) {
       setViewMode("office");
     } else if (kind === "text") {
@@ -570,6 +575,10 @@ export const CitationViewerPage: React.FC = () => {
     resp?.status === "ok" &&
     Boolean(resp.has_original_file) &&
     (resp.source_file_kind === "office" || /\.(docx|xlsx|pptx)$/i.test(activeSource));
+  const isAxureOrig =
+    resp?.status === "ok" &&
+    Boolean(resp.has_original_file) &&
+    (resp.source_file_kind === "axure" || /\.rp$/i.test(activeSource));
   const isPaged =
     isPdfOrig || pageNum !== null || (resp?.page_num !== undefined && resp?.page_num !== null);
   const totalPages = resp?.total_pages ?? null;
@@ -670,6 +679,20 @@ export const CitationViewerPage: React.FC = () => {
                   <span>原图</span>
                 </button>
               )}
+              {isAxureOrig && (
+                <button
+                  type="button"
+                  onClick={() => setViewMode("axure")}
+                  className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                    viewMode === "axure"
+                      ? "bg-[var(--bg-surface)] text-[var(--accent)] shadow-2xs"
+                      : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+                  }`}
+                >
+                  <Layers className="h-3.5 w-3.5" />
+                  <span>原型图</span>
+                </button>
+              )}
               {isOfficeOrig && (
                 <button
                   type="button"
@@ -694,7 +717,7 @@ export const CitationViewerPage: React.FC = () => {
                 }`}
               >
                 <FileText className="h-3.5 w-3.5" />
-                <span>{isPdfOrig || isImageOrig ? "提取文本" : "渲染视图"}</span>
+                <span>{isPdfOrig || isImageOrig || isAxureOrig ? "提取文本" : "渲染视图"}</span>
               </button>
               <button
                 type="button"
@@ -908,7 +931,7 @@ export const CitationViewerPage: React.FC = () => {
 
       {/* Scrollable Document Body */}
       <main className="flex-1 overflow-y-auto px-5 py-4">
-        <div className="mx-auto max-w-6xl space-y-3">
+        <div className={`mx-auto space-y-3 ${viewMode === "axure" && isAxureOrig ? "max-w-[1440px]" : "max-w-6xl"}`}>
           {mergedErrata.length > 0 && (
             <div className="space-y-1 rounded-xl border border-amber-200 bg-amber-50/80 p-3 text-xs text-amber-900 dark:border-amber-800 dark:bg-amber-950/35 dark:text-amber-200">
               <div className="font-semibold">人工勘误批注</div>
@@ -1100,6 +1123,12 @@ export const CitationViewerPage: React.FC = () => {
                 </div>
               ) : null}
             </div>
+          ) : viewMode === "axure" && isAxureOrig ? (
+            <RpPrototypeViewer
+              vaultId={initial.vaultId}
+              source={activeSource}
+              initialPageIdx={pageNum ?? resp?.resolved_page_num ?? initial.pageNum}
+            />
           ) : viewMode === "rendered" ? (
             <div className="rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-5 shadow-2xs">
               {docSplit.frontmatter && (

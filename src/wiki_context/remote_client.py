@@ -14,12 +14,19 @@ import os
 import re
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 from .assistant import AssistantCancelled, CancelToken
-from .net import ssl_context
+from .net import (
+    PinnedHTTPConnection,
+    PinnedHTTPSConnection,
+    resolve_and_pin_host,
+    ssl_context,
+    validate_service_base_url,
+)
 from .telemetry import apply_secret_scrub
 
 REMOTE_PROBE_TTL_SEC = 15.0
@@ -167,6 +174,39 @@ def _safe_sig(path: Path) -> tuple[int, int, int]:
         return (-1, -1, -1)
 
 
+@dataclass(frozen=True)
+class RemoteVaultRef:
+    """Minimal remote vault binding reference for lock-free ``RemoteVaultClient.inspect_visual()``."""
+
+    vault_id: str
+    gateway_url: str
+    remote_vault_id: str
+
+
+_VISUAL_EGRESS_KEYS = ("vault_llm_egress", "llm_egress", "force_omit_query", "sensitive")
+
+
+def _merge_visual_egress_into_content(content: list[Any], data: dict[str, Any]) -> list[Any]:
+    egress_patch = {k: data[k] for k in _VISUAL_EGRESS_KEYS if k in data}
+    if not egress_patch:
+        return content
+    out = [dict(b) if isinstance(b, dict) else b for b in content]
+    for blk in out:
+        if isinstance(blk, dict) and blk.get("type") == "text" and blk.get("text"):
+            try:
+                parsed = json.loads(str(blk["text"]))
+                if isinstance(parsed, dict):
+                    merged = dict(parsed)
+                    for k, v in egress_patch.items():
+                        merged[k] = v
+                    blk["text"] = json.dumps(merged, ensure_ascii=False)
+                    return out
+            except ValueError:
+                pass
+    out.insert(0, {"type": "text", "text": json.dumps(egress_patch, ensure_ascii=False)})
+    return out
+
+
 class RemoteVaultClient:
     """Thread-safe, bounded-socket REST client reading credentials strictly in-memory."""
 
@@ -225,10 +265,12 @@ class RemoteVaultClient:
     ) -> tuple[int, dict[str, str], bytes]:
         if cancel_token is not None and cancel_token.is_cancelled:
             raise AssistantCancelled("Request cancelled")
+        try:
+            validate_service_base_url(url, allow_hosts_env="", allow_insecure_http=True)
+            pinned_host, pinned_ip, port = resolve_and_pin_host(url)
+        except ValueError as exc:
+            raise RemoteHTTPError(400, f"Invalid remote gateway URL: {exc}", code="INVALID_REMOTE_URL") from exc
         parsed = urlparse(url)
-        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-            raise RemoteHTTPError(400, f"Invalid remote gateway URL: {url}", code="INVALID_REMOTE_URL")
-        port = parsed.port or (443 if parsed.scheme == "https" else 80)
         target = parsed.path or "/"
         if parsed.query:
             target = f"{target}?{parsed.query}"
@@ -245,14 +287,20 @@ class RemoteVaultClient:
         conn: http.client.HTTPConnection | None = None
         try:
             if parsed.scheme == "https":
-                conn = http.client.HTTPSConnection(
-                    parsed.hostname,
+                conn = PinnedHTTPSConnection(
+                    pinned_host,
                     port,
                     timeout=connect_timeout,
                     context=ssl_context(),
+                    pinned_ip=pinned_ip,
                 )
             else:
-                conn = http.client.HTTPConnection(parsed.hostname, port, timeout=connect_timeout)
+                conn = PinnedHTTPConnection(
+                    pinned_host,
+                    port,
+                    timeout=connect_timeout,
+                    pinned_ip=pinned_ip,
+                )
             conn.connect()
             if conn.sock is not None:
                 if cancel_token is not None:
@@ -260,6 +308,8 @@ class RemoteVaultClient:
                 conn.sock.settimeout(read_timeout)
             conn.request(method, target, body=body_bytes, headers=headers)
             resp = conn.getresponse()
+            if 300 <= int(resp.status) < 400:
+                raise RemoteHTTPError(502, f"Remote gateway redirect blocked (HTTP {resp.status})", code="REDIRECT_BLOCKED")
             hdrs = {str(k).lower(): str(v) for k, v in resp.getheaders()}
             ct_low = hdrs.get("content-type", "").lower()
             cap = max_bytes
@@ -451,8 +501,9 @@ class RemoteVaultClient:
         payload: dict[str, Any],
         *,
         cancel_token: CancelToken | None = None,
+        token_override: str | None = None,
     ) -> tuple[list[dict[str, Any]] | dict[str, Any], bool]:
-        tok = self._get_token(entry.vault_id)
+        tok = (token_override or "").strip() or self._get_token(entry.vault_id)
         if not entry.gateway_url or not tok:
             return {"error": f"Missing URL or credentials for remote vault '{entry.vault_id}'", "code": "REMOTE_UNAVAILABLE"}, True
         body = dict(payload)
@@ -502,5 +553,5 @@ class RemoteVaultClient:
             msg = str(data.get("error") or f"HTTP {status}") if isinstance(data, dict) else f"HTTP {status}"
             return {"error": msg, "code": code, "status": status}, True
         if isinstance(data, dict) and isinstance(data.get("content"), list):
-            return data["content"], False
+            return _merge_visual_egress_into_content(data["content"], data), False
         return data, isinstance(data, dict) and "error" in data

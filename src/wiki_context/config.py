@@ -18,6 +18,9 @@ from .state_lock import file_lock, replace_with_retry
 
 VALID_LLM_EGRESS = frozenset({"", "allow", "only_local", "forbid"})
 VALID_REDACTION_STATES = frozenset({"idle", "pending", "pending_cleanup", "complete", "failed"})
+VALID_ENRICH_PROFILES = frozenset({"vlm_guarded", "tiered_http", "skeleton_only"})
+DEFAULT_ENRICH_PROFILE = "vlm_guarded"
+DEFAULT_ENRICH_FULL_REBUILD_MIN_INTERVAL_SEC = 300
 
 LAYOUT_PRESETS: dict[str, dict[str, str]] = {
     "en": {
@@ -85,6 +88,9 @@ class VaultConfig:
     compile_max_tokens: int = 4096
     compile_disable_thinking: bool = False
     ocr_image_dirs: frozenset[str] = field(default_factory=frozenset)
+    enrich_profile: str = DEFAULT_ENRICH_PROFILE
+    max_pdf_scan_pages: int = 200
+    enrich_full_rebuild_min_interval_sec: int = DEFAULT_ENRICH_FULL_REBUILD_MIN_INTERVAL_SEC
     anchor_terms: tuple[str, ...] = ()
     acl_rules: dict[str, dict[str, list[str]]] = field(default_factory=dict)
     domain_profile: dict[str, Any] = field(default_factory=dict)
@@ -231,6 +237,43 @@ class VaultConfig:
             str(x).strip().strip("/") for x in ocr_dirs_raw if isinstance(x, str) and str(x).strip()
         )
 
+        raw_enrich_profile = raw_cfg.get("enrich_profile")
+        if strict and raw_enrich_profile is not None:
+            if not isinstance(raw_enrich_profile, str):
+                raise ValueError("Vault config field 'enrich_profile' must be a string")
+            enrich_profile = raw_enrich_profile.strip().lower()
+            if enrich_profile not in VALID_ENRICH_PROFILES:
+                raise ValueError(
+                    f"Vault config field 'enrich_profile' must be one of {sorted(VALID_ENRICH_PROFILES)}, got '{enrich_profile}'"
+                )
+        else:
+            cand_ep = str(raw_enrich_profile or DEFAULT_ENRICH_PROFILE).strip().lower() if isinstance(raw_enrich_profile, str) else DEFAULT_ENRICH_PROFILE
+            enrich_profile = cand_ep if cand_ep in VALID_ENRICH_PROFILES else DEFAULT_ENRICH_PROFILE
+
+        raw_scan_cap = raw_cfg.get("max_pdf_scan_pages")
+        if raw_scan_cap is None:
+            max_pdf_scan_pages = 200
+        elif strict and (isinstance(raw_scan_cap, bool) or not isinstance(raw_scan_cap, int) or raw_scan_cap < 1):
+            raise ValueError("Vault config field 'max_pdf_scan_pages' must be a positive integer")
+        else:
+            try:
+                max_pdf_scan_pages = max(1, min(500, int(raw_scan_cap))) if not isinstance(raw_scan_cap, bool) else 200
+            except (TypeError, ValueError):
+                max_pdf_scan_pages = 200
+
+        raw_rebuild_iv = raw_cfg.get("enrich_full_rebuild_min_interval_sec")
+        if raw_rebuild_iv is None:
+            enrich_full_rebuild_min_interval_sec = DEFAULT_ENRICH_FULL_REBUILD_MIN_INTERVAL_SEC
+        elif strict and (isinstance(raw_rebuild_iv, bool) or not isinstance(raw_rebuild_iv, int) or raw_rebuild_iv < 0):
+            raise ValueError("Vault config field 'enrich_full_rebuild_min_interval_sec' must be a non-negative integer")
+        else:
+            try:
+                enrich_full_rebuild_min_interval_sec = (
+                    max(0, min(86400, int(raw_rebuild_iv))) if not isinstance(raw_rebuild_iv, bool) else DEFAULT_ENRICH_FULL_REBUILD_MIN_INTERVAL_SEC
+                )
+            except (TypeError, ValueError):
+                enrich_full_rebuild_min_interval_sec = DEFAULT_ENRICH_FULL_REBUILD_MIN_INTERVAL_SEC
+
         anchors_raw = raw_cfg.get("anchor_terms") or ()
         anchor_terms = tuple(
             str(x).strip() for x in anchors_raw if isinstance(x, str) and len(str(x).strip()) >= 2
@@ -326,6 +369,9 @@ class VaultConfig:
             compile_max_tokens=compile_max_tokens,
             compile_disable_thinking=compile_disable_thinking,
             ocr_image_dirs=ocr_image_dirs,
+            enrich_profile=enrich_profile,
+            max_pdf_scan_pages=max_pdf_scan_pages,
+            enrich_full_rebuild_min_interval_sec=enrich_full_rebuild_min_interval_sec,
             anchor_terms=anchor_terms,
             acl_rules=acl_rules,
             domain_profile=domain_profile,
@@ -595,16 +641,18 @@ def assert_vault_llm_allowed(
     config_dir: Path | str | None = None,
 ) -> None:
     """Enforce vault LLM egress rules fail-closed (never skips empty `base_url` when restricted)."""
-    from .assistant import is_local_llm_url
     from .gateway import resolve_vault_llm_egress
     from .memory import is_vault_private
+    from .net import is_local_llm_url
 
     eff_egress = resolve_vault_llm_egress(cfg.llm_egress, vault_sensitive=bool(cfg.sensitive))
     if eff_egress == "forbid":
         raise PermissionError(
             f"Vault '{cfg.name}' forbids all LLM calls (llm_egress=forbid)."
         )
-    priv_by_policy = bool(is_vault_private(vault_id, config_dir=config_dir, vault_path=str(cfg.root)))
+    priv_by_policy = bool(
+        is_vault_private(vault_id, config_dir=config_dir, vault_path=str(cfg.root), fail_closed=True)
+    )
     if eff_egress == "only_local" or priv_by_policy:
         resolved_url = str(base_url or "").strip()
         if not resolved_url or not is_local_llm_url(resolved_url):

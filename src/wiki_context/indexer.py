@@ -46,6 +46,7 @@ MAX_SIDECAR_BYTES = 16 * 1024 * 1024
 _HEADING_RE = re.compile(r"^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$")
 _COPY_SUFFIX_RE = re.compile(r"(?:\s*[-_]?\s*(?:\(\d+\)|copy|副本))+$", re.I)
 _HTML_COMMENT_RE = re.compile(r"<!--[\s\S]*?-->")
+_WCTX_SENTINEL_RE = re.compile(r"<!--\s*wctx-(?:page|asset):[^\n]*?-->")
 
 _DOC_META_KEY_RE = re.compile(
     r"^\s*(?:[-*•]\s*)?(?:\*\*)?"
@@ -433,13 +434,16 @@ def split_markdown_sections(raw_text: str) -> list[dict]:
         if len(lines) <= TARGET_CHUNK_LINES:
             t_start, t_end, t_text = _trim_section_lines(lines, s_line)
             if t_text:
-                chunks.append({
-                    "heading_path": hpath,
-                    "table_header": sec_table_hdr,
-                    "line_start": t_start,
-                    "line_end": t_end,
-                    "text": t_text,
-                })
+                clean_h = _WCTX_SENTINEL_RE.sub("", hpath).strip()
+                clean_t = _WCTX_SENTINEL_RE.sub("", t_text).strip()
+                if clean_t:
+                    chunks.append({
+                        "heading_path": clean_h,
+                        "table_header": sec_table_hdr,
+                        "line_start": t_start,
+                        "line_end": t_end,
+                        "text": clean_t,
+                    })
             continue
 
         # Sub-chunk long sections at blank lines or complete table row boundaries
@@ -468,14 +472,17 @@ def split_markdown_sections(raw_text: str) -> list[dict]:
                 if any(x.strip() for x in slice_lines):
                     t_start, t_end, t_text = _trim_section_lines(slice_lines, s_line + sub_start_offset)
                     if t_text:
-                        hdr_for_chunk = _extract_first_table_header(slice_lines) or active_tbl_hdr or sec_table_hdr
-                        chunks.append({
-                            "heading_path": hpath,
-                            "table_header": hdr_for_chunk if any(_is_table_line(x) for x in slice_lines) else "",
-                            "line_start": t_start,
-                            "line_end": t_end,
-                            "text": t_text,
-                        })
+                        clean_h = _WCTX_SENTINEL_RE.sub("", hpath).strip()
+                        clean_t = _WCTX_SENTINEL_RE.sub("", t_text).strip()
+                        if clean_t:
+                            hdr_for_chunk = _extract_first_table_header(slice_lines) or active_tbl_hdr or sec_table_hdr
+                            chunks.append({
+                                "heading_path": clean_h,
+                                "table_header": hdr_for_chunk if any(_is_table_line(x) for x in slice_lines) else "",
+                                "line_start": t_start,
+                                "line_end": t_end,
+                                "text": clean_t,
+                            })
                 sub_start_offset = i + 1
             i += 1
 
@@ -484,14 +491,17 @@ def split_markdown_sections(raw_text: str) -> list[dict]:
             if any(x.strip() for x in tail):
                 t_start, t_end, t_text = _trim_section_lines(tail, s_line + sub_start_offset)
                 if t_text:
-                    hdr_for_tail = _extract_first_table_header(tail) or active_tbl_hdr or sec_table_hdr
-                    chunks.append({
-                        "heading_path": hpath,
-                        "table_header": hdr_for_tail if any(_is_table_line(x) for x in tail) else "",
-                        "line_start": t_start,
-                        "line_end": t_end,
-                        "text": t_text,
-                    })
+                    clean_h = _WCTX_SENTINEL_RE.sub("", hpath).strip()
+                    clean_t = _WCTX_SENTINEL_RE.sub("", t_text).strip()
+                    if clean_t:
+                        hdr_for_tail = _extract_first_table_header(tail) or active_tbl_hdr or sec_table_hdr
+                        chunks.append({
+                            "heading_path": clean_h,
+                            "table_header": hdr_for_tail if any(_is_table_line(x) for x in tail) else "",
+                            "line_start": t_start,
+                            "line_end": t_end,
+                            "text": clean_t,
+                        })
 
     return [c for c in chunks if c["text"]]
 

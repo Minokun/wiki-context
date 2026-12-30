@@ -30,7 +30,33 @@ MINDMAP_DIAGRAM_EXTS = frozenset({".xmind", ".mm", ".opml", ".mmap", ".emmx", ".
 CAD_EXTS = frozenset({".dxf", ".dwg"})
 RICH_BINARY_EXTS = NATIVE_OOXML_EXTS | LEGACY_OFFICE_EXTS | PDF_EXTS | PROTOTYPE_EXTS | MINDMAP_DIAGRAM_EXTS | CAD_EXTS
 IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff"})
-OCR_CONVERTERS = frozenset({"vlm-caption", "cmd-ocr", "visual-asset"})
+OCR_CONVERTERS = frozenset({
+    "vlm-caption",
+    "cmd-ocr",
+    "visual-asset",
+    "http-ocr",
+    "local-cpu",
+    "native-pdf+http-ocr",
+    "native-pdf+local-cpu",
+    "native-pdf+vlm",
+    "native-pdf+cmd-ocr",
+})
+MAX_ENRICHED_MIRROR_BYTES = 8 * 1024 * 1024  # 8 MiB provisional cap for enriched PDF/OCR mirrors
+
+
+def effective_mirror_max_bytes(
+    cfg: VaultConfig | None,
+    mirror_rel: str,
+    *,
+    manifest_entry: dict | None = None,
+) -> int:
+    """Return byte cap for a derived mirror (8 MiB for enriched `.pdf.md`/OCR mirrors, else `max_doc_bytes`)."""
+    base = cfg.max_doc_bytes if cfg is not None else DEFAULT_MAX_DOC_BYTES
+    rel = (mirror_rel or "").replace("\\", "/").strip().lower()
+    conv = str((manifest_entry or {}).get("converter") or "").strip() if isinstance(manifest_entry, dict) else ""
+    if rel.endswith(".pdf.md") or conv in OCR_CONVERTERS:
+        return max(base, MAX_ENRICHED_MIRROR_BYTES)
+    return base
 AUDIO_VIDEO_EXTS = frozenset({".mp3", ".wav", ".m4a", ".flac", ".ogg", ".mp4", ".mov", ".avi", ".mkv", ".webm"})
 
 READABLE_EXTS = (
@@ -141,8 +167,7 @@ def source_skip_reason(
 
     if ext in IMAGE_EXTS:
         ocr_dirs = cfg.ocr_image_dirs if cfg is not None else frozenset()
-        vlm_ready = bool(os.environ.get("WCTX_VLM_MODEL", "").strip() and os.environ.get("WCTX_VLM_API_KEY", os.environ.get("WCTX_API_KEY", "")).strip())
-        if explicit or include_all_images or _in_ocr_image_dir(rel, ocr_dirs) or vlm_ready:
+        if explicit or include_all_images or _in_ocr_image_dir(rel, ocr_dirs):
             return None
         return "image-skipped-by-default"
 
@@ -190,7 +215,7 @@ def mirror_skip_reason(
 
     orig_ext = Path(orig_name).suffix.lower()
     explicit = bool(isinstance(manifest_entry, dict) and manifest_entry.get("explicit"))
-    max_bytes = cfg.max_doc_bytes if cfg is not None else DEFAULT_MAX_DOC_BYTES
+    max_bytes = effective_mirror_max_bytes(cfg, rel, manifest_entry=manifest_entry)
 
     try:
         st = mirror_path.stat()
@@ -206,6 +231,8 @@ def mirror_skip_reason(
         return f"binary-mirror({orig_ext})"
 
     if orig_ext in IMAGE_EXTS:
+        if isinstance(manifest_entry, dict) and manifest_entry.get("enrich_state") in {"pending", "unconfigured"}:
+            return "image-placeholder-only"
         ocr_dirs = cfg.ocr_image_dirs if cfg is not None else frozenset()
         conv = str((manifest_entry or {}).get("converter") or "").strip()
         has_ocr_converter = conv in OCR_CONVERTERS

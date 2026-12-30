@@ -27,7 +27,9 @@ from urllib.parse import urlparse
 
 from .net import (
     TLSUnavailable,
+    _NoRedirectHandler,
     format_network_error,
+    is_local_llm_url,
     is_loopback_host,
     is_private_or_local_llm_url,
     resolve_llm_api_key,
@@ -73,18 +75,6 @@ def _sleep_cancellable(delay_sec: float, cancel_token: CancelToken) -> None:
         if rem <= 0:
             return
         time.sleep(min(0.05, rem))
-
-
-def is_local_llm_url(url: str) -> bool:
-    """Return True when ``url`` points to a local loopback LLM inference server."""
-    raw = (url or "").strip()
-    if not raw:
-        return False
-    try:
-        host = (urlparse(raw).hostname or "").strip().lower()
-    except ValueError:
-        return False
-    return is_loopback_host(host)
 
 
 def _shutdown_socket(sock: socket.socket) -> None:
@@ -165,32 +155,24 @@ class AssistantSessionManager:
                 self._active = None
 
 
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Disallow HTTP 3xx redirects so outbound LLM endpoints cannot bypass host checks."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
-        try:
-            fp.close()
-        except Exception:
-            pass
-        raise RuntimeError(f"大模型接口不允许 HTTP 重定向（HTTP {code}）")
-
-
 class _CancellableHTTPConnection(http.client.HTTPConnection):
     def __init__(
         self,
         *args: Any,
         cancel_token: CancelToken,
         connect_timeout: float | None = None,
+        pinned_ip: str | None = None,
         **kwargs: Any,
     ) -> None:
         self._cancel_token = cancel_token
         self._connect_timeout = connect_timeout
+        self._pinned_ip = pinned_ip
         super().__init__(*args, **kwargs)
 
     def connect(self) -> None:
         conn_to = self._connect_timeout if self._connect_timeout is not None else self.timeout
-        self.sock = self._create_connection((self.host, self.port), conn_to, self.source_address)
+        target_host = self._pinned_ip or self.host
+        self.sock = self._create_connection((target_host, self.port), conn_to, self.source_address)
         if self.timeout is not None:
             try:
                 self.sock.settimeout(self.timeout)
@@ -211,15 +193,18 @@ class _CancellableHTTPSConnection(http.client.HTTPSConnection):
         *args: Any,
         cancel_token: CancelToken,
         connect_timeout: float | None = None,
+        pinned_ip: str | None = None,
         **kwargs: Any,
     ) -> None:
         self._cancel_token = cancel_token
         self._connect_timeout = connect_timeout
+        self._pinned_ip = pinned_ip
         super().__init__(*args, **kwargs)
 
     def connect(self) -> None:
         conn_to = self._connect_timeout if self._connect_timeout is not None else self.timeout
-        self.sock = self._create_connection((self.host, self.port), conn_to, self.source_address)
+        target_host = self._pinned_ip or self.host
+        self.sock = self._create_connection((target_host, self.port), conn_to, self.source_address)
         if self.timeout is not None:
             try:
                 self.sock.settimeout(self.timeout)
@@ -238,16 +223,24 @@ class _CancellableHTTPSConnection(http.client.HTTPSConnection):
 
 
 class _CancellableHTTPHandler(urllib.request.HTTPHandler):
-    def __init__(self, cancel_token: CancelToken, *, connect_timeout: float | None = None) -> None:
+    def __init__(
+        self,
+        cancel_token: CancelToken,
+        *,
+        connect_timeout: float | None = None,
+        pinned_ip: str | None = None,
+    ) -> None:
         super().__init__()
         self._cancel_token = cancel_token
         self._connect_timeout = connect_timeout
+        self._pinned_ip = pinned_ip
 
     def http_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
         factory = functools.partial(
             _CancellableHTTPConnection,
             cancel_token=self._cancel_token,
             connect_timeout=self._connect_timeout,
+            pinned_ip=self._pinned_ip,
         )
         return self.do_open(factory, req)
 
@@ -259,16 +252,19 @@ class _CancellableHTTPSHandler(urllib.request.HTTPSHandler):
         *,
         context: Any,
         connect_timeout: float | None = None,
+        pinned_ip: str | None = None,
     ) -> None:
         super().__init__(context=context)
         self._cancel_token = cancel_token
         self._connect_timeout = connect_timeout
+        self._pinned_ip = pinned_ip
 
     def https_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
         factory = functools.partial(
             _CancellableHTTPSConnection,
             cancel_token=self._cancel_token,
             connect_timeout=self._connect_timeout,
+            pinned_ip=self._pinned_ip,
         )
         return self.do_open(factory, req, context=self._context)
 
@@ -277,13 +273,16 @@ def _build_cancellable_opener(
     cancel_token: CancelToken,
     *,
     connect_timeout: float | None = None,
+    pinned_ip: str | None = None,
+    disable_proxy: bool = False,
 ) -> urllib.request.OpenerDirector:
     ctx = ssl_context()
+    proxy_handler = urllib.request.ProxyHandler({}) if disable_proxy else urllib.request.ProxyHandler()
     return urllib.request.build_opener(
-        urllib.request.ProxyHandler(),
+        proxy_handler,
         _NoRedirectHandler(),
-        _CancellableHTTPHandler(cancel_token, connect_timeout=connect_timeout),
-        _CancellableHTTPSHandler(cancel_token, context=ctx, connect_timeout=connect_timeout),
+        _CancellableHTTPHandler(cancel_token, connect_timeout=connect_timeout, pinned_ip=pinned_ip),
+        _CancellableHTTPSHandler(cancel_token, context=ctx, connect_timeout=connect_timeout, pinned_ip=pinned_ip),
     )
 
 
@@ -1375,13 +1374,14 @@ AGENT_VISUAL_TOOL_SCHEMA: dict[str, Any] = {
     "function": {
         "name": "kb_inspect_visual",
         "description": (
-            "查看本地知识库文档中的内嵌插图、架构图或 PDF 指定页渲染图（page_num 为 0 基页码，第 1 页传 0）。"
-            "仅在纯文字检索不足以回答图表、流程图、电路图、拓扑图或扫描件视觉细节时调用；禁止对远端库调用。"
+            "查看本地或已授权远端知识库文档中的内嵌插图、架构图、PDF 指定页渲染图（page_num 为 0 基页码，第 1 页传 0），"
+            "或 Axure RP `.rp` 原型页（asset 支持 `page-001.png` 看图、`page-001.svg` / `page-001.html` / `prototype.html` 导出，或直接传页面标题）。"
+            "仅在纯文字检索不足以回答图表、流程图、界面布局或扫描件视觉细节，且目标知识库允许读图时调用。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "vault": {"type": "string", "description": "知识库目录中的本地库 ID。"},
+                "vault": {"type": "string", "description": "知识库目录中支持读图的本地或已授权远端库 ID。"},
                 "source": {"type": "string", "description": "来源文档相对路径。"},
                 "asset": {"type": "string", "description": "可选视觉资产文件名（如 fig1.png 或 page-001.png）。"},
                 "page_num": {"type": "integer", "description": "0 基页码（0-based，第 1 页传 0）。"},
@@ -1634,15 +1634,17 @@ def select_turn_tool_schemas(
     *,
     visual_ready: bool = False,
     has_local_vault: bool = True,
+    has_visual_vault: bool | None = None,
     workbench_active: bool = False,
     explicit_visual_focus: bool = False,
     dingtalk_live_ready: bool = False,
 ) -> list[dict[str, Any]]:
     """Freeze per-turn tool schemas at turn start without degrading baseline Prefix Cache."""
     q = str(question or "").strip()
+    eff_visual_vault = bool(has_local_vault) if has_visual_vault is None else bool(has_visual_vault)
     want_visual = (
         bool(visual_ready)
-        and bool(has_local_vault)
+        and eff_visual_vault
         and (bool(explicit_visual_focus) or bool(_VISUAL_INTENT_ZH_RE.search(q)) or bool(_VISUAL_INTENT_EN_RE.search(q)))
     )
     want_studio = bool(workbench_active) or bool(_STUDIO_INTENT_RE.search(q))
@@ -1906,12 +1908,11 @@ def build_agent_system_prompt(
     tool_hints: list[str] = []
     if AGENT_VISUAL_TOOL_NAME in tool_names:
         tool_hints.append(
-            "视觉读图与原图展示补充：本轮已启用 `kb_inspect_visual`（优先覆盖规则 2，可用于读取本地知识库图片；`page_num` 为 0 基页码，第 1 页传 0），"
-            "仅在需查证本地文档中的图表、架构图或扫描页细节时调用；严禁对远端库调用。"
-            "另外，只要回答引用的本地 `[n]` 证据附带 `visual_assets` 或已通过 `kb_inspect_visual` 读取，"
+            "视觉读图与原图展示补充：本轮已启用 `kb_inspect_visual`（优先覆盖规则 2，可用于读取本地及已授权远端知识库图片；`page_num` 为 0 基页码，第 1 页传 0），"
+            "仅在需查证文档中的图表、架构图或扫描页细节时调用；对未授权或策略禁止（forbid/受限非本机）的远端库切勿调用。"
+            "另外，只要回答引用的 `[n]` 证据附带 `visual_assets` 或已通过 `kb_inspect_visual` 读取，"
             "界面会自动在回答下方「关联原图」栏内嵌展示缩略图（支持点击放大预览），"
-            "因此当本地证据存在图片时直接说明图片说明并标注 `[n]`，不要声称“无法直接显示图片”；"
-            "若远端库只有纯文本镜像而无原图，优先检索本地库对应原件或如实说明图片位于本地文档。"
+            "因此当证据存在图片时直接说明图片说明并标注 `[n]`，不要声称“无法直接显示图片”。"
         )
     if any(n in AGENT_STUDIO_TOOL_NAMES for n in tool_names):
         tool_hints.append(
@@ -3279,6 +3280,7 @@ def agent_answer(
     workbench_active: bool = False,
     visual_ready: bool | None = None,
     has_local_vault: bool | None = None,
+    has_visual_vault: bool | None = None,
     explicit_visual_focus: bool = False,
     dingtalk_live_ready: bool = False,
     max_visual_calls: int = AGENT_MAX_VISUAL_CALLS,
@@ -3343,6 +3345,7 @@ def agent_answer(
             if has_kind
             else bool(vault_catalog)
         )
+    eff_has_visual_vault = eff_has_local if has_visual_vault is None else bool(has_visual_vault)
     turn_tools = (
         list(active_tools)
         if active_tools is not None
@@ -3350,6 +3353,7 @@ def agent_answer(
             q_clean,
             visual_ready=eff_visual_ready,
             has_local_vault=eff_has_local,
+            has_visual_vault=eff_has_visual_vault,
             workbench_active=workbench_active,
             explicit_visual_focus=explicit_visual_focus,
             dingtalk_live_ready=dingtalk_live_ready,

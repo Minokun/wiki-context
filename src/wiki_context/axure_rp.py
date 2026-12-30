@@ -181,8 +181,16 @@ def _read_bdom_string_table(raw: bytes) -> tuple[list[str], int]:
     return strs, off
 
 
-def _parse_bdom(raw: bytes) -> tuple[str | None, dict[str, dict[str, Any]]]:
-    """Parse an Axure RP 9/10/11 binary DOM stream into ``(root_guid, objects_by_guid)``."""
+def _parse_bdom(
+    raw: bytes,
+    *,
+    keep_bytes: bool = False,
+) -> tuple[str | None, dict[str, dict[str, Any]]]:
+    """Parse an Axure RP 9/10/11 binary DOM stream into ``(root_guid, objects_by_guid)``.
+
+    When ``keep_bytes=True``, tag-4 byte blobs are returned as ``("$bytes", raw_bytes)``
+    instead of ``("$bytes", byte_length)`` so visual renderers can extract embedded images.
+    """
     if len(raw) < 28 or raw[:4] != _BDOM_MAGIC:
         raise ValueError("Not an Axure binary DOM stream")
 
@@ -269,7 +277,8 @@ def _parse_bdom(raw: bytes) -> tuple[str | None, dict[str, dict[str, Any]]]:
             blen = struct.unpack_from("<I", raw, o)[0]
             if o + 4 + blen > n:
                 raise ValueError("Truncated bdom blob payload")
-            return ("$bytes", blen), o + 4 + blen
+            payload = raw[o + 4 : o + 4 + blen] if keep_bytes else blen
+            return ("$bytes", payload), o + 4 + blen
         if vt == 5:  # int32
             if o + 4 > n:
                 raise ValueError("Truncated bdom int32")
@@ -687,6 +696,36 @@ def _extract_zip_rp(path: Path) -> Any:
     )
 
 
+def _open_rp_container(path: Path) -> tuple[bytes, int, dict[str, Any]]:
+    """Open an Axure RP 9/10/11 binary container and return ``(data, parts_base, manifest)``."""
+    data = path.read_bytes()
+    if len(data) < 9 or data[:2] != _AXURE_CONTAINER_PREFIX:
+        raise ValueError("Unrecognized .rp container header (expected Axure RP 9/10/11 binary or legacy ZIP)")
+    manifest_len = struct.unpack_from("<I", data, 4)[0]
+    if manifest_len <= 0 or 8 + manifest_len > len(data):
+        raise ValueError(f"Invalid manifest length {manifest_len}")
+    pos = 8
+    flag = data[pos]
+    pos += 1
+    if flag == 1:
+        uncomp_len, pos = _read_varint(data, pos)
+        comp_len, pos = _read_varint(data, pos)
+        if pos + comp_len > 8 + manifest_len:
+            raise ValueError("Compressed manifest exceeds declared manifest region")
+        manifest_raw = _lz4_block_decompress(
+            data[pos : pos + comp_len],
+            expected_size=uncomp_len,
+        )
+    elif flag == 0:
+        manifest_raw = data[pos : 8 + manifest_len]
+    else:
+        raise ValueError(f"Unsupported manifest compression flag {flag}")
+    manifest = json.loads(manifest_raw.decode("utf-8"))
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("root"), dict):
+        raise ValueError("Invalid .rp manifest JSON structure")
+    return data, 8 + manifest_len, manifest
+
+
 def extract_axure_rp(path: Path | str) -> Any:
     """Extract structured Markdown pages from an Axure RP `.rp` prototype file."""
     from .extract import ExtractedDocument
@@ -695,8 +734,9 @@ def extract_axure_rp(path: Path | str) -> Any:
     if zipfile.is_zipfile(p):
         return _extract_zip_rp(p)
 
+    warnings: list[str] = []
     try:
-        data = p.read_bytes()
+        data, base, manifest = _open_rp_container(p)
     except OSError as exc:
         return ExtractedDocument(
             method="axure-rp",
@@ -706,52 +746,17 @@ def extract_axure_rp(path: Path | str) -> Any:
             warnings=[f"Failed to read .rp file: {exc}"],
             usable=False,
         )
-
-    if len(data) < 9 or data[:2] != _AXURE_CONTAINER_PREFIX:
-        return ExtractedDocument(
-            method="axure-rp",
-            markdown="",
-            pages=[],
-            page_count=0,
-            warnings=["Unrecognized .rp container header (expected Axure RP 9/10/11 binary or legacy ZIP)"],
-            usable=False,
-        )
-
-    warnings: list[str] = []
-    try:
-        manifest_len = struct.unpack_from("<I", data, 4)[0]
-        if manifest_len <= 0 or 8 + manifest_len > len(data):
-            raise ValueError(f"Invalid manifest length {manifest_len}")
-        pos = 8
-        flag = data[pos]
-        pos += 1
-        if flag == 1:
-            uncomp_len, pos = _read_varint(data, pos)
-            comp_len, pos = _read_varint(data, pos)
-            if pos + comp_len > 8 + manifest_len:
-                raise ValueError("Compressed manifest exceeds declared manifest region")
-            manifest_raw = _lz4_block_decompress(
-                data[pos : pos + comp_len],
-                expected_size=uncomp_len,
-            )
-        elif flag == 0:
-            manifest_raw = data[pos : 8 + manifest_len]
-        else:
-            raise ValueError(f"Unsupported manifest compression flag {flag}")
-        manifest = json.loads(manifest_raw.decode("utf-8"))
-        if not isinstance(manifest, dict) or not isinstance(manifest.get("root"), dict):
-            raise ValueError("Invalid .rp manifest JSON structure")
     except (ValueError, struct.error, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        msg = str(exc) if "Unrecognized .rp container header" in str(exc) else f"Failed to decode .rp manifest: {exc}"
         return ExtractedDocument(
             method="axure-rp",
             markdown="",
             pages=[],
             page_count=0,
-            warnings=[f"Failed to decode .rp manifest: {exc}"],
+            warnings=[msg],
             usable=False,
         )
 
-    base = 8 + manifest_len
     root_node = manifest["root"]
     root_parts = root_node.get("parts") or {}
 
@@ -922,6 +927,7 @@ def extract_axure_rp(path: Path | str) -> Any:
     md_parts: list[str] = [f"# {p.stem}（Axure RP 原型）"]
     if axure_version:
         md_parts.append(f"> 格式：Axure RP {axure_version}，共 {len(ordered_pages)} 个页面。")
+    md_parts.append("> 视觉查看与导出：可调用 `wiki_inspect_visual` / `kb_inspect_visual`（`asset=\"page-001.png\"` 看图，或 `page-001.svg` / `prototype.html` 获取矢量图或离线交互 HTML），也可在控制台原文查看页打开原型图或执行 `wctx rp-export`。")
     if sitemap_lines:
         md_parts.append("## 页面结构（Sitemap）\n\n" + "\n".join(sitemap_lines))
 

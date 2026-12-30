@@ -138,7 +138,10 @@ HUB_TOOLS_SPEC: list[dict[str, Any]] = [
     },
     {
         "name": "kb_inspect_visual",
-        "description": "Inspect standalone image, Markdown-embedded image, or rendered PDF page (`asset='page-001.png'`).",
+        "description": (
+            "Inspect standalone image, Markdown-embedded image, rendered PDF page (`asset='page-001.png'`), "
+            "or Axure RP `.rp` prototype (`asset='page-001.png' | 'page-001.svg' | 'page-001.html' | 'prototype.html'`, or page title)."
+        ),
         "annotations": dict(_READ_ONLY_ANNOTATIONS),
         "inputSchema": {
             "type": "object",
@@ -499,7 +502,8 @@ class KBHubService:
             "- Use `kb_context` directly (omit `vaults` for auto-routing across non-sensitive vaults, or pass "
             "`vaults=[...]` up to 4). Call `kb_discover` when unsure which vault holds a topic.\n"
             "- Use `kb_read` (supports `mode='outline'` and 0-based `page_num`) for deeper reading, "
-            "`kb_inspect_visual` for images/PDF pages, and `kb_search`/`kb_list` only when needed."
+            "`kb_inspect_visual` for images/PDF pages/Axure `.rp` prototypes (`page-001.png`, `page-001.svg`, `prototype.html`), "
+            "and `kb_search`/`kb_list` only when needed."
         )
 
     def _inspect_local_policy(

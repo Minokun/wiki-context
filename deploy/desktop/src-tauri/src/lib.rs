@@ -683,13 +683,37 @@ async fn save_exported_report(
     .map_err(|e| format!("保存导出文件任务异常终止: {e}"))?
 }
 
+fn should_focus_on_second_instance(args: &[String]) -> bool {
+    !args.iter().skip(1).any(|arg| arg == "--minimized")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn should_restore_main_on_reopen(
+    has_visible_windows: bool,
+    main_visible: bool,
+    main_minimized: bool,
+) -> bool {
+    !has_visible_windows || !main_visible || main_minimized
+}
+
 pub fn run() {
     let sidecar = Arc::new(SidecarState::new());
     let sidecar_setup = Arc::clone(&sidecar);
     let sidecar_tray = Arc::clone(&sidecar);
     let sidecar_exit = Arc::clone(&sidecar);
 
-    let app = tauri::Builder::default()
+    #[cfg(desktop)]
+    let builder = tauri::Builder::default().plugin(tauri_plugin_single_instance::init(
+        |app, args, _cwd| {
+            if should_focus_on_second_instance(&args) {
+                tray::show_main_window(app);
+            }
+        },
+    ));
+    #[cfg(not(desktop))]
+    let builder = tauri::Builder::default();
+
+    let app = builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
@@ -734,10 +758,29 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building wiki-context desktop application");
 
-    app.run(move |_app_handle, event| {
-        if let tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit = event {
+    app.run(move |app_handle, event| match event {
+        tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => {
             sidecar_exit.shutdown();
         }
+        #[cfg(target_os = "macos")]
+        tauri::RunEvent::Reopen {
+            has_visible_windows,
+            ..
+        } => {
+            let (main_visible, main_minimized) = app_handle
+                .get_webview_window("main")
+                .map(|w| {
+                    (
+                        w.is_visible().unwrap_or(false),
+                        w.is_minimized().unwrap_or(false),
+                    )
+                })
+                .unwrap_or((false, false));
+            if should_restore_main_on_reopen(has_visible_windows, main_visible, main_minimized) {
+                tray::show_main_window(app_handle);
+            }
+        }
+        _ => {}
     });
 }
 
@@ -745,7 +788,8 @@ pub fn run() {
 mod tests {
     use super::{
         decode_utf8_percent, export_filter_label, finalize_export_dest_path,
-        is_supported_export_ext, sanitize_export_filename, validate_ima_scheme_url,
+        is_supported_export_ext, sanitize_export_filename, should_focus_on_second_instance,
+        should_restore_main_on_reopen, validate_ima_scheme_url,
         write_export_bytes_atomic_overwrite, write_export_bytes_no_overwrite, TempFileGuard,
         MAX_IMA_SCHEME_URL_LEN,
     };
@@ -967,5 +1011,39 @@ mod tests {
         );
         let parsed_oversized = tauri::Url::parse(&oversized).expect("oversized url");
         assert!(validate_ima_scheme_url(&parsed_oversized).is_err());
+    }
+
+    #[test]
+    fn focuses_window_on_second_instance_unless_minimized_flag_passed() {
+        assert!(should_focus_on_second_instance(&[]));
+        assert!(should_focus_on_second_instance(&[
+            r"C:\Program Files\wiki-context\wiki-context.exe".to_string()
+        ]));
+        assert!(should_focus_on_second_instance(&[
+            "wiki-context".to_string(),
+            "--some-flag".to_string(),
+        ]));
+        assert!(!should_focus_on_second_instance(&[
+            "wiki-context".to_string(),
+            "--minimized".to_string(),
+        ]));
+        assert!(!should_focus_on_second_instance(&[
+            "wiki-context".to_string(),
+            "--other".to_string(),
+            "--minimized".to_string(),
+        ]));
+        assert!(should_focus_on_second_instance(&["--minimized".to_string()]));
+    }
+
+    #[test]
+    fn restores_main_window_on_reopen_when_hidden_or_minimized() {
+        // All windows hidden to tray
+        assert!(should_restore_main_on_reopen(false, false, false));
+        // Secondary window (e.g. citation / ima-auth) still visible while main is hidden
+        assert!(should_restore_main_on_reopen(true, false, false));
+        // Main window minimized
+        assert!(should_restore_main_on_reopen(true, true, true));
+        // Main window already visible and unminimized
+        assert!(!should_restore_main_on_reopen(true, true, false));
     }
 }

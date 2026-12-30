@@ -445,13 +445,17 @@ class TestBiTemporalRecallAndParity(unittest.TestCase):
         mem_root = self.root / "mem_mixed"
         eng = MemoryEngine(mem_root, flat_layout=False)
         n_sub, _ = eng.save("Token quartz subfloor active note", kind="fact", scope="global", auto_merge=False)
+        import datetime as _dt
+        from wiki_context.time_utils import SHANGHAI_TZ
+
+        yday_iso = (_dt.datetime.now(SHANGHAI_TZ).date() - _dt.timedelta(days=1)).isoformat()
         n_boost, _ = eng.save(
             "Token quartz temporal note",
             kind="episode",
             scope="global",
             auto_merge=False,
-            occurred_start="2026-12-28",
-            occurred_end="2026-12-28",
+            occurred_start=yday_iso,
+            occurred_end=yday_iso,
         )
         n_fb, _ = eng.save("Exact substring token quartz fallback", kind="fact", scope="global", auto_merge=False)
         # Mock FTS5: n_sub is below 0.04 floor (must be dropped and NOT suppress fallback);

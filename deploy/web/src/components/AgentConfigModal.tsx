@@ -1,13 +1,14 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { Check, ChevronDown, ChevronRight, Cpu, Eye, KeyRound, Loader2, X, Zap } from "lucide-react";
 import { api } from "../api/client";
 import type { AssistantConfigResponse, LlmCompilerStatus } from "../types";
+import { resolveModalHydration } from "../utils/modalHydration";
 
 interface AgentConfigModalProps {
   open: boolean;
   llmCompiler: LlmCompilerStatus | null;
   onClose: () => void;
-  onSaved: () => void;
+  onSaved: (saved?: LlmCompilerStatus) => void;
   onToast: (kind: "success" | "error" | "info", msg: string) => void;
 }
 
@@ -131,6 +132,7 @@ export const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
   const [vlmBaseUrl, setVlmBaseUrl] = useState(llmCompiler?.vlm_base_url || "");
   const [vlmModel, setVlmModel] = useState(llmCompiler?.vlm_model || "");
   const [vlmApiKeyInput, setVlmApiKeyInput] = useState("");
+  const [ocrHttpUrl, setOcrHttpUrl] = useState(llmCompiler?.ocr_http_url || "");
   const [ocrCmd, setOcrCmd] = useState(llmCompiler?.ocr_cmd || "");
   const [asrCmd, setAsrCmd] = useState(llmCompiler?.asr_cmd || "");
   const [showVisionOcr, setShowVisionOcr] = useState(false);
@@ -148,13 +150,22 @@ export const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
   const [asstVlmApiKey, setAsstVlmApiKey] = useState<string>("");
   const [asstClearVlmKey, setAsstClearVlmKey] = useState(false);
 
+  const compilerHydratedRef = useRef(false);
+  const asstDirtyRef = useRef(false);
+
   const keyOptional = provider === "local" || isLocalOrPrivateUrl(baseUrl);
   const vlmEffBaseUrl = vlmBaseUrl.trim() || baseUrl.trim();
   const vlmKeyOptional = isLocalOrPrivateUrl(vlmEffBaseUrl);
   const asstVlmKeyOptional = isLocalOrPrivateUrl(asstVlmBaseUrl.trim() || asstCfg?.base_url || baseUrl.trim());
 
   useEffect(() => {
-    if (!open || !llmCompiler) return;
+    const { shouldHydrate, nextHydrated } = resolveModalHydration({
+      open,
+      alreadyHydrated: compilerHydratedRef.current,
+      hasData: Boolean(llmCompiler),
+    });
+    compilerHydratedRef.current = nextHydrated;
+    if (!shouldHydrate || !llmCompiler) return;
     setProvider(llmCompiler.provider || "deepseek");
     setProtocol(llmCompiler.protocol || "openai");
     setBaseUrl(llmCompiler.base_url || "https://api.deepseek.com/v1");
@@ -171,12 +182,20 @@ export const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
     setVlmBaseUrl(llmCompiler.vlm_base_url || "");
     setVlmModel(llmCompiler.vlm_model || "");
     setVlmApiKeyInput("");
+    setOcrHttpUrl(llmCompiler.ocr_http_url || "");
     setOcrCmd(llmCompiler.ocr_cmd || "");
     setAsrCmd(llmCompiler.asr_cmd || "");
     setShowVisionOcr(false);
     setApiKeyInput("");
     setTestResult(null);
+  }, [open, llmCompiler]);
 
+  useEffect(() => {
+    if (!open) {
+      asstDirtyRef.current = false;
+      return;
+    }
+    asstDirtyRef.current = false;
     let active = true;
     void api
       .getAssistantConfig({ skipRemoteProbe: true })
@@ -184,13 +203,15 @@ export const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
         if (!active || !res.supported || res.forbidden || !res.config) return;
         const c = res.config;
         setAsstCfg(c);
-        setAsstSupportsVision(Boolean(c.supports_vision));
-        setAsstVlmMode(String(c.vlm_mode || "inherit_compiler"));
-        setAsstVlmProtocol(String(c.vlm_protocol || "openai"));
-        setAsstVlmBaseUrl(String(c.vlm_base_url || ""));
-        setAsstVlmModel(String(c.vlm_model || ""));
-        setAsstVlmApiKey("");
-        setAsstClearVlmKey(false);
+        if (!asstDirtyRef.current) {
+          setAsstSupportsVision(Boolean(c.supports_vision));
+          setAsstVlmMode(String(c.vlm_mode || "inherit_compiler"));
+          setAsstVlmProtocol(String(c.vlm_protocol || "openai"));
+          setAsstVlmBaseUrl(String(c.vlm_base_url || ""));
+          setAsstVlmModel(String(c.vlm_model || ""));
+          setAsstVlmApiKey("");
+          setAsstClearVlmKey(false);
+        }
       })
       .catch(() => {
         // Non-fatal if assistant config endpoint unavailable
@@ -198,7 +219,7 @@ export const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
     return () => {
       active = false;
     };
-  }, [open, llmCompiler]);
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -246,6 +267,7 @@ export const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
         vlm_base_url: vlmBaseUrl.trim(),
         vlm_model: vlmModel.trim(),
         ...(vlmApiKeyInput.trim() ? { vlm_api_key: vlmApiKeyInput.trim() } : {}),
+        ocr_http_url: ocrHttpUrl.trim(),
         ocr_cmd: ocrCmd.trim(),
         asr_cmd: asrCmd.trim(),
       });
@@ -286,7 +308,7 @@ export const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
           ? `模型设置已保存（当前使用 ${saved.model}，并发 ${saved.workers ?? workers}）`
           : "设置已保存，请补充 API Key 以启用自动整理",
       );
-      onSaved();
+      onSaved(saved);
       onClose();
     } catch (e) {
       onToast("error", e instanceof Error ? e.message : String(e));
@@ -298,11 +320,11 @@ export const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
   const handleClearKey = async () => {
     setSaving(true);
     try {
-      await api.saveLlmConfig({ clear_api_key: true });
+      const saved = await api.saveLlmConfig({ clear_api_key: true });
       setApiKeyInput("");
       setTestResult(null);
       onToast("info", "已清除本机保存的 API Key");
-      onSaved();
+      onSaved(saved);
     } catch (e) {
       onToast("error", e instanceof Error ? e.message : String(e));
     } finally {
@@ -313,10 +335,10 @@ export const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
   const handleClearVlmKey = async () => {
     setSaving(true);
     try {
-      await api.saveLlmConfig({ clear_vlm_api_key: true });
+      const saved = await api.saveLlmConfig({ clear_vlm_api_key: true });
       setVlmApiKeyInput("");
       onToast("info", "已清除独立视觉模型 API Key");
-      onSaved();
+      onSaved(saved);
     } catch (e) {
       onToast("error", e instanceof Error ? e.message : String(e));
     } finally {
@@ -341,7 +363,7 @@ export const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
         msg: `连接成功 (${res.latency_ms} ms，回复: ${res.reply})`,
       });
       if (apiKeyInput.trim() || keyOptional) {
-        await api.saveLlmConfig({
+        const saved = await api.saveLlmConfig({
           provider,
           protocol,
           base_url: baseUrl.trim(),
@@ -359,12 +381,13 @@ export const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
           vlm_base_url: vlmBaseUrl.trim(),
           vlm_model: vlmModel.trim(),
           ...(vlmApiKeyInput.trim() ? { vlm_api_key: vlmApiKeyInput.trim() } : {}),
+          ocr_http_url: ocrHttpUrl.trim(),
           ocr_cmd: ocrCmd.trim(),
           asr_cmd: asrCmd.trim(),
         });
         setApiKeyInput("");
         setVlmApiKeyInput("");
-        onSaved();
+        onSaved(saved);
       }
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -662,20 +685,36 @@ export const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
                     )}
                   </div>
 
-                  {/* B. External Local OCR Command */}
-                  <div className="space-y-1.5 border-t border-[var(--border-default)] pt-3">
+                  {/* B. External OCR (HTTP Service or Local Command) */}
+                  <div className="space-y-2 border-t border-[var(--border-default)] pt-3">
                     <div className="font-bold text-[var(--ink-primary)]">
-                      B. 外部本地 OCR 命令（可选，独立于 VLM）
+                      B. 专用 OCR 服务（可选，独立于 VLM）
                     </div>
                     <p className="text-[11px] text-[var(--ink-muted)]">
-                      专用于扫描件/图片文字识别的本地工具（如 MinerU / PaddleOCR / Tesseract），与 VLM 互不冲突；未配置 VLM 或 VLM 跳过时自动兜底。
+                      专用于扫描件/复杂表格识别的 HTTP OCR 服务（如 MinerU / DGX OCR 框架）或本地命令，与 VLM 互不冲突；不填也能正常使用本地原生提取与多模态读图。
                     </p>
-                    <input
-                      value={ocrCmd}
-                      onChange={(e) => setOcrCmd(e.target.value)}
-                      placeholder="例如: mineru -p {input} -o {output}（支持 {input} / {output} 占位符）"
-                      className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-xs text-[var(--ink-primary)] focus:border-[var(--accent)] focus:outline-none"
-                    />
+                    <div>
+                      <label className="mb-1 block font-medium text-[var(--ink-secondary)]">
+                        HTTP OCR 服务地址（推荐）
+                      </label>
+                      <input
+                        value={ocrHttpUrl}
+                        onChange={(e) => setOcrHttpUrl(e.target.value)}
+                        placeholder="例如: http://192.168.1.90:8000（支持内网 HTTP / HTTPS，留空则仅使用多模态大模型或本机提取）"
+                        className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-xs text-[var(--ink-primary)] focus:border-[var(--accent)] focus:outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block font-medium text-[var(--ink-secondary)]">
+                        外部本地 OCR 命令（兼容旧配置）
+                      </label>
+                      <input
+                        value={ocrCmd}
+                        onChange={(e) => setOcrCmd(e.target.value)}
+                        placeholder="例如: mineru -p {input} -o {output}（支持 {input} / {output} 占位符）"
+                        className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-xs text-[var(--ink-primary)] focus:border-[var(--accent)] focus:outline-none"
+                      />
+                    </div>
                   </div>
 
                   {/* C. External Local ASR Command */}
@@ -723,7 +762,10 @@ export const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
                 type="checkbox"
                 name="assistant_supports_vision"
                 checked={asstSupportsVision}
-                onChange={(e) => setAsstSupportsVision(e.target.checked)}
+                onChange={(e) => {
+                  asstDirtyRef.current = true;
+                  setAsstSupportsVision(e.target.checked);
+                }}
                 className="mt-0.5 size-4 shrink-0 cursor-pointer"
               />
               <div className="min-w-0 flex-1">
@@ -746,7 +788,10 @@ export const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
                 <button
                   key={opt.id}
                   type="button"
-                  onClick={() => setAsstVlmMode(opt.id)}
+                  onClick={() => {
+                    asstDirtyRef.current = true;
+                    setAsstVlmMode(opt.id);
+                  }}
                   className={`rounded-xl border px-3 py-2 text-left transition-colors ${
                     asstVlmMode === opt.id
                       ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
@@ -768,7 +813,10 @@ export const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
                     </label>
                     <select
                       value={asstVlmProtocol}
-                      onChange={(e) => setAsstVlmProtocol(e.target.value)}
+                      onChange={(e) => {
+                        asstDirtyRef.current = true;
+                        setAsstVlmProtocol(e.target.value);
+                      }}
                       className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--ink-primary)]"
                     >
                       <option value="openai">OpenAI 兼容接口</option>
@@ -781,7 +829,10 @@ export const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
                     </label>
                     <input
                       value={asstVlmModel}
-                      onChange={(e) => setAsstVlmModel(e.target.value)}
+                      onChange={(e) => {
+                        asstDirtyRef.current = true;
+                        setAsstVlmModel(e.target.value);
+                      }}
                       placeholder="如 qwen-vl-max / gpt-4o / qwen2.5vl"
                       className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-subtle)] px-2.5 py-1.5 font-mono text-xs text-[var(--ink-primary)] focus:border-[var(--accent)] focus:outline-none"
                     />
@@ -793,7 +844,10 @@ export const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
                   </label>
                   <input
                     value={asstVlmBaseUrl}
-                    onChange={(e) => setAsstVlmBaseUrl(e.target.value)}
+                    onChange={(e) => {
+                      asstDirtyRef.current = true;
+                      setAsstVlmBaseUrl(e.target.value);
+                    }}
                     placeholder="如 http://127.0.0.1:8080/v1 或 https://dashscope.aliyuncs.com/compatible-mode/v1"
                     className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-subtle)] px-2.5 py-1.5 font-mono text-xs text-[var(--ink-primary)] focus:border-[var(--accent)] focus:outline-none"
                   />
@@ -808,7 +862,10 @@ export const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
                         <input
                           type="checkbox"
                           checked={asstClearVlmKey}
-                          onChange={(e) => setAsstClearVlmKey(e.target.checked)}
+                          onChange={(e) => {
+                            asstDirtyRef.current = true;
+                            setAsstClearVlmKey(e.target.checked);
+                          }}
                         />
                         清除 ({asstCfg.vlm_api_key_masked || "已配"})
                       </label>
@@ -818,7 +875,10 @@ export const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
                     type="password"
                     disabled={asstClearVlmKey}
                     value={asstVlmApiKey}
-                    onChange={(e) => setAsstVlmApiKey(e.target.value)}
+                    onChange={(e) => {
+                      asstDirtyRef.current = true;
+                      setAsstVlmApiKey(e.target.value);
+                    }}
                     placeholder={
                       asstVlmKeyOptional
                         ? "本地/内网接口可免填"

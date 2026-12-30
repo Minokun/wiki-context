@@ -62,6 +62,8 @@ MAX_ARCHIVE_MEMBER_BYTES = 64 * 1024 * 1024  # 64 MiB zip-bomb guard
 MIN_EMBEDDED_IMAGE_BYTES = 4096             # Skip <4 KiB bullet icons & 1x1 spacers
 MAX_EMBEDDED_ASSETS_PER_DOC = 300           # Metadata registration cap (extra assets served on-demand from archive)
 MAX_PREEXTRACT_ASSETS_PER_DOC = 48          # Disk pre-extraction cap under mirrors/.assets/
+DEFAULT_MAX_PDF_SCAN_PAGES = 200            # Provisional default cap for empty-stdout pure-scan PDFs
+HARD_MAX_PDF_SCAN_PAGES = 500               # Provisional hard ceiling for scan page counts
 SUPPORTED_MEDIA_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 
 
@@ -108,7 +110,7 @@ def supports_native(path: Path | str) -> bool:
     return Path(path).suffix.lower() in NATIVE_SUPPORTED_EXTS
 
 
-def extract_document(path: Path | str) -> ExtractedDocument:
+def extract_document(path: Path | str, *, max_pdf_scan_pages: int = DEFAULT_MAX_PDF_SCAN_PAGES) -> ExtractedDocument:
     p = Path(path)
     ext = p.suffix.lower()
     if ext == ".docx":
@@ -118,7 +120,7 @@ def extract_document(path: Path | str) -> ExtractedDocument:
     if ext == ".xlsx":
         return _extract_xlsx(p)
     if ext == ".pdf":
-        return _extract_pdf(p)
+        return _extract_pdf(p, max_scan_pages=max_pdf_scan_pages)
     if ext == ".rp":
         return extract_axure_rp(p)
     if ext == ".xmind":
@@ -2085,7 +2087,8 @@ def _compact_pdf_layout_padding(text: str) -> str:
     return "\n".join(out)
 
 
-def _extract_pdf(path: Path) -> ExtractedDocument:
+def _extract_pdf(path: Path, *, max_scan_pages: int = DEFAULT_MAX_PDF_SCAN_PAGES) -> ExtractedDocument:
+    eff_scan_cap = max(1, min(HARD_MAX_PDF_SCAN_PAGES, int(max_scan_pages or DEFAULT_MAX_PDF_SCAN_PAGES)))
     pdftotext = resolve_external_tool("pdftotext")
     if not pdftotext:
         return ExtractedDocument(
@@ -2149,6 +2152,8 @@ def _extract_pdf(path: Path) -> ExtractedDocument:
     raw_pages = chosen_stdout.split("\f")
     if raw_pages and raw_pages[-1] == "":
         raw_pages.pop()
+    total_pdf_pages = len(raw_pages)
+    truncated_scan_pages = False
     if not raw_pages:
         n_pages = 0
         pdfinfo = resolve_external_tool("pdfinfo")
@@ -2165,16 +2170,25 @@ def _extract_pdf(path: Path) -> ExtractedDocument:
                 )
                 m_pages = re.search(r"^Pages:\s*(\d+)\b", info_proc.stdout, re.M)
                 if m_pages:
-                    n_pages = max(1, min(12, int(m_pages.group(1))))
+                    total_pdf_pages = max(1, int(m_pages.group(1)))
+                    n_pages = min(eff_scan_cap, total_pdf_pages)
+                    if total_pdf_pages > eff_scan_cap:
+                        truncated_scan_pages = True
+                        warnings.append(
+                            f"PDF has {total_pdf_pages} pages; scan page cap truncated tracking at {eff_scan_cap}"
+                        )
             except (OSError, subprocess.TimeoutExpired, ValueError):
                 n_pages = 0
         if n_pages == 0:
             try:
                 if path.stat().st_size > 0:
                     n_pages = 1
+                    total_pdf_pages = max(total_pdf_pages, 1)
             except OSError:
                 n_pages = 0
         raw_pages = [""] * n_pages
+    elif len(raw_pages) > eff_scan_cap:
+        total_pdf_pages = len(raw_pages)
 
     raw_pages, stripped_noise = _strip_pdf_repeated_noise(raw_pages)
     if stripped_noise:
@@ -2223,11 +2237,16 @@ def _extract_pdf(path: Path) -> ExtractedDocument:
     if markdown:
         markdown += "\n"
     total_chars = _effective_chars("\n".join(cleaned_page_texts))
-    usable = total_chars >= 40 and not proc.stderr.strip() and len(visual_pages) < max(1, len(raw_pages))
+    usable = total_chars >= 40 and len(visual_pages) < max(1, len(raw_pages))
     if visual_pages:
         warnings.append(f"PDF contains {len(visual_pages)} sparse/visual page(s): {visual_pages[:10]}")
 
-    metadata: dict = {}
+    metadata: dict = {
+        "pdf_scan_rev": 2,
+        "total_pdf_pages": int(total_pdf_pages or len(pages)),
+    }
+    if truncated_scan_pages:
+        metadata["truncated_scan_pages"] = True
     if anomaly_visual_pages:
         metadata["anomaly_visual_pages"] = anomaly_visual_pages
 

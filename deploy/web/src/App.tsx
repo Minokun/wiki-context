@@ -1127,7 +1127,12 @@ const AppInner: React.FC = () => {
         open={agentModalOpen}
         llmCompiler={overview?.llm_compiler || null}
         onClose={() => setAgentModalOpen(false)}
-        onSaved={() => void refresh()}
+        onSaved={(saved) => {
+          if (saved) {
+            setOverview((prev) => (prev ? { ...prev, llm_compiler: saved } : prev));
+          }
+          void refresh();
+        }}
         onToast={pushToast}
       />
 

@@ -65,6 +65,7 @@ import type {
   OverviewResponse,
   ResearchPlan,
   ResearchPlanResponse,
+  RpPreviewResponse,
   TokenRecord,
   VisualCandidate,
   WebUpdateCheckResponse,
@@ -417,6 +418,7 @@ export const api = {
     vlm_model?: string;
     vlm_api_key?: string;
     clear_vlm_api_key?: boolean;
+    ocr_http_url?: string;
     ocr_cmd?: string;
     asr_cmd?: string;
   }) => requestJson<LlmCompilerStatus>("/api/llm/config", payload),
@@ -705,6 +707,91 @@ export const api = {
       vault_id,
       source,
     }),
+  previewRpSource: (payload: { vault_id: string; source: string }) =>
+    requestJson<RpPreviewResponse>("/api/assistant/rp-preview", payload),
+  fetchRpPageSvgBlobUrl: async (
+    vault_id: string,
+    source: string,
+    page_idx: number,
+    panel_states?: Record<string, number>,
+    signal?: AbortSignal,
+  ): Promise<string> => {
+    const qs = new URLSearchParams({
+      vault_id,
+      source,
+      page_idx: String(page_idx),
+    });
+    if (panel_states && Object.keys(panel_states).length > 0) {
+      qs.set("panel_states", JSON.stringify(panel_states));
+    }
+    const resp = await authFetch(`/api/assistant/rp-page-svg?${qs.toString()}`, {
+      method: "GET",
+      signal,
+    });
+    if (!resp.ok) {
+      let msg = `HTTP ${resp.status}`;
+      try {
+        const errJson = (await resp.json()) as { error?: string };
+        if (errJson?.error) msg = errJson.error;
+      } catch {
+        // ignore non-json body
+      }
+      throw new Error(msg);
+    }
+    const blob = await resp.blob();
+    return URL.createObjectURL(blob);
+  },
+  downloadRpExport: async (
+    vault_id: string,
+    source: string,
+    format: "html" | "svg",
+    page_idx?: number,
+  ): Promise<void> => {
+    const qs = new URLSearchParams({
+      vault_id,
+      source,
+      format,
+    });
+    if (page_idx !== undefined) {
+      qs.set("page_idx", String(page_idx));
+    }
+    const resp = await authFetch(`/api/assistant/rp-export?${qs.toString()}`, {
+      method: "GET",
+    });
+    if (!resp.ok) {
+      let msg = `HTTP ${resp.status}`;
+      try {
+        const errJson = (await resp.json()) as { error?: string };
+        if (errJson?.error) msg = errJson.error;
+      } catch {
+        // ignore non-json body
+      }
+      throw new Error(msg);
+    }
+    const cd = resp.headers.get("Content-Disposition") || "";
+    const utfMatch = cd.match(/filename\*=UTF-8''([^;]+)/i);
+    const plainMatch = cd.match(/filename="?([^";]+)"?/i);
+    const baseName = source.split("/").pop() || "prototype";
+    let filename = `${baseName.replace(/\.rp$/i, "")}.${format}`;
+    if (utfMatch?.[1]) {
+      try {
+        filename = decodeURIComponent(utfMatch[1]);
+      } catch {
+        filename = utfMatch[1];
+      }
+    } else if (plainMatch?.[1]) {
+      filename = plainMatch[1];
+    }
+    const blob = await resp.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  },
   saveAssistantNote: (payload: {
     vault_id: string;
     mode: "wiki_note" | "memory";

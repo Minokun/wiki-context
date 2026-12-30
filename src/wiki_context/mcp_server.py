@@ -43,7 +43,8 @@ from .context import (
 )
 from .memory import CORE_MEMORY_KINDS, _canonical_kind, resolve_project_key
 from .memory_broker import MemoryBroker, create_vault_broker
-from .policy import mirror_skip_reason
+from .extract import DEFAULT_MAX_PDF_SCAN_PAGES, HARD_MAX_PDF_SCAN_PAGES
+from .policy import effective_mirror_max_bytes, mirror_skip_reason
 from .state_lock import resolve_external_tool
 from .time_utils import iso_shanghai, to_shanghai_iso
 from .search import (
@@ -296,11 +297,11 @@ TOOLS_SPEC: list[dict] = [
         "name": "wiki_inspect_visual",
         "description": (
             "Return crisp visual diagrams, embedded Office figures, Markdown-embedded image URLs/captions, "
-            "standalone images, or rendered PDF visual pages as native MCP multimodal `image` content blocks "
-            "so VLM agents can visually inspect charts and schematics."
+            "standalone images, rendered PDF visual pages, or Axure RP (`.rp`) prototype pages as native MCP "
+            "multimodal `image` blocks (or raw SVG / offline interactive HTML when requested via `asset`)."
         ),
         "annotations": {
-            "title": "Inspect Visual Figure or PDF Page",
+            "title": "Inspect Visual Figure, PDF Page, or Axure RP Prototype",
             "readOnlyHint": True,
             "destructiveHint": False,
             "idempotentHint": True,
@@ -311,11 +312,16 @@ TOOLS_SPEC: list[dict] = [
             "properties": {
                 "source": {
                     "type": "string",
-                    "description": "Primary source path (e.g. `sources/specs/arch.docx` or `史料/图纸/架构图.png`).",
+                    "description": "Primary source path (e.g. `sources/specs/arch.docx`, `史料/图纸/架构图.png`, or `史料/原型.rp`).",
                 },
                 "asset": {
                     "type": "string",
-                    "description": "Optional `asset_id` (e.g. `fig-01-diagram.png` or `page-002.png`); defaults to first visual asset.",
+                    "description": (
+                        "Optional `asset_id`: figure name (`fig-01-diagram.png`), PDF page (`page-002.png`), "
+                        "or for `.rp` prototypes: `page-001.png` (rendered image for VLM vision), "
+                        "`page-001.svg` (pure SVG), `page-001.html` / `prototype.html` (offline interactive HTML), "
+                        "or a page title (e.g. `大屏.png`, `缺陷统计.svg`). Defaults to first visual asset / page 1."
+                    ),
                 },
             },
             "required": ["source"],
@@ -496,6 +502,7 @@ _LEGACY_TOOL_ALIASES: dict[str, str] = {
 
 
 MAX_VISUAL_IMAGE_BYTES = 4 * 1024 * 1024
+MAX_RP_MCP_TEXT_BYTES = 1_500_000
 _MD_EMBED_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\((https?://[^)\s]+)\)")
 
 
@@ -1040,7 +1047,8 @@ class KBService:
             if m_root not in cand.parents or cand.is_symlink() or not cand.is_file():
                 return None
         rel_m = cand.relative_to(m_root).as_posix()
-        if mirror_skip_reason(cand, rel_m, cfg=self.cfg) is not None:
+        manifest_entry = snap.docs_by_source.get(source) if hasattr(snap, "docs_by_source") else None
+        if mirror_skip_reason(cand, rel_m, cfg=self.cfg, manifest_entry=manifest_entry) is not None:
             return None
         return cand
 
@@ -1087,7 +1095,7 @@ class KBService:
             return (
                 f"知识库「{self.cfg.name}」（wiki-context）。{domain_part}\n"
                 f"- 回答问题时首选且单独调用一次 `wiki_context`（已融合同义词对齐、编译综述、一手原文与缺口诊断），不要在首轮并行陪跑 `wiki_search` 或 `wiki_list`；请在 `question` 保留完整原问，并在 `focus_terms` 传入从原问提纯的 2-6 个行业实体/代号/指标（剔除「简要说明、基本情况、最新进展」等提问壳子，严禁脑补原问未提及的词）。\n"
-                f"- 仅当 `wiki_context` 片段标注「继续深读」需补全上下文时调用 `wiki_read`；翻阅长合同/长手册未知结构时，先调 `wiki_read(source=..., mode=\"outline\")` 获取章节目录与起止行号，再精准读取目标行段；需核对扫描件、印章、图表或 PDF 原页版式时调用 `wiki_inspect_visual`（支持 `asset=\"page-001.png\"` 按页渲染 PDF，以及按图注/图号读取 Markdown 内嵌原图）。查询「最新/最近上传」文件时传 `wiki_list(sort_by=\"recent\")`；面向业务用户回复时转译技术术语，勿直接裸露 `docs_with_visual`、`converted_at`、`.md` 后缀等内部实现字段。{search_note}{mem_note}"
+                f"- 仅当 `wiki_context` 片段标注「继续深读」需补全上下文时调用 `wiki_read`；翻阅长合同/长手册未知结构时，先调 `wiki_read(source=..., mode=\"outline\")` 获取章节目录与起止行号，再精准读取目标行段；需核对扫描件、印章、图表、PDF 原页版式或 Axure `.rp` 原型图时调用 `wiki_inspect_visual`（PDF 传 `asset=\"page-001.png\"`；`.rp` 可传 `asset=\"page-001.png\"` 看图，或传 `page-001.svg` / `page-001.html` / `prototype.html` 导出矢量图或离线交互 HTML，也支持直接按页面名匹配）。查询「最新/最近上传」文件时传 `wiki_list(sort_by=\"recent\")`；面向业务用户回复时转译技术术语，勿直接裸露 `docs_with_visual`、`converted_at`、`.md` 后缀等内部实现字段。{search_note}{mem_note}"
             )
         domain_en = f" Domain: {headline}." if headline else ""
         search_en = (
@@ -1106,7 +1114,7 @@ class KBService:
         return (
             f"Knowledge vault '{self.cfg.name}' (wiki-context).{domain_en}\n"
             f"- Call `wiki_context` first as a single standalone call to answer domain or factual questions; do NOT run `wiki_search` or `wiki_list` in parallel alongside it. Keep the full natural-language query in `question` and supply 2-6 extracted domain terms in `focus_terms` (no invented terms).\n"
-            f"- Follow `wiki_read` hints when an excerpt is truncated, or call `wiki_read(source=..., mode=\"outline\")` first to inspect a long document's headings and line ranges before reading target lines; use `wiki_inspect_visual` to inspect figures, Markdown-embedded images, standalone images, or rendered PDF pages (`asset=\"page-001.png\"`). Pass `wiki_list(sort_by=\"recent\")` when asked for the newest files, and translate internal fields (avoid exposing `docs_with_visual`, `converted_at`, or `.md` suffixes) to end users. {search_en}{mem_en}"
+            f"- Follow `wiki_read` hints when an excerpt is truncated, or call `wiki_read(source=..., mode=\"outline\")` first to inspect a long document's headings and line ranges before reading target lines; use `wiki_inspect_visual` to inspect figures, Markdown-embedded images, standalone images, rendered PDF pages (`asset=\"page-001.png\"`), or Axure `.rp` prototypes (`asset=\"page-001.png\"`, `page-001.svg`, `page-001.html`, `prototype.html`, or page title). Pass `wiki_list(sort_by=\"recent\")` when asked for the newest files, and translate internal fields (avoid exposing `docs_with_visual`, `converted_at`, or `.md` suffixes) to end users. {search_en}{mem_en}"
         )
 
     def build_tools_spec(self, *, slim_remote: bool = False) -> list[dict]:
@@ -1593,7 +1601,10 @@ class KBService:
                 total_lines = max((int(s.get("line_end") or 0) for s in secs), default=0)
                 if mpath is not None:
                     try:
-                        all_lines = self._read_all_lines_no_symlink(mpath, max_b)
+                        m_rel_for_cap = mpath.relative_to(self.cfg.mirrors_root.resolve()).as_posix()
+                        m_entry_cap = snap.docs_by_source.get(norm_src) if hasattr(snap, "docs_by_source") else None
+                        outline_max_b = effective_mirror_max_bytes(self.cfg, m_rel_for_cap, manifest_entry=m_entry_cap)
+                        all_lines = self._read_all_lines_no_symlink(mpath, outline_max_b)
                         total_lines = len(all_lines)
                         needs_scan = (
                             not secs
@@ -1618,6 +1629,9 @@ class KBService:
                     total_sections=total_sec,
                 )
 
+            rel_m_est = f"{rel_s}.md"
+            manifest_entry_est = snap.docs_by_source.get(norm_src) if hasattr(snap, "docs_by_source") else None
+            mirror_max_b = effective_mirror_max_bytes(self.cfg, rel_m_est, manifest_entry=manifest_entry_est)
             page_num = args.get("page_num")
             if page_num is not None:
                 p_int = int(page_num)
@@ -1664,7 +1678,11 @@ class KBService:
                 path=mpath,
                 start=start,
                 end=end,
-                max_bytes=max_b,
+                max_bytes=effective_mirror_max_bytes(
+                    self.cfg,
+                    mpath.relative_to(self.cfg.mirrors_root.resolve()).as_posix(),
+                    manifest_entry=(snap.docs_by_source.get(norm_src) if hasattr(snap, "docs_by_source") else None),
+                ),
                 adjustments=adjustments,
             )
             if "error" not in out_lines:
@@ -1830,6 +1848,8 @@ class KBService:
                 }]
             elif ext_low == ".pdf":
                 return self._render_pdf_page_on_demand(snap, norm_src, raw_file, req_asset, cancel_event=cancel_event)
+            elif ext_low == ".rp":
+                return self._inspect_rp_visual_on_demand(norm_src, raw_file, req_asset, cancel_event=cancel_event)
 
         if not assets:
             mpath = self._resolve_mirror_jailed(snap, norm_src, rel_s)
@@ -1837,7 +1857,10 @@ class KBService:
                 mpath = self._resolve_mirror_jailed(snap, alt_src, self.cfg.strip_source_prefix(alt_src))
             if mpath is not None:
                 try:
-                    m_lines = self._read_all_lines_no_symlink(mpath, self.cfg.max_doc_bytes)
+                    m_rel_img = mpath.relative_to(self.cfg.mirrors_root.resolve()).as_posix()
+                    m_entry_img = snap.docs_by_source.get(norm_src) if hasattr(snap, "docs_by_source") else None
+                    img_max_b = effective_mirror_max_bytes(self.cfg, m_rel_img, manifest_entry=m_entry_img)
+                    m_lines = self._read_all_lines_no_symlink(mpath, img_max_b)
                 except (OSError, ValueError):
                     m_lines = []
                 ext_imgs = _extract_markdown_images(m_lines)
@@ -1858,6 +1881,15 @@ class KBService:
                 None,
             )
             if matched is None:
+                if (
+                    valid_raw
+                    and raw_file is not None
+                    and raw_file.suffix.lower() == ".pdf"
+                    and re.match(r"^(?:page[-_]?)?\d+(?:\.png)?$", req_asset, re.I)
+                ):
+                    return self._render_pdf_page_on_demand(
+                        snap, norm_src, raw_file, req_asset, cancel_event=cancel_event
+                    )
                 return {
                     "error": f"Visual asset '{req_asset}' not found for {norm_src}",
                     "available_assets": [a.get("asset_id") for a in assets],
@@ -2056,8 +2088,38 @@ class KBService:
                     "available_assets": avail,
                 }, True
             page_no = int(m.group(1))
-        if page_no < 1 or page_no > 200:
-            return {"error": f"Requested page {page_no} out of supported range (1..200)"}, True
+        if page_no < 1 or page_no > HARD_MAX_PDF_SCAN_PAGES:
+            return {"error": f"Requested page {page_no} out of supported range (1..{HARD_MAX_PDF_SCAN_PAGES})"}, True
+        if known_pages == 12:
+            # Legacy 12p-truncated PDF guard: probe pdfinfo once when sidecar lacks pdf_scan_rev >= 2
+            sc_meta: dict = {}
+            try:
+                sc_p = self.cfg.mirrors_root / f"{self.cfg.strip_source_prefix(norm_src)}.json"
+                if sc_p.is_file():
+                    sc_raw = json.loads(sc_p.read_text(encoding="utf-8"))
+                    if isinstance(sc_raw, dict) and isinstance(sc_raw.get("metadata"), dict):
+                        sc_meta = sc_raw["metadata"]
+            except (OSError, ValueError):
+                sc_meta = {}
+            if int(sc_meta.get("pdf_scan_rev") or 0) < 2:
+                pdfinfo_bin = resolve_external_tool("pdfinfo")
+                if pdfinfo_bin and not (cancel_event is not None and cancel_event.is_set()):
+                    try:
+                        p_out = subprocess.run(
+                            [pdfinfo_bin, str(pdf_file)],
+                            capture_output=True,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            timeout=5.0,
+                            check=False,
+                        )
+                        if p_out.returncode == 0:
+                            m_tot = re.search(r"^Pages:\s*(\d+)\b", p_out.stdout, re.M)
+                            if m_tot:
+                                known_pages = max(known_pages, min(HARD_MAX_PDF_SCAN_PAGES, int(m_tot.group(1))))
+                    except (OSError, subprocess.TimeoutExpired, ValueError):
+                        pass
         if known_pages > 0 and page_no > known_pages:
             return {
                 "error": f"Page {page_no} exceeds document page count ({known_pages}) for {norm_src}",
@@ -2121,6 +2183,239 @@ class KBService:
         return [
             {"type": "text", "text": json.dumps(meta_summary, ensure_ascii=False)},
             {"type": "image", "data": base64.b64encode(img_bytes).decode("ascii"), "mimeType": "image/png"},
+        ], False
+
+    def _inspect_rp_visual_on_demand(
+        self,
+        norm_src: str,
+        rp_file: Path,
+        req_asset: str,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> tuple[list[dict] | dict, bool]:
+        from .axure_render import (
+            extract_rp_page_thumbnail,
+            extract_rp_visual_ir,
+            inspect_rp_file,
+            rasterize_svg_to_png,
+            render_rp_html,
+            render_rp_page_svg,
+            render_rp_page_svg_by_index,
+            resolve_rp_asset_request,
+        )
+
+        try:
+            meta = inspect_rp_file(rp_file)
+        except Exception as exc:
+            return {"error": f"Failed to inspect .rp prototype: {exc}"}, True
+
+        pages = meta.get("pages") or []
+        total_pages = int(meta.get("page_count") or len(pages))
+        if total_pages == 0:
+            return {"error": f"No pages found in .rp prototype: {norm_src}"}, True
+
+        def _available_assets() -> list[str]:
+            items = [f"page-{i:03d}.png" for i in range(1, min(total_pages, 20) + 1)]
+            items.append("prototype.html")
+            return items
+
+        def _pages_brief(limit: int = 15, title_cap: int = 24) -> list[dict]:
+            return [
+                {"p": int(pg["page_idx"]) + 1, "title": str(pg.get("title") or "")[:title_cap]}
+                for pg in pages[:limit]
+            ]
+
+        kind, page_idx, err_msg = resolve_rp_asset_request(meta, req_asset)
+        if err_msg or not kind:
+            return {
+                "error": err_msg or f"Visual asset '{req_asset}' not found for {norm_src}",
+                "available_assets": _available_assets(),
+                "pages": _pages_brief(limit=24, title_cap=40),
+            }, True
+
+        cli_hint = f'wctx rp-export "{rp_file}" -o prototype.html --format html'
+
+        if kind == "html":
+            if page_idx is not None:
+                ir = extract_rp_visual_ir(rp_file, page_indices={page_idx}, include_images=True)
+                pg_title = str(ir["pages"][0]["title"]) if ir["pages"] else ""
+                asset_id = f"page-{page_idx + 1:03d}.html"
+            else:
+                ir = extract_rp_visual_ir(rp_file, include_images=True)
+                pg_title = str(meta.get("title") or rp_file.stem)
+                asset_id = "prototype.html"
+            html_out = render_rp_html(ir)
+            images_omitted = False
+            note = ""
+            if len(html_out.encode("utf-8")) > MAX_RP_MCP_TEXT_BYTES:
+                if page_idx is not None:
+                    ir_wf = extract_rp_visual_ir(rp_file, page_indices={page_idx}, include_images=False)
+                else:
+                    ir_wf = extract_rp_visual_ir(rp_file, include_images=False)
+                html_out = render_rp_html(ir_wf)
+                images_omitted = True
+                note = "Embedded images omitted to stay within MCP payload limit; run cli_export_hint for full-fidelity offline HTML."
+            if len(html_out.encode("utf-8")) > MAX_RP_MCP_TEXT_BYTES and page_idx is None:
+                ir_p0 = extract_rp_visual_ir(rp_file, page_indices={0}, include_images=False)
+                html_out = render_rp_html(ir_p0)
+                images_omitted = True
+                note = "Full prototype exceeded MCP limit even without images; returned page 1 wireframe HTML. Run cli_export_hint for full prototype."
+            meta_summary: dict = {
+                "source": norm_src,
+                "asset": asset_id,
+                "format": "html",
+                "mime": "text/html",
+                "page_num": page_idx,
+                "page_title": pg_title,
+                "page_count": total_pages,
+                "bytes": len(html_out.encode("utf-8")),
+                "images_omitted_for_size": images_omitted,
+                "pages": _pages_brief(limit=24, title_cap=40),
+                "available_assets": _available_assets(),
+            }
+            if note:
+                meta_summary["note"] = note
+                meta_summary["cli_export_hint"] = cli_hint
+            return [
+                {"type": "text", "text": json.dumps(meta_summary, ensure_ascii=False)},
+                {"type": "text", "text": html_out},
+            ], False
+
+        assert page_idx is not None
+        svg_text, pg_meta = render_rp_page_svg_by_index(rp_file, page_idx)
+        pg_title = str(pg_meta.get("title") or "")
+        bounds = pg_meta.get("bounds") or {"w": 1440.0, "h": 900.0}
+        dp_brief = [
+            {"name": str(dp.get("name") or "")[:24], "states": len(dp.get("states") or [])}
+            for dp in (pg_meta.get("dynamic_panels") or [])[:6]
+        ]
+        ann_brief = [str(a)[:80] for a in (pg_meta.get("annotations") or [])[:5]]
+        links_brief = [str(lk.get("label") or lk.get("url") or "")[:24] for lk in (pg_meta.get("links") or [])[:8]]
+
+        if kind == "svg":
+            svg_out = svg_text
+            images_omitted = False
+            note = ""
+            if len(svg_out.encode("utf-8")) > MAX_RP_MCP_TEXT_BYTES:
+                ir_wf = extract_rp_visual_ir(rp_file, page_indices={page_idx}, include_images=False)
+                svg_out = render_rp_page_svg(ir_wf, page_idx)
+                images_omitted = True
+                note = "Embedded images omitted to stay within MCP payload limit; run cli_export_hint for full-fidelity SVG."
+            meta_summary = {
+                "source": norm_src,
+                "asset": f"page-{page_idx + 1:03d}.svg",
+                "format": "svg",
+                "mime": "image/svg+xml",
+                "page_num": page_idx,
+                "page_title": pg_title,
+                "page_count": total_pages,
+                "bytes": len(svg_out.encode("utf-8")),
+                "images_omitted_for_size": images_omitted,
+                "dynamic_panels": dp_brief,
+                "annotations": ann_brief,
+                "links": links_brief,
+                "pages": _pages_brief(limit=24, title_cap=40),
+                "available_assets": _available_assets(),
+            }
+            if note:
+                meta_summary["note"] = note
+                meta_summary["cli_export_hint"] = f'wctx rp-export "{rp_file}" -o page-{page_idx + 1:03d}.svg --format svg --page {page_idx}'
+            return [
+                {"type": "text", "text": json.dumps(meta_summary, ensure_ascii=False)},
+                {"type": "text", "text": svg_out},
+            ], False
+
+        # kind == "png": rasterize SVG -> PNG for VLM vision, with thumbnail & SVG fallback
+        img_bytes: bytes | None = None
+        img_mime = "image/png"
+        render_mode = ""
+        png_bytes, r_mode, cancelled = rasterize_svg_to_png(
+            svg_text,
+            width=1440,
+            view_w=float(bounds.get("w") or 1440.0),
+            view_h=float(bounds.get("h") or 900.0),
+            cancel_event=cancel_event,
+        )
+        if cancelled:
+            return {"error": "CANCELLED", "code": "CANCELLED"}, True
+        if png_bytes and len(png_bytes) > MAX_VISUAL_IMAGE_BYTES:
+            png_bytes, r_mode, cancelled = rasterize_svg_to_png(
+                svg_text,
+                width=1024,
+                view_w=float(bounds.get("w") or 1440.0),
+                view_h=float(bounds.get("h") or 900.0),
+                cancel_event=cancel_event,
+            )
+            if cancelled:
+                return {"error": "CANCELLED", "code": "CANCELLED"}, True
+        if png_bytes and len(png_bytes) <= MAX_VISUAL_IMAGE_BYTES:
+            img_bytes = png_bytes
+            img_mime = "image/png"
+            render_mode = r_mode
+        else:
+            thumb = extract_rp_page_thumbnail(rp_file, page_idx)
+            if thumb is not None and len(thumb[0]) <= MAX_VISUAL_IMAGE_BYTES:
+                img_bytes, img_mime = thumb
+                render_mode = "axure_thumbnail"
+
+        if img_bytes is not None:
+            meta_summary = {
+                "source": norm_src,
+                "asset": f"page-{page_idx + 1:03d}.png",
+                "page_num": page_idx,
+                "page_title": pg_title[:40],
+                "page_count": total_pages,
+                "render_mode": render_mode,
+                "mime": img_mime,
+                "bytes": len(img_bytes),
+                "dynamic_panels": dp_brief,
+                "annotations": ann_brief,
+                "links": links_brief,
+                "pages": _pages_brief(limit=15, title_cap=24),
+                "hint": "Use asset='page-002.png' for other pages, 'page-001.svg' for SVG, or 'prototype.html' for offline interactive HTML.",
+            }
+            # Keep ASCII-escaped JSON safely under gateway's 4096-byte X-WCTX-Visual-Meta header cap
+            if len(json.dumps(meta_summary, ensure_ascii=True, separators=(",", ":"))) > 3600:
+                meta_summary["annotations"] = meta_summary["annotations"][:2]
+                meta_summary["links"] = meta_summary["links"][:4]
+                meta_summary["dynamic_panels"] = meta_summary["dynamic_panels"][:3]
+            if len(json.dumps(meta_summary, ensure_ascii=True, separators=(",", ":"))) > 3600:
+                meta_summary["pages"] = meta_summary["pages"][:8]
+            if len(json.dumps(meta_summary, ensure_ascii=True, separators=(",", ":"))) > 3600:
+                meta_summary.pop("annotations", None)
+                meta_summary.pop("links", None)
+                meta_summary.pop("dynamic_panels", None)
+                meta_summary["pages"] = meta_summary["pages"][:5]
+            return [
+                {"type": "text", "text": json.dumps(meta_summary, ensure_ascii=False)},
+                {"type": "image", "data": base64.b64encode(img_bytes).decode("ascii"), "mimeType": img_mime},
+            ], False
+
+        # Fallback when neither rasterizer nor embedded thumbnail is available: return SVG text
+        svg_out = svg_text
+        images_omitted = False
+        if len(svg_out.encode("utf-8")) > MAX_RP_MCP_TEXT_BYTES:
+            ir_wf = extract_rp_visual_ir(rp_file, page_indices={page_idx}, include_images=False)
+            svg_out = render_rp_page_svg(ir_wf, page_idx)
+            images_omitted = True
+        meta_summary = {
+            "source": norm_src,
+            "asset": f"page-{page_idx + 1:03d}.svg",
+            "format": "svg",
+            "render_mode": "svg_fallback",
+            "mime": "image/svg+xml",
+            "page_num": page_idx,
+            "page_title": pg_title,
+            "page_count": total_pages,
+            "bytes": len(svg_out.encode("utf-8")),
+            "images_omitted_for_size": images_omitted,
+            "pages": _pages_brief(limit=24, title_cap=40),
+            "available_assets": _available_assets(),
+            "note": "No PNG rasterizer or embedded thumbnail available; returned SVG markup instead.",
+        }
+        return [
+            {"type": "text", "text": json.dumps(meta_summary, ensure_ascii=False)},
+            {"type": "text", "text": svg_out},
         ], False
 
     @staticmethod

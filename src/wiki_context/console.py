@@ -11,6 +11,7 @@ Provides a zero-dependency local Web Control Plane for:
 from __future__ import annotations
 
 import base64
+import contextlib
 import datetime as dt
 import hashlib
 import hmac
@@ -205,6 +206,13 @@ class ConflictError(RuntimeError):
         self.code = code
 
 
+class _RedactionBusyError(ConflictError):
+    """Raised before destructive redaction steps when jobs or locks time out."""
+
+    def __init__(self, message: str, *, code: str = "REDACTION_IN_PROGRESS") -> None:
+        super().__init__(message, code=code)
+
+
 def _normalize_chat_scope_filter(dt_filter: dict[str, Any] | None) -> tuple[str, list[str], str]:
     """Validate and canonicalize ``dingtalk_chat`` filter into ``(mode, sorted_ids, target_id)``."""
     raw = dict(dt_filter or {})
@@ -340,14 +348,21 @@ def _quarantine_wiki_dir(vdir: Path, wiki_root: Path, epoch: int) -> list[str]:
     return moved
 
 
-def _clear_mirrors_for_redaction(mirrors_root: Path, *, preserve_dir: Path | None = None) -> None:
-    """Remove pre-redaction mirrors and ``mirrors/.previous/`` safely without removing ``index_root`` or following symlinks."""
+def _clear_mirrors_for_redaction(
+    mirrors_root: Path,
+    *,
+    preserve_dir: Path | None = None,
+    preserve_names: frozenset[str] = frozenset({".sync.lock"}),
+) -> None:
+    """Remove pre-redaction mirrors and ``mirrors/.previous/`` safely without removing ``index_root``, `.sync.lock`, or following symlinks."""
     if not mirrors_root.is_dir() or mirrors_root.is_symlink():
         return
     m_resolved = mirrors_root.resolve()
     p_resolved = preserve_dir.resolve() if preserve_dir is not None else None
     for child in list(mirrors_root.iterdir()):
         if child.is_symlink():
+            continue
+        if child.name in preserve_names:
             continue
         try:
             c_res = child.resolve()
@@ -545,7 +560,19 @@ def compute_due_dingtalk_vaults(
 from .lint import lint_vault
 from .indexer import compute_vault_storage_bytes, rebuild_index
 from .mcp_server import _is_catalog_ref, scrub_secrets
-from .net import describe_trust_store, is_private_or_local_llm_url, resolve_llm_api_key, validate_llm_base_url
+from .net import (
+    _is_private_or_cgnat_ip,
+    _parse_ip_unwrapped,
+    build_safe_opener,
+    describe_trust_store,
+    is_local_llm_url as _net_is_local_llm_url,
+    is_private_or_local_llm_url,
+    resolve_and_pin_host,
+    resolve_llm_api_key,
+    validate_llm_base_url,
+    validate_service_base_url,
+)
+from .policy import effective_mirror_max_bytes
 from .memory import (
     MemoryEngine,
     MemoryNote,
@@ -564,6 +591,15 @@ from .memory_dream import (
     url_origin,
 )
 from .ops import detect_stale_mcp_processes, run_doctor
+from .axure_render import (
+    _safe_filename as _rp_safe_filename,
+    extract_rp_visual_ir,
+    inspect_rp_file,
+    render_rp_html,
+    render_rp_page_cached,
+    render_rp_page_svg,
+    render_rp_page_svg_by_index,
+)
 from .office_preview import inspect_office_file, render_office_preview
 from .ooxml_builder import build_docx, build_pptx, build_xlsx
 from .ooxml_patch import FormulaProtectionError, OOXMLPatchEngine, PatchTargetNotFoundError
@@ -588,7 +624,9 @@ from .state_lock import (
     resolve_external_tool,
     write_daemon_info,
 )
-from .sync import HttpVLMProvider, detect_unsynced_sources, sync_vault
+from .remote_client import RemoteVaultClient, RemoteVaultRef
+from .enrichment import ENRICH_LOCK_FILENAME, EnrichmentQueue, EnrichmentScheduler
+from .sync import HttpVLMProvider, _sync_vault_locked, detect_unsynced_sources, sync_vault
 from .telemetry import TelemetryStore, is_telemetry_enabled
 from .time_utils import SHANGHAI_TZ, iso_shanghai, parse_iso_epoch, slug_shanghai, to_shanghai_iso
 from .ui_assets import render_console_html
@@ -1091,6 +1129,8 @@ def _classify_source_file_kind(path: Path) -> str:
         return "text"
     if ext in _OFFICE_SOURCE_EXTS:
         return "office"
+    if ext == ".rp":
+        return "axure"
     return "other"
 
 
@@ -1175,7 +1215,19 @@ def _http_json_request_cancellable(
         headers["Content-Type"] = "application/json"
         data_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method)
-    opener = _build_cancellable_opener(cancel_token, connect_timeout=connect_timeout)
+    try:
+        validate_service_base_url(url, allow_hosts_env="", allow_insecure_http=True)
+        _host, pinned_ip, _port = resolve_and_pin_host(url)
+    except ValueError as exc:
+        raise RemoteGatewayError(f"远程网关地址被安全策略拒绝：{exc}", status_code=400) from None
+    pinned_addr = _parse_ip_unwrapped(pinned_ip)
+    disable_proxy = bool(pinned_addr is not None and _is_private_or_cgnat_ip(pinned_addr))
+    opener = _build_cancellable_opener(
+        cancel_token,
+        connect_timeout=connect_timeout,
+        pinned_ip=pinned_ip,
+        disable_proxy=disable_proxy,
+    )
     try:
         with opener.open(req, timeout=read_timeout) as resp:
             if cancel_token.is_cancelled:
@@ -1218,6 +1270,17 @@ def _http_json_request_cancellable(
         ) from None
 
 
+def _resolve_effective_visual_target_url(rt: dict[str, Any]) -> str:
+    """Resolve the URL that will actually receive rendered images (VLM bypass vs main vision model)."""
+    eff_vlm = str(rt.get("effective_vlm_base_url") or "").strip().rstrip("/")
+    main_base = str(rt.get("base_url") or "").strip().rstrip("/")
+    supports_vision = bool(rt.get("supports_vision", False))
+    vlm_ready = bool(rt.get("vlm_ready", False))
+    if not supports_vision and vlm_ready:
+        return eff_vlm
+    return main_base or eff_vlm
+
+
 def _fetch_remote_vaults_cancellable(
     gateway_url: str,
     token: str,
@@ -1246,6 +1309,7 @@ def _fetch_remote_vaults_cancellable(
         if not rvid:
             continue
         is_sens = bool(v.get("sensitive") is True)
+        raw_v_egress = str(v.get("vault_llm_egress") or v.get("llm_egress") or "").strip()
         raw_egress = str(v.get("llm_egress") or "").strip()
         eff_egress = resolve_effective_llm_egress(raw_egress, vault_sensitive=is_sens)
         dp_raw = v.get("domain_profile")
@@ -1257,9 +1321,11 @@ def _fetch_remote_vaults_cancellable(
             "docs": int(v.get("docs") or 0),
             "sections": int(v.get("sections") or 0),
             "sensitive": is_sens,
+            "vault_llm_egress": raw_v_egress or ("only_local" if is_sens else "undeclared"),
             "llm_egress": eff_egress,
             "domain_profile": dp,
             "supports_search": bool(v.get("supports_search") is True),
+            "supports_visual": bool(v.get("supports_visual") is True),
         }
     return out
 
@@ -1281,9 +1347,13 @@ def _http_json_request(
         data_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        validate_service_base_url(url, allow_hosts_env="", allow_insecure_http=True)
+        opener, _pinned_ip = build_safe_opener(url)
+        with opener.open(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace").strip()
             return json.loads(raw) if raw else {}
+    except ValueError as exc:
+        raise ValueError(f"远程网关地址被安全策略拒绝：{exc}") from None
     except urllib.error.HTTPError as exc:
         err_body = ""
         try:
@@ -1355,9 +1425,11 @@ def probe_remote_gateway(gateway_url: str, token: str, *, timeout: float = 4.0) 
             "generated_at": gen_at,
             "mcp_url": f"{base}/mcp/{rvid}",
             "sensitive": is_sens,
+            "vault_llm_egress": str(v.get("vault_llm_egress") or v.get("llm_egress") or "").strip() or ("only_local" if is_sens else "undeclared"),
             "llm_egress": eff_egress,
             "domain_profile": dp,
             "supports_search": bool(v.get("supports_search") is True),
+            "supports_visual": bool(v.get("supports_visual") is True),
         })
 
     return {
@@ -1915,6 +1987,7 @@ def reconcile_remote_gateways_in_config(
                     "cached_llm_egress": str(rv.get("llm_egress") or "undeclared"),
                     "cached_domain_profile": dict(rv.get("domain_profile") or {}),
                     "cached_supports_search": bool(rv.get("supports_search") is True),
+                    "cached_supports_visual": bool(rv.get("supports_visual") is True),
                     "cached_generated_at": str(rv.get("generated_at") or ""),
                 }
                 if existing_entry is not None:
@@ -2312,6 +2385,29 @@ class ConsoleState:
         self._watcher = VaultWatcherManager(
             on_change=lambda vid: self.start_sync_job(vid, force=False, trigger="watcher"),
         )
+        def _list_local_enrichment_vaults() -> list[tuple[str, Path]]:
+            pairs: list[tuple[str, Path]] = []
+            with self._lock:
+                items = list(self._load_console_data().get("vaults") or [])
+            for item in items:
+                if not isinstance(item, dict) or item.get("kind") == "remote":
+                    continue
+                vid_i = str(item.get("id") or "").strip()
+                raw_pi = str(item.get("path") or "").strip()
+                if vid_i and raw_pi:
+                    try:
+                        vp = Path(raw_pi).expanduser().resolve()
+                        if vp.is_dir():
+                            pairs.append((vid_i, vp))
+                    except OSError:
+                        continue
+            return pairs
+
+        self._enrichment_scheduler = EnrichmentScheduler(
+            list_vaults_fn=_list_local_enrichment_vaults,
+            config_dir=self.config_dir,
+            on_reindexed=self._on_enrichment_reindexed,
+        )
         if defer_vault_hydration and local_specs:
             def _hydrate_worker() -> None:
                 for vid, raw_p in local_specs:
@@ -2343,6 +2439,7 @@ class ConsoleState:
                     self._refresh_watcher_targets()
                     if enable_watcher:
                         self._watcher.start()
+                        self._enrichment_scheduler.start()
                         self._start_dingtalk_scheduler()
                         self._start_remote_sync_loop()
                         self._trigger_startup_profile_backfill([vid for vid, _ in local_specs])
@@ -2354,6 +2451,7 @@ class ConsoleState:
             self._refresh_watcher_targets(init_data)
             if enable_watcher:
                 self._watcher.start()
+                self._enrichment_scheduler.start()
                 self._start_dingtalk_scheduler()
                 self._start_remote_sync_loop()
                 self._trigger_startup_profile_backfill([vid for vid, _ in local_specs])
@@ -2380,6 +2478,10 @@ class ConsoleState:
         if rem_thread is not None and rem_thread.is_alive() and rem_thread is not threading.current_thread():
             rem_thread.join(timeout=3.0)
         self._watcher.stop()
+        try:
+            self._enrichment_scheduler.stop()
+        except Exception:
+            pass
         with self._job_lock:
             self._closed = True
             timers = list(self._cooldown_timers.values())
@@ -2707,6 +2809,44 @@ class ConsoleState:
             return s[:2] + "****"
         return f"{s[:5]}****{s[-4:]}"
 
+    def _is_env_vlm_allowed_for_enabled_vaults(self, env_base_url: str) -> bool:
+        """Allow ambient `WCTX_VLM_*` fallback only when no enabled vault forbids/restricts it."""
+        clean_url = (env_base_url or "").strip()
+        if not clean_url:
+            return False
+        try:
+            data = self._load_console_data()
+            if not isinstance(data, dict):
+                return False
+        except (OSError, ValueError):
+            return False
+        priv_set = {
+            str(x).strip().lower()
+            for x in (data.get("private_vaults") or [])
+            if str(x).strip()
+        }
+        is_loop = _net_is_local_llm_url(clean_url)
+        for rec in (data.get("vaults") or []):
+            if not isinstance(rec, dict) or rec.get("enabled") is False:
+                continue
+            if str(rec.get("kind") or "local").strip().lower() == "remote":
+                continue
+            vpath_s = str(rec.get("path") or "").strip()
+            vid_s = str(rec.get("id") or "").strip().lower()
+            if not vpath_s:
+                continue
+            try:
+                vcfg = VaultConfig.load(vpath_s, strict=True)
+            except (OSError, ValueError):
+                return False
+            eff_eg = resolve_vault_llm_egress(vcfg.llm_egress, vault_sensitive=bool(vcfg.sensitive))
+            if eff_eg == "forbid":
+                return False
+            is_priv = (vid_s in priv_set) or (str(vcfg.root).lower() in priv_set)
+            if (eff_eg == "only_local" or bool(vcfg.sensitive) or is_priv) and not is_loop:
+                return False
+        return True
+
     def _resolve_llm_runtime(self) -> dict[str, Any]:
         with self._lock:
             data = self._load_console_data()
@@ -2757,6 +2897,7 @@ class ConsoleState:
             vlm_protocol = "openai"
         vlm_base_url = str(cfg.get("vlm_base_url") or "").strip().rstrip("/")
         vlm_model = str(cfg.get("vlm_model") or "").strip()
+        ocr_http_url = str(cfg.get("ocr_http_url") or "").strip().rstrip("/")
         ocr_cmd = str(cfg.get("ocr_cmd") or "").strip()
         asr_cmd = str(cfg.get("asr_cmd") or "").strip()
 
@@ -2768,13 +2909,21 @@ class ConsoleState:
         vlm_eff_key = vlm_saved_key or vlm_env_key or (eff_key if vlm_same_endpoint else "")
         vlm_key_optional = bool(vlm_eff_base and is_private_or_local_llm_url(vlm_eff_base))
 
+        env_vlm_candidate = None
+        if not supports_vision and not vlm_model:
+            explicit_disabled = ("supports_vision" in cfg and cfg.get("supports_vision") is False and not vlm_model)
+            if not explicit_disabled:
+                cand_env = HttpVLMProvider.from_env()
+                if cand_env is not None and self._is_env_vlm_allowed_for_enabled_vaults(cand_env.base_url):
+                    env_vlm_candidate = cand_env
+
         if supports_vision:
             vlm_mode = "reuse_main"
             vlm_ready = bool(main_ready)
         elif vlm_model:
             vlm_mode = "custom"
             vlm_ready = bool(vlm_eff_base and vlm_model and (vlm_eff_key or vlm_key_optional))
-        elif HttpVLMProvider.from_env() is not None:
+        elif env_vlm_candidate is not None:
             vlm_mode = "env"
             vlm_ready = True
         else:
@@ -2782,7 +2931,7 @@ class ConsoleState:
             vlm_ready = False
 
         ocr_effective_cmd = ocr_cmd or os.environ.get("WCTX_OCR_CMD", "").strip()
-        ocr_ready = bool(ocr_effective_cmd)
+        ocr_ready = bool(ocr_http_url or ocr_effective_cmd)
         asr_effective_cmd = asr_cmd or os.environ.get("WCTX_ASR_CMD", "").strip()
         asr_ready = bool(asr_effective_cmd)
 
@@ -2814,6 +2963,7 @@ class ConsoleState:
             "has_vlm_api_key": bool(vlm_saved_key),
             "vlm_api_key_masked": self._mask_secret(vlm_saved_key),
             "vlm_key_optional": vlm_key_optional,
+            "ocr_http_url": ocr_http_url,
             "ocr_cmd": ocr_cmd,
             "ocr_ready": ocr_ready,
             "asr_cmd": asr_cmd,
@@ -2961,7 +3111,11 @@ class ConsoleState:
                     effective_vlm_base_url = comp_vlm_eff_base
                     vlm_ready = bool(comp_vlm_eff_base and comp_vlm_model and (comp_vlm_key or comp_vlm_opt))
                 else:
-                    env_vlm = HttpVLMProvider.from_env()
+                    env_vlm = None
+                    if str(compiler_rt.get("vlm_mode") or "") == "env":
+                        cand_env = HttpVLMProvider.from_env()
+                        if cand_env is not None and self._is_env_vlm_allowed_for_enabled_vaults(cand_env.base_url):
+                            env_vlm = cand_env
                     if env_vlm is not None:
                         vlm_ready = True
                         vlm_protocol = str(env_vlm.protocol or "openai")
@@ -2984,7 +3138,11 @@ class ConsoleState:
                     vlm_ready = bool(comp_vlm_eff_base and comp_vlm_model and (comp_vlm_key or comp_vlm_opt))
                     effective_vlm_base_url = comp_vlm_eff_base
                 else:
-                    env_vlm = HttpVLMProvider.from_env()
+                    env_vlm = None
+                    if str(compiler_rt.get("vlm_mode") or "") == "env":
+                        cand_env = HttpVLMProvider.from_env()
+                        if cand_env is not None and self._is_env_vlm_allowed_for_enabled_vaults(cand_env.base_url):
+                            env_vlm = cand_env
                     if env_vlm is not None:
                         vlm_protocol = str(env_vlm.protocol or "openai")
                         vlm_base_url = str(env_vlm.base_url or "").strip().rstrip("/")
@@ -3267,11 +3425,25 @@ class ConsoleState:
                     if "vlm_base_url" in payload
                     else (prev.get("vlm_base_url") or "")
                 ).strip().rstrip("/")
+                if vlm_base_url:
+                    vlm_base_url = validate_llm_base_url(vlm_base_url)
                 vlm_model = str(
                     payload.get("vlm_model")
                     if "vlm_model" in payload
                     else (prev.get("vlm_model") or "")
                 ).strip()
+                ocr_http_url = str(
+                    payload.get("ocr_http_url")
+                    if "ocr_http_url" in payload
+                    else (prev.get("ocr_http_url") or "")
+                ).strip().rstrip("/")
+                if ocr_http_url:
+                    ocr_http_url = validate_service_base_url(
+                        ocr_http_url,
+                        allow_hosts_env="WCTX_ALLOWED_OCR_HOSTS",
+                        allow_insecure_lan_http=True,
+                        allow_insecure_http=False,
+                    )
                 ocr_cmd = str(
                     payload.get("ocr_cmd")
                     if "ocr_cmd" in payload
@@ -3300,6 +3472,7 @@ class ConsoleState:
                     "vlm_protocol": vlm_protocol,
                     "vlm_base_url": vlm_base_url,
                     "vlm_model": vlm_model,
+                    "ocr_http_url": ocr_http_url,
                     "ocr_cmd": ocr_cmd,
                     "asr_cmd": asr_cmd,
                     "updated_at": _now_iso(),
@@ -3341,12 +3514,46 @@ class ConsoleState:
                 )
 
         rt_after = self._resolve_llm_runtime()
-        if rt_after.get("ready"):
+        if rt_after.get("ready") or rt_after.get("vlm_ready") or rt_after.get("ocr_ready"):
             for v in self._load_console_data().get("vaults") or []:
                 if isinstance(v, dict) and v.get("kind") != "remote" and v.get("id"):
-                    self.maybe_auto_generate_domain_profile_async(str(v["id"]), reason="llm_configured")
+                    vid_i = str(v["id"])
+                    if rt_after.get("ready"):
+                        self.maybe_auto_generate_domain_profile_async(vid_i, reason="llm_configured")
+                    if rt_after.get("vlm_ready") or rt_after.get("ocr_ready"):
+                        self._enrichment_scheduler.notify_vault(vid_i)
 
         return self.get_llm_compiler_status()
+
+    def _on_enrichment_reindexed(self, vault_id: str, vpath: Path) -> None:
+        self.gateway.upsert_vault(vault_id, vpath)
+        with self._lock:
+            self._compile_plan_cache.pop(vault_id, None)
+            self._unsynced_cache.pop(vault_id, None)
+        with self._job_lock:
+            if self._closed:
+                return
+        try:
+            rt = self._resolve_llm_runtime()
+            if not (rt.get("ready") and rt.get("auto_compile_on_sync")):
+                return
+            cfg = VaultConfig.load(vpath, strict=True)
+            if cfg.redaction_state in _PRIVACY_ACTIVE_REDACTION_STATES:
+                return
+            assert_vault_llm_allowed(
+                cfg,
+                str(rt.get("base_url") or ""),
+                vault_id=vault_id,
+                config_dir=self.config_dir,
+            )
+            eff_skip_csv, eff_rollup = self._effective_compile_flags(cfg, rt)
+            plan = plan_compilation(vpath, skip_csv=eff_skip_csv, project_rollup=eff_rollup)
+            if plan.get("uncompiled_sources") or plan.get("stale_pages"):
+                self.start_compile_job(vault_id, trigger="enrichment")
+        except (PermissionError, ConflictError):
+            return
+        except Exception:
+            return
 
     def _trigger_startup_profile_backfill(self, vault_ids: list[str]) -> None:
         if not vault_ids:
@@ -4229,6 +4436,26 @@ class ConsoleState:
                 entry["unsynced_count"] = 0
                 entry["unsynced_sample"] = []
 
+            try:
+                cfg_enr = VaultConfig.load(vpath)
+                entry["enrich_profile"] = cfg_enr.enrich_profile
+                mf_p = cfg_enr.mirrors_root / ".manifest.json"
+                if mf_p.is_file():
+                    mf_obj = json.loads(mf_p.read_text(encoding="utf-8"))
+                    if isinstance(mf_obj, dict):
+                        entry["enrich_pending_count"] = sum(
+                            1
+                            for mval in mf_obj.values()
+                            if isinstance(mval, dict)
+                            and str(mval.get("enrich_state") or "").strip().lower() == "pending"
+                        )
+                    else:
+                        entry["enrich_pending_count"] = 0
+                else:
+                    entry["enrich_pending_count"] = 0
+            except Exception:
+                entry.setdefault("enrich_pending_count", 0)
+
             out.append(entry)
         return out
 
@@ -4318,7 +4545,14 @@ class ConsoleState:
         if existing_rec is not None:
             vid = str(existing_rec["id"])
             registered_path = Path(str(existing_rec["path"])).expanduser().resolve()
-            sync_rep = sync_vault(registered_path, config_dir=self.config_dir, rebuild=True)
+            sync_rep = sync_vault(
+                registered_path,
+                vault_id=vid,
+                config_dir=self.config_dir,
+                rebuild=True,
+                enrich_mode="async",
+            )
+            self._enrichment_scheduler.notify_vault(vid)
             cfg_ex = VaultConfig.load(registered_path)
             rep: dict[str, Any] = {
                 "path": str(registered_path),
@@ -4349,6 +4583,9 @@ class ConsoleState:
                     name=name or None,
                     layout=layout or None,
                     run_sync=True,
+                    config_dir=self.config_dir,
+                    vault_id=vid,
+                    enrich_mode="async",
                 )
                 registered_path = ws_dir
                 new_record: dict[str, Any] = {
@@ -4359,12 +4596,16 @@ class ConsoleState:
                     "added_at": _now_iso(),
                 }
             else:
+                vid_guess = clean_req_id if clean_req_id else _slugify_vault_id((name or info.get("suggested_name") or target.name or "knowledge-vault").strip(), existing_ids)
                 rep = onboard_folder(
                     target,
                     name=name or None,
                     layout=layout or None,
                     adopt_loose_files=adopt_loose_files,
                     run_sync=True,
+                    config_dir=self.config_dir,
+                    vault_id=vid_guess,
+                    enrich_mode="async",
                 )
                 vid = clean_req_id if clean_req_id else _slugify_vault_id(rep["name"], existing_ids)
                 registered_path = target
@@ -4401,6 +4642,7 @@ class ConsoleState:
         self.gateway.upsert_vault(vid, registered_path)
         self._compile_plan_cache.pop(vid, None)
         self._refresh_watcher_targets()
+        self._enrichment_scheduler.notify_vault(vid)
         rt = self._resolve_llm_runtime()
         should_compile = rt["auto_compile_on_sync"] if auto_compile is None else bool(auto_compile)
         compile_job: dict[str, Any] | None = None
@@ -4430,10 +4672,14 @@ class ConsoleState:
             external_folder,
             target_subfolder=target_subfolder or None,
             run_sync=True,
+            config_dir=self.config_dir,
+            vault_id=vault_id,
+            enrich_mode="async",
         )
         self.gateway.upsert_vault(vault_id, vpath)
         self._compile_plan_cache.pop(vault_id, None)
         self._refresh_watcher_targets()
+        self._enrichment_scheduler.notify_vault(vault_id)
         rt = self._resolve_llm_runtime()
         compile_job: dict[str, Any] | None = None
         if rt["ready"] and rt["auto_compile_on_sync"]:
@@ -4449,10 +4695,14 @@ class ConsoleState:
             external_folder,
             mount_name=mount_name or None,
             run_sync=True,
+            config_dir=self.config_dir,
+            vault_id=vault_id,
+            enrich_mode="async",
         )
         self.gateway.upsert_vault(vault_id, vpath)
         self._compile_plan_cache.pop(vault_id, None)
         self._refresh_watcher_targets()
+        self._enrichment_scheduler.notify_vault(vault_id)
         rt = self._resolve_llm_runtime()
         compile_job: dict[str, Any] | None = None
         if rt["ready"] and rt["auto_compile_on_sync"]:
@@ -4487,6 +4737,9 @@ class ConsoleState:
             new_source_dir,
             mount_name=mount_name or None,
             run_sync=True,
+            config_dir=self.config_dir,
+            vault_id=vault_id,
+            enrich_mode="async",
         )
         if not (mount_name or "").strip():
             def _update_relink(tx: _StateTx) -> None:
@@ -4502,6 +4755,7 @@ class ConsoleState:
         self.gateway.upsert_vault(vault_id, vpath)
         self._compile_plan_cache.pop(vault_id, None)
         self._refresh_watcher_targets()
+        self._enrichment_scheduler.notify_vault(vault_id)
         return {"vault_id": vault_id, **rep}
 
     def sync_registered_vault(
@@ -4617,7 +4871,16 @@ class ConsoleState:
             dt_filter = rec.get("dingtalk_filter") if isinstance(rec.get("dingtalk_filter"), dict) else {}
             if src_type == "dingtalk_wiki":
                 if not rec.get("dingtalk_target_id"):
-                    rep = sync_vault(vpath, force=force, config_dir=self.config_dir, rebuild=True, on_progress=eff_on_progress)
+                    rep = sync_vault(
+                        vpath,
+                        vault_id=vault_id,
+                        force=force,
+                        config_dir=self.config_dir,
+                        rebuild=True,
+                        enrich_mode="async",
+                        on_progress=eff_on_progress,
+                    )
+                    self._enrichment_scheduler.notify_vault(vault_id)
                 else:
                     dingtalk_report = sync_dingtalk_wiki_to_vault(
                         self.dws_runner,
@@ -4682,7 +4945,16 @@ class ConsoleState:
                         fetch_mode=str(dingtalk_report.get("fetch_mode") or ""),
                     )
         else:
-            rep = sync_vault(vpath, force=force, config_dir=self.config_dir, rebuild=True, on_progress=eff_on_progress)
+            rep = sync_vault(
+                vpath,
+                vault_id=vault_id,
+                force=force,
+                config_dir=self.config_dir,
+                rebuild=True,
+                enrich_mode="async",
+                on_progress=eff_on_progress,
+            )
+            self._enrichment_scheduler.notify_vault(vault_id)
         self.gateway.upsert_vault(vault_id, vpath)
         with self._lock:
             self._compile_plan_cache.pop(vault_id, None)
@@ -7483,10 +7755,10 @@ class ConsoleState:
                     if jid in self._job_threads and self._job_threads[jid].is_alive()
                 ]
             if not active_jids:
-                return
+                break
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise ConflictError(
+                raise _RedactionBusyError(
                     f"知识库 '{vault_id}' 仍有未退出的同步/编译任务，请稍后重试脱敏",
                     code="REDACTION_IN_PROGRESS",
                 )
@@ -7494,6 +7766,12 @@ class ConsoleState:
                 threads[0].join(timeout=min(0.25, remaining))
             else:
                 time.sleep(min(0.05, remaining))
+        rem_enr = max(0.2, deadline - time.monotonic())
+        if not self._enrichment_scheduler.pause_and_drain_vault(vault_id, timeout_sec=rem_enr):
+            raise _RedactionBusyError(
+                f"知识库 '{vault_id}' 仍有未退出的异步视觉/OCR 任务，请稍后重试脱敏",
+                code="REDACTION_IN_PROGRESS",
+            )
 
     def _execute_redaction_barrier(
         self,
@@ -7502,15 +7780,67 @@ class ConsoleState:
         *,
         expected_epoch: int,
         new_eff_egress: str,
+        lock_timeout_sec: float = 10.0,
     ) -> dict[str, Any]:
+        # Pre-mutation phase: busy/drain timeouts MUST keep redaction_state="pending" (never "failed").
+        lock_stack = contextlib.ExitStack()
+        cfg_cur: VaultConfig | None = None
         try:
             self._cancel_and_drain_vault_jobs(vault_id)
             cfg_cur = VaultConfig.load(vpath, strict=True)
             if int(cfg_cur.redaction_epoch) != expected_epoch:
-                return {"ok": False, "aborted": True, "redaction_state": cfg_cur.redaction_state, "redaction_epoch": int(cfg_cur.redaction_epoch)}
+                lock_stack.close()
+                self._enrichment_scheduler.resume_vault(vault_id)
+                return {
+                    "ok": False,
+                    "aborted": True,
+                    "redaction_state": cfg_cur.redaction_state,
+                    "redaction_epoch": int(cfg_cur.redaction_epoch),
+                }
+            enrich_lock_p = cfg_cur.index_root / ENRICH_LOCK_FILENAME
+            sync_lock_p = cfg_cur.mirrors_root / ".sync.lock"
+            try:
+                lock_stack.enter_context(
+                    file_lock(
+                        enrich_lock_p,
+                        blocking=True,
+                        timeout=lock_timeout_sec,
+                        busy_message=f"知识库 '{vault_id}' 异步富化锁忙，请稍后重试脱敏",
+                    )
+                )
+            except RuntimeError as exc:
+                raise _RedactionBusyError(str(exc), code="REDACTION_IN_PROGRESS") from exc
+            try:
+                lock_stack.enter_context(
+                    file_lock(
+                        sync_lock_p,
+                        blocking=True,
+                        timeout=lock_timeout_sec,
+                        busy_message=f"知识库 '{vault_id}' 同步锁忙，请稍后重试脱敏",
+                    )
+                )
+            except RuntimeError as exc:
+                raise _RedactionBusyError(str(exc), code="REDACTION_IN_PROGRESS") from exc
+        except _RedactionBusyError as exc:
+            lock_stack.close()
+            self._enrichment_scheduler.resume_vault(vault_id)
+            return {
+                "ok": False,
+                "aborted": False,
+                "busy": True,
+                "code": "REDACTION_IN_PROGRESS",
+                "redaction_state": "pending",
+                "redaction_epoch": expected_epoch,
+                "error": str(exc),
+            }
 
+        try:
+            assert cfg_cur is not None
             # Close live gateway service handle so old SQLite index files can be removed cleanly.
             self.gateway.remove_vault(vault_id)
+
+            # Checkpoint and close async enrichment WAL queue cleanly before redaction & mirror wipe.
+            EnrichmentQueue.checkpoint_and_close(cfg_cur.mirrors_root)
 
             red_rep = redact_vault_dingtalk_files(vpath, expected_redaction_epoch=expected_epoch)
             if red_rep.get("aborted"):
@@ -7522,8 +7852,13 @@ class ConsoleState:
             # Physically quarantine pre-redaction wiki/ + wiki/digests/ before rebuilding the index.
             quarantined = _quarantine_wiki_dir(vpath, cfg_cur.wiki_root, expected_epoch)
 
-            # Clear pre-redaction mirrors and mirrors/.previous/ before force-sync so no plaintext backup survives.
-            _clear_mirrors_for_redaction(cfg_cur.mirrors_root, preserve_dir=cfg_cur.index_root)
+            # Clear pre-redaction mirrors and mirrors/.previous/ while preserving .sync.lock inode.
+            _clear_mirrors_for_redaction(
+                cfg_cur.mirrors_root,
+                preserve_dir=cfg_cur.index_root,
+                preserve_names=frozenset({".sync.lock"}),
+            )
+            EnrichmentQueue.remove_queue_files(cfg_cur.mirrors_root)
 
             # Purge ALL old index generations (bypassing KEEP_GENERATIONS=2) and track undeletable dirs in .trash.json.
             _purge_all_index_generations(cfg_cur.index_root, keep_gen="")
@@ -7532,8 +7867,15 @@ class ConsoleState:
             if int(cfg_chk.redaction_epoch) != expected_epoch:
                 return {"ok": False, "aborted": True, "redaction_state": cfg_chk.redaction_state, "redaction_epoch": int(cfg_chk.redaction_epoch)}
 
-            # Rebuild clean mirrors and a fresh FTS5 generation strictly from redacted sources.
-            sync_vault(vpath, force=True, config_dir=self.config_dir, rebuild=True)
+            # Rebuild clean mirrors and a fresh FTS5 generation strictly from redacted sources while holding both locks.
+            _sync_vault_locked(
+                cfg_chk,
+                vault_id=vault_id,
+                force=True,
+                config_dir=self.config_dir,
+                rebuild=True,
+                enrich_mode="none",
+            )
 
             # Defensively drop mirrors/.previous/ if recreated and purge any older generations != active.
             prev_dir = cfg_cur.mirrors_root / ".previous"
@@ -7599,6 +7941,9 @@ class ConsoleState:
                 "redaction_epoch": expected_epoch,
                 "error": str(exc),
             }
+        finally:
+            lock_stack.close()
+            self._enrichment_scheduler.resume_vault(vault_id)
 
     def set_dingtalk_vault_privacy(
         self,
@@ -8337,6 +8682,7 @@ class ConsoleState:
                         "cached_llm_egress": str(rv.get("llm_egress") or "undeclared"),
                         "cached_domain_profile": dict(rv.get("domain_profile") or {}),
                         "cached_supports_search": bool(rv.get("supports_search") is True),
+                        "cached_supports_visual": bool(rv.get("supports_visual") is True),
                         "cached_generated_at": str(rv.get("generated_at") or ""),
                     })
                     if matched_inst_id and not str(existing_entry.get("instance_id") or "").strip():
@@ -8370,6 +8716,7 @@ class ConsoleState:
                         "cached_llm_egress": str(rv.get("llm_egress") or "undeclared"),
                         "cached_domain_profile": dict(rv.get("domain_profile") or {}),
                         "cached_supports_search": bool(rv.get("supports_search") is True),
+                        "cached_supports_visual": bool(rv.get("supports_visual") is True),
                         "cached_generated_at": str(rv.get("generated_at") or ""),
                         "added_at": _now_iso(),
                     }
@@ -8481,6 +8828,7 @@ class ConsoleState:
                         "cached_llm_egress": str(matched.get("llm_egress") or "undeclared"),
                         "cached_domain_profile": dict(matched.get("domain_profile") or {}),
                         "cached_supports_search": bool(matched.get("supports_search") is True),
+                        "cached_supports_visual": bool(matched.get("supports_visual") is True),
                     })
             rem_doc = tx.remotes if isinstance(tx.remotes, dict) else {"version": 2, "credentials": {}, "nodes": {}}
             rem_doc.setdefault("credentials", {})[vault_id] = {"token": new_tok, "updated_at": _now_iso()}
@@ -8610,6 +8958,7 @@ class ConsoleState:
                         "cached_llm_egress": str(matched.get("llm_egress") or "undeclared"),
                         "cached_domain_profile": dict(matched.get("domain_profile") or {}),
                         "cached_supports_search": bool(matched.get("supports_search") is True),
+                        "cached_supports_visual": bool(matched.get("supports_visual") is True),
                     })
                     changed = True
             tx.save_console = changed
@@ -8739,6 +9088,7 @@ class ConsoleState:
                 "cached_llm_egress": str(matched.get("llm_egress") or "undeclared"),
                 "cached_domain_profile": dict(matched.get("domain_profile") or {}),
                 "cached_supports_search": bool(matched.get("supports_search") is True),
+                "cached_supports_visual": bool(matched.get("supports_visual") is True),
                 "cached_generated_at": str(matched.get("generated_at") or ""),
             })
             is_sens = bool(matched.get("sensitive") is True)
@@ -8943,6 +9293,7 @@ class ConsoleState:
                         "cached_llm_egress": str(matched.get("llm_egress") or "undeclared"),
                         "cached_domain_profile": dict(matched.get("domain_profile") or {}),
                         "cached_supports_search": bool(matched.get("supports_search") is True),
+                        "cached_supports_visual": bool(matched.get("supports_visual") is True),
                         "cached_generated_at": str(matched.get("generated_at") or ""),
                     })
                     is_sens = bool(matched.get("sensitive") is True)
@@ -10251,6 +10602,7 @@ class ConsoleState:
                 dp_rem = dict(matched_rv.get("domain_profile") or {})
                 vname = str(matched_rv.get("name") or item.get("name") or rvid)
                 supports_search = bool(matched_rv.get("supports_search") is True)
+                supports_visual = bool(matched_rv.get("supports_visual") is True)
                 if eff_egress in {"only_local", "forbid", "allow"} and vid in conf_map:
                     stale_confirm_ids.append(vid)
             else:
@@ -10262,6 +10614,7 @@ class ConsoleState:
                 dp_rem = dict(item.get("cached_domain_profile") or {}) if isinstance(item.get("cached_domain_profile"), dict) else {}
                 vname = str(item.get("name") or rvid)
                 supports_search = bool(item.get("cached_supports_search") is True) if probe_pending else False
+                supports_visual = bool(item.get("cached_supports_visual") is True) if probe_pending else False
 
             confirmed = eff_egress != "undeclared" or (
                 vid not in stale_confirm_ids
@@ -10273,6 +10626,16 @@ class ConsoleState:
                     remote_vault_id=rvid,
                     base_url=cur_base,
                     model=cur_model,
+                )
+            )
+            eff_vis_target = _resolve_effective_visual_target_url(rt)
+            remote_visual_allowed = bool(
+                supports_visual
+                and eff_egress != "forbid"
+                and confirmed
+                and (
+                    (not is_sens and eff_egress not in RESTRICTED_EGRESS)
+                    or (bool(eff_vis_target) and is_local_llm_url(eff_vis_target))
                 )
             )
             blocked_reason = ""
@@ -10300,6 +10663,8 @@ class ConsoleState:
                 "domain_profile": dp_rem,
                 "manual_description": manual_desc,
                 "supports_search": supports_search,
+                "supports_visual": supports_visual,
+                "remote_visual_allowed": remote_visual_allowed,
                 "undeclared_confirmed": confirmed,
                 "needs_undeclared_confirm": bool(eff_egress == "undeclared" and not confirmed),
                 "online": online,
@@ -10332,7 +10697,7 @@ class ConsoleState:
 
             self._mutate_state(_prune_stale)
 
-        eff_vlm_base = str(rt.get("effective_vlm_base_url") or "").strip().rstrip("/")
+        eff_vlm_base = _resolve_effective_visual_target_url(rt)
         raw_visual_ready = bool((rt.get("supports_vision") and llm_ready) or rt.get("vlm_ready"))
         has_sensitive_enabled = any(
             (v.get("enabled") or v.get("authorized"))
@@ -10752,7 +11117,12 @@ class ConsoleState:
             return None
 
         try:
-            all_lines = svc._read_all_lines_no_symlink(target_path, cfg.max_doc_bytes)
+            read_cap = cfg.max_doc_bytes
+            if cfg.is_source_ref(src):
+                m_rel_preview = target_path.relative_to(cfg.mirrors_root.resolve()).as_posix()
+                m_entry_preview = snap.docs_by_source.get(norm_src) if hasattr(snap, "docs_by_source") else None
+                read_cap = effective_mirror_max_bytes(cfg, m_rel_preview, manifest_entry=m_entry_preview)
+            all_lines = svc._read_all_lines_no_symlink(target_path, read_cap)
         except (OSError, ValueError):
             return None
 
@@ -14689,6 +15059,25 @@ def create_console_server(
                     return None
 
                 rem_supports_search = bool(matched.get("supports_search") is True)
+                rem_supports_visual = bool(matched.get("supports_visual") is True)
+                rem_undec_conf = eff_egress != "undeclared" or _is_undeclared_confirmed(
+                    conf_map,
+                    vid,
+                    gateway_url=gw,
+                    remote_vault_id=rvid,
+                    base_url=cur_base,
+                    model=cur_model,
+                )
+                eff_vis_target_ask = _resolve_effective_visual_target_url(rt)
+                rem_visual_allowed = bool(
+                    rem_supports_visual
+                    and eff_egress != "forbid"
+                    and rem_undec_conf
+                    and (
+                        (not is_sens and eff_egress not in RESTRICTED_EGRESS)
+                        or (bool(eff_vis_target_ask) and is_local_llm_url(eff_vis_target_ask))
+                    )
+                )
                 meta = {
                     "id": vid,
                     "name": str(matched.get("name") or v_label),
@@ -14696,7 +15085,10 @@ def create_console_server(
                     "sensitive": is_sens,
                     "vault_llm_egress": rem_v_eg or ("only_local" if is_sens else "undeclared"),
                     "llm_egress": eff_egress,
+                    "undeclared_confirmed": rem_undec_conf,
                     "supports_search": rem_supports_search,
+                    "supports_visual": rem_supports_visual,
+                    "remote_visual_allowed": rem_visual_allowed,
                 }
                 effective_metas.append(meta)
                 remote_bindings[vid] = {
@@ -14706,7 +15098,10 @@ def create_console_server(
                     "sensitive": is_sens,
                     "vault_llm_egress": rem_v_eg or ("only_local" if is_sens else "undeclared"),
                     "llm_egress": eff_egress,
+                    "undeclared_confirmed": rem_undec_conf,
                     "supports_search": rem_supports_search,
+                    "supports_visual": rem_supports_visual,
+                    "remote_visual_allowed": rem_visual_allowed,
                 }
                 vault_catalog.append({
                     "id": vid,
@@ -14715,6 +15110,8 @@ def create_console_server(
                     "domain_profile": dict(matched.get("domain_profile") or {}),
                     "manual_description": str(vrec.get("manual_description") or ""),
                     "supports_search": rem_supports_search,
+                    "supports_visual": rem_supports_visual,
+                    "remote_visual_allowed": rem_visual_allowed,
                 })
 
             if stale_confirm_vids:
@@ -14882,7 +15279,7 @@ def create_console_server(
             pool = state.workspaces.load_evidence_pool(ws_id, pool_cls=EvidencePool)
             tool_trace: list[dict[str, Any]] = []
 
-            eff_vlm_base_url = str(rt.get("effective_vlm_base_url") or "").strip().rstrip("/")
+            eff_vlm_base_url = _resolve_effective_visual_target_url(rt)
             rt_supports_vision = bool(rt.get("supports_vision", False))
             rt_vlm_ready = bool(rt.get("vlm_ready", False))
             vlm_cfg_for_exec: dict[str, Any] = {
@@ -14893,8 +15290,20 @@ def create_console_server(
                 "vlm_api_key": str(rt.get("vlm_api_key") or "").strip(),
             }
             vlm_prov_for_exec = None
-            if not rt_supports_vision and rt_vlm_ready and not vlm_cfg_for_exec["vlm_model"]:
-                vlm_prov_for_exec = HttpVLMProvider.from_env()
+            if (
+                not rt_supports_vision
+                and rt_vlm_ready
+                and str(rt.get("vlm_mode") or "") == "env"
+                and eff_vlm_base_url
+                and (not session_is_sensitive or _net_is_local_llm_url(eff_vlm_base_url))
+            ):
+                vlm_prov_for_exec = HttpVLMProvider(
+                    model=vlm_cfg_for_exec["vlm_model"],
+                    api_key=vlm_cfg_for_exec["vlm_api_key"],
+                    base_url=eff_vlm_base_url,
+                    protocol=vlm_cfg_for_exec["vlm_protocol"],
+                    require_loopback=bool(session_is_sensitive),
+                )
 
             turn_visual_ready = bool((rt_supports_vision and rt.get("ready")) or rt_vlm_ready)
             if session_is_sensitive and (not eff_vlm_base_url or not is_local_llm_url(eff_vlm_base_url)):
@@ -15068,6 +15477,36 @@ def create_console_server(
                 res, _is_err_vis = svc.tool_inspect_visual(
                     {"source": source, "asset": asset or ""},
                     principal=Principal(uid="console-admin", groups=("admin",)),
+                )
+                return res
+
+            def _remote_visual(
+                vid: str,
+                source: str,
+                asset: str | None,
+                page_num: int | None,
+                omit_q: bool,
+                ctok: CancelToken,
+            ) -> Any:
+                rb = remote_bindings[vid]
+                payload: dict[str, Any] = {"source": source}
+                if asset:
+                    payload["asset"] = asset
+                elif page_num is not None:
+                    payload["asset"] = f"page-{int(page_num) + 1:03d}.png"
+                if omit_q:
+                    payload["omit_query"] = True
+                client = RemoteVaultClient(token_resolver=lambda _vid: "")
+                ref = RemoteVaultRef(
+                    vault_id=vid,
+                    gateway_url=str(rb["gateway_url"]),
+                    remote_vault_id=str(rb["remote_vault_id"]),
+                )
+                res, _is_err_vis = client.inspect_visual(
+                    ref,
+                    payload,
+                    cancel_token=ctok,
+                    token_override=str(rb["token"]),
                 )
                 return res
 
@@ -15435,6 +15874,8 @@ def create_console_server(
                 remote_search_fn=_remote_search,
                 local_errata_fn=lambda vid, src: _collect_local_errata_for_source(local_services[vid], src),
                 local_visual_fn=_local_visual,
+                remote_visual_fn=_remote_visual,
+                main_llm_base_url=str(rt.get("base_url") or "").strip().rstrip("/"),
                 office_inspect_fn=_office_inspect_cb,
                 doc_draft_fn=_doc_draft_cb,
                 doc_patch_fn=_doc_patch_cb,
@@ -15476,6 +15917,11 @@ def create_console_server(
                     meta_ev_payload["ephemeral_ws_id"] = ws_id
                 _write_sse("meta", meta_ev_payload)
 
+                remote_visual_allowed_ids = [
+                    m["id"]
+                    for m in effective_metas
+                    if m.get("kind") == "remote" and m.get("supports_visual") and m.get("remote_visual_allowed")
+                ]
                 stream_iter = (
                     deep_research_answer(
                         question=q_str,
@@ -15514,6 +15960,7 @@ def create_console_server(
                         workbench_active=workbench_active,
                         visual_ready=turn_visual_ready,
                         has_local_vault=bool(local_services),
+                        has_visual_vault=bool(local_services or remote_visual_allowed_ids),
                         explicit_visual_focus=explicit_visual_focus,
                         dingtalk_live_ready=use_dingtalk_live,
                     )
@@ -16075,6 +16522,138 @@ def create_console_server(
                             return
                         self._send_json(st_pp, payload_pp if isinstance(payload_pp, dict) else {"error": "PDF 页面渲染失败"})
                         return
+                    if path == "/api/assistant/rp-page-svg":
+                        raw_pidx = (qs.get("page_idx") or ["0"])[0]
+                        raw_ps = (qs.get("panel_states") or [""])[0].strip()
+                        try:
+                            pidx_i = int(raw_pidx)
+                        except ValueError:
+                            self._send_json(400, {"error": "非法的 page_idx 参数"})
+                            return
+                        panel_states_map: dict[str, int] = {}
+                        if raw_ps:
+                            try:
+                                parsed_ps = json.loads(raw_ps)
+                                if not isinstance(parsed_ps, dict) or len(parsed_ps) > 100:
+                                    raise ValueError("panel_states must be a small JSON object")
+                                for pk, pv in parsed_ps.items():
+                                    panel_states_map[str(pk)] = max(0, int(pv))
+                            except (ValueError, TypeError):
+                                self._send_json(400, {"error": "非法的 panel_states 参数"})
+                                return
+                        vid_rp = (qs.get("vault_id") or [""])[0].strip()
+                        src_rp = (qs.get("source") or [""])[0].strip()
+                        st_rp, info_rp = state._resolve_assistant_local_file(vault_id=vid_rp, source=src_rp)
+                        if st_rp != 200:
+                            self._send_json(st_rp, info_rp)
+                            return
+                        if info_rp.get("kind") != "axure":
+                            self._send_json(400, {"error": "目标文档不是 Axure RP (.rp) 文件"})
+                            return
+                        fpath_rp = Path(info_rp["path"])
+                        try:
+                            if is_private_vault(info_rp["cfg"], vault_id=vid_rp, config_dir=state.config_dir):
+                                svg_text, _ = render_rp_page_svg_by_index(
+                                    fpath_rp,
+                                    pidx_i,
+                                    panel_states=panel_states_map or None,
+                                )
+                                svg_bytes = svg_text.encode("utf-8")
+                            else:
+                                preview_ws = "src-preview"
+                                state.workspaces.open_workspace(preview_ws)
+                                norm_src_key = str(info_rp.get("norm_source") or src_rp)
+                                src_aid = f"rp_{hashlib.sha256(f'{vid_rp}:{norm_src_key}'.encode('utf-8')).hexdigest()[:12]}"
+                                try:
+                                    src_rev = int(fpath_rp.stat().st_mtime_ns // 1_000_000)
+                                except OSError:
+                                    src_rev = 0
+                                ws_dir = state.workspaces.get_workspace_dir(preview_ws)
+                                cached_svg = render_rp_page_cached(
+                                    fpath_rp,
+                                    output_dir=ws_dir / "previews",
+                                    aid=src_aid,
+                                    rev=src_rev,
+                                    page_idx=pidx_i,
+                                    panel_states=panel_states_map or None,
+                                )
+                                svg_bytes = cached_svg.read_bytes()
+                        except IndexError as exc:
+                            self._send_json(404, {"error": str(exc)})
+                            return
+                        except Exception as exc:
+                            self._send_json(500, {"error": f"RP 页面渲染失败：{exc}"})
+                            return
+                        self._send_bytes(
+                            200,
+                            svg_bytes,
+                            "image/svg+xml; charset=utf-8",
+                            cache_control="private, max-age=300",
+                            extra_headers={
+                                "X-Content-Type-Options": "nosniff",
+                                "Content-Security-Policy": "default-src 'none'; img-src data:; style-src 'unsafe-inline'",
+                            },
+                        )
+                        return
+                    if path == "/api/assistant/rp-export":
+                        vid_rp = (qs.get("vault_id") or [""])[0].strip()
+                        src_rp = (qs.get("source") or [""])[0].strip()
+                        fmt_rp = (qs.get("format") or ["html"])[0].strip().lower()
+                        raw_pidx = (qs.get("page_idx") or ["0"])[0]
+                        if fmt_rp not in {"html", "svg"}:
+                            self._send_json(400, {"error": "导出格式仅支持 html 或 svg"})
+                            return
+                        try:
+                            pidx_i = int(raw_pidx)
+                        except ValueError:
+                            pidx_i = 0
+                        st_rp, info_rp = state._resolve_assistant_local_file(vault_id=vid_rp, source=src_rp)
+                        if st_rp != 200:
+                            self._send_json(st_rp, info_rp)
+                            return
+                        if info_rp.get("kind") != "axure":
+                            self._send_json(400, {"error": "目标文档不是 Axure RP (.rp) 文件"})
+                            return
+                        fpath_rp = Path(info_rp["path"])
+                        try:
+                            if fmt_rp == "svg":
+                                svg_text, pg_meta = render_rp_page_svg_by_index(fpath_rp, pidx_i)
+                                dl_name = f"{pidx_i + 1:02d}-{_rp_safe_filename(str(pg_meta.get('title') or 'page'))}.svg"
+                                disp = quote(dl_name, safe="")
+                                self._send_bytes(
+                                    200,
+                                    svg_text.encode("utf-8"),
+                                    "image/svg+xml; charset=utf-8",
+                                    cache_control="no-store",
+                                    extra_headers={
+                                        "X-Content-Type-Options": "nosniff",
+                                        "Content-Disposition": f"attachment; filename*=UTF-8''{disp}",
+                                        "Content-Security-Policy": "default-src 'none'; img-src data:; style-src 'unsafe-inline'",
+                                    },
+                                )
+                                return
+                            ir_rp = extract_rp_visual_ir(fpath_rp, include_images=True)
+                            html_text = render_rp_html(ir_rp)
+                            dl_name = f"{_rp_safe_filename(fpath_rp.stem, 'prototype')}.html"
+                            disp = quote(dl_name, safe="")
+                            self._send_bytes(
+                                200,
+                                html_text.encode("utf-8"),
+                                "text/html; charset=utf-8",
+                                cache_control="no-store",
+                                extra_headers={
+                                    "X-Content-Type-Options": "nosniff",
+                                    "Content-Disposition": f"attachment; filename*=UTF-8''{disp}",
+                                    "Content-Security-Policy": "default-src 'none'; img-src data: blob:; script-src 'unsafe-inline'; style-src 'unsafe-inline'",
+                                },
+                            )
+                            return
+                        except IndexError as exc:
+                            self._send_json(404, {"error": str(exc)})
+                            return
+                        except Exception as exc:
+                            self._send_json(500, {"error": f"RP 导出失败：{exc}"})
+                            return
                     if path == "/api/assistant/workspace":
                         req_conv = (qs.get("conv_id") or [""])[0]
                         req_eph = (qs.get("ephemeral_ws_id") or [""])[0]
@@ -17323,6 +17902,35 @@ def create_console_server(
                         return
 
                     self._send_json(400, {"error": "office-preview 需要 artifact_id 或 vault_id + source"})
+                    return
+
+                if path == "/api/assistant/rp-preview":
+                    vid = str(body.get("vault_id") or "").strip()
+                    src = str(body.get("source") or "").strip()
+                    if not vid or not src:
+                        self._send_json(400, {"error": "rp-preview 需要 vault_id + source"})
+                        return
+                    st_rp, info_rp = state._resolve_assistant_local_file(vault_id=vid, source=src)
+                    if st_rp != 200:
+                        self._send_json(st_rp, info_rp)
+                        return
+                    if info_rp.get("kind") != "axure":
+                        self._send_json(400, {"error": "目标文档不是 Axure RP (.rp) 文件"})
+                        return
+                    fpath_rp = Path(info_rp["path"])
+                    try:
+                        meta = inspect_rp_file(fpath_rp)
+                    except Exception as exc:
+                        self._send_json(500, {"error": f"RP 结构解析失败：{exc}"})
+                        return
+                    self._send_json(
+                        200,
+                        {
+                            "status": "ok",
+                            "kind": "axure",
+                            **meta,
+                        },
+                    )
                     return
 
                 if path == "/api/assistant/export-artifact":
